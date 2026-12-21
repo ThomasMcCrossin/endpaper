@@ -1,13 +1,18 @@
 // Runnable end-to-end EDI demo: a Canadian bookstore sends an 850 purchase order to a synthetic
-// distributor and receives (and settles) the 997, 855, 856 and 810 from the virtual partner.
+// distributor and receives (and settles) the 997, 855, 856 and 810 from the virtual partner. It then
+// sends two orders in one interchange and handles the multi-transaction files that come back.
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
+  acknowledgeGroup,
+  build850Body,
   check855Envelope,
   check855Parties,
+  correlate997,
   invoice810Arithmetic,
   isValidIsbn13,
   isValidSscc,
+  matchCanadianDistributor,
   parse810,
   parse850,
   parse855,
@@ -15,12 +20,18 @@ import {
   parse997,
   parseX12,
   render850,
+  render997,
+  renderX12Group,
+  sentGroups,
+  stageInterchanges,
   summarize855,
   VirtualPartnerTransport,
   x12DateTime,
   type Edi810Arithmetic,
   type Edi855Summary,
+  type EdiTransport,
   type Exact810,
+  type FunctionalAckBody,
   type X12Transaction,
 } from "./index.ts";
 
@@ -451,6 +462,138 @@ export async function runEdiDemo(options: { silent?: boolean } = {}): Promise<Ed
   return result;
 }
 
+/** Two orders to the same distributor, sent as two ST/SE sets in one interchange. */
+const BATCH_ORDERS = [
+  { po_number: "PO-2026-1002", lines: [DEMO_LINES[0], DEMO_LINES[1]] },
+  { po_number: "PO-2026-1003", lines: [DEMO_LINES[2]] },
+] as const;
+
+const DISTRIBUTOR_NAMES = ["Raincoast Book Distribution Ltd.", "SIMON AND SCHUSTER CANADA", "Nimbus Publishing", "Maple Book Distribution"] as const;
+
+export interface MultiStDemoResult {
+  distributors: { input: string; name: string | null; san: string | null }[];
+  /** Status of each order in the partner's one 997. */
+  orders: { st02: string; po_number: string; status: string }[];
+  /** Every transaction received, tied back to its order. */
+  received: { document_type: string; group_control: string; st02: string; po_number: string }[];
+  /** The 997s returned for the inbound 855, 856 and 810 files. */
+  acknowledged: { group_code: string; result: string; accepted: number; received: number }[];
+  /** The 997 for a copy of the 855 file whose second transaction was damaged. */
+  damaged: { result: string; transactions: { st02: string; result: string; syntax_errors: string[] }[] };
+  inbox_empty: boolean;
+}
+
+export async function runMultiStDemo(options: { silent?: boolean } = {}): Promise<MultiStDemoResult> {
+  const distributors = DISTRIBUTOR_NAMES.map((input) => {
+    const match = matchCanadianDistributor(input);
+    return { input, name: match?.name ?? null, san: match?.san ?? null };
+  });
+
+  // Any adapter fits here: the rest of this function uses only the EdiTransport contract.
+  const transport: EdiTransport = new VirtualPartnerTransport({ now: () => DEMO_DATE });
+  must(transport.capabilities.supportsMultiSt, "The transport does not carry multi-ST interchanges.");
+  const { date, time } = x12DateTime(DEMO_DATE);
+  let control = 1;
+  const envelope = () => {
+    control += 1;
+    return { sender_id: BOOKSTORE.mailbox, receiver_id: DISTRIBUTOR.mailbox, isa13: control, gs06: control, usage: "T" as const, date, time };
+  };
+
+  // 1. Two purchase orders, one file.
+  const payload = new TextEncoder().encode(renderX12Group({
+    ...envelope(),
+    functional_id: "PO",
+    transactions: BATCH_ORDERS.map((order, index) => ({
+      st01: "850",
+      st02: String(index + 1).padStart(4, "0"),
+      body: build850Body({
+        po_number: order.po_number,
+        order_date: DEMO_DATE_COMPACT,
+        currency: "CAD",
+        backorder: "O",
+        bill_to_san: BOOKSTORE.san,
+        ship_to_san: BOOKSTORE.san,
+        vendor_san: DISTRIBUTOR.san,
+        lines: order.lines.map((line) => ({ ...line })),
+      }),
+    })),
+  }));
+  const sent = sentGroups(payload);
+  await transport.put({ filename: "850-batch.edi", payload });
+
+  // 2. Stage each file once, then tie every transaction to its order.
+  const orders: MultiStDemoResult["orders"] = [];
+  const received: MultiStDemoResult["received"] = [];
+  const acknowledged: MultiStDemoResult["acknowledged"] = [];
+  let damaged: FunctionalAckBody | null = null;
+  for (const file of await transport.list()) {
+    const bytes = await transport.get(file.id);
+    const staged = stageInterchanges(bytes);
+    must(staged.ok, `${file.filename}: X12 framing has error findings.`);
+    for (const group of staged.groups) {
+      for (const tx of group.transactions) {
+        if (tx.document.type === "997") {
+          const correlation = correlate997(tx, group.group, sent);
+          must(correlation.matched && correlation.issues.length === 0, `997 does not match what was sent: ${correlation.issues.join("; ")}`);
+          for (const [index, status] of correlation.transactions.entries()) {
+            orders.push({ st02: status.st02, po_number: BATCH_ORDERS[index].po_number, status: status.status });
+          }
+        } else {
+          must(tx.document.value && errorFindings(tx.document.value.findings) === 0, `${file.filename} ${tx.st02} has error findings.`);
+          must(tx.po_references.length === 1, `${file.filename} ${tx.st02} does not name exactly one order.`);
+          received.push({ document_type: tx.st01, group_control: tx.group_control, st02: tx.st02, po_number: tx.po_references[0] });
+        }
+      }
+      // 3. One 997 per group answers for each transaction set by its own control number.
+      const ack = acknowledgeGroup(group);
+      if (ack) {
+        const st02 = String(control + 1).padStart(4, "0");
+        await transport.put({ filename: `997-${ack.group_code}-${ack.group_control}.edi`, payload: render997({ ...envelope(), st02 }, ack) });
+        acknowledged.push({ group_code: ack.group_code, result: ack.result, accepted: ack.counts.accepted, received: ack.counts.received });
+      }
+    }
+    if (file.document_type === "855") {
+      // A wrong segment count in the second SE rejects that transaction and leaves the first alone.
+      const text = new TextDecoder().decode(bytes).replace(/SE\*\d+\*0002/, "SE*99*0002");
+      damaged = acknowledgeGroup(stageInterchanges(new TextEncoder().encode(text)).groups[0]);
+    }
+    await transport.settle(file.id, { outcome: "accepted" });
+  }
+  must(damaged, "The damaged 855 file could not be acknowledged.");
+
+  const result: MultiStDemoResult = {
+    distributors,
+    orders,
+    received,
+    acknowledged,
+    damaged: {
+      result: damaged.result,
+      transactions: (damaged.transactions ?? []).map(({ st02, result: code, syntax_errors }) => ({ st02, result: code, syntax_errors })),
+    },
+    inbox_empty: (await transport.list()).length === 0,
+  };
+
+  if (!options.silent) {
+    const out: string[] = ["", "Several orders in one interchange", ""];
+    for (const order of result.orders) {
+      const documents = result.received.filter((doc) => doc.po_number === order.po_number)
+        .map((doc) => `${doc.document_type} (group ${doc.group_control}, ST ${doc.st02})`);
+      out.push(`  ${order.po_number}  ST ${order.st02} ${order.status} by 997; received ${documents.join(", ")}`);
+    }
+    out.push(`  Returned 997s: ${result.acknowledged.map((ack) => `${ack.group_code} ${ack.result} ${ack.accepted}/${ack.received}`).join(", ")}`);
+    out.push(
+      `  Same 855 file with a damaged second ST: group ${result.damaged.result}; ` +
+        result.damaged.transactions.map((tx) => `ST ${tx.st02} ${tx.result}${tx.syntax_errors.length ? ` (code ${tx.syntax_errors.join(", ")})` : ""}`).join(", "),
+    );
+    out.push("", "Distributor directory");
+    for (const { input, name, san } of result.distributors) {
+      out.push(`  ${input} -> ${name ? `${name}, ${san ? `SAN ${san}` : "SAN not public; ask the distributor"}` : "not listed"}`);
+    }
+    process.stdout.write(`${out.join("\n")}\n`);
+  }
+  return result;
+}
+
 function isMainModule(): boolean {
   if (!process.argv[1]) return false;
   try {
@@ -462,6 +605,7 @@ function isMainModule(): boolean {
 
 if (isMainModule()) {
   runEdiDemo()
+    .then(() => runMultiStDemo())
     .then(() => {
       process.exit(0);
     })

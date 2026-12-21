@@ -14,8 +14,10 @@ The build is not locked to the runtime: every domain package is plain TypeScript
 
 ## Package layout
 
-- `packages/edi` (`@endpaper/edi`) — X12 CBISAC 4010 framing, validation, document parsers/builders, and the `EdiTransport` interface. Zero runtime dependencies.
-- Future: `packages/domain` (orders, receiving, inventory, invoicing), `packages/tax-ca` (13-jurisdiction Canadian tax rules), `packages/onix` (ONIX 3.x metadata ingestion).
+- `packages/edi` (`@endpaper/edi`) — X12 CBISAC 4010 framing, validation, document parsers/builders, multi-transaction staging and 997 correlation, the `EdiTransport` interface with SFTP and virtual-partner adapters, and the Canadian distributor directory. Zero runtime dependencies.
+- `packages/domain` (`@endpaper/domain`) — integer-cent money arithmetic and 13-jurisdiction Canadian sales tax. Zero runtime dependencies.
+- `packages/contracts` (`@endpaper/contracts`) — interfaces and schemas for payments, email, shipping, catalogue feeds, optional AI and accounting export. Depends only on `zod`.
+- Future: `packages/onix` (ONIX 3.x metadata ingestion).
 
 Packages depend on pure shared primitives rather than on each other's internals or on a web framework.
 
@@ -26,6 +28,7 @@ Exchange with trading partners is abstracted behind small interfaces:
 ```ts
 interface EdiTransport {
   readonly name: string;
+  readonly capabilities: EdiTransportCapabilities; // multi-ST support, document types, environment
   list(): Promise<EdiTransportObject[]>;
   put(input: EdiPutInput): Promise<EdiPutResult>;
   get(id: string): Promise<Uint8Array>;
@@ -33,7 +36,9 @@ interface EdiTransport {
 }
 ```
 
-The X12 document logic never touches a wire protocol directly. Implementations map the interface onto PubNet, SFTP, AS2, or the built-in in-memory `VirtualPartnerTransport` used for local development and tests. The same boundary pattern applies to catalog feeds, payment terminals, and accounting exports using the `books.posting_batch/1` journal posting contract.
+The X12 document logic never touches a wire protocol directly. Two implementations ship with the package: `SftpEdiTransport`, which takes its SFTP session from the caller, and the in-memory `VirtualPartnerTransport` used for local development and tests. PubNet, AS2 and other networks map onto the same interface.
+
+One file can carry several transaction sets under a single ISA/GS envelope. `stageInterchanges` splits it into one record per ST/SE, keyed by its control numbers, so a damaged transaction is rejected in the 997 without holding back its siblings. The same boundary pattern applies to catalog feeds, payment terminals, and accounting exports using the `books.posting_batch/1` journal posting contract.
 
 ## Deterministic-first design
 
