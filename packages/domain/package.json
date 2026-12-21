@@ -1,0 +1,18 @@
+{
+  "name": "@endpaper/domain",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "description": "Pure TypeScript Canadian retail money primitives, 13-jurisdiction sales-tax engine, and printed-book tax classifier",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0",
+    "vitest": "^3.2.0"
+  }
+}
