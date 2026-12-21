@@ -550,9 +550,13 @@ export function summarize855(poa: Edi855, transactionFindings: X12Finding[] = []
 
 /**
  * Whether an interchange is the CBISAC 4010 855 this adapter reads, sent to our mailbox: anything
- * else is kept as received and not staged. Returns the reasons it is not.
+ * else is kept as received and not staged. Returns the reasons it is not. One 855 is expected unless
+ * `multi_st` is set, when the group may carry any number of them.
  */
-export function check855Envelope(ic: X12Interchange, expect: { mailbox_id: string; environment: "sandbox" | "production" }): string[] {
+export function check855Envelope(
+  ic: X12Interchange,
+  expect: { mailbox_id: string; environment: "sandbox" | "production"; multi_st?: boolean },
+): string[] {
   const out: string[] = [];
   if (ic.isa11 !== "U") out.push(`ISA11 is ${ic.isa11 || "-"}, not U`);
   if (ic.isa12 !== "00401") out.push(`ISA12 is ${ic.isa12 || "-"}, not 00401`);
@@ -561,7 +565,7 @@ export function check855Envelope(ic: X12Interchange, expect: { mailbox_id: strin
   if (!/^[A-Z0-9]{2,15}$/.test(ic.sender_id)) out.push(`ISA06 '${ic.sender_id}' is not a mailbox id`);
   if (ic.sender_id === expect.mailbox_id) out.push("sent from our own mailbox");
   if (!inboundUsageAccepted(expect.environment, ic.usage)) out.push(`ISA15 is ${ic.usage || "-"}, not ${expect.environment === "sandbox" ? "T or P" : "P"}`);
-  // Exactly one group, holding exactly the one 855: an extra or empty group is never skipped over.
+  // Exactly one group, holding only 855s: an extra or empty group is never skipped over.
   const groups: X12Group[] = ic.groups;
   if (groups.length !== 1) out.push(`the interchange carries ${groups.length} groups, not one`);
   for (const g of groups) {
@@ -570,7 +574,9 @@ export function check855Envelope(ic: X12Interchange, expect: { mailbox_id: strin
     if (g.gs08 !== "004010") out.push(`GS08 is ${g.gs08 || "-"}, not 004010`);
     if (g.gs03 !== expect.mailbox_id) out.push(`GS03 is ${g.gs03}, not our mailbox ${expect.mailbox_id}`);
     if (g.gs02 !== ic.sender_id) out.push(`GS02 ${g.gs02} differs from the ISA sender ${ic.sender_id}`);
-    if (g.transactions.length !== 1 || g.transactions[0].st01 !== "855") out.push("the group does not carry exactly one 855");
+    if (expect.multi_st) {
+      if (!g.transactions.length || g.transactions.some((t) => t.st01 !== "855")) out.push("the group does not carry only 855s");
+    } else if (g.transactions.length !== 1 || g.transactions[0].st01 !== "855") out.push("the group does not carry exactly one 855");
   }
   return out;
 }

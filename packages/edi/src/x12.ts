@@ -257,7 +257,16 @@ export class X12RenderError extends Error {
 
 const ISA13_MAX = 999_999_999;
 
-export function renderX12(input: X12EnvelopeInput): string {
+/** Render one interchange holding one functional group with one transaction set. */
+export function renderX12({ transaction, ...envelope }: X12EnvelopeInput): string {
+  return renderX12Group({ ...envelope, transactions: [transaction] });
+}
+
+/** Several transaction sets of one type for a single ISA/GS envelope. */
+export type X12GroupInput = Omit<X12EnvelopeInput, "transaction"> & { transactions: X12EnvelopeInput["transaction"][] };
+
+/** Render one interchange holding one functional group with every given transaction set, in order. */
+export function renderX12Group(input: X12GroupInput): string {
   const d = input.delimiters ?? PUBNET_DELIMITERS;
   const q = input.qualifier ?? "ZZ";
   const check = (v: string, what: string) => {
@@ -272,8 +281,16 @@ export function renderX12(input: X12EnvelopeInput): string {
   if (!Number.isInteger(input.isa13) || input.isa13 < 1 || input.isa13 > ISA13_MAX) throw new X12RenderError("ISA13 must be 1–999999999.");
   if (!Number.isInteger(input.gs06) || input.gs06 < 1 || input.gs06 > ISA13_MAX) throw new X12RenderError("GS06 must be 1–999999999.");
   if (!/^\d{8}$/.test(input.date) || !/^\d{4}$/.test(input.time)) throw new X12RenderError("Date is YYYYMMDD and time HHMM.");
-  if (!/^\d{4,9}$/.test(input.transaction.st02)) throw new X12RenderError("ST02 must be 4–9 digits.");
-  if (!/^[A-Z]{2}$/.test(input.functional_id) || !/^\d{3}$/.test(input.transaction.st01)) throw new X12RenderError("Bad GS01 or ST01.");
+  if (!input.transactions.length) throw new X12RenderError("A functional group needs at least one transaction.");
+  if (!/^[A-Z]{2}$/.test(input.functional_id)) throw new X12RenderError("Bad GS01 or ST01.");
+  const controls = new Set<string>();
+  for (const { st01, st02 } of input.transactions) {
+    if (!/^\d{4,9}$/.test(st02)) throw new X12RenderError("ST02 must be 4–9 digits.");
+    if (!/^\d{3}$/.test(st01)) throw new X12RenderError("Bad GS01 or ST01.");
+    if (st01 !== input.transactions[0].st01) throw new X12RenderError("A functional group carries one type of transaction.");
+    if (controls.has(st02)) throw new X12RenderError(`ST02 ${st02} repeats in one group.`);
+    controls.add(st02);
+  }
   const isa13 = String(input.isa13).padStart(9, "0");
   const gs06 = String(input.gs06);
   const isa = ["ISA", "00", " ".repeat(10), "00", " ".repeat(10), q, id15(input.sender_id, "Sender mailbox"), q, id15(input.receiver_id, "Receiver mailbox"),
@@ -287,13 +304,14 @@ export function renderX12(input: X12EnvelopeInput): string {
     if (!/^[A-Z][A-Z0-9]{1,2}$/.test(kept[0])) throw new X12RenderError(`Bad segment id in ${what}.`);
     return kept.map((v, i) => check(v, `${kept[0]}${String(i).padStart(2, "0")}`)).join(d.element) + d.segment;
   };
-  const body = [["ST", input.transaction.st01, input.transaction.st02], ...input.transaction.body];
-  body.push(["SE", String(body.length + 1), input.transaction.st02]);
+  const body = input.transactions.flatMap((tx) => [
+    ["ST", tx.st01, tx.st02], ...tx.body, ["SE", String(tx.body.length + 2), tx.st02],
+  ]);
   const gsSender = input.gs_sender ?? input.sender_id, gsReceiver = input.gs_receiver ?? input.receiver_id;
   return isa
     + seg(["GS", input.functional_id, gsSender, gsReceiver, input.date, input.time, gs06, "X", "004010"], "GS")
     + body.map((s) => seg(s, s[0] ?? "segment")).join("")
-    + seg(["GE", "1", gs06], "GE")
+    + seg(["GE", String(input.transactions.length), gs06], "GE")
     + seg(["IEA", "1", isa13], "IEA");
 }
 

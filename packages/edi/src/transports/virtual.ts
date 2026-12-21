@@ -1,50 +1,19 @@
-// Pluggable EDI transport boundary plus an in-memory virtual trading partner. Pure logic; no I/O.
+// An in-memory trading partner behind the EdiTransport contract. Pure logic; no I/O.
 //
-// `EdiTransport` is the small contract every mailbox implementation (PubNet, SFTP, AS2) maps onto.
 // `VirtualPartnerTransport` is the deterministic local partner used by the demo and tests: it
-// accepts an outbound 850 purchase order and enqueues a realistic CBISAC 4010 mailbox response
-// (997, 855, 856 and 810) for the bookstore to inspect and settle.
+// accepts one outbound file with one or more 850 purchase orders and enqueues a realistic CBISAC
+// 4010 mailbox response (997, 855, 856 and 810) for the bookstore to inspect and settle. Several
+// orders in one interchange are answered with one file per document type, one ST/SE per order.
 
-import { centsToX12, parseX12, renderX12, x12DateTime, type X12Group, type X12Transaction } from "./x12.ts";
-import { parse850 } from "./po850.ts";
-import { render997 } from "./fa997.ts";
-import { decimal810, multiply810, roundedCents810, type Exact810 } from "./invoice810.ts";
-
-export interface EdiTransportObject {
-  id: string;
-  filename: string;
-  byte_length: number;
-  received_at: string;
-  direction: "inbound" | "outbound";
-  document_type?: string;
-  metadata?: Record<string, string>;
-}
-
-export interface EdiPutInput {
-  filename: string;
-  payload: Uint8Array | string;
-  metadata?: Record<string, string>;
-}
-
-export interface EdiPutResult {
-  id: string;
-  filename: string;
-  byte_length: number;
-  accepted_at: string;
-}
-
-export interface EdiSettleInput {
-  outcome: "accepted" | "rejected" | "archived";
-  note?: string;
-}
-
-export interface EdiTransport {
-  readonly name: string;
-  list(): Promise<EdiTransportObject[]>;
-  put(input: EdiPutInput): Promise<EdiPutResult>;
-  get(id: string): Promise<Uint8Array>;
-  settle(id: string, input: EdiSettleInput): Promise<void>;
-}
+import { centsToX12, renderX12Group, x12DateTime, type X12Group, type X12Interchange, type X12Transaction } from "../x12.ts";
+import { parse850, type Edi850Parsed } from "../po850.ts";
+import { render997 } from "../fa997.ts";
+import { decimal810, multiply810, roundedCents810, type Exact810 } from "../invoice810.ts";
+import { EDI_DOCUMENT_TYPES } from "./types.ts";
+import { assertOutbound, payloadBytes } from "./outbound.ts";
+import type {
+  EdiPutInput, EdiPutResult, EdiSettleInput, EdiTransport, EdiTransportCapabilities, EdiTransportObject,
+} from "./types.ts";
 
 /** Read-only inspection view of every object the simulator has seen (pending, settled, outbound). */
 export interface VirtualPartnerHistoryEntry {
@@ -110,6 +79,31 @@ interface GeneratedDocument {
   metadata: Record<string, string>;
 }
 
+interface LinePlan {
+  lineNo: string;
+  isbn: string;
+  description: string;
+  ordered: number;
+  backordered: number;
+  shipped: number;
+  basis: "SR" | "NT";
+  listCents: number;
+  listExact: Exact810;
+  netExact: Exact810;
+  extensionCents: bigint;
+}
+
+interface OrderPlan {
+  order: Edi850Parsed;
+  poNumber: string;
+  linePlans: LinePlan[];
+  orderedTotal: number;
+  shippedTotal: number;
+  shippedLines: LinePlan[];
+  shipId: string;
+  invoiceNumber: string;
+}
+
 /** Compute the GS1 mod-10 check digit for a 17-digit SSCC base, returning the 18-digit SSCC. */
 export function computeSscc18(seventeenDigits: string): string {
   if (!/^\d{17}$/.test(seventeenDigits)) {
@@ -121,11 +115,6 @@ export function computeSscc18(seventeenDigits: string): string {
   }
   const check = (10 - (sum % 10)) % 10;
   return `${seventeenDigits}${check}`;
-}
-
-function toBytes(payload: Uint8Array | string): Uint8Array {
-  if (typeof payload === "string") return new TextEncoder().encode(payload);
-  return new Uint8Array(payload);
 }
 
 function formatCentsAsDollars(cents: bigint): string {
@@ -213,6 +202,11 @@ function cloneObject(record: StoredRecord): EdiTransportObject {
 
 export class VirtualPartnerTransport implements EdiTransport {
   readonly name = "virtual-partner";
+  readonly capabilities: EdiTransportCapabilities = {
+    supportsMultiSt: true,
+    supportedDocuments: EDI_DOCUMENT_TYPES,
+    environment: "sandbox",
+  };
 
   private readonly config: ResolvedVirtualPartnerConfig;
   private readonly records: StoredRecord[] = [];
@@ -252,45 +246,31 @@ export class VirtualPartnerTransport implements EdiTransport {
   }
 
   async put(input: EdiPutInput): Promise<EdiPutResult> {
-    const bytes = toBytes(input.payload);
-    const parsed = parseX12(bytes);
-    if (!parsed.ok) {
-      const message = parsed.findings
-        .filter((finding) => finding.severity === "error")
-        .map((finding) => `${finding.code}: ${finding.message}`)
-        .join("; ");
-      throw new Error(`Invalid X12 framing: ${message || "unparseable interchange"}`);
+    const bytes = payloadBytes(input.payload);
+    const parsed = assertOutbound(bytes, this.capabilities);
+    const [interchange] = parsed.interchanges;
+    if (interchange.groups.length !== 1) {
+      throw new Error(`Expected one functional group per interchange, found ${interchange.groups.length}.`);
+    }
+    const [group] = interchange.groups;
+    const documentType = group.transactions[0].st01;
+    if (group.transactions.some((transaction) => transaction.st01 !== documentType)) {
+      throw new Error("A functional group cannot mix transaction types.");
     }
 
-    const entries = parsed.interchanges.flatMap((interchange) =>
-      interchange.groups.flatMap((group) =>
-        group.transactions.map((transaction) => ({ interchange, group, transaction })),
-      ),
-    );
-    if (entries.length !== 1) {
-      throw new Error(`Expected one outbound transaction per interchange, found ${entries.length}.`);
-    }
-    const { group, transaction } = entries[0];
-
-    if (transaction.st01 === "850") {
-      this.putPurchaseOrder(input, bytes, group, transaction);
-    } else if (transaction.st01 === "997") {
-      this.storeOutbound(input, bytes, "997");
+    let outbound: StoredRecord;
+    if (documentType === "850") {
+      outbound = this.putPurchaseOrders(input, bytes, interchange, group);
+    } else if (documentType === "997") {
+      outbound = this.storeOutbound(input, bytes, "997");
     } else {
-      throw new Error(`VirtualPartnerTransport does not accept outbound ${transaction.st01} transactions.`);
+      throw new Error(`VirtualPartnerTransport does not accept outbound ${documentType} transactions.`);
     }
-
-    const outbound = this.records[this.records.length - 1];
-    // For an 850 the generated inbound documents are appended after the outbound record, so find
-    // the outbound record by id order rather than assuming it is last.
-    const outboundRecord = this.records.find(
-      (record) => record.direction === "outbound" && record.filename === input.filename && record.bytes === bytes,
-    ) ?? outbound;
     return {
-      id: outboundRecord.id,
-      filename: outboundRecord.filename,
-      byte_length: outboundRecord.bytes.length,
-      accepted_at: outboundRecord.received_at,
+      id: outbound.id,
+      filename: outbound.filename,
+      byte_length: outbound.bytes.length,
+      accepted_at: outbound.received_at,
     };
   }
 
@@ -345,27 +325,6 @@ export class VirtualPartnerTransport implements EdiTransport {
     return String(control).padStart(4, "0");
   }
 
-  private renderPartnerEnvelope(
-    at: Date,
-    functionalId: string,
-    st01: string,
-    body: string[][],
-  ): string {
-    const { date, time } = x12DateTime(at);
-    const control = this.nextControl();
-    return renderX12({
-      sender_id: this.config.partnerMailbox,
-      receiver_id: this.config.bookstoreMailbox,
-      isa13: control,
-      gs06: control,
-      usage: "T",
-      date,
-      time,
-      functional_id: functionalId,
-      transaction: { st01, st02: this.st02For(control), body },
-    });
-  }
-
   private storeOutbound(input: EdiPutInput, bytes: Uint8Array, documentType: string): StoredRecord {
     const at = this.now();
     const id = `out-${String(++this.outboundSequence).padStart(4, "0")}`;
@@ -410,45 +369,53 @@ export class VirtualPartnerTransport implements EdiTransport {
     return record;
   }
 
-  private putPurchaseOrder(
+  private putPurchaseOrders(
     input: EdiPutInput,
     bytes: Uint8Array,
+    interchange: X12Interchange,
     group: X12Group,
-    transaction: X12Transaction,
-  ): void {
-    const order = parse850(transaction);
-    const errors = order.findings.filter((finding) => finding.severity === "error");
-    if (errors.length) {
-      throw new Error(
-        `Invalid 850 purchase order: ${errors.map((finding) => `${finding.code}: ${finding.message}`).join("; ")}`,
-      );
+  ): StoredRecord {
+    const parsedOrders: Edi850Parsed[] = [];
+    const poNumbers = new Set<string>();
+    for (const transaction of group.transactions) {
+      const order = parse850(transaction);
+      const errors = order.findings.filter((finding) => finding.severity === "error");
+      if (errors.length) {
+        throw new Error(
+          `Invalid 850 purchase order: ${errors.map((finding) => `${finding.code}: ${finding.message}`).join("; ")}`,
+        );
+      }
+      if (poNumbers.has(order.po_number)) {
+        throw new Error(`Duplicate PO number '${order.po_number}' in the interchange.`);
+      }
+      poNumbers.add(order.po_number);
+      parsedOrders.push(order);
     }
 
-    const at = this.now();
-    this.storeOutbound(input, bytes, "850");
-
-    const generated = this.generatePartnerDocuments(at, order, group, transaction, input.metadata);
-    for (const doc of generated) {
-      this.storeInbound(at, doc.filename, doc.document_type, doc.content, doc.metadata);
-    }
-  }
-
-  private generatePartnerDocuments(
-    at: Date,
-    order: ReturnType<typeof parse850>,
-    group: X12Group,
-    transaction: X12Transaction,
-    inputMetadata: Record<string, string> | undefined,
-  ): GeneratedDocument[] {
-    const { date, time } = x12DateTime(at);
-    const shipDate = date;
-    const backorderDate = offsetDate(at, 7);
-    const poNumber = order.po_number;
     const discountText = this.config.discountMultiplier;
     const discount = decimal810(discountText, 10);
     if (!discount) throw new Error(`Invalid discountMultiplier '${discountText}'.`);
+    const plans = parsedOrders.map((order) => this.buildOrderPlan(order, discount));
 
-    const linePlans = order.lines.map((line, index) => {
+    const at = this.now();
+    const generated = this.generatePartnerDocuments(
+      at,
+      interchange.isa13,
+      group,
+      group.transactions,
+      plans,
+      discountText,
+      input.metadata,
+    );
+    const outbound = this.storeOutbound(input, bytes, "850");
+    for (const doc of generated) {
+      this.storeInbound(at, doc.filename, doc.document_type, doc.content, doc.metadata);
+    }
+    return outbound;
+  }
+
+  private buildOrderPlan(order: Edi850Parsed, discount: Exact810): OrderPlan {
+    const linePlans: LinePlan[] = order.lines.map((line, index) => {
       const isbn = line.isbn13;
       if (!isbn) throw new Error(`PO line ${line.line_no || index + 1} has no valid ISBN-13.`);
       const ordered = line.qty;
@@ -486,15 +453,178 @@ export class VirtualPartnerTransport implements EdiTransport {
     const orderedTotal = linePlans.reduce((sum, line) => sum + line.ordered, 0);
     const shippedTotal = linePlans.reduce((sum, line) => sum + line.shipped, 0);
     const shippedLines = linePlans.filter((line) => line.shipped > 0);
+    const poNumber = order.po_number;
+    return {
+      order,
+      poNumber,
+      linePlans,
+      orderedTotal,
+      shippedTotal,
+      shippedLines,
+      shipId: `SHIP-${poNumber}`.slice(0, 30),
+      invoiceNumber: `INV-${poNumber}`.slice(0, 22),
+    };
+  }
 
+  private build855Body(
+    plan: OrderPlan,
+    date: string,
+    shipDate: string,
+    backorderDate: string,
+    discountText: string,
+  ): string[][] {
+    const { order, poNumber, linePlans, orderedTotal } = plan;
+    const body: string[][] = [
+      ["BAK", "00", "AC", poNumber, order.order_date, "", poNumber, "", `855-${poNumber}`, date],
+      ["CUR", "SE", "CAD"],
+      ["N1", "BT", this.config.bookstoreName, "15", this.config.bookstoreSan],
+      ["N1", "ST", this.config.bookstoreName, "15", this.config.bookstoreSan],
+      ["N1", "VN", this.config.partnerName, "15", this.config.partnerSan],
+    ];
+    for (const line of linePlans) {
+      body.push(["PO1", line.lineNo, String(line.ordered), "UN", centsToX12(line.listCents), line.basis, "EN", line.isbn]);
+      body.push(["CTP", "", "SLP", centsToX12(line.listCents), "", "", "DIS", discountText]);
+      body.push(["PID", "F", "", "", "", line.description]);
+      if (line.shipped > 0) body.push(this.build855Ack(line.shipped, "AC", shipDate));
+      if (line.backordered > 0) body.push(this.build855Ack(line.backordered, "BO", backorderDate));
+    }
+    body.push(["CTT", String(linePlans.length), String(orderedTotal)]);
+    return body;
+  }
+
+  private build856Body(
+    plan: OrderPlan,
+    date: string,
+    time: string,
+    shipDate: string,
+  ): { body: string[][]; sscc: string } {
+    const { order, poNumber, shippedLines, shippedTotal, shipId } = plan;
+    const sscc = computeSscc18(this.nextSsccBase(shipDate));
+    const body: string[][] = [
+      ["BSN", "00", shipId, date, time, "0001"],
+      ["DTM", "011", date],
+      ["HL", "1", "", "S"],
+      ["N1", "SF", this.config.partnerName],
+      ["N1", "ST", this.config.bookstoreName],
+      ["HL", "2", "1", "O"],
+      ["PRF", poNumber, "", "", order.order_date],
+      ["HL", "3", "2", "P"],
+      ["MAN", "GM", sscc],
+    ];
+    let hl = 3;
+    for (const line of shippedLines) {
+      hl += 1;
+      body.push(["HL", String(hl), "3", "I"]);
+      body.push(["LIN", line.lineNo, "EN", line.isbn]);
+      body.push(["SN1", "", String(line.shipped), "UN"]);
+      body.push(["PID", "F", "", "", "", line.description]);
+    }
+    body.push(["CTT", String(hl), String(shippedTotal)]);
+    return { body, sscc };
+  }
+
+  private build810Body(
+    plan: OrderPlan,
+    date: string,
+    discountText: string,
+  ): { body: string[][]; invoiceNumber: string } {
+    const { poNumber, shippedLines, shippedTotal, invoiceNumber } = plan;
+    const goodsCents = shippedLines.reduce((sum, line) => sum + line.extensionCents, 0n);
+    const freightCents = BigInt(this.config.freightCents);
+    const totalGstCents = computeTaxCents(goodsCents + freightCents, this.config.gstRatePercent);
+    const freightGstCents = computeTaxCents(freightCents, this.config.gstRatePercent);
+    const totalCents = goodsCents + freightCents + totalGstCents;
+    const body: string[][] = [
+      ["BIG", date, invoiceNumber, "", poNumber],
+      ["CUR", "SE", "CAD"],
+      ["N1", "BT", this.config.bookstoreName, "15", this.config.bookstoreSan],
+      ["N1", "ST", this.config.bookstoreName, "15", this.config.bookstoreSan],
+      ["N1", "VN", this.config.partnerName, "15", this.config.partnerSan],
+      ["ITD", "01", "3", "", "", "", "", "30"],
+      ["DTM", "011", date],
+    ];
+    for (const line of shippedLines) {
+      body.push([
+        "IT1",
+        line.lineNo,
+        String(line.shipped),
+        "UN",
+        formatExactDollars(line.netExact),
+        "NT",
+        "EN",
+        line.isbn,
+      ]);
+      body.push(["CTP", "", "SLP", centsToX12(line.listCents), "", "", "DIS", discountText]);
+      body.push(["PID", "F", "", "", "", line.description]);
+    }
+    body.push(["TDS", totalCents.toString()]);
+    body.push(["TXI", "GS", formatCentsAsDollars(totalGstCents)]);
+    const sacElements = Array<string>(12).fill("");
+    sacElements[0] = "C";
+    sacElements[1] = "G830";
+    sacElements[4] = freightCents.toString();
+    sacElements[11] = "06";
+    body.push(["SAC", ...sacElements]);
+    body.push(["TXI", "GS", formatCentsAsDollars(freightGstCents)]);
+    body.push(["CTT", String(shippedLines.length), String(shippedTotal)]);
+    return { body, invoiceNumber };
+  }
+
+  private renderPartnerGroup(
+    date: string,
+    time: string,
+    functionalId: string,
+    st01: string,
+    bodies: string[][][],
+    multi: boolean,
+  ): string {
+    const control = this.nextControl();
+    return renderX12Group({
+      sender_id: this.config.partnerMailbox,
+      receiver_id: this.config.bookstoreMailbox,
+      isa13: control,
+      gs06: control,
+      usage: "T",
+      date,
+      time,
+      functional_id: functionalId,
+      transactions: bodies.map((body, index) => ({
+        st01,
+        st02: multi ? this.st02For(index + 1) : this.st02For(control),
+        body,
+      })),
+    });
+  }
+
+  private generatePartnerDocuments(
+    at: Date,
+    isa13: string,
+    group: X12Group,
+    transactions: X12Transaction[],
+    plans: OrderPlan[],
+    discountText: string,
+    inputMetadata: Record<string, string> | undefined,
+  ): GeneratedDocument[] {
+    const { date, time } = x12DateTime(at);
+    const shipDate = date;
+    const backorderDate = offsetDate(at, 7);
+    const multi = plans.length > 1;
+    const poNumbers = plans.map((plan) => plan.poNumber);
+
+    const metadataInput = { ...(inputMetadata ?? {}) };
+    if (multi) delete metadataInput.po_number;
     const metadataBase: Record<string, string> = {
-      ...(inputMetadata ?? {}),
-      po_number: poNumber,
+      ...metadataInput,
+      ...(multi ? { po_numbers: poNumbers.join(",") } : { po_number: poNumbers[0] }),
       partner_name: this.config.partnerName,
       partner_mailbox: this.config.partnerMailbox,
       bookstore_name: this.config.bookstoreName,
       bookstore_mailbox: this.config.bookstoreMailbox,
     };
+
+    const bodies855 = plans.map((plan) => this.build855Body(plan, date, shipDate, backorderDate, discountText));
+    const bodies856 = plans.map((plan) => this.build856Body(plan, date, time, shipDate));
+    const bodies810 = plans.map((plan) => this.build810Body(plan, date, discountText));
 
     const documents: GeneratedDocument[] = [];
 
@@ -510,20 +640,24 @@ export class VirtualPartnerTransport implements EdiTransport {
           usage: "T",
           date,
           time,
-          st02: this.st02For(control),
+          st02: multi ? "0001" : this.st02For(control),
         },
         {
           group_code: group.gs01,
           group_control: group.gs06,
           result: "A",
-          counts: { included: 1, received: 1, accepted: 1 },
-          transactions: [
-            { st01: transaction.st01, st02: transaction.st02, result: "A", syntax_errors: [], segments: [] },
-          ],
+          counts: { included: plans.length, received: plans.length, accepted: plans.length },
+          transactions: transactions.map((transaction) => ({
+            st01: transaction.st01,
+            st02: transaction.st02,
+            result: "A",
+            syntax_errors: [],
+            segments: [],
+          })),
         },
       );
       documents.push({
-        filename: `997-${poNumber}.edi`,
+        filename: multi ? `997-BATCH-${isa13}.edi` : `997-${poNumbers[0]}.edi`,
         document_type: "997",
         content: ack,
         metadata: { ...metadataBase, document_type: "997" },
@@ -532,107 +666,44 @@ export class VirtualPartnerTransport implements EdiTransport {
 
     // 2. 855 Purchase Order Acknowledgement.
     {
-      const body: string[][] = [
-        ["BAK", "00", "AC", poNumber, order.order_date, "", poNumber, "", `855-${poNumber}`, date],
-        ["CUR", "SE", "CAD"],
-        ["N1", "BT", this.config.bookstoreName, "15", this.config.bookstoreSan],
-        ["N1", "ST", this.config.bookstoreName, "15", this.config.bookstoreSan],
-        ["N1", "VN", this.config.partnerName, "15", this.config.partnerSan],
-      ];
-      for (const line of linePlans) {
-        body.push(["PO1", line.lineNo, String(line.ordered), "UN", centsToX12(line.listCents), line.basis, "EN", line.isbn]);
-        body.push(["CTP", "", "SLP", centsToX12(line.listCents), "", "", "DIS", discountText]);
-        body.push(["PID", "F", "", "", "", line.description]);
-        if (line.shipped > 0) body.push(this.build855Ack(line.shipped, "AC", shipDate));
-        if (line.backordered > 0) body.push(this.build855Ack(line.backordered, "BO", backorderDate));
-      }
-      body.push(["CTT", String(linePlans.length), String(orderedTotal)]);
+      const content = this.renderPartnerGroup(date, time, "PR", "855", bodies855, multi);
       documents.push({
-        filename: `855-${poNumber}.edi`,
+        filename: multi ? `855-BATCH-${isa13}.edi` : `855-${poNumbers[0]}.edi`,
         document_type: "855",
-        content: this.renderPartnerEnvelope(at, "PR", "855", body),
+        content,
         metadata: { ...metadataBase, document_type: "855" },
       });
     }
 
-    // 3. 856 Advance Ship Notice: one carton carrying every shipped line.
+    // 3. 856 Advance Ship Notice: one carton and SSCC per order.
     {
-      const sscc = computeSscc18(this.nextSsccBase(shipDate));
-      const shipId = `SHIP-${poNumber}`.slice(0, 30);
-      const body: string[][] = [
-        ["BSN", "00", shipId, date, time, "0001"],
-        ["DTM", "011", date],
-        ["HL", "1", "", "S"],
-        ["N1", "SF", this.config.partnerName],
-        ["N1", "ST", this.config.bookstoreName],
-        ["HL", "2", "1", "O"],
-        ["PRF", poNumber, "", "", order.order_date],
-        ["HL", "3", "2", "P"],
-        ["MAN", "GM", sscc],
-      ];
-      let hl = 3;
-      for (const line of shippedLines) {
-        hl += 1;
-        body.push(["HL", String(hl), "3", "I"]);
-        body.push(["LIN", line.lineNo, "EN", line.isbn]);
-        body.push(["SN1", "", String(line.shipped), "UN"]);
-        body.push(["PID", "F", "", "", "", line.description]);
-      }
-      body.push(["CTT", String(hl), String(shippedTotal)]);
+      const content = this.renderPartnerGroup(date, time, "SH", "856", bodies856.map((built) => built.body), multi);
+      const ssccs = bodies856.map((built) => built.sscc);
       documents.push({
-        filename: `856-${poNumber}.edi`,
+        filename: multi ? `856-BATCH-${isa13}.edi` : `856-${poNumbers[0]}.edi`,
         document_type: "856",
-        content: this.renderPartnerEnvelope(at, "SH", "856", body),
-        metadata: { ...metadataBase, document_type: "856", sscc },
+        content,
+        metadata: {
+          ...metadataBase,
+          document_type: "856",
+          sscc: ssccs.join(","),
+        },
       });
     }
 
     // 4. 810 Invoice: exact-rational line nets, additive freight, GST with an included breakdown.
     {
-      const goodsCents = shippedLines.reduce((sum, line) => sum + line.extensionCents, 0n);
-      const freightCents = BigInt(this.config.freightCents);
-      const totalGstCents = computeTaxCents(goodsCents + freightCents, this.config.gstRatePercent);
-      const freightGstCents = computeTaxCents(freightCents, this.config.gstRatePercent);
-      const totalCents = goodsCents + freightCents + totalGstCents;
-      const invoiceNumber = `INV-${poNumber}`.slice(0, 22);
-      const body: string[][] = [
-        ["BIG", date, invoiceNumber, "", poNumber],
-        ["CUR", "SE", "CAD"],
-        ["N1", "BT", this.config.bookstoreName, "15", this.config.bookstoreSan],
-        ["N1", "ST", this.config.bookstoreName, "15", this.config.bookstoreSan],
-        ["N1", "VN", this.config.partnerName, "15", this.config.partnerSan],
-        ["ITD", "01", "3", "", "", "", "", "30"],
-        ["DTM", "011", date],
-      ];
-      for (const line of shippedLines) {
-        body.push([
-          "IT1",
-          line.lineNo,
-          String(line.shipped),
-          "UN",
-          formatExactDollars(line.netExact),
-          "NT",
-          "EN",
-          line.isbn,
-        ]);
-        body.push(["CTP", "", "SLP", centsToX12(line.listCents), "", "", "DIS", discountText]);
-        body.push(["PID", "F", "", "", "", line.description]);
-      }
-      body.push(["TDS", totalCents.toString()]);
-      body.push(["TXI", "GS", formatCentsAsDollars(totalGstCents)]);
-      const sacElements = Array<string>(12).fill("");
-      sacElements[0] = "C";
-      sacElements[1] = "G830";
-      sacElements[4] = freightCents.toString();
-      sacElements[11] = "06";
-      body.push(["SAC", ...sacElements]);
-      body.push(["TXI", "GS", formatCentsAsDollars(freightGstCents)]);
-      body.push(["CTT", String(shippedLines.length), String(shippedTotal)]);
+      const content = this.renderPartnerGroup(date, time, "IN", "810", bodies810.map((built) => built.body), multi);
+      const invoiceNumbers = bodies810.map((built) => built.invoiceNumber);
       documents.push({
-        filename: `810-${poNumber}.edi`,
+        filename: multi ? `810-BATCH-${isa13}.edi` : `810-${poNumbers[0]}.edi`,
         document_type: "810",
-        content: this.renderPartnerEnvelope(at, "IN", "810", body),
-        metadata: { ...metadataBase, document_type: "810", invoice_number: invoiceNumber },
+        content,
+        metadata: {
+          ...metadataBase,
+          document_type: "810",
+          invoice_number: invoiceNumbers.join(","),
+        },
       });
     }
 
