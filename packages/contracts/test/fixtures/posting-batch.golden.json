@@ -1,0 +1,73 @@
+{
+  "schema": "books.posting_batch/1",
+  "plan_version": 6,
+  "batch_id": "cbd60a4c-2290-5e98-9dbb-b03c483a37a2",
+  "source": {
+    "system": "tmc-commerce",
+    "tenant": "example-books"
+  },
+  "legal_entity_ref": "le_example",
+  "business_date": "2026-01-15",
+  "timezone": "America/Halifax",
+  "kind": "daily_journal",
+  "final": true,
+  "lines": [
+    {
+      "key": "d15220d0-b29e-5c4f-a100-b88e9154d266",
+      "role": "till_cash",
+      "side": "debit",
+      "amount": "21.00",
+      "memo": "Cash tendered, net of cash refunds"
+    },
+    {
+      "key": "b501eefe-8d4e-52db-957d-fb8e1cdfcf2e",
+      "role": "tax_component",
+      "side": "credit",
+      "amount": "2.80",
+      "category": "book",
+      "memo": "HST charged",
+      "tax": {
+        "jurisdiction": "NS",
+        "rule": "NS@2025-04-01",
+        "tax_class": "book",
+        "base": "20.00",
+        "gross": "2.80",
+        "rebate": "1.80",
+        "collected": "1.00"
+      }
+    },
+    {
+      "key": "562f1a27-fbe5-5231-b615-940ccceb6747",
+      "role": "pos_rebate",
+      "side": "debit",
+      "amount": "1.80",
+      "category": "book",
+      "memo": "Point-of-sale rebate on printed books",
+      "tax": {
+        "jurisdiction": "NS",
+        "rule": "NS@2025-04-01",
+        "tax_class": "book",
+        "base": "20.00",
+        "gross": "2.80",
+        "rebate": "1.80",
+        "collected": "1.00"
+      }
+    },
+    {
+      "key": "e39e92b2-b429-58e2-b24e-2ca65e01a7f3",
+      "role": "revenue",
+      "side": "credit",
+      "amount": "20.00",
+      "category": "book",
+      "memo": "Sales: book"
+    }
+  ],
+  "totals": {
+    "debits": "22.80",
+    "credits": "22.80",
+    "balanced": true,
+    "difference": "0.00",
+    "lines": 4
+  },
+  "payload_sha256": "cbc2eeb93e7a0c1c87dae8947c3b14b5ef975464e66b65f8ee69af0ffd367115"
+}
