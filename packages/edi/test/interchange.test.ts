@@ -3,9 +3,11 @@ import {
   acknowledgeGroup,
   build850Body,
   build997Body,
+  check855Envelope,
   computeSscc18,
   correlate997,
   FUNCTIONAL_IDS,
+  parseX12,
   render997,
   renderX12Group,
   sentGroups,
@@ -510,7 +512,7 @@ describe("acknowledgeGroup", () => {
       group_code: "PR",
       group_control: "1001",
       result: "R",
-      counts: { included: 1, received: 1, accepted: 0 },
+      counts: { included: 2, received: 1, accepted: 0 },
       syntax_errors: ["4", "5"],
     });
     expect(body.transactions).toBeUndefined();
@@ -578,7 +580,49 @@ describe("acknowledgeGroup", () => {
   });
 });
 
+describe("check855Envelope", () => {
+  const wire = (st01: string) => groupWire({
+    functional_id: "PR",
+    transactions: ["0001", "0002"].map((st02) => ({ st01, st02, body: body855("PO-9101") })),
+  });
+  const check = (text: string, multi_st?: boolean) =>
+    check855Envelope(parseX12(text).interchanges[0]!, { mailbox_id: STORE.mailbox, environment: "sandbox", multi_st });
+
+  it("accepts several 855s only when multi_st is set", () => {
+    expect(check(wire("855"), true)).toEqual([]);
+    expect(check(wire("855"))).toEqual(["the group does not carry exactly one 855"]);
+    expect(check(wire("810"), true)).toEqual(["the group does not carry only 855s"]);
+  });
+});
+
 describe("acknowledgeGroup edge cases", () => {
+  it.each([["GE*2*", "GE*3*", 3], ["GE*2*", "GE*1*", 1], ["GE*2*", "GE*0*", 0], ["GE*2*", "GE*x*", 2]])(
+    "reports the declared count when %s becomes %s", (from, to, included) => {
+      const ack = acknowledgeGroup(stageOne(wire.replace(from, to)))!;
+      expect(ack).toMatchObject({ result: "R", counts: { included, received: 2, accepted: 0 }, syntax_errors: ["5"] });
+      expect(build997Body(ack).at(-1)).toEqual(["AK9", "R", String(included), "2", "0", "5"]);
+    });
+
+  it("rejects both groups that share a control number", () => {
+    const [isa, ...rest] = segmentsOf(wire);
+    const group = rest.slice(0, -1);
+    const staged = stageInterchanges(bytes(`${[isa, ...group, ...group, "IEA*2*000001001"].join("\n")}\n`));
+    expect(staged.groups.map((entry) => acknowledgeGroup(entry)?.result)).toEqual(["R", "R"]);
+    expect(staged.groups.map((entry) => entry.syntax_errors)).toEqual([["6"], ["6"]]);
+  });
+
+  it("still names a usable transaction whose control number an unusable one also carries", () => {
+    const ack = acknowledgeGroup(stageOne(wire.replace("ST*855*0001", "ST*8X5*0001").replaceAll("*0002\n", "*0001\n")))!;
+    expect(ack.transactions).toMatchObject([{ st01: "855", st02: "0001", result: "R", syntax_errors: ["23", "6"] }]);
+    expect(ack.counts.accepted).toBe(0);
+  });
+
+  it("collects PO numbers named on 855 lines", () => {
+    const body = body855("PO-9001").map((segment) => segment[0] === "PO1" ? [...segment, "PO", "PO-9002"] : segment);
+    const staged = stageOne(groupWire({ functional_id: "PR", transactions: [{ st01: "855", st02: "0001", body }] }));
+    expect(staged.transactions[0]!.po_references).toEqual(["PO-9001", "PO-9002"]);
+  });
+
   const wire = groupWire({
     functional_id: "PR",
     gs06: 9,
@@ -834,8 +878,39 @@ describe("correlate997", () => {
     expect(result.issues).toHaveLength(1);
     expect(result.issues[0]).toContain("855");
     expect(result.transactions).toEqual([
-      { st01: "850", st02: "0001", status: "accepted", syntax_errors: [] },
+      { st01: "850", st02: "0001", status: "unreported", syntax_errors: [] },
     ]);
+  });
+
+  const detail = (st02: string, result: string, codes: string[] = []) => ({ st01: "850", st02, result, syntax_errors: codes, segments: [] });
+  const groupAck = (result: string, counts: FunctionalAckBody["counts"], transactions: FunctionalAckBody["transactions"] = []) =>
+    render997(ackEnvelope(), { group_code: "PO", group_control: "1001", result, counts, transactions });
+
+  it.each([
+    ["A naming a transaction that was not sent", "A", 2, 2, [detail("0001", "A"), detail("9999", "A")], ["accepted", "unreported"]],
+    ["R counting fewer than were sent", "R", 1, 0, [detail("0001", "R", ["4"])], ["rejected", "unreported"]],
+    ["R for the whole group", "R", 2, 0, [], ["rejected", "rejected"]],
+    ["E naming the one with errors", "E", 2, 2, [detail("0002", "E", ["5"])], ["accepted", "errors"]],
+    ["E with no detail", "E", 2, 2, [], ["errors", "errors"]],
+  ] as const)("reads AK9 %s", (_label, result, count, accepted, transactions, statuses) => {
+    const correlation = correlate(groupAck(result, { included: count, received: count, accepted }, [...transactions]), sentWire(1001, ["0001", "0002"]));
+    expect(correlation.transactions.map((tx) => tx.status)).toEqual(statuses);
+  });
+
+  it("matches nothing when the 997 itself is badly framed", () => {
+    const wire = groupAck("A", { included: 1, received: 1, accepted: 1 }).replace("GS*FA*", "GS*PO*");
+    const staged = stageInterchanges(bytes(wire));
+    expect(staged.ok).toBe(false);
+    const result = correlate997(staged.transactions[0]!, staged.groups[0]!.group, sentGroups(bytes(sentWire())));
+    expect(result.matched).toBeNull();
+    expect(result.transactions).toEqual([]);
+    expect(result.issues).toHaveLength(1);
+  });
+
+  it("reads a 997 whose AK902 is below AK903 because GE01 was wrong", () => {
+    const result = correlate(groupAck("R", { included: 1, received: 2, accepted: 0 }), sentWire(1001, ["0001", "0002"]));
+    expect(result.status).toBe("rejected");
+    expect(result.transactions.map((tx) => tx.status)).toEqual(["unreported", "unreported"]);
   });
 
   it("reports counts.included differing from the number sent", () => {

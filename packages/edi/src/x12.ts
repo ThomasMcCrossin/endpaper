@@ -55,6 +55,7 @@ export interface X12Group {
   gs06: string;
   gs07: string; // responsible agency: X for X12
   gs08: string;
+  ge01: string; // transaction count as the sender declared it
   transactions: X12Transaction[];
   start: number;
   end: number;
@@ -174,7 +175,7 @@ export function parseX12(input: string | Uint8Array): X12ParseResult {
       switch (seg.id) {
         case "GS":
           if (group) { err("UNCLOSED_GS", "GS inside an open group.", seg.start); return done(); }
-          group = { gs01: e(1), gs02: e(2), gs03: e(3), gs04: e(4), gs05: e(5), gs06: e(6), gs07: e(7), gs08: e(8), transactions: [], start: seg.start, end: seg.end };
+          group = { gs01: e(1), gs02: e(2), gs03: e(3), gs04: e(4), gs05: e(5), gs06: e(6), gs07: e(7), gs08: e(8), ge01: "", transactions: [], start: seg.start, end: seg.end };
           if (!/^\d{1,9}$/.test(group.gs06)) err("GS06", "GS06 must be 1–9 digits.", seg.start);
           if (ic.groups.some((g) => g.gs06 === group!.gs06)) err("DUPLICATE_GS06", `Group control ${group.gs06} repeats in one interchange.`, seg.start);
           break;
@@ -189,6 +190,7 @@ export function parseX12(input: string | Uint8Array): X12ParseResult {
           if (!group) { err("GE_OUTSIDE_GS", "GE without a GS.", seg.start); return done(); }
           if (e(2) !== group.gs06) err("GE02", `GE02 '${e(2)}' does not match GS06 '${group.gs06}'.`, seg.start);
           if (Number(e(1)) !== group.transactions.length || !/^\d+$/.test(e(1))) err("GE01", `GE01 says ${e(1)} transactions; the group has ${group.transactions.length}.`, seg.start);
+          group.ge01 = e(1);
           group.end = seg.end;
           ic.groups.push(group);
           group = null;

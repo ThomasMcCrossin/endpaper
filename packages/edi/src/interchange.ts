@@ -75,8 +75,10 @@ function parseDocument(tx: X12Transaction, interchange: X12Interchange): StagedD
 
 function poReferences(document: StagedDocument): string[] {
   let named: string[] = [];
-  if (document.type === "850" || document.type === "855") {
+  if (document.type === "850") {
     named = [document.value.po_number];
+  } else if (document.type === "855") {
+    named = [document.value.po_number, ...document.value.lines.flatMap((line) => line.ids.filter((x) => x.qualifier === "PO").map((x) => x.id))];
   } else if (document.type === "856") {
     named = document.value.nodes.flatMap((node) => [
       ...node.po_references,
@@ -125,6 +127,8 @@ export function stageInterchanges(bytes: Uint8Array): StagedFile {
   for (const interchange of parsed.interchanges) {
     for (const group of interchange.groups) {
       const groupErrors = groupSyntaxErrors(parsed.findings, group);
+      // The parser reports only the repeat, but a 997 could not say which of the two it answers.
+      if (interchange.groups.some((other) => other !== group && other.gs06 === group.gs06) && !groupErrors.includes("6")) groupErrors.push("6");
       const duplicateSt02 = new Set<string>();
       for (const finding of parsed.findings) {
         if (finding.code !== "DUPLICATE_ST02" || finding.offset === null || finding.offset < group.start || finding.offset >= group.end) continue;
@@ -142,8 +146,12 @@ export function stageInterchanges(bytes: Uint8Array): StagedFile {
           else if (finding.code === "ST02") add("7");
         }
         if (duplicateSt02.has(tx.st02)) add("23");
-        if (!SUPPORTED.includes(tx.st01)) add("1");
-        else if (FUNCTIONAL_IDS[tx.st01 as EdiDocumentType] !== group.gs01) add("6");
+        const supported = SUPPORTED.includes(tx.st01);
+        if (!/^\d{3}$/.test(tx.st01) || (supported && FUNCTIONAL_IDS[tx.st01 as EdiDocumentType] !== group.gs01)) {
+          add("6");
+          ok = false;
+          findings.push({ severity: "error", code: "ST01", message: `ST01 '${tx.st01}' does not belong in a ${group.gs01} group.`, offset: tx.start });
+        } else if (!supported) add("1");
         const document = parseDocument(tx, interchange);
         const staged: StagedTransaction = {
           key: [interchange.sender_id, interchange.receiver_id, interchange.isa13, group.gs01, group.gs06, tx.st02].join("/"),
@@ -188,13 +196,14 @@ export function acknowledgeGroup(
 
   const received = staged.transactions.length;
   if (!received) return null;
-  // X12Group does not carry GE01, so included is received (AK902 may not be below AK903).
+  // AK902 repeats the declared GE01; an unreadable one leaves only what was counted.
+  const included = /^\d{1,6}$/.test(group.ge01) ? Number(group.ge01) : received;
   if (staged.syntax_errors.length) {
     return {
       group_code: group.gs01,
       group_control: group.gs06,
       result: "R",
-      counts: { included: received, received, accepted: 0 },
+      counts: { included, received, accepted: 0 },
       syntax_errors: [...new Set(staged.syntax_errors)].slice(0, MAX_ACK_SYNTAX_CODES),
     };
   }
@@ -203,10 +212,10 @@ export function acknowledgeGroup(
   const transactions: AckTransaction[] = [];
   let accepted = 0;
   for (const tx of staged.transactions) {
-    if (seen.has(tx.st02)) continue;
-    seen.add(tx.st02);
     // AK2 cannot name these; they stay in the received count and are not accepted.
     if (!/^\d{4,9}$/.test(tx.st02) || !/^\d{3}$/.test(tx.st01)) continue;
+    if (seen.has(tx.st02)) continue;
+    seen.add(tx.st02);
     const same = staged.transactions.filter((other) => other.st02 === tx.st02);
     const rejection = rejections?.get(tx.st02);
     const syntax_errors = [...new Set([
@@ -223,7 +232,7 @@ export function acknowledgeGroup(
     group_code: group.gs01,
     group_control: group.gs06,
     result,
-    counts: { included: received, received, accepted },
+    counts: { included, received, accepted },
     transactions,
   };
 }
@@ -268,7 +277,11 @@ export interface AckCorrelation {
 
 const controlNumber = (value: string): string => value.replace(/^0+/, "") || "0";
 
-/** Correlate a staged 997 with the group we sent, matching the reverse direction. */
+/**
+ * Tie a staged 997 to the one group it answers: same GS01 and GS06, travelling the other way. A
+ * transaction is "accepted" or "rejected" only when the 997 says so, by name or by a group result
+ * whose count and names all agree with what was sent. Anything else is "unreported" with an issue.
+ */
 export function correlate997(
   ack: StagedTransaction,
   ackGroup: Pick<X12Group, "gs02" | "gs03">,
@@ -278,13 +291,16 @@ export function correlate997(
     return { matched: null, status: null, transactions: [], issues: [`Transaction ${ack.st01} is not a 997 acknowledgement.`] };
   }
   const value = ack.document.value;
-  const errors = value.findings.filter((finding) => finding.severity === "error");
+  const errors = [
+    ...value.findings.filter((finding) => finding.severity === "error").map((finding) => finding.code),
+    ...ack.syntax_errors.map((code) => `AK5 code ${code}`),
+  ];
   if (errors.length) {
     return {
       matched: null,
       status: null,
       transactions: [],
-      issues: [`The 997 has error findings: ${[...new Set(errors.map((finding) => finding.code))].join(", ")}.`],
+      issues: [`The 997 has error findings: ${[...new Set(errors)].join(", ")}.`],
     };
   }
   const matches = sent.filter((group) =>
@@ -322,6 +338,7 @@ export function correlate997(
     }
     details.set(detail.st02, detail);
   }
+  const groupSpeaksForAll = complete && details.size === value.transactions.length;
   const transactions = matched.transactions.map((tx) => {
     const detail = details.get(tx.st02);
     let status: SentStatus;
@@ -329,7 +346,10 @@ export function correlate997(
       status = detail.result === "A" ? "accepted"
         : detail.result === "E" ? "errors"
         : ["M", "R", "W", "X"].includes(detail.result) ? "rejected" : "unreported";
-    } else if (value.result === "A" && complete) status = "accepted"; // a short count proves nothing about the rest
+    } else if (!groupSpeaksForAll) status = "unreported";
+    else if (value.result === "A") status = "accepted";
+    // E accepts every transaction; the errors belong to the ones it names, or else to all of them.
+    else if (value.result === "E") status = details.size && !value.syntax_errors.length ? "accepted" : "errors";
     else if (value.status === "rejected") status = "rejected";
     else status = "unreported";
     return { st01: tx.st01, st02: tx.st02, status, syntax_errors: detail?.syntax_errors ?? [] };

@@ -33,6 +33,7 @@ const encode = (value: string | Uint8Array): Uint8Array =>
 class FakeSftpClient implements SftpClient {
   readonly nodes = new Map<string, Node>();
   readonly log: string[] = [];
+  readonly written: string[] = [];
   readonly listings = new Map<string, SftpEntry[]>();
   closed = 0;
   failClose = false;
@@ -75,6 +76,7 @@ class FakeSftpClient implements SftpClient {
 
   async write(path: string, bytes: Uint8Array): Promise<void> {
     this.record(`write ${path} ${bytes.length}`);
+    this.written.push(path);
     this.nodes.set(path, { type: "file", bytes: new Uint8Array(bytes), modified_at: FIXED_NOW.toISOString() });
   }
 
@@ -205,6 +207,9 @@ describe("SftpEdiTransport constructor", () => {
     expect(() => makeTransport(connect, { folders: { ...FOLDERS, inbound: "" } })).toThrow(/non-empty/);
     expect(() => makeTransport(connect, { folders: { ...FOLDERS, outbound: "out\n" } })).toThrow(/control/);
     expect(() => makeTransport(connect, { folders: { ...FOLDERS, archive: "/a/../b" } })).toThrow(/\.\./);
+    for (const archive of ["/in/.", "//in", "./in", "\\..\\in"]) {
+      expect(() => makeTransport(connect, { folders: { ...FOLDERS, archive } })).toThrow(/must not contain/);
+    }
     expect(() => makeTransport(connect, { folders: { inbound: "/in", outbound: "/in/", archive: "/arc" } })).toThrow(/differ/);
     expect(() => makeTransport(connect, { folders: { inbound: "/in", outbound: "/out", archive: "/arc", rejected: "/arc/" } })).toThrow(/differ/);
     expect(() => makeTransport(connect, { filenamePrefix: ".prefix" })).toThrow(/filenamePrefix/);
@@ -251,6 +256,7 @@ describe("SftpEdiTransport put and get", () => {
     const body = payload();
     const result = await transport.put({ filename: "order.edi", payload: body });
     const bytes = encode(body);
+    const partial = fake.written[0]!;
     expect(result).toEqual({
       id: "out:edi-order.edi",
       filename: "edi-order.edi",
@@ -259,14 +265,26 @@ describe("SftpEdiTransport put and get", () => {
     });
     expect(fake.log).toEqual([
       "exists /outbound/edi-order.edi",
-      `write /outbound/edi-order.edi.partial ${bytes.length}`,
-      "rename /outbound/edi-order.edi.partial /outbound/edi-order.edi",
+      `write ${partial} ${bytes.length}`,
+      `rename ${partial} /outbound/edi-order.edi`,
       "close",
     ]);
-    expect(fake.nodes.has("/outbound/edi-order.edi.partial")).toBe(false);
+    expect(partial).toMatch(/^\/outbound\/edi-order\.edi\.[0-9a-f-]{36}\.partial$/);
+    expect(fake.nodes.has(partial)).toBe(false);
     expect(Array.from(fake.nodes.get("/outbound/edi-order.edi")?.bytes ?? [])).toEqual(Array.from(bytes));
     expect(seen).toHaveLength(1);
     expect(fake.closed).toBe(1);
+  });
+
+  it("gives each send its own temporary file, so two at once cannot mix contents", async () => {
+    const fake = new FakeSftpClient();
+    const transport = makeTransport(verifyingConnector(fake));
+    const payloads = ["PO-1", "PO-2"].map((po) => payload({ transactions: [{ st01: "850", st02: "0001", body: [["BEG", "00", "SA", po, "20261015"]] }] }));
+    const results = await Promise.allSettled(payloads.map((text) => transport.put({ filename: "order.edi", payload: text })));
+    expect(new Set(fake.written).size).toBe(2);
+    const winner = results.findIndex((result) => result.status === "fulfilled");
+    expect(results.map((result) => result.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(fake.nodes.get("/outbound/order.edi")!.bytes).toEqual(encode(payloads[winner]!));
   });
 
   it("does not add the prefix twice when the filename already has it", async () => {
@@ -275,7 +293,7 @@ describe("SftpEdiTransport put and get", () => {
     const result = await transport.put({ filename: "edi-order.edi", payload: payload() });
     expect(result.id).toBe("out:edi-order.edi");
     expect(result.filename).toBe("edi-order.edi");
-    expect(fake.log).toContain("rename /outbound/edi-order.edi.partial /outbound/edi-order.edi");
+    expect(fake.log).toContain(`rename ${fake.written[0]} /outbound/edi-order.edi`);
   });
 
   it("refuses to overwrite an existing outbound file and leaves it untouched", async () => {

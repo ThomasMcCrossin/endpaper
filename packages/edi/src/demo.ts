@@ -552,7 +552,7 @@ export async function runMultiStDemo(options: { silent?: boolean } = {}): Promis
         acknowledged.push({ group_code: ack.group_code, result: ack.result, accepted: ack.counts.accepted, received: ack.counts.received });
       }
     }
-    if (file.document_type === "855") {
+    if (staged.transactions[0].st01 === "855") {
       // A wrong segment count in the second SE rejects that transaction and leaves the first alone.
       const text = new TextDecoder().decode(bytes).replace(/SE\*\d+\*0002/, "SE*99*0002");
       damaged = acknowledgeGroup(stageInterchanges(new TextEncoder().encode(text)).groups[0]);

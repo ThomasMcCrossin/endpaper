@@ -24,6 +24,7 @@ export interface SftpClient {
   read(path: string): Promise<Uint8Array>;
   write(path: string, bytes: Uint8Array): Promise<void>;
   exists(path: string): Promise<boolean>;
+  /** Must fail when `to` exists, as SFTP v3 rename does. Do not use the overwriting POSIX extension. */
   rename(from: string, to: string): Promise<void>;
   close(): Promise<void>;
 }
@@ -78,7 +79,10 @@ function joinPath(directory: string, name: string): string {
 function validateFolder(folder: string, label: string): void {
   if (typeof folder !== "string" || folder.length === 0) throw new Error(`SFTP ${label} folder must be non-empty.`);
   if (/[\x00-\x1f\x7f]/.test(folder)) throw new Error(`SFTP ${label} folder contains a control character.`);
-  if (folder.split("/").includes("..")) throw new Error(`SFTP ${label} folder must not contain a '..' segment.`);
+  // One spelling per folder, so the check that folders differ cannot be passed by an alias.
+  if (folder.includes("\\") || folder.includes("//") || folder.split("/").some((part) => part === "." || part === "..")) {
+    throw new Error(`SFTP ${label} folder must not contain '\\', '//', or a '.' or '..' segment.`);
+  }
 }
 
 async function closeQuietly(client: SftpClient): Promise<void> {
@@ -161,7 +165,9 @@ export class SftpEdiTransport implements EdiTransport {
     const acceptedAt = this.now().toISOString();
     const dir = this.folders.outbound;
     const finalPath = joinPath(dir, finalName);
-    const partialPath = `${finalPath}.partial`;
+    // Unique per attempt, so two sends never share a half-written file. A failed send may leave its
+    // .partial behind; the partner and list() both ignore it.
+    const partialPath = `${finalPath}.${crypto.randomUUID()}.partial`;
     await this.session(async (client) => {
       if (await client.exists(finalPath)) throw new Error(`Outbound file '${finalName}' already exists.`);
       await client.write(partialPath, bytes);
@@ -199,6 +205,7 @@ export class SftpEdiTransport implements EdiTransport {
         }
         if (!target) throw new Error(`No free archive name for '${filename}' up to .99.`);
       }
+      // If another process takes the target first, the rename fails and the file stays in the inbox.
       // SFTP stores no settlement note; input.note is accepted and dropped.
       await client.rename(source, target);
     });

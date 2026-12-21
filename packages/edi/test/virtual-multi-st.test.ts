@@ -274,6 +274,57 @@ describe("VirtualPartnerTransport multi-ST", () => {
     expect(transport.getHistory()).toEqual([]);
   });
 
+  it("uses up no control or carton numbers on an order it cannot answer", async () => {
+    const transport = createTransport();
+    const lines = [line("9780000000019", 1, 2500, "THE WINTER HARBOUR")];
+    const unanswerable = renderOrders([makeOrder("PO-1", lines), makeOrder("PO-2", lines)], 55)
+      .replace(/>\n/, ":\n").replace("PO-2", "PO>2");
+    await expect(transport.put({ filename: "850-bad.edi", payload: unanswerable })).rejects.toThrow(/delimiter/);
+    expect(transport.getHistory()).toEqual([]);
+
+    const good = renderOrders([makeOrder("PO-3", lines)], 56);
+    const fresh = createTransport();
+    await fresh.put({ filename: "850.edi", payload: good });
+    await transport.put({ filename: "850.edi", payload: good });
+    for (const { id } of await fresh.list()) expect(await transport.get(id)).toEqual(await fresh.get(id));
+  });
+
+  it("ships and invoices only orders that are not fully backordered", async () => {
+    const transport = createTransport();
+    const backordered = makeOrder("PO-2026-8001", [line("9780000000026", 1, 3250, "CEDAR AND TIDE")]);
+    const shipping = makeOrder("PO-2026-8002", [line("9780000000019", 1, 2500, "THE WINTER HARBOUR")]);
+    await transport.put({ filename: "850-both.edi", payload: renderOrders([backordered, shipping], 57) });
+    const files = await transport.list();
+    expect(files.map((file) => [file.document_type, file.metadata?.po_numbers])).toEqual([
+      ["997", "PO-2026-8001,PO-2026-8002"], ["855", "PO-2026-8001,PO-2026-8002"], ["856", "PO-2026-8002"], ["810", "PO-2026-8002"],
+    ]);
+    const [asn] = singleGroupTransactions(await transport.get(files[2]!.id)).map((tx) => parse856(tx));
+    expect(asn!.findings).toEqual([]);
+
+    const alone = createTransport();
+    await alone.put({ filename: "850-one.edi", payload: renderOrders([backordered], 58) });
+    expect((await alone.list()).map((file) => file.document_type)).toEqual(["997", "855"]);
+  });
+
+  it("keeps invoice numbers distinct for long PO numbers", async () => {
+    const transport = createTransport();
+    const lines = [line("9780000000019", 1, 2500, "THE WINTER HARBOUR")];
+    await transport.put({ filename: "850.edi", payload: renderOrders([makeOrder("PO-2026-100000000001", lines), makeOrder("PO-2026-100000000002", lines)], 59) });
+    const invoices = (await transport.list()).find((file) => file.document_type === "810")!;
+    const numbers = singleGroupTransactions(await transport.get(invoices.id)).map((tx) => parse810(tx).invoice_number);
+    expect(new Set(numbers).size).toBe(2);
+  });
+
+  it("leaves a document in the inbox when settling fails", async () => {
+    let now = FIXED_DATE;
+    const transport = new VirtualPartnerTransport({ now: () => now });
+    await transport.put({ filename: "850.edi", payload: renderOrders([makeOrder("PO-1", [line("9780000000019", 1, 2500, "THE WINTER HARBOUR")])], 60) });
+    const [first] = await transport.list();
+    now = new Date(NaN);
+    await expect(transport.settle(first!.id, { outcome: "accepted" })).rejects.toThrow(/valid Date/);
+    expect(await transport.list()).toHaveLength(4);
+  });
+
   it("refuses duplicate PO numbers in one interchange", async () => {
     const transport = createTransport();
     const orders = [

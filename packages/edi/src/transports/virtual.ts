@@ -5,7 +5,7 @@
 // 4010 mailbox response (997, 855, 856 and 810) for the bookstore to inspect and settle. Several
 // orders in one interchange are answered with one file per document type, one ST/SE per order.
 
-import { centsToX12, renderX12Group, x12DateTime, type X12Group, type X12Interchange, type X12Transaction } from "../x12.ts";
+import { centsToX12, renderX12Group, x12DateTime, type X12Group, type X12Interchange } from "../x12.ts";
 import { parse850, type Edi850Parsed } from "../po850.ts";
 import { render997 } from "../fa997.ts";
 import { decimal810, multiply810, roundedCents810, type Exact810 } from "../invoice810.ts";
@@ -233,6 +233,7 @@ export class VirtualPartnerTransport implements EdiTransport {
     if (!Number.isSafeInteger(this.config.freightCents) || this.config.freightCents < 0) {
       throw new Error("freightCents must be a non-negative whole number of cents.");
     }
+    computeTaxCents(0n, this.config.gstRatePercent); // throws on an unusable rate
     const discount = decimal810(this.config.discountMultiplier, 10);
     if (!discount || BigInt(discount.numerator) > BigInt(discount.denominator)) {
       throw new Error("discountMultiplier must be a decimal from 0 to 1, such as \"0.60\".");
@@ -262,7 +263,7 @@ export class VirtualPartnerTransport implements EdiTransport {
     if (documentType === "850") {
       outbound = this.putPurchaseOrders(input, bytes, interchange, group);
     } else if (documentType === "997") {
-      outbound = this.storeOutbound(input, bytes, "997");
+      outbound = this.storeOutbound(this.now(), input, bytes, "997");
     } else {
       throw new Error(`VirtualPartnerTransport does not accept outbound ${documentType} transactions.`);
     }
@@ -289,8 +290,8 @@ export class VirtualPartnerTransport implements EdiTransport {
     if (record.status !== "pending") {
       throw new Error(`EDI transport object '${id}' is already settled.`);
     }
-    record.status = "settled";
     record.settlement = { ...input, settled_at: this.now().toISOString() };
+    record.status = "settled";
   }
 
   /** Read-only inspection view of outbound, pending and settled records. */
@@ -325,8 +326,7 @@ export class VirtualPartnerTransport implements EdiTransport {
     return String(control).padStart(4, "0");
   }
 
-  private storeOutbound(input: EdiPutInput, bytes: Uint8Array, documentType: string): StoredRecord {
-    const at = this.now();
+  private storeOutbound(at: Date, input: EdiPutInput, bytes: Uint8Array, documentType: string): StoredRecord {
     const id = `out-${String(++this.outboundSequence).padStart(4, "0")}`;
     const record: StoredRecord = {
       id,
@@ -398,16 +398,15 @@ export class VirtualPartnerTransport implements EdiTransport {
     const plans = parsedOrders.map((order) => this.buildOrderPlan(order, discount));
 
     const at = this.now();
-    const generated = this.generatePartnerDocuments(
-      at,
-      interchange.isa13,
-      group,
-      group.transactions,
-      plans,
-      discountText,
-      input.metadata,
-    );
-    const outbound = this.storeOutbound(input, bytes, "850");
+    const counters = [this.controlCounter, this.ssccSequence] as const;
+    let generated: GeneratedDocument[];
+    try {
+      generated = this.generatePartnerDocuments(at, interchange.isa13, group, plans, discountText, input.metadata);
+    } catch (error) {
+      [this.controlCounter, this.ssccSequence] = counters; // a refused order uses up no numbers
+      throw error;
+    }
+    const outbound = this.storeOutbound(at, input, bytes, "850");
     for (const doc of generated) {
       this.storeInbound(at, doc.filename, doc.document_type, doc.content, doc.metadata);
     }
@@ -462,7 +461,7 @@ export class VirtualPartnerTransport implements EdiTransport {
       shippedTotal,
       shippedLines,
       shipId: `SHIP-${poNumber}`.slice(0, 30),
-      invoiceNumber: `INV-${poNumber}`.slice(0, 22),
+      invoiceNumber: `INV-${poNumber.slice(-18)}`, // 22 at most; the end of a PO number is what varies
     };
   }
 
@@ -600,7 +599,6 @@ export class VirtualPartnerTransport implements EdiTransport {
     at: Date,
     isa13: string,
     group: X12Group,
-    transactions: X12Transaction[],
     plans: OrderPlan[],
     discountText: string,
     inputMetadata: Record<string, string> | undefined,
@@ -610,12 +608,14 @@ export class VirtualPartnerTransport implements EdiTransport {
     const backorderDate = offsetDate(at, 7);
     const multi = plans.length > 1;
     const poNumbers = plans.map((plan) => plan.poNumber);
+    // A fully backordered order has nothing to ship or invoice yet.
+    const shipped = plans.filter((plan) => plan.shippedLines.length > 0);
 
     const metadataInput = { ...(inputMetadata ?? {}) };
     if (multi) delete metadataInput.po_number;
     const metadataBase: Record<string, string> = {
       ...metadataInput,
-      ...(multi ? { po_numbers: poNumbers.join(",") } : { po_number: poNumbers[0] }),
+      ...(multi ? {} : { po_number: poNumbers[0] }),
       partner_name: this.config.partnerName,
       partner_mailbox: this.config.partnerMailbox,
       bookstore_name: this.config.bookstoreName,
@@ -623,9 +623,11 @@ export class VirtualPartnerTransport implements EdiTransport {
     };
 
     const bodies855 = plans.map((plan) => this.build855Body(plan, date, shipDate, backorderDate, discountText));
-    const bodies856 = plans.map((plan) => this.build856Body(plan, date, time, shipDate));
-    const bodies810 = plans.map((plan) => this.build810Body(plan, date, discountText));
+    const bodies856 = shipped.map((plan) => this.build856Body(plan, date, time, shipDate));
+    const bodies810 = shipped.map((plan) => this.build810Body(plan, date, discountText));
 
+    const named = (orders: OrderPlan[]): Record<string, string> =>
+      multi ? { po_numbers: orders.map((plan) => plan.poNumber).join(",") } : {};
     const documents: GeneratedDocument[] = [];
 
     // 1. 997 Functional Acknowledgement: accept the 850's PO functional group.
@@ -647,7 +649,7 @@ export class VirtualPartnerTransport implements EdiTransport {
           group_control: group.gs06,
           result: "A",
           counts: { included: plans.length, received: plans.length, accepted: plans.length },
-          transactions: transactions.map((transaction) => ({
+          transactions: group.transactions.map((transaction) => ({
             st01: transaction.st01,
             st02: transaction.st02,
             result: "A",
@@ -660,7 +662,7 @@ export class VirtualPartnerTransport implements EdiTransport {
         filename: multi ? `997-BATCH-${isa13}.edi` : `997-${poNumbers[0]}.edi`,
         document_type: "997",
         content: ack,
-        metadata: { ...metadataBase, document_type: "997" },
+        metadata: { ...metadataBase, ...named(plans), document_type: "997" },
       });
     }
 
@@ -671,9 +673,11 @@ export class VirtualPartnerTransport implements EdiTransport {
         filename: multi ? `855-BATCH-${isa13}.edi` : `855-${poNumbers[0]}.edi`,
         document_type: "855",
         content,
-        metadata: { ...metadataBase, document_type: "855" },
+        metadata: { ...metadataBase, ...named(plans), document_type: "855" },
       });
     }
+
+    if (!shipped.length) return documents;
 
     // 3. 856 Advance Ship Notice: one carton and SSCC per order.
     {
@@ -685,6 +689,7 @@ export class VirtualPartnerTransport implements EdiTransport {
         content,
         metadata: {
           ...metadataBase,
+          ...named(shipped),
           document_type: "856",
           sscc: ssccs.join(","),
         },
@@ -701,6 +706,7 @@ export class VirtualPartnerTransport implements EdiTransport {
         content,
         metadata: {
           ...metadataBase,
+          ...named(shipped),
           document_type: "810",
           invoice_number: invoiceNumbers.join(","),
         },
