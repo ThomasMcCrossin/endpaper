@@ -1,0 +1,45 @@
+// ISBN helpers. Everything is stored as ISBN-13 digits.
+const digits = (s: string) => s.replace(/[^0-9Xx]/g, "").toUpperCase();
+
+export function isValidIsbn13(s: string): boolean {
+  if (!/^97[89]\d{10}$/.test(s)) return false;
+  const sum = [...s].reduce((a, ch, i) => a + Number(ch) * (i % 2 ? 3 : 1), 0);
+  return sum % 10 === 0;
+}
+
+export function isValidIsbn10(s: string): boolean {
+  if (!/^\d{9}[\dX]$/.test(s)) return false;
+  const sum = [...s].reduce((a, ch, i) => a + (ch === "X" ? 10 : Number(ch)) * (10 - i), 0);
+  return sum % 11 === 0;
+}
+
+export function isbn10to13(s: string): string {
+  const core = "978" + s.slice(0, 9);
+  const sum = [...core].reduce((a, ch, i) => a + Number(ch) * (i % 2 ? 3 : 1), 0);
+  return core + ((10 - (sum % 10)) % 10);
+}
+
+// Strip an optional 2- or 5-digit EAN add-on suffix (e.g. "9780143127741 51700") before
+// validating. Spaces and hyphens are ignored when measuring the compact form.
+function stripEanAddon(raw: string): string {
+  const compact = raw.trim().replace(/[\s-]/g, "").toUpperCase();
+  const allDigits = (s: string) => /^\d*$/.test(s);
+  if (compact.length === 18 && allDigits(compact)) return compact.slice(0, 13);
+  if (compact.length === 15) {
+    if (allDigits(compact) && isValidIsbn13(compact.slice(0, 13))) return compact.slice(0, 13);
+    if (allDigits(compact.slice(10)) && isValidIsbn10(compact.slice(0, 10))) return compact.slice(0, 10);
+  }
+  if (compact.length === 12 && allDigits(compact.slice(10)) && isValidIsbn10(compact.slice(0, 10))) {
+    return compact.slice(0, 10);
+  }
+  return compact;
+}
+
+// Returns the ISBN-13 for a typed or scanned ISBN-10/13 (hyphens and an optional EAN add-on
+// allowed), or null.
+export function normalizeIsbn(input: string): string | null {
+  const d = digits(stripEanAddon(input));
+  if (d.length === 13 && isValidIsbn13(d)) return d;
+  if (d.length === 10 && isValidIsbn10(d)) return isbn10to13(d);
+  return null;
+}
