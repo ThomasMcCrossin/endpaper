@@ -115,25 +115,33 @@ export const CatalogueRecordSource = z.strictObject({
   feed: CatalogueFeedKind,
   onix_version: OnixVersion.optional(),
   record_reference: Identifier,
-  updated_at: IsoTimestamp,
+  updated_at: IsoTimestamp.optional(),
 });
 export type CatalogueRecordSource = z.infer<typeof CatalogueRecordSource>;
 
+/** ONIX dates are often only a year or a month: YYYY, YYYY-MM, or YYYY-MM-DD. */
+export const PublicationDate = z.union([
+  z.string().regex(/^\d{4}$/),
+  z.string().regex(/^\d{4}-(?:0[1-9]|1[0-2])$/),
+  IsoDate,
+]);
+
+// Feeds routinely omit everything but the identifier and title, so absence is representable.
 export const CatalogueRecord = z.strictObject({
   isbn13: Isbn13,
   title: z.string().trim().min(1).max(1000),
   subtitle: z.string().trim().min(1).max(1000).optional(),
   contributors: z.array(CatalogueContributor),
-  publisher: z.string().trim().min(1).max(255),
-  imprint: z.string().trim().min(1).max(255),
-  publication_date: IsoDate,
-  format_code: z.string().trim().min(1).max(16),
+  publisher: z.string().trim().min(1).max(255).optional(),
+  imprint: z.string().trim().min(1).max(255).optional(),
+  publication_date: PublicationDate.optional(),
+  format_code: z.string().trim().min(1).max(16).optional(),
   languages: z.array(z.string().trim().min(1).max(32)),
   subjects: z.array(CatalogueSubject),
   prices: z.array(CataloguePrice),
-  availability_code: z.string().trim().min(1).max(32),
-  description: z.string().trim().min(1).max(20000),
-  cover_url: z.url(),
+  availability_code: z.string().trim().min(1).max(32).optional(),
+  description: z.string().trim().min(1).max(20000).optional(),
+  cover_url: z.url().optional(),
   source: CatalogueRecordSource,
 });
 export type CatalogueRecord = z.infer<typeof CatalogueRecord>;

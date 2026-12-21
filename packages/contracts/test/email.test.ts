@@ -358,7 +358,7 @@ describe("nextOutboxAction", () => {
     const deduplicating: EmailOutboxPolicy = { ...policy, provider_deduplicates: true };
     expect(nextOutboxAction(unknown, 1, deduplicating)).toEqual({ action: "retry", delay_seconds: 30 });
     expect(nextOutboxAction(unknown, 2, deduplicating)).toEqual({ action: "retry", delay_seconds: 60 });
-    expect(nextOutboxAction(unknown, 3, deduplicating)).toEqual({ action: "failed" });
+    expect(nextOutboxAction(unknown, 3, deduplicating)).toEqual({ action: "review" });
   });
 
   it("rejects invalid attempt counts and policies", () => {

@@ -3,6 +3,7 @@ import {
   CanadianJurisdiction,
   Cents,
   CurrencyCode,
+  FileName,
   IanaTimezone,
   Identifier,
   IsoDate,
@@ -194,7 +195,7 @@ const IntakeDocument = z.strictObject({
   total_cents: Cents.optional(),
   lines: z.array(IntakeLine),
   original: z.strictObject({
-    filename: z.string().min(1),
+    filename: FileName,
     content_type: z.string().min(1),
     sha256: Sha256Hex,
     byte_length: z.number().int().nonnegative(),
@@ -230,6 +231,7 @@ export interface StagedIntakeResult {
  * supplier document or an outbound transmission.
  */
 export interface StagedIntakeSink {
+  /** Idempotent by tenant and delivery_id: a redelivery returns the first staged_id with duplicate true. */
   stage(proposal: BackgroundIntakeWebhook, raw_sha256: string): Promise<StagedIntakeResult>;
 }
 

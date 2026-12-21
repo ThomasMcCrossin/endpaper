@@ -199,26 +199,11 @@ describe("canonical hashing and verification", () => {
     }
   });
 
-  it("hashes the original input members rather than the parsed copy", async () => {
-    const paddedSource = { ...golden.source, tenant: " example-books " };
-    const originalBody = {
-      schema: golden.schema,
-      plan_version: golden.plan_version,
-      batch_id: golden.batch_id,
-      source: paddedSource,
-      legal_entity_ref: golden.legal_entity_ref,
-      business_date: golden.business_date,
-      timezone: golden.timezone,
-      kind: golden.kind,
-      final: golden.final,
-      lines: golden.lines,
-      totals: golden.totals,
-    };
-    const payload_sha256 = await sha256Hex(canonicalJson(originalBody));
-    const paddedBatch = { ...originalBody, payload_sha256 };
-    const result = await verifyPostingBatch(paddedBatch);
-    expect(result.ok).toBe(true);
-    if (result.ok) expect(result.batch.source.tenant).toBe("example-books");
+  it("rejects a padded identifier instead of silently changing hashed content", async () => {
+    const batch = await buildPostingBatch(goldenDrafts, goldenMeta);
+    const { payload_sha256: _ignored, ...body } = { ...batch, source: { ...batch.source, tenant: " example-books " } };
+    const result = await verifyPostingBatch({ ...body, payload_sha256: await sha256Hex(canonicalJson(body)) });
+    expect(result).toMatchObject({ ok: false, reason: "invalid" });
   });
 });
 

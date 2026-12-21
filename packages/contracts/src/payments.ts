@@ -101,8 +101,11 @@ export type PaymentAttemptInput = z.infer<typeof PaymentAttemptInput>;
 export interface PaymentAttemptStore {
   /** Inserts the attempt, or returns the existing row with the same idempotency_key. */
   prepare(attempt: PaymentAttempt): Promise<PaymentAttempt>;
-  /** Persists that the provider call is starting, before the call is made. */
-  markSubmitted(attempt_id: string, provider_ref?: string): Promise<PaymentAttempt>;
+  /** Atomically moves `prepared` to `submitted` before the provider call; throws `conflict` otherwise. */
+  markSubmitted(attempt_id: string): Promise<PaymentAttempt>;
+  /** Saves the provider's reference on a still-pending attempt so it can be reconciled later. */
+  recordProviderRef(attempt_id: string, provider_ref: string): Promise<PaymentAttempt>;
+  /** Moves `submitted` or `unknown` to a settled status. `succeeded` and `failed` are final. */
   settle(
     attempt_id: string,
     status: PaymentAttemptSettledStatus,
@@ -169,7 +172,7 @@ export interface PaymentCallOutcome {
 
 /**
  * Prepare, persist submission, call the provider once and settle. A result of
- * `pending`/`requires_action` leaves the attempt `submitted`. Provider errors other than
+ * `pending`/`requires_action` leaves the attempt `submitted` with its provider reference saved. Provider errors other than
  * `unknown_outcome` settle `failed`; `unknown_outcome` and non-ProviderError exceptions settle
  * `unknown`. Every thrown error is re-thrown after settling.
  */
@@ -179,7 +182,7 @@ export async function runPaymentAttempt<T extends PaymentCallOutcome>(
   call: (attempt: PreparedPaymentAttempt) => Promise<T>,
 ): Promise<{ attempt: PaymentAttempt; result: T }> {
   const prepared = await preparePaymentAttempt(store, input);
-  const submitted = await store.markSubmitted(prepared.attempt_id, prepared.provider_ref);
+  const submitted = await store.markSubmitted(prepared.attempt_id);
 
   let result: T;
   try {
@@ -192,7 +195,11 @@ export async function runPaymentAttempt<T extends PaymentCallOutcome>(
   }
 
   if (result.status === "pending" || result.status === "requires_action") {
-    return { attempt: submitted, result };
+    const attempt =
+      result.provider_ref === undefined
+        ? submitted
+        : await store.recordProviderRef(prepared.attempt_id, result.provider_ref);
+    return { attempt, result };
   }
   const settled = await store.settle(prepared.attempt_id, result.status, result.provider_ref);
   return { attempt: settled, result };
@@ -207,7 +214,7 @@ export type PaymentMethodType = z.infer<typeof PaymentMethodType>;
 export const PaymentLineItem = z.strictObject({
   description: Identifier,
   quantity: z.number().int().positive(),
-  unit_amount_cents: PositiveCents,
+  unit_amount_cents: NonNegativeCents,
 });
 export type PaymentLineItem = z.infer<typeof PaymentLineItem>;
 
@@ -222,7 +229,7 @@ export type CreateCheckoutRequest = z.infer<typeof CreateCheckoutRequest>;
 export const CheckoutSessionResult = z
   .strictObject({
     status: PaymentCallStatus,
-    session_ref: Identifier,
+    provider_ref: Identifier,
     redirect_url: z.url().optional(),
     client_secret: z.string().min(1).optional(),
   })
@@ -258,7 +265,7 @@ export type StartReaderPaymentRequest = z.infer<typeof StartReaderPaymentRequest
 
 export const StartReaderPaymentResult = z.strictObject({
   status: PaymentCallStatus,
-  payment_ref: Identifier,
+  provider_ref: Identifier,
 });
 export type StartReaderPaymentResult = z.infer<typeof StartReaderPaymentResult>;
 
@@ -270,7 +277,7 @@ export type CancelReaderPaymentRequest = z.infer<typeof CancelReaderPaymentReque
 
 export const CancelReaderPaymentResult = z.strictObject({
   status: PaymentCallStatus,
-  payment_ref: Identifier,
+  provider_ref: Identifier,
 });
 export type CancelReaderPaymentResult = z.infer<typeof CancelReaderPaymentResult>;
 
@@ -297,16 +304,27 @@ export const CancelPaymentResult = z.strictObject({
 });
 export type CancelPaymentResult = z.infer<typeof CancelPaymentResult>;
 
+/** State of the payment itself, as opposed to the outcome of one call. */
+export const PaymentState = z.enum([
+  "pending",
+  "requires_action",
+  "authorized",
+  "succeeded",
+  "canceled",
+  "failed",
+  "unknown",
+]);
+export type PaymentState = z.infer<typeof PaymentState>;
+
 export const PaymentStatusResult = z.strictObject({
-  status: PaymentCallStatus,
+  status: PaymentState,
   provider_ref: Identifier,
 });
 export type PaymentStatusResult = z.infer<typeof PaymentStatusResult>;
 
+/** The amount to refund, full or partial, is the attempt's amount_cents. */
 export const RefundRequest = z.strictObject({
   payment_ref: Identifier,
-  /** Omit for a full refund; supply a smaller positive amount for a partial refund. */
-  amount_cents: PositiveCents.optional(),
   reason: z.string().min(1).max(500).optional(),
 });
 export type RefundRequest = z.infer<typeof RefundRequest>;
@@ -321,7 +339,9 @@ export const RefundResult = z.strictObject({
 export type RefundResult = z.infer<typeof RefundResult>;
 
 export const PaymentEventType = z.enum([
+  "payment_authorized",
   "payment_succeeded",
+  "payment_canceled",
   "payment_failed",
   "payment_pending",
   "payment_requires_action",
@@ -344,9 +364,26 @@ export const PaymentEvent = z.strictObject({
 });
 export type PaymentEvent = z.infer<typeof PaymentEvent>;
 
+/** Rejects an attempt prepared for another operation, or a checkout whose lines do not add up to it. */
+export function assertAttemptMatches(
+  attempt: PreparedPaymentAttempt,
+  operation: PaymentOperation,
+  lines?: readonly PaymentLineItem[],
+): void {
+  if (attempt.operation !== operation) {
+    throw new ProviderError("invalid_request", "payment_attempt", `attempt is for ${attempt.operation}, not ${operation}`);
+  }
+  if (lines === undefined) return;
+  const total = lines.reduce((sum, line) => sum + BigInt(line.quantity) * BigInt(line.unit_amount_cents), 0n);
+  if (total !== BigInt(attempt.amount_cents)) {
+    throw new ProviderError("invalid_request", "payment_attempt", `lines total ${total} cents, attempt is ${attempt.amount_cents}`);
+  }
+}
+
 /**
  * Every mutating method takes a PreparedPaymentAttempt so an adapter cannot be called without
- * a persisted attempt written first. `listReaders` and `getStatus` are read-only and do not.
+ * a persisted attempt written first; call assertAttemptMatches before contacting the provider.
+ * The attempt's amount and currency are what is charged or refunded. `listReaders` and `getStatus` are read-only and do not.
  */
 export interface PaymentProvider {
   readonly kind: PaymentProviderKind;
@@ -368,5 +405,6 @@ export interface PaymentProvider {
   cancel(attempt: PreparedPaymentAttempt, request: CancelPaymentRequest): Promise<CancelPaymentResult>;
   getStatus(payment_ref: string): Promise<PaymentStatusResult>;
   refund(attempt: PreparedPaymentAttempt, request: RefundRequest): Promise<RefundResult>;
-  verifyWebhook(rawBody: string, headers: Readonly<Record<string, string>>): Promise<PaymentEvent>;
+  /** Throws `authentication` on a bad signature; null for a genuine event this contract does not model. */
+  verifyWebhook(rawBody: string, headers: Readonly<Record<string, string>>): Promise<PaymentEvent | null>;
 }

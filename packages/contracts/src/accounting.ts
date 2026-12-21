@@ -222,6 +222,10 @@ export const PostingBatch = z
       else credits += amount;
 
       if (line.tax) {
+        // Only the older producer alias may omit tax_kind.
+        if (batch.source.system === "endpaper" && line.tax.tax_kind === undefined) {
+          ctx.addIssue({ code: "custom", path: ["lines", index, "tax", "tax_kind"], message: "tax_kind is required" });
+        }
         if (line.role === "tax_component") {
           const gross = parseDecimalToBigInt(line.tax.gross);
           const absoluteGross = gross < 0n ? -gross : gross;
@@ -319,11 +323,14 @@ export const PostingDraft = z.strictObject({
 });
 export type PostingDraft = z.infer<typeof PostingDraft>;
 
+// Batch ids join these with ":", so a colon inside one could make two identities collide.
+const IdentityPart = Identifier.refine((value) => !value.includes(":"), "must not contain a colon");
+
 export const PostingBatchIdentity = z.strictObject({
   system: SourceSystem,
   kind: BatchKind,
-  tenant: Identifier,
-  legal_entity_ref: Identifier,
+  tenant: IdentityPart,
+  legal_entity_ref: IdentityPart,
   business_date: IsoDate,
   discriminator: Identifier.optional(),
 });
@@ -332,8 +339,8 @@ export type PostingBatchIdentity = z.infer<typeof PostingBatchIdentity>;
 export const PostingBatchMeta = z.strictObject({
   system: SourceSystem,
   kind: BatchKind,
-  tenant: Identifier,
-  legal_entity_ref: Identifier,
+  tenant: IdentityPart,
+  legal_entity_ref: IdentityPart,
   business_date: IsoDate,
   timezone: IanaTimezone,
   final: z.boolean(),
@@ -452,7 +459,7 @@ export async function buildPostingBatch(drafts: PostingDraft[], meta: PostingBat
     },
   };
   const payload_sha256 = await sha256Hex(canonicalJson(body));
-  return { ...body, payload_sha256 };
+  return PostingBatch.parse({ ...body, payload_sha256 });
 }
 
 export function computePayloadSha256(batch: Omit<PostingBatch, "payload_sha256"> | PostingBatch): Promise<string> {
@@ -526,7 +533,7 @@ export function canadianTaxDrafts(input: CanadianTaxDraftsInput): PostingDraft[]
       side: input.side,
       cents: component.gross_cents,
       category: input.tax_class,
-      memo: `${component.tax_kind} charged`,
+      memo: `${component.tax_kind} (${component.rule})`,
       tax,
     });
     if (component.rebate_cents !== 0) {
@@ -536,7 +543,7 @@ export function canadianTaxDrafts(input: CanadianTaxDraftsInput): PostingDraft[]
         side: oppositeSide,
         cents: component.rebate_cents,
         category: input.tax_class,
-        memo: "Point-of-sale rebate",
+        memo: `${component.tax_kind} point-of-sale rebate (${component.rule})`,
         tax: { ...tax },
       });
     }

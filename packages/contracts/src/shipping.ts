@@ -1,6 +1,7 @@
 // Shipping providers: addresses, rates, labels, tracking, and PO-box rules.
 import { z } from "zod";
 import {
+  Base64,
   CanadianJurisdiction,
   CurrencyCode,
   Identifier,
@@ -110,16 +111,16 @@ const normalizeAddressLine = (value: string): string =>
     .trim();
 
 const PO_BOX_PATTERNS: readonly RegExp[] = [
-  /(?<![a-z0-9])p\s*o\s*box(?![a-z0-9])/,
-  /(?<![a-z0-9])post\s+office\s+box(?![a-z0-9])/,
-  /(?<![a-z0-9])case\s+postale\s+\d+/,
-  /(?<![a-z0-9])casier\s+postal\s+\d+/,
-  /(?<![a-z0-9])boite\s+postale\s+\d+/,
-  /(?<![a-z0-9])c\s*p\s+\d+/,
-  /(?<![a-z0-9])b\s*p\s+\d+/,
+  /(?<![a-z0-9])p\s*o\s*box(?![a-z])/,
+  /(?<![a-z0-9])post\s+office\s+box(?![a-z])/,
+  /(?<![a-z0-9])case\s+postale(?![a-z])/,
+  /(?<![a-z0-9])casier\s+postal(?![a-z])/,
+  /(?<![a-z0-9])boite\s+postale(?![a-z])/,
+  /(?<![a-z0-9])c\s*p\s*(?:no?\s*)?\d+/,
+  /(?<![a-z0-9])b\s*p\s*(?:no?\s*)?\d+/,
 ];
-const BOX_AT_LINE_OR_COMMA = /(?:^|,)\s*box\s+\d+/;
-const ANY_BOX_NUMBER = /(?<![a-z0-9])box\s+\d+/;
+const BOX_AT_LINE_OR_COMMA = /(?:^|,)\s*box\s*(?:no?\s*)?\d+/;
+const ANY_BOX_NUMBER = /(?<![a-z0-9])box\s*(?:no?\s*)?\d+/;
 const STATION_MARKER = /(?<![a-z0-9])(?:stn|station|succ|succursale)(?![a-z0-9])/;
 
 const GENERAL_DELIVERY_PATTERNS: readonly RegExp[] = [
@@ -129,40 +130,18 @@ const GENERAL_DELIVERY_PATTERNS: readonly RegExp[] = [
 ];
 
 const RURAL_ROUTE_PATTERNS: readonly RegExp[] = [
-  /(?<![a-z0-9])r\s*r\s+\d+/,
-  /(?<![a-z0-9])rural\s+route\s+\d+/,
-  /(?<![a-z0-9])route\s+rurale\s+\d+/,
+  /(?<![a-z0-9])r\s*r\s*(?:no?\s*)?\d+/,
+  /(?<![a-z0-9])rural\s+route\s*(?:no?\s*)?\d+/,
+  /(?<![a-z0-9])route\s+rurale\s*(?:no?\s*)?\d+/,
 ];
 
-const CIVIC_FOLLOW_WORDS = new Set([
-  "rr",
-  "r",
-  "rural",
-  "route",
-  "cp",
-  "c",
-  "bp",
-  "b",
-  "box",
-  "po",
-  "p",
-  "general",
-  "poste",
-  "gd",
-  "stn",
-  "station",
-  "succ",
-  "succursale",
-]);
+// A civic number followed by something other than a box, route, or station marker. Numbered
+// highways written "Route 105" are streets; "Route rurale 2" is not.
+const CIVIC_STREET =
+  /^\d+\s?[a-z]?\s+(?!(?:r\s*r|rural\s+route|route\s+rurale|c\s*p|b\s*p|box|p\s*o|general|poste|gd|stn|station|succ|succursale)(?![a-z]))(?=[a-z0-9]*[a-z])/;
 
-function hasLeadingCivicStreet(line: string): boolean {
-  const clean = line.replace(/,/g, " ").replace(/\s+/g, " ").trim();
-  const match = /^(\d+[a-z]?)\s+([a-z0-9][a-z0-9]*)/.exec(clean);
-  if (!match) return false;
-  const firstWord = match[2]!;
-  if (!/[a-z]/.test(firstWord)) return false;
-  return !CIVIC_FOLLOW_WORDS.has(firstWord);
-}
+const hasCivicStreetSegment = (line: string): boolean =>
+  [line.replace(/\s*,\s*/g, " "), ...line.split(/\s*,\s*/)].some((segment) => CIVIC_STREET.test(segment));
 
 const matchesAny = (line: string, patterns: readonly RegExp[]): boolean =>
   patterns.some((pattern) => pattern.test(line));
@@ -181,18 +160,16 @@ function detectPoBox(line: string): boolean {
  * street address is present elsewhere in the address.
  */
 export function poBoxReason(address: string | PoBoxAddressInput): PoBoxReason | null {
-  const rawLines =
-    typeof address === "string"
-      ? address.split(/\r?\n/)
-      : [address.company, address.line1, address.line2];
-  const lines = rawLines
-    .filter((line): line is string => typeof line === "string" && line.trim().length > 0)
-    .map(normalizeAddressLine)
-    .filter((line) => line.length > 0);
+  const clean = (values: readonly (string | undefined)[]) =>
+    values.map((value) => normalizeAddressLine(value ?? "")).filter((line) => line.length > 0);
+  const streetLines =
+    typeof address === "string" ? clean(address.split(/\r?\n/)) : clean([address.line1, address.line2]);
+  // A company such as "3 Brothers Books" may hide a box number but is never the street line.
+  const lines = typeof address === "string" ? streetLines : [...clean([address.company]), ...streetLines];
 
   if (lines.some(detectPoBox)) return "po_box";
   if (lines.some((line) => matchesAny(line, GENERAL_DELIVERY_PATTERNS))) return "general_delivery";
-  const hasCivicStreet = lines.some(hasLeadingCivicStreet);
+  const hasCivicStreet = streetLines.some(hasCivicStreetSegment);
   if (!hasCivicStreet && lines.some((line) => matchesAny(line, RURAL_ROUTE_PATTERNS))) {
     return "rural_route";
   }
@@ -302,7 +279,7 @@ export type BookLabelRequest = z.infer<typeof BookLabelRequest>;
 
 export const ShipmentLabelDocument = z.strictObject({
   content_type: z.string().trim().min(1),
-  content_base64: z.string().min(1),
+  content_base64: Base64,
 });
 export type ShipmentLabelDocument = z.infer<typeof ShipmentLabelDocument>;
 

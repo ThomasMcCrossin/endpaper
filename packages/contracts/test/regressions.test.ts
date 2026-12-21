@@ -1,0 +1,128 @@
+import { describe, expect, it } from "vitest";
+import {
+  Base64,
+  CatalogueRecord,
+  EmailAttachment,
+  FileName,
+  Identifier,
+  PostingBatch,
+  buildPostingBatch,
+  computePayloadSha256,
+  isPoBoxAddress,
+  nextOutboxAction,
+  poBoxReason,
+  postingBatchId,
+} from "../src/index.ts";
+import type { PostingBatchMeta, PostingDraft } from "../src/index.ts";
+
+describe("identifiers and files", () => {
+  it("never rewrites an identifier while parsing", () => {
+    expect(Identifier.parse("order 12")).toBe("order 12");
+    for (const bad of [" order", "order ", "a\r\nBcc: x@example.com", "a\u0000b", ""]) {
+      expect(Identifier.safeParse(bad).success).toBe(false);
+    }
+  });
+
+  it("rejects path-like file names", () => {
+    expect(FileName.safeParse("invoice 12.pdf").success).toBe(true);
+    for (const bad of ["../a.pdf", "a/b.pdf", "a\\b.pdf", "..", "a\nb.pdf"]) expect(FileName.safeParse(bad).success).toBe(false);
+  });
+
+  it("validates a 12 MB base64 attachment without overflowing the stack", () => {
+    const content_base64 = "QUJD".repeat(3 * 1024 * 1024);
+    expect(EmailAttachment.safeParse({ filename: "a.pdf", content_type: "application/pdf", content_base64 }).success).toBe(true);
+    expect(Base64.safeParse(`${content_base64}!`).success).toBe(false);
+    for (const bad of ["", "QUJ", "QU=D", "Q===", "QUJD\n"]) expect(Base64.safeParse(bad).success).toBe(false);
+  });
+
+  it("rejects header injection through a content type", () => {
+    const attachment = { filename: "a.txt", content_base64: "QUJD" };
+    expect(EmailAttachment.safeParse({ ...attachment, content_type: "text/plain; charset=utf-8" }).success).toBe(true);
+    expect(EmailAttachment.safeParse({ ...attachment, content_type: "text/plain;\r\n x=y" }).success).toBe(false);
+  });
+});
+
+it("sends a possibly delivered email to review, not failed, when attempts run out", () => {
+  const policy = { max_attempts: 3, base_delay_seconds: 10, max_delay_seconds: 60, provider_deduplicates: true };
+  expect(nextOutboxAction({ status: "unknown", message: "timeout" }, 2, policy)).toEqual({ action: "retry", delay_seconds: 20 });
+  expect(nextOutboxAction({ status: "unknown", message: "timeout" }, 3, policy)).toEqual({ action: "review" });
+});
+
+describe("PO box detection", () => {
+  it.each(["PO Box12", "POBox12", "P.O.Box #12", "Box45", "CP123", "C.P.123", "CP no 123", "BP7", "Case postale", "Case postale no 12", "12 Main St, CP 45"])(
+    "flags %s",
+    (line) => expect(poBoxReason(line)).toBe("po_box"),
+  );
+  it.each(["RR2", "R.R.#2", "RR No. 2", "Site 5 Comp 12 RR 2", "1234 RR 2"])("flags rural route %s", (line) => {
+    expect(poBoxReason(line)).toBe("rural_route");
+  });
+  it.each(["123 Route 105, RR 1", "1234, rue Principale, RR 2", "12B Main St RR 3", "Example Farm, 1234 Highway 7, RR 2", "12 Boxwood Lane", "22 BP Plaza", "7 CP Rail Road"])(
+    "accepts %s",
+    (line) => expect(isPoBoxAddress(line)).toBe(false),
+  );
+  it("does not treat a number in the company name as a civic address", () => {
+    expect(poBoxReason({ company: "3 Brothers Books", line1: "RR 2" })).toBe("rural_route");
+    expect(poBoxReason({ company: "3 Brothers Books", line1: "1234 Highway 7", line2: "RR 2" })).toBeNull();
+  });
+});
+
+it("accepts a sparse feed record and partial ONIX dates", () => {
+  const record = {
+    isbn13: "9780306406157",
+    title: "Example Title",
+    contributors: [],
+    languages: [],
+    subjects: [],
+    prices: [],
+    source: { feed: "onix", record_reference: "ref-1" },
+  };
+  expect(CatalogueRecord.safeParse(record).success).toBe(true);
+  for (const publication_date of ["2026", "2026-03", "2026-03-10"]) expect(CatalogueRecord.safeParse({ ...record, publication_date }).success).toBe(true);
+  for (const publication_date of ["2026-13", "2026-02-30", "26"]) expect(CatalogueRecord.safeParse({ ...record, publication_date }).success).toBe(false);
+});
+
+describe("posting batches", () => {
+  const meta: PostingBatchMeta = {
+    system: "endpaper",
+    kind: "daily_journal",
+    tenant: "example-books",
+    legal_entity_ref: "le_example",
+    business_date: "2026-01-15",
+    timezone: "America/Vancouver",
+    final: true,
+  };
+  const drafts = (tax_kind?: "GST"): PostingDraft[] => [
+    { id: "tender:cash", role: "till_cash", side: "debit", cents: 105, memo: "Cash" },
+    { id: "sales:revenue", role: "revenue", side: "credit", cents: 100, memo: "Sales" },
+    {
+      id: "sales:tax",
+      role: "tax_component",
+      side: "credit",
+      cents: 5,
+      memo: "GST",
+      tax: { ...(tax_kind ? { tax_kind } : {}), jurisdiction: "CA", rule: "GST", tax_class: "book", base_cents: 100, gross_cents: 5, rebate_cents: 0, collected_cents: 5 },
+    },
+  ];
+
+  it("requires tax_kind from the endpaper producer only", async () => {
+    await expect(buildPostingBatch(drafts(), meta)).rejects.toThrow("tax_kind is required");
+    expect((await buildPostingBatch(drafts("GST"), meta)).totals.balanced).toBe(true);
+    expect((await buildPostingBatch(drafts(), { ...meta, system: "tmc-commerce" })).totals.balanced).toBe(true);
+  });
+
+  it("refuses to build a line whose amount disagrees with its tax detail", async () => {
+    const bad = drafts("GST").map((d) => (d.id === "sales:tax" ? { ...d, cents: 6 } : d));
+    await expect(buildPostingBatch(bad, meta)).rejects.toThrow("absolute tax gross");
+  });
+
+  it("hashes the same before and after a parse", async () => {
+    const batch = await buildPostingBatch(drafts("GST"), meta);
+    expect(await computePayloadSha256(PostingBatch.parse(JSON.parse(JSON.stringify(batch))))).toBe(batch.payload_sha256);
+  });
+
+  it("does not let a colon make two batch identities collide", async () => {
+    const identity = { system: "endpaper", kind: "daily_journal", business_date: "2026-01-15" } as const;
+    await expect(postingBatchId({ ...identity, tenant: "a:b", legal_entity_ref: "c" })).rejects.toThrow("colon");
+    await expect(postingBatchId({ ...identity, tenant: "a", legal_entity_ref: "b:c" })).rejects.toThrow("colon");
+  });
+});

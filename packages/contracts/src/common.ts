@@ -16,7 +16,26 @@ export const IsoTimestamp = z.iso.datetime({ offset: true });
 
 export const Sha256Hex = z.string().regex(/^[0-9a-f]{64}$/, "expected 64 lower-case hex digits");
 
-export const Identifier = z.string().trim().min(1).max(255);
+// Validated, never trimmed: identifiers feed hashes, UUIDs, and headers, so parsing must not change them.
+export const Identifier = z
+  .string()
+  .min(1)
+  .max(255)
+  .regex(/^[^\u0000-\u001f\u007f]*$/, "must not contain control characters")
+  .refine((value) => value === value.trim(), "must not start or end with whitespace");
+
+export const FileName = z
+  .string()
+  .min(1)
+  .max(255)
+  .regex(/^[^/\\\u0000-\u001f\u007f]*$/, "must not contain slashes or control characters")
+  .refine((value) => value !== "." && value !== "..", "expected a file name");
+
+// Linear scan: a grouped regex overflows the stack on multi-megabyte input.
+export function isBase64(value: string): boolean {
+  return value.length > 0 && value.length % 4 === 0 && /^[A-Za-z0-9+/]*={0,2}$/.test(value);
+}
+export const Base64 = z.string().refine(isBase64, "expected standard padded base64");
 
 export function isIanaTimezone(value: string): boolean {
   // Newer engines also accept raw offsets such as "+05:00", which are not IANA names.

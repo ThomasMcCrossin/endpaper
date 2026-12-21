@@ -8,6 +8,7 @@ import {
   RefundResult,
   StartReaderPaymentRequest,
   applicationFeeCents,
+  assertAttemptMatches,
   preparePaymentAttempt,
   runPaymentAttempt,
 } from "../src/payments.ts";
@@ -33,15 +34,21 @@ class MemoryAttemptStore implements PaymentAttemptStore {
     return { ...attempt };
   }
 
-  async markSubmitted(attempt_id: string, provider_ref?: string): Promise<PaymentAttempt> {
+  async markSubmitted(attempt_id: string): Promise<PaymentAttempt> {
     this.calls.push(`markSubmitted:${attempt_id}`);
     const row = this.rows.get(attempt_id);
     if (!row) throw new Error(`missing attempt ${attempt_id}`);
-    const updated: PaymentAttempt = {
-      ...row,
-      status: "submitted",
-      ...(provider_ref === undefined ? {} : { provider_ref }),
-    };
+    if (row.status !== "prepared") throw new ProviderError("conflict", "memory", `attempt is ${row.status}`);
+    const updated: PaymentAttempt = { ...row, status: "submitted" };
+    this.rows.set(attempt_id, updated);
+    return { ...updated };
+  }
+
+  async recordProviderRef(attempt_id: string, provider_ref: string): Promise<PaymentAttempt> {
+    this.calls.push(`recordProviderRef:${attempt_id}:${provider_ref}`);
+    const row = this.rows.get(attempt_id);
+    if (!row) throw new Error(`missing attempt ${attempt_id}`);
+    const updated: PaymentAttempt = { ...row, provider_ref };
     this.rows.set(attempt_id, updated);
     return { ...updated };
   }
@@ -389,27 +396,27 @@ describe("payment request and result schemas", () => {
     expect(
       CheckoutSessionResult.safeParse({
         status: "requires_action",
-        session_ref: "cs_1",
+        provider_ref: "cs_1",
       }).success,
     ).toBe(false);
     expect(
       CheckoutSessionResult.parse({
         status: "requires_action",
-        session_ref: "cs_1",
+        provider_ref: "cs_1",
         redirect_url: "https://example.com/checkout/cs_1",
       }).redirect_url,
     ).toBe("https://example.com/checkout/cs_1");
     expect(
       CheckoutSessionResult.safeParse({
         status: "requires_action",
-        session_ref: "cs_1",
+        provider_ref: "cs_1",
         client_secret: "cs_1_secret",
       }).success,
     ).toBe(true);
     expect(
       CheckoutSessionResult.safeParse({
         status: "requires_action",
-        session_ref: "cs_1",
+        provider_ref: "cs_1",
         redirect_url: "https://example.com/checkout/cs_1",
         extra: true,
       }).success,
@@ -418,9 +425,8 @@ describe("payment request and result schemas", () => {
 
   it("models partial refunds and Interac card-present refunds", () => {
     expect(RefundRequest.parse({ payment_ref: "pay_1" })).toEqual({ payment_ref: "pay_1" });
-    expect(RefundRequest.parse({ payment_ref: "pay_1", amount_cents: 500 }).amount_cents).toBe(500);
-    expect(RefundRequest.safeParse({ payment_ref: "pay_1", amount_cents: 0 }).success).toBe(false);
-    expect(RefundRequest.safeParse({ payment_ref: "pay_1", amount_cents: -5 }).success).toBe(false);
+    // The amount comes only from the persisted attempt, so a second source is rejected.
+    expect(RefundRequest.safeParse({ payment_ref: "pay_1", amount_cents: 500 }).success).toBe(false);
 
     expect(
       RefundResult.parse({
@@ -487,7 +493,7 @@ describe("payment request and result schemas", () => {
         expect(request.capture_method).toBe("automatic");
         return {
           status: "requires_action",
-          session_ref: "cs_1",
+          provider_ref: "cs_1",
           redirect_url: "https://example.com/checkout/cs_1",
         };
       },
@@ -495,10 +501,10 @@ describe("payment request and result schemas", () => {
         return [{ reader_id: "reader_1", status: "online" }];
       },
       async startReaderPayment(_attempt, request) {
-        return { status: "pending", payment_ref: request.reader_id };
+        return { status: "pending", provider_ref: request.reader_id };
       },
       async cancelReaderPayment(_attempt, request) {
-        return { status: "succeeded", payment_ref: request.payment_ref };
+        return { status: "succeeded", provider_ref: request.payment_ref };
       },
       async capture(_attempt, request) {
         return { status: "succeeded", captured_amount_cents: 2500, provider_ref: request.payment_ref };
@@ -509,10 +515,10 @@ describe("payment request and result schemas", () => {
       async getStatus(payment_ref) {
         return { status: "succeeded", provider_ref: payment_ref };
       },
-      async refund(_attempt, request) {
+      async refund(attempt, request) {
         return {
           status: "succeeded",
-          amount_cents: request.amount_cents ?? 2500,
+          amount_cents: attempt.amount_cents,
           requires_card_present: false,
           provider_ref: request.payment_ref,
         };
@@ -537,9 +543,36 @@ describe("payment request and result schemas", () => {
       cancel_url: "https://example.com/cancel",
       capture_method: "automatic",
     });
-    expect(session.session_ref).toBe("cs_1");
+    expect(session.provider_ref).toBe("cs_1");
     expect(await provider.listReaders()).toEqual([{ reader_id: "reader_1", status: "online" }]);
     expect(await provider.getStatus("pay_1")).toEqual({ status: "succeeded", provider_ref: "pay_1" });
+  });
+
+  it("saves the provider reference while a payment is still pending", async () => {
+    const store = new MemoryAttemptStore();
+    const { attempt } = await runPaymentAttempt(store, baseInput, async () => ({ status: "pending", provider_ref: "pay_9" }));
+    expect(attempt).toMatchObject({ status: "submitted", provider_ref: "pay_9" });
+    expect(store.get(baseInput.attempt_id)).toMatchObject({ status: "submitted", provider_ref: "pay_9" });
+  });
+
+  it("calls the provider once when two callers race on one idempotency key", async () => {
+    const store = new MemoryAttemptStore();
+    let calls = 0;
+    const call = async () => {
+      calls += 1;
+      return { status: "succeeded" as const, provider_ref: "pay_1" };
+    };
+    const outcomes = await Promise.allSettled([runPaymentAttempt(store, baseInput, call), runPaymentAttempt(store, baseInput, call)]);
+    expect(calls).toBe(1);
+    expect(outcomes.map((o) => o.status).sort()).toEqual(["fulfilled", "rejected"]);
+  });
+
+  it("rejects an attempt for another operation or a cart that does not add up", async () => {
+    const attempt = await preparePaymentAttempt(new MemoryAttemptStore(), { ...baseInput, amount_cents: 2500 });
+    const lines = [{ description: "Book", quantity: 2, unit_amount_cents: 1250 }];
+    expect(() => assertAttemptMatches(attempt, "checkout", lines)).not.toThrow();
+    expect(thrownBy(() => assertAttemptMatches(attempt, "refund"))).toMatchObject({ code: "invalid_request" });
+    expect(thrownBy(() => assertAttemptMatches(attempt, "checkout", [...lines, ...lines]))).toMatchObject({ code: "invalid_request" });
   });
 
   it("surfaces thrown RangeError from fee helpers", () => {

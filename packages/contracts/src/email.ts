@@ -1,6 +1,6 @@
 // Email provider contracts: message validation, capabilities and outbox decisions.
 import { z } from "zod";
-import { Identifier, ProviderError } from "./common.ts";
+import { Base64, FileName, Identifier, ProviderError } from "./common.ts";
 
 export const EMAIL_PROVIDER_KINDS = ["resend", "ses", "smtp", "postmark", "mock"] as const;
 export const EmailProviderKind = z.enum(EMAIL_PROVIDER_KINDS);
@@ -70,36 +70,22 @@ export const EmailMailbox = z.strictObject({
 });
 export type EmailMailbox = z.infer<typeof EmailMailbox>;
 
-const AttachmentFilename = z
-  .string()
-  .min(1)
-  .max(255)
-  .refine(
-    (value) => !value.includes("/") && !value.includes("\\") && !/[\u0000-\u001f\u007f]/.test(value),
-    "filename must not contain slashes or control characters",
-  );
-
 const ContentType = z
   .string()
   .min(1)
   .max(255)
   .refine(
     (value) =>
-      /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+(?:\s*;\s*[A-Za-z0-9!#$&^_.+-]+=[^;\r\n]+)*$/.test(
+      /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+(?:[ \t]*;[ \t]*[A-Za-z0-9!#$&^_.+-]+=[^;\r\n]+)*$/.test(
         value,
       ),
     "expected a MIME content type such as application/pdf",
   );
 
-const Base64Content = z
-  .string()
-  .min(1)
-  .regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/, "expected standard base64");
-
 export const EmailAttachment = z.strictObject({
-  filename: AttachmentFilename,
+  filename: FileName,
   content_type: ContentType,
-  content_base64: Base64Content,
+  content_base64: Base64,
   content_id: Identifier.optional(),
 });
 export type EmailAttachment = z.infer<typeof EmailAttachment>;
@@ -224,7 +210,7 @@ function backoffSeconds(policy: EmailOutboxPolicy, attempts: number): number {
  * Decide the outbox's next step after one provider attempt. `attempts` counts this attempt as
  * one. Deferred sends retry with capped exponential backoff, never sooner than the provider's
  * retry_after_seconds, and fail at max_attempts. Unknown outcomes need manual review unless
- * the provider deduplicates by message_id, in which case retrying is safe.
+ * the provider deduplicates by message_id, in which case retrying is safe up to max_attempts.
  */
 export function nextOutboxAction(
   result: EmailSendResult,
@@ -248,8 +234,8 @@ export function nextOutboxAction(
       return { action: "retry", delay_seconds: delay };
     }
     case "unknown": {
-      if (!parsed.provider_deduplicates) return { action: "review" };
-      if (attempts >= parsed.max_attempts) return { action: "failed" };
+      // Never "failed": the message may have been delivered.
+      if (!parsed.provider_deduplicates || attempts >= parsed.max_attempts) return { action: "review" };
       return { action: "retry", delay_seconds: backoffSeconds(parsed, attempts) };
     }
   }
