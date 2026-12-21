@@ -36,9 +36,9 @@ interface EdiTransport {
 }
 ```
 
-The X12 document logic never touches a wire protocol directly. Two implementations ship with the package: `SftpEdiTransport`, which takes its SFTP session from the caller, and the in-memory `VirtualPartnerTransport` used for local development and tests. PubNet, AS2 and other networks map onto the same interface.
+The X12 document logic never touches a wire protocol directly. Two implementations ship with the package: `SftpEdiTransport`, which takes its SFTP session from the caller, and the in-memory `VirtualPartnerTransport` used for local development and tests. PubNet, AS2 and other networks map onto the same interface. The same boundary pattern applies to catalog feeds, payment terminals, and accounting exports using the `books.posting_batch/1` journal posting contract.
 
-One file can carry several transaction sets under a single ISA/GS envelope. `stageInterchanges` splits it into one record per ST/SE, keyed by its control numbers, so a damaged transaction is rejected in the 997 without holding back its siblings. The same boundary pattern applies to catalog feeds, payment terminals, and accounting exports using the `books.posting_batch/1` journal posting contract.
+One file can carry several transaction sets under a single ISA/GS envelope. `stageInterchanges` splits it into one record per ST/SE, keyed by its control numbers, so a damaged transaction is rejected in the 997 without holding back its siblings.
 
 ## Deterministic-first design
 
