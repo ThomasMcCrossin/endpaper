@@ -829,6 +829,43 @@ describe("resolveJurisdiction", () => {
     ).toThrowError(RangeError);
   });
 
+  it("rejects two-letter codes that are not countries instead of exporting", () => {
+    for (const country of ["ON", "BC", "QC", "AB", "MB", "NB", "NS", "NT", "XX", "ZZ", "UK"]) {
+      expect(() => resolveJurisdiction({ country, province: "BC" })).toThrow(RangeError);
+    }
+  });
+
+  it("rejects a province code repeated in the country field", () => {
+    for (const code of ["NL", "NU", "PE", "SK", "YT"]) {
+      expect(() => resolveJurisdiction({ country: code, province: code })).toThrow(RangeError);
+      expect(resolveJurisdiction({ country: code })).toBe("EXPORT");
+    }
+  });
+
+  it("rejects a book rebate outside 0 to the tax rate", () => {
+    for (const book_rebate_tenths_bp of [-1000, 13001, Number.NaN]) {
+      expect(() =>
+        computeLineTax({
+          amount_cents: 2000,
+          tax_class: "book",
+          rule: {
+            effective_from: "2025-01-01",
+            effective_to: null,
+            components: [
+              {
+                kind: "HST",
+                jurisdiction: "ON",
+                rate_tenths_bp: 13000,
+                book_rebate_tenths_bp,
+                books_exempt: false,
+              },
+            ],
+          },
+        }),
+      ).toThrow(RangeError);
+    }
+  });
+
   it("never lets an unknown or blank province fall through to home_province", () => {
     expect(() =>
       resolveJurisdiction({ province: "XX", home_province: "ON" }),

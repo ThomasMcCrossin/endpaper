@@ -42,11 +42,11 @@ A date before a jurisdiction's first rule throws.
 ## Behaviour to know about
 
 - **No default province.** Pass `province`, or the store's `home_province`. With neither, the engine throws.
-- **`country` is where the goods are delivered.** A visitor buying in the store is a domestic sale, so do not pass their home country.
+- **`country` is where the goods are delivered.** A visitor buying in the store is a domestic sale, so do not pass their home country. It must be a two-letter ISO code (`GB`, not `UK`).
 - **Rounding** is half away from zero, per line and per component, so a return mirrors its sale.
 - **Book rebates:** the customer's tax is computed at the net 5% rate and the rebate is the remainder. Rounding the two separately can charge a cent too much or too little.
-- **Shipping** follows the goods in proportion to their value by default. Use `shipping_treatment: "standard_rated"` to tax it all as standard goods. Gift cards count as `zero` goods, so in a mixed cart their share of the shipping is untaxed; choose `standard_rated` if that is wrong for your store.
-- **`classifyBookTax` is a suggestion.** It returns `needs_review` when a catalogue record cannot settle the question, such as an audiobook on CD, a magazine, or a printed book with no ISBN.
+- **Shipping** follows the goods in proportion to their value by default. Use `shipping_treatment: "standard_rated"` to tax it all as standard goods. Gift cards use the `zero` class, so by default their share of the shipping, or all of it on a gift-card-only order, is untaxed. Delivery of a gift card is generally a taxable service, so use `standard_rated` for those orders.
+- **`classifyBookTax` is a suggestion.** It returns `needs_review` when a catalogue record cannot settle the question, or when provinces treat the item differently. Examples are e-books, colouring books, audiobooks on CD, magazines, and printed books with no ISBN.
 
 ## Not modelled
 

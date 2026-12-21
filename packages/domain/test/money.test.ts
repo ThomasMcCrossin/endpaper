@@ -79,6 +79,8 @@ describe("applyRateTenthsBp", () => {
     expect(applyRateTenthsBp(9_000_000_000_000_333, 15)).toBe(1_350_000_000_000);
     expect(applyRateTenthsBp(-9_000_000_000_000_333, 15)).toBe(-1_350_000_000_000);
     expect(applyRateTenthsBp(9_007_199_254_740_991, 1)).toBe(90_071_992_547);
+    // Float arithmetic gets this one wrong by a cent.
+    expect(applyRateTenthsBp(9_000_000_000_003_333, 15)).toBe(1_350_000_000_000);
   });
 
   it("rejects invalid cents, invalid rates and unsafe results", () => {
@@ -118,6 +120,8 @@ describe("applyRateBp", () => {
 
   it("keeps precision for a large base at a low rate", () => {
     expect(applyRateBp(9_000_000_000_000_249, 20)).toBe(18_000_000_000_000);
+    // Float arithmetic gets this one wrong by a cent.
+    expect(applyRateBp(9_000_000_000_000_250, 20)).toBe(18_000_000_000_001);
     expect(applyRateBp(-9_000_000_000_000_249, 20)).toBe(-18_000_000_000_000);
   });
 
@@ -171,6 +175,8 @@ describe("allocateCents", () => {
       1, 0,
     ]);
     expect(allocateCents(100, [Number.MAX_SAFE_INTEGER, 1])).toEqual([100, 0]);
+    // Float arithmetic sees a tie here and returns [3, 2].
+    expect(allocateCents(5, [Number.MAX_SAFE_INTEGER - 1, Number.MAX_SAFE_INTEGER])).toEqual([2, 3]);
   });
 
   it("rejects invalid totals and invalid weights", () => {

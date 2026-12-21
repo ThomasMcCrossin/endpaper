@@ -121,6 +121,23 @@ export const EXPORT_RULES: readonly TaxRule[] = [
   { effective_from: "0001-01-01", effective_to: null, components: [] },
 ];
 
+// ISO 3166-1 alpha-2, plus XK (Kosovo), which carriers and payment processors use.
+const COUNTRY_CODES: ReadonlySet<string> = new Set(
+  (
+    "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ " +
+    "BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR " +
+    "CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR " +
+    "GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU " +
+    "ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ " +
+    "LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ " +
+    "MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF " +
+    "PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI " +
+    "SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR " +
+    "TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW " +
+    "XK"
+  ).split(" "),
+);
+
 export interface TaxDestination {
   country?: string;
   province?: string;
@@ -136,10 +153,16 @@ export function resolveJurisdiction(destination: TaxDestination): ResolvedJurisd
       throw new RangeError("country must be a two-letter ISO code");
     }
     const code = country.trim().toUpperCase();
-    if (!/^[A-Z]{2}$/.test(code)) {
+    if (!COUNTRY_CODES.has(code)) {
       throw new RangeError(`Invalid country code: ${country}`);
     }
-    if (code !== "CA") return "EXPORT";
+    if (code !== "CA") {
+      // NL, NU, PE, SK and YT are also countries; a repeated code is a province in the wrong field.
+      if (isProvince(code) && destination.province?.trim().toUpperCase() === code) {
+        throw new RangeError(`country ${code} repeats the province; use CA for Canada`);
+      }
+      return "EXPORT";
+    }
   }
 
   const province = destination.province;
@@ -200,6 +223,10 @@ export function taxRuleFor(jurisdiction: ResolvedJurisdiction, date: string): Ta
   return match;
 }
 
+function addCents(a: number, b: number): number {
+  return assertCents(a + b, "total");
+}
+
 export interface TaxComponentAmount {
   kind: TaxKind;
   jurisdiction: Province | "CA";
@@ -254,16 +281,25 @@ export function computeLineTax(input: {
   for (const component of input.rule.components) {
     if (tax_class === "book" && component.books_exempt) continue;
 
+    const rebate_rate = component.book_rebate_tenths_bp;
+    if (
+      !Number.isSafeInteger(rebate_rate) ||
+      rebate_rate < 0 ||
+      rebate_rate > component.rate_tenths_bp
+    ) {
+      throw new RangeError("book_rebate_tenths_bp must be an integer from 0 to rate_tenths_bp");
+    }
+
     const gross_cents_component = applyRateTenthsBp(amount_cents, component.rate_tenths_bp);
     let rebate_cents_component = 0;
     let collected_cents_component = gross_cents_component;
 
-    if (tax_class === "book" && component.book_rebate_tenths_bp > 0) {
+    if (tax_class === "book" && rebate_rate > 0) {
       // Round the rebated rate directly so the customer pays the exact rounded
       // amount and gross - rebate always equals collected.
       collected_cents_component = applyRateTenthsBp(
         amount_cents,
-        component.rate_tenths_bp - component.book_rebate_tenths_bp,
+        component.rate_tenths_bp - rebate_rate,
       );
       rebate_cents_component = gross_cents_component - collected_cents_component;
     }
@@ -277,9 +313,9 @@ export function computeLineTax(input: {
       rebate_cents: rebate_cents_component,
       collected_cents: collected_cents_component,
     });
-    gross_cents += gross_cents_component;
-    rebate_cents += rebate_cents_component;
-    collected_cents += collected_cents_component;
+    gross_cents = addCents(gross_cents, gross_cents_component);
+    rebate_cents = addCents(rebate_cents, rebate_cents_component);
+    collected_cents = addCents(collected_cents, collected_cents_component);
   }
 
   return {
@@ -368,7 +404,7 @@ export function computeCartTax(input: CartTaxInput): CartTax {
         exempt: 0,
       };
       for (const line of lines) {
-        totals[line.tax_class] += line.base_cents;
+        totals[line.tax_class] = addCents(totals[line.tax_class], line.base_cents);
       }
       for (const tax_class of SHIPPING_CLASS_ORDER) {
         if (totals[tax_class] < 0) {
@@ -377,9 +413,7 @@ export function computeCartTax(input: CartTaxInput): CartTax {
           );
         }
       }
-      const goods_total =
-        totals.book + totals.standard + totals.zero + totals.exempt;
-      if (goods_total === 0) {
+      if (SHIPPING_CLASS_ORDER.every((tax_class) => totals[tax_class] === 0)) {
         shipping = [
           computeLineTax({
             amount_cents: shipping_input_cents,
@@ -416,16 +450,16 @@ export function computeCartTax(input: CartTaxInput): CartTax {
   let tax_cents = 0;
 
   for (const line of lines) {
-    goods_cents += line.base_cents;
-    gross_cents += line.gross_cents;
-    rebate_cents += line.rebate_cents;
-    tax_cents += line.collected_cents;
+    goods_cents = addCents(goods_cents, line.base_cents);
+    gross_cents = addCents(gross_cents, line.gross_cents);
+    rebate_cents = addCents(rebate_cents, line.rebate_cents);
+    tax_cents = addCents(tax_cents, line.collected_cents);
   }
   for (const charge of shipping) {
-    shipping_cents += charge.base_cents;
-    gross_cents += charge.gross_cents;
-    rebate_cents += charge.rebate_cents;
-    tax_cents += charge.collected_cents;
+    shipping_cents = addCents(shipping_cents, charge.base_cents);
+    gross_cents = addCents(gross_cents, charge.gross_cents);
+    rebate_cents = addCents(rebate_cents, charge.rebate_cents);
+    tax_cents = addCents(tax_cents, charge.collected_cents);
   }
 
   const components: TaxComponentAmount[] = [];
@@ -439,10 +473,10 @@ export function computeCartTax(input: CartTaxInput): CartTax {
         components_by_key.set(key, copy);
         components.push(copy);
       } else {
-        existing.base_cents += component.base_cents;
-        existing.gross_cents += component.gross_cents;
-        existing.rebate_cents += component.rebate_cents;
-        existing.collected_cents += component.collected_cents;
+        existing.base_cents = addCents(existing.base_cents, component.base_cents);
+        existing.gross_cents = addCents(existing.gross_cents, component.gross_cents);
+        existing.rebate_cents = addCents(existing.rebate_cents, component.rebate_cents);
+        existing.collected_cents = addCents(existing.collected_cents, component.collected_cents);
       }
     }
   };
@@ -459,7 +493,7 @@ export function computeCartTax(input: CartTaxInput): CartTax {
     gross_cents,
     rebate_cents,
     tax_cents,
-    total_cents: goods_cents + shipping_cents + tax_cents,
+    total_cents: addCents(addCents(goods_cents, shipping_cents), tax_cents),
     components,
   };
 }

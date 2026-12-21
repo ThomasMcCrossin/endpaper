@@ -1212,7 +1212,7 @@ describe("computeCartTax", () => {
     expect(cart.components).toEqual([]);
   });
 
-  it("charges no tax on a zero-rated gift card cart", () => {
+  it("charges no tax on a gift card cart", () => {
     const cart = computeCartTax({
       destination: { province: "ON" },
       date: "2025-06-01",
@@ -1282,6 +1282,25 @@ describe("computeCartTax", () => {
         collected_cents: -20,
       },
     ]);
+  });
+
+  it("throws instead of returning totals beyond the safe-integer range", () => {
+    const line = (id: string, amount_cents: number) =>
+      ({ id, amount_cents, tax_class: "standard" }) as const;
+    expect(() =>
+      computeCartTax({
+        destination: { province: "ON" },
+        date: "2025-06-01",
+        lines: [line("a", 9_007_199_254_740_990)],
+      }),
+    ).toThrow(RangeError);
+    expect(() =>
+      computeCartTax({
+        destination: { province: "AB" },
+        date: "2025-06-01",
+        lines: [line("a", 5_000_000_000_000_001), line("b", 5_000_000_000_000_000)],
+      }),
+    ).toThrow(RangeError);
   });
 
   it("rejects negative shipping", () => {

@@ -53,6 +53,8 @@ const BLANK_TERMS: ReadonlySet<string> = new Set([
   "sketchbook",
   "diary",
   "address-book",
+  "scrapbook",
+  "album",
 ]);
 
 const CALENDAR_TERMS: ReadonlySet<string> = new Set(["calendar", "planner", "agenda"]);
@@ -65,8 +67,6 @@ const ACTIVITY_TERMS: ReadonlySet<string> = new Set([
   "cut-out-book",
   "press-out",
   "press-out-book",
-  "scrapbook",
-  "album",
 ]);
 
 const MERCHANDISE_TERMS: ReadonlySet<string> = new Set([
@@ -177,20 +177,22 @@ export function classifyBookTax(input: BookTaxInput): BookTaxResult {
     return { tax_class: "zero", reason: "gift_card" };
   }
 
-  if (matches(DIGITAL_TERMS)) {
-    return { tax_class: "standard", reason: "digital_format" };
-  }
   if (matches(BLANK_TERMS)) {
     return { tax_class: "standard", reason: "blank_or_write_in" };
   }
   if (matches(CALENDAR_TERMS)) {
     return { tax_class: "standard", reason: "calendar_or_planner" };
   }
-  if (matches(ACTIVITY_TERMS)) {
-    return { tax_class: "standard", reason: "activity_book" };
-  }
   if (matches(MERCHANDISE_TERMS)) {
     return { tax_class: "standard", reason: "non_book_merchandise" };
+  }
+
+  // No HST book rebate, but some provinces exempt these from their own sales tax.
+  if (matches(DIGITAL_TERMS)) {
+    return { tax_class: "needs_review", reason: "digital_format" };
+  }
+  if (matches(ACTIVITY_TERMS)) {
+    return { tax_class: "needs_review", reason: "activity_book" };
   }
 
   if (matches(AUDIOBOOK_TERMS)) {

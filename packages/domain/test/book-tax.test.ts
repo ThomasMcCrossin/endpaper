@@ -43,16 +43,16 @@ describe("classifyBookTax", () => {
       "gift_card",
     ],
 
-    // 2. non-qualifying: digital
-    ["ebook", { format: "E-Book", isbn: ISBN13 }, "standard", "digital_format"],
-    ["ebook no hyphen", { format: "ebook" }, "standard", "digital_format"],
-    ["epub product", { product_type: "ePub" }, "standard", "digital_format"],
-    ["pdf", { format: "PDF" }, "standard", "digital_format"],
-    ["digital", { product_type: "digital" }, "standard", "digital_format"],
-    ["kindle", { format: "kindle" }, "standard", "digital_format"],
-    ["downloadable audio", { format: "downloadable_audio" }, "standard", "digital_format"],
-    ["digital audiobook", { product_type: "digital-audiobook" }, "standard", "digital_format"],
-    ["e-book from underscores", { format: "E___Book" }, "standard", "digital_format"],
+    // digital formats: provinces differ
+    ["ebook", { format: "E-Book", isbn: ISBN13 }, "needs_review", "digital_format"],
+    ["ebook no hyphen", { format: "ebook" }, "needs_review", "digital_format"],
+    ["epub product", { product_type: "ePub" }, "needs_review", "digital_format"],
+    ["pdf", { format: "PDF" }, "needs_review", "digital_format"],
+    ["digital", { product_type: "digital" }, "needs_review", "digital_format"],
+    ["kindle", { format: "kindle" }, "needs_review", "digital_format"],
+    ["downloadable audio", { format: "downloadable_audio" }, "needs_review", "digital_format"],
+    ["digital audiobook", { product_type: "digital-audiobook" }, "needs_review", "digital_format"],
+    ["e-book from underscores", { format: "E___Book" }, "needs_review", "digital_format"],
 
     // 2. non-qualifying: blank / write-in
     [
@@ -68,19 +68,25 @@ describe("classifyBookTax", () => {
     ["address book normalized", { format: "Address  Book" }, "standard", "blank_or_write_in"],
 
     // 2. non-qualifying: calendar / planner
+    [
+      "paperback colouring book",
+      { format: "paperback", product_type: "colouring book", isbn: ISBN13 },
+      "needs_review",
+      "activity_book",
+    ],
     ["calendar", { product_type: "Calendar" }, "standard", "calendar_or_planner"],
     ["planner with isbn", { format: "planner", isbn: ISBN13 }, "standard", "calendar_or_planner"],
     ["agenda", { format: "agenda" }, "standard", "calendar_or_planner"],
 
-    // 2. non-qualifying: activity books
-    ["colouring book", { format: "colouring-book", isbn: ISBN13 }, "standard", "activity_book"],
-    ["coloring book", { format: "coloring_book" }, "standard", "activity_book"],
-    ["sticker book", { format: "sticker-book" }, "standard", "activity_book"],
-    ["cut-out book", { format: "cut-out-book" }, "standard", "activity_book"],
-    ["press-out", { format: "press-out" }, "standard", "activity_book"],
-    ["scrapbook", { product_type: "scrapbook" }, "standard", "activity_book"],
-    ["album", { format: "album" }, "standard", "activity_book"],
-    ["colouring book spaced hyphen", { format: "colouring - book" }, "standard", "activity_book"],
+    // activity books: provinces differ
+    ["colouring book", { format: "colouring-book", isbn: ISBN13 }, "needs_review", "activity_book"],
+    ["coloring book", { format: "coloring_book" }, "needs_review", "activity_book"],
+    ["sticker book", { format: "sticker-book" }, "needs_review", "activity_book"],
+    ["cut-out book", { format: "cut-out-book" }, "needs_review", "activity_book"],
+    ["press-out", { format: "press-out" }, "needs_review", "activity_book"],
+    ["scrapbook", { product_type: "scrapbook" }, "standard", "blank_or_write_in"],
+    ["album", { format: "album" }, "standard", "blank_or_write_in"],
+    ["colouring book spaced hyphen", { format: "colouring - book" }, "needs_review", "activity_book"],
 
     // 2. non-qualifying: merchandise
     ["puzzle", { product_type: "Puzzle" }, "standard", "non_book_merchandise"],
