@@ -322,9 +322,10 @@ export function correlate997(
 
   const matched = matches[0];
   const issues: string[] = [];
-  const complete = value.counts?.included === matched.transactions.length;
+  const count = matched.transactions.length;
+  const complete = value.counts !== null && value.counts.included === count && value.counts.received <= count;
   if (value.counts && !complete)
-    issues.push(`AK9 included count ${value.counts.included} differs from the ${matched.transactions.length} sent transactions.`);
+    issues.push(`AK9 included count ${value.counts.included} and received count ${value.counts.received} do not fit the ${count} sent transactions.`);
   const details = new Map<string, AckTransaction>();
   for (const detail of value.transactions) {
     const target = matched.transactions.find((tx) => tx.st02 === detail.st02);
@@ -349,7 +350,7 @@ export function correlate997(
     } else if (!groupSpeaksForAll) status = "unreported";
     else if (value.result === "A") status = "accepted";
     // E accepts every transaction; the errors belong to the ones it names, or else to all of them.
-    else if (value.result === "E") status = details.size && !value.syntax_errors.length ? "accepted" : "errors";
+    else if (value.result === "E") status = !value.syntax_errors.length && [...details.values()].some((detail) => detail.result === "E") ? "accepted" : "errors";
     else if (value.status === "rejected") status = "rejected";
     else status = "unreported";
     return { st01: tx.st01, st02: tx.st02, status, syntax_errors: detail?.syntax_errors ?? [] };

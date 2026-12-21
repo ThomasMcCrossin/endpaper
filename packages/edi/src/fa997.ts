@@ -106,7 +106,7 @@ export function parse997(tx: X12Transaction, component = ">"): Edi997 {
           // AK902 repeats the sender's GE01, so a group whose GE01 is wrong may report more received.
           if (Math.max(included, received) < 1 || accepted > received || out.transactions.length > received) err("AK9_COUNT", seg);
           if ((e(1) === "A" || e(1) === "E") && (included !== received || accepted !== received)) err("AK9_CONTRADICTION", seg);
-          if (e(1) === "P" && (accepted === 0 || accepted === included)) err("AK9_CONTRADICTION", seg);
+          if (e(1) === "P" && (accepted === 0 || accepted >= Math.max(included, received))) err("AK9_CONTRADICTION", seg);
           if (out.status === "rejected" && accepted !== 0) err("AK9_CONTRADICTION", seg);
         }
         break;

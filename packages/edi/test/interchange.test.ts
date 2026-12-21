@@ -892,9 +892,22 @@ describe("correlate997", () => {
     ["R for the whole group", "R", 2, 0, [], ["rejected", "rejected"]],
     ["E naming the one with errors", "E", 2, 2, [detail("0002", "E", ["5"])], ["accepted", "errors"]],
     ["E with no detail", "E", 2, 2, [], ["errors", "errors"]],
+    ["E naming only an accepted one", "E", 2, 2, [detail("0001", "A")], ["accepted", "errors"]],
   ] as const)("reads AK9 %s", (_label, result, count, accepted, transactions, statuses) => {
     const correlation = correlate(groupAck(result, { included: count, received: count, accepted }, [...transactions]), sentWire(1001, ["0001", "0002"]));
     expect(correlation.transactions.map((tx) => tx.status)).toEqual(statuses);
+  });
+
+  it("does not read a group result for all when more were received than sent", () => {
+    const result = correlate(groupAck("R", { included: 2, received: 3, accepted: 0 }), sentWire(1001, ["0001", "0002"]));
+    expect(result.transactions.map((tx) => tx.status)).toEqual(["unreported", "unreported"]);
+    expect(result.issues).toHaveLength(1);
+  });
+
+  it("allows a partial 997 whose accepted count equals an understated GE01, but not one with nothing rejected", () => {
+    const partial = (accepted: number) => groupAck("P", { included: 1, received: 2, accepted }, [detail("0001", "A")]);
+    expect(correlate(partial(1), sentWire(1001, ["0001", "0002"])).status).toBe("partial");
+    expect(() => partial(2)).toThrow(/AK9_CONTRADICTION/);
   });
 
   it("matches nothing when the 997 itself is badly framed", () => {
