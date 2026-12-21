@@ -450,8 +450,8 @@ describe("Canadian tax drafts", () => {
       ],
     });
     expect(taxDrafts.map((draft) => draft.id)).toEqual([
-      "sales:tax:book:HST:ON@2025-04-01",
-      "sales:rebate:book:HST:ON@2025-04-01",
+      "sales:tax:book:HST:ON:ON@2025-04-01",
+      "sales:rebate:book:HST:ON:ON@2025-04-01",
     ]);
     expect(taxDrafts.map((draft) => [draft.role, draft.side, draft.cents])).toEqual([
       ["tax_component", "credit", 260],
@@ -504,8 +504,8 @@ describe("Canadian tax drafts", () => {
       ],
     });
     expect(taxDrafts.map((draft) => draft.id)).toEqual([
-      "sales:tax:book:GST:BC@2025-04-01",
-      "sales:tax:book:PST:BC@2025-04-01",
+      "sales:tax:book:GST:BC:BC@2025-04-01",
+      "sales:tax:book:PST:BC:BC@2025-04-01",
     ]);
     expect(taxDrafts.every((draft) => draft.role === "tax_component")).toBe(true);
 
@@ -619,7 +619,7 @@ describe("Canadian tax drafts", () => {
     expect(JournalTax.safeParse(badTax).success).toBe(false);
     expect(JournalTax.safeParse({ ...badTax, jurisdiction: "ON" }).success).toBe(true);
 
-    const drafts = canadianTaxDrafts({
+    const misplaced = () => canadianTaxDrafts({
       id_prefix: "sales",
       side: "credit",
       tax_class: "book",
@@ -635,7 +635,7 @@ describe("Canadian tax drafts", () => {
         },
       ],
     });
-    await expect(buildPostingBatch(drafts, goldenMeta)).rejects.toThrow();
+    expect(misplaced).toThrow("HST is not valid in BC");
 
     expect(JournalTax.safeParse({ ...badTax, tax_kind: "PST", jurisdiction: "ON" }).success).toBe(false);
     expect(JournalTax.safeParse({ ...badTax, tax_kind: "RST", jurisdiction: "SK" }).success).toBe(false);

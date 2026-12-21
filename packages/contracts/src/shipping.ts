@@ -102,7 +102,7 @@ const foldText = (value: string): string =>
     .replace(/\p{M}+/gu, "")
     .toLowerCase();
 
-// Keep commas because a bare "Box 45" is only a PO box at a line start or after a comma.
+// Commas are kept because a bare "Box 45" is only a PO box at a line start or after a comma.
 const normalizeAddressLine = (value: string): string =>
   foldText(value)
     .replace(/,/g, " , ")
@@ -110,69 +110,66 @@ const normalizeAddressLine = (value: string): string =>
     .replace(/\s+/g, " ")
     .trim();
 
-const PO_BOX_PATTERNS: readonly RegExp[] = [
+// Unmistakable wording, honoured wherever it appears, including the company line.
+const EXPLICIT_PO_BOX: readonly RegExp[] = [
   /(?<![a-z0-9])p\s*o\s*box(?![a-z])/,
   /(?<![a-z0-9])post\s+office\s+box(?![a-z])/,
+  /(?<![a-z0-9])post(?:al)?\s+box\s*(?:no?\s*)?\d+/,
   /(?<![a-z0-9])case\s+postale(?![a-z])/,
   /(?<![a-z0-9])casier\s+postal(?![a-z])/,
   /(?<![a-z0-9])boite\s+postale(?![a-z])/,
-  /(?<![a-z0-9])c\s*p\s*(?:no?\s*)?\d+/,
-  /(?<![a-z0-9])b\s*p\s*(?:no?\s*)?\d+/,
 ];
-const BOX_AT_LINE_OR_COMMA = /(?:^|,)\s*box\s*(?:no?\s*)?\d+/;
-const ANY_BOX_NUMBER = /(?<![a-z0-9])box\s*(?:no?\s*)?\d+/;
-const STATION_MARKER = /(?<![a-z0-9])(?:stn|station|succ|succursale)(?![a-z0-9])/;
+// Short forms that need a number, and that a business name can resemble ("CP24", "Box 45 Publishing").
+const SHORT_PO_BOX: readonly RegExp[] = [
+  /(?<![a-z0-9])p\s*o\s*b\s*(?:no?\s*)?\d+/,
+  /(?<![a-z0-9])[cb]\s*p\s*(?:no?\s*)?\d+/,
+  /(?:^|,)\s*(?:box|boite|case)\s*(?:no?\s*)?\d+/,
+];
+const ANY_BOX_NUMBER = /(?<![a-z0-9])(?:box|boite|case)\s*(?:no?\s*)?\d+/;
+// Station, retail postal outlet, letter carrier depot, and their French equivalents.
+const POSTAL_INSTALLATION = "(?:stn|station|succ|succursale|rpo|csp|lcd|bdp|csc)";
+const POSTAL_INSTALLATION_MARKER = new RegExp(`(?<![a-z0-9])${POSTAL_INSTALLATION}(?![a-z0-9])`);
 
 const GENERAL_DELIVERY_PATTERNS: readonly RegExp[] = [
   /(?<![a-z0-9])general\s+delivery(?![a-z0-9])/,
   /(?<![a-z0-9])poste\s+restante(?![a-z0-9])/,
-  /(?<![a-z0-9])gd\s*,?\s*(?:stn|station|succ|succursale)(?![a-z0-9])/,
+  /^g\s*d$/,
+  new RegExp(`(?<![a-z0-9])g\\s*d\\s*,?\\s*${POSTAL_INSTALLATION}(?![a-z0-9])`),
 ];
 
-const RURAL_ROUTE_PATTERNS: readonly RegExp[] = [
-  /(?<![a-z0-9])r\s*r\s*(?:no?\s*)?\d+/,
-  /(?<![a-z0-9])rural\s+route\s*(?:no?\s*)?\d+/,
-  /(?<![a-z0-9])route\s+rurale\s*(?:no?\s*)?\d+/,
-];
+const RURAL_ROUTE = /(?<![a-z0-9])(?:r\s*r|rural\s+route|route\s+rurale)\s*(?:no?\s*)?\d+/;
 
-// A civic number followed by something other than a box, route, or station marker. Numbered
-// highways written "Route 105" are streets; "Route rurale 2" is not.
-const CIVIC_STREET =
-  /^\d+\s?[a-z]?\s+(?!(?:r\s*r|rural\s+route|route\s+rurale|c\s*p|b\s*p|box|p\s*o|general|poste|gd|stn|station|succ|succursale)(?![a-z]))(?=[a-z0-9]*[a-z])/;
+// What precedes the rural route marker is a street when it opens with a civic number and has a word.
+const isCivicStreet = (segment: string): boolean =>
+  /^\d+\s?[a-z]?\s.*[a-z]{2}/.test(segment.split(RURAL_ROUTE)[0]!);
 
-const hasCivicStreetSegment = (line: string): boolean =>
-  [line.replace(/\s*,\s*/g, " "), ...line.split(/\s*,\s*/)].some((segment) => CIVIC_STREET.test(segment));
+const hasCivicStreet = (line: string): boolean =>
+  [line.replace(/\s*,\s*/g, " "), ...line.split(/\s*,\s*/)].some(isCivicStreet);
 
 const matchesAny = (line: string, patterns: readonly RegExp[]): boolean =>
   patterns.some((pattern) => pattern.test(line));
 
-function detectPoBox(line: string): boolean {
-  return (
-    matchesAny(line, PO_BOX_PATTERNS) ||
-    BOX_AT_LINE_OR_COMMA.test(line) ||
-    (STATION_MARKER.test(line) && ANY_BOX_NUMBER.test(line))
-  );
-}
+const isShortPoBox = (line: string): boolean =>
+  matchesAny(line, SHORT_PO_BOX) || (POSTAL_INSTALLATION_MARKER.test(line) && ANY_BOX_NUMBER.test(line));
 
 /**
- * Classifies a PO-box-like address conservatively. Bare "Box N" only counts at the start of a
- * line, after a comma, or next to a station marker; rural route lines are ignored when a civic
- * street address is present elsewhere in the address.
+ * Classifies an address a courier may be unable to reach. A bare "Box N" counts only at the
+ * start of a line, after a comma, or beside a postal installation. A rural route with a civic
+ * street address is deliverable, so it is not reported.
  */
 export function poBoxReason(address: string | PoBoxAddressInput): PoBoxReason | null {
   const clean = (values: readonly (string | undefined)[]) =>
     values.map((value) => normalizeAddressLine(value ?? "")).filter((line) => line.length > 0);
   const streetLines =
     typeof address === "string" ? clean(address.split(/\r?\n/)) : clean([address.line1, address.line2]);
-  // A company such as "3 Brothers Books" may hide a box number but is never the street line.
-  const lines = typeof address === "string" ? streetLines : [...clean([address.company]), ...streetLines];
+  const companyLines = typeof address === "string" ? [] : clean([address.company]);
+  const lines = [...companyLines, ...streetLines];
+  const civic = streetLines.some(hasCivicStreet);
 
-  if (lines.some(detectPoBox)) return "po_box";
+  if (lines.some((line) => matchesAny(line, EXPLICIT_PO_BOX))) return "po_box";
+  if ((civic ? streetLines : lines).some(isShortPoBox)) return "po_box";
   if (lines.some((line) => matchesAny(line, GENERAL_DELIVERY_PATTERNS))) return "general_delivery";
-  const hasCivicStreet = streetLines.some(hasCivicStreetSegment);
-  if (!hasCivicStreet && lines.some((line) => matchesAny(line, RURAL_ROUTE_PATTERNS))) {
-    return "rural_route";
-  }
+  if (!civic && lines.some((line) => RURAL_ROUTE.test(line))) return "rural_route";
   return null;
 }
 

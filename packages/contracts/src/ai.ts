@@ -4,10 +4,12 @@ import {
   Cents,
   CurrencyCode,
   FileName,
+  HttpUrl,
   IanaTimezone,
   Identifier,
   IsoDate,
   IsoTimestamp,
+  San,
   Sha256Hex,
 } from "./common.ts";
 import { sha256Hex, verifyWebhook } from "./crypto.ts";
@@ -76,7 +78,7 @@ export const StoreProfile = z.strictObject({
   locale: z.enum(["en-CA", "fr-CA"]),
   timezone: IanaTimezone,
   jurisdiction: CanadianJurisdiction,
-  website: z.url().optional(),
+  website: HttpUrl.optional(),
   tone: z.string().optional(),
   about: z.string().optional(),
 });
@@ -188,7 +190,7 @@ const IntakeDocument = z.strictObject({
     "unknown",
   ]),
   supplier_name: z.string().min(1).optional(),
-  supplier_san: z.string().regex(/^\d{7}$/, "expected 7 digits").optional(),
+  supplier_san: San.optional(),
   document_number: z.string().min(1).optional(),
   document_date: IsoDate.optional(),
   currency: CurrencyCode.optional(),

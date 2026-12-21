@@ -24,6 +24,15 @@ export const Identifier = z
   .regex(/^[^\u0000-\u001f\u007f]*$/, "must not contain control characters")
   .refine((value) => value === value.trim(), "must not start or end with whitespace");
 
+/** Safe to use as a link: rejects javascript:, data:, and other schemes. */
+export const HttpUrl = z.url({ protocol: /^https?$/ });
+
+/** Standard Address Number without the hyphen: six digits and a mod-11 check character. */
+export const San = z.string().regex(/^\d{6}[\dX]$/, "expected a 7-character SAN such as 1234567 or 123456X");
+
+/** Free text that ends up in a header or on one line. */
+export const SingleLineText = z.string().regex(/^[^\u0000-\u001f\u007f]*$/, "must not contain control characters");
+
 export const FileName = z
   .string()
   .min(1)

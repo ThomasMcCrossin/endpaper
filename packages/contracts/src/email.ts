@@ -1,6 +1,6 @@
 // Email provider contracts: message validation, capabilities and outbox decisions.
 import { z } from "zod";
-import { Base64, FileName, Identifier, ProviderError } from "./common.ts";
+import { Base64, FileName, Identifier, ProviderError, SingleLineText } from "./common.ts";
 
 export const EMAIL_PROVIDER_KINDS = ["resend", "ses", "smtp", "postmark", "mock"] as const;
 export const EmailProviderKind = z.enum(EMAIL_PROVIDER_KINDS);
@@ -17,6 +17,8 @@ export const EmailProviderConfig = z.discriminatedUnion("kind", [
     region: z.string().min(1),
     access_key_id: z.string().min(1),
     secret_access_key: z.string().min(1),
+    /** Present for temporary credentials issued by an IAM role or STS. */
+    session_token: z.string().min(1).optional(),
     configuration_set: z.string().min(1).optional(),
   }),
   z
@@ -55,18 +57,9 @@ export const EmailCapabilities = z.strictObject({
 });
 export type EmailCapabilities = z.infer<typeof EmailCapabilities>;
 
-const NoNewlines = (label: string) =>
-  z.string().refine((value) => !/[\r\n]/.test(value), `${label} must not contain CR or LF`);
-
-const MailboxName = z
-  .string()
-  .min(1)
-  .max(255)
-  .refine((value) => !/[\r\n]/.test(value), "name must not contain CR or LF");
-
 export const EmailMailbox = z.strictObject({
   email: z.email(),
-  name: MailboxName.optional(),
+  name: SingleLineText.min(1).max(255).optional(),
 });
 export type EmailMailbox = z.infer<typeof EmailMailbox>;
 
@@ -76,7 +69,7 @@ const ContentType = z
   .max(255)
   .refine(
     (value) =>
-      /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+(?:[ \t]*;[ \t]*[A-Za-z0-9!#$&^_.+-]+=[^;\r\n]+)*$/.test(
+      /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+(?:[ \t]*;[ \t]*[A-Za-z0-9!#$&^_.+-]+=[^;\u0000-\u001f\u007f]+)*$/.test(
         value,
       ),
     "expected a MIME content type such as application/pdf",
@@ -99,7 +92,7 @@ export const EmailMessage = z
     cc: z.array(EmailMailbox).optional(),
     bcc: z.array(EmailMailbox).optional(),
     reply_to: EmailMailbox.optional(),
-    subject: NoNewlines("subject"),
+    subject: SingleLineText,
     text: z.string().optional(),
     html: z.string().optional(),
     attachments: z.array(EmailAttachment).optional(),
@@ -213,7 +206,7 @@ function backoffSeconds(policy: EmailOutboxPolicy, attempts: number): number {
  * the provider deduplicates by message_id, in which case retrying is safe up to max_attempts.
  */
 export function nextOutboxAction(
-  result: EmailSendResult,
+  rawResult: EmailSendResult,
   attempts: number,
   policy: EmailOutboxPolicy,
 ): EmailOutboxAction {
@@ -221,6 +214,7 @@ export function nextOutboxAction(
     throw new RangeError("attempts must be a positive integer");
   }
   const parsed = EmailOutboxPolicy.parse(policy);
+  const result = EmailSendResult.parse(rawResult);
 
   switch (result.status) {
     case "accepted":

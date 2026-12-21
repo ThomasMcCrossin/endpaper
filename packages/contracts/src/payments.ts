@@ -2,6 +2,7 @@
 import { z } from "zod";
 import {
   CurrencyCode,
+  HttpUrl,
   Identifier,
   IsoTimestamp,
   NonNegativeCents,
@@ -220,8 +221,8 @@ export type PaymentLineItem = z.infer<typeof PaymentLineItem>;
 
 export const CreateCheckoutRequest = z.strictObject({
   lines: z.array(PaymentLineItem).min(1),
-  success_url: z.url(),
-  cancel_url: z.url(),
+  success_url: HttpUrl,
+  cancel_url: HttpUrl,
   capture_method: PaymentCaptureMethod,
 });
 export type CreateCheckoutRequest = z.infer<typeof CreateCheckoutRequest>;
@@ -230,13 +231,16 @@ export const CheckoutSessionResult = z
   .strictObject({
     status: PaymentCallStatus,
     provider_ref: Identifier,
-    redirect_url: z.url().optional(),
+    redirect_url: HttpUrl.optional(),
     client_secret: z.string().min(1).optional(),
   })
-  .refine((value) => value.redirect_url !== undefined || value.client_secret !== undefined, {
-    message: "checkout session needs redirect_url or client_secret",
-    path: ["redirect_url"],
-  });
+  .refine(
+    (value) =>
+      (value.status !== "pending" && value.status !== "requires_action") ||
+      value.redirect_url !== undefined ||
+      value.client_secret !== undefined,
+    { message: "an open checkout session needs redirect_url or client_secret", path: ["redirect_url"] },
+  );
 export type CheckoutSessionResult = z.infer<typeof CheckoutSessionResult>;
 
 export const PaymentReader = z.strictObject({
@@ -325,6 +329,8 @@ export type PaymentStatusResult = z.infer<typeof PaymentStatusResult>;
 /** The amount to refund, full or partial, is the attempt's amount_cents. */
 export const RefundRequest = z.strictObject({
   payment_ref: Identifier,
+  /** The reader to prompt when the original card must be present, as Interac refunds require. */
+  reader_id: Identifier.optional(),
   reason: z.string().min(1).max(500).optional(),
 });
 export type RefundRequest = z.infer<typeof RefundRequest>;

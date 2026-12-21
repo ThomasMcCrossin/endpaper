@@ -117,7 +117,8 @@ export type TaxJurisdiction = z.infer<typeof TaxJurisdiction>;
 function taxKindAllowedInJurisdiction(kind: TaxKind, jurisdiction: TaxJurisdiction): boolean {
   switch (kind) {
     case "GST":
-      return jurisdiction === "CA" || (CANADIAN_JURISDICTIONS as readonly string[]).includes(jurisdiction);
+      // Exports are zero-rated for GST/HST.
+      return jurisdiction === "CA" || jurisdiction === "EXPORT" || (CANADIAN_JURISDICTIONS as readonly string[]).includes(jurisdiction);
     case "HST":
       return jurisdiction === "ON" || jurisdiction === "NB" || jurisdiction === "NL" || jurisdiction === "NS" || jurisdiction === "PE";
     case "PST":
@@ -513,7 +514,8 @@ export function assertPostable(batch: PostingBatch): void {
   }
 }
 
-export function canadianTaxDrafts(input: CanadianTaxDraftsInput): PostingDraft[] {
+export function canadianTaxDrafts(rawInput: CanadianTaxDraftsInput): PostingDraft[] {
+  const input = CanadianTaxDraftsInput.parse(rawInput);
   const drafts: PostingDraft[] = [];
   const oppositeSide: PostingSide = input.side === "credit" ? "debit" : "credit";
   for (const component of input.components) {
@@ -528,7 +530,7 @@ export function canadianTaxDrafts(input: CanadianTaxDraftsInput): PostingDraft[]
       collected_cents: component.collected_cents,
     };
     drafts.push({
-      id: `${input.id_prefix}:tax:${input.tax_class}:${component.tax_kind}:${component.rule}`,
+      id: `${input.id_prefix}:tax:${input.tax_class}:${component.tax_kind}:${component.jurisdiction}:${component.rule}`,
       role: "tax_component",
       side: input.side,
       cents: component.gross_cents,
@@ -538,7 +540,7 @@ export function canadianTaxDrafts(input: CanadianTaxDraftsInput): PostingDraft[]
     });
     if (component.rebate_cents !== 0) {
       drafts.push({
-        id: `${input.id_prefix}:rebate:${input.tax_class}:${component.tax_kind}:${component.rule}`,
+        id: `${input.id_prefix}:rebate:${input.tax_class}:${component.tax_kind}:${component.jurisdiction}:${component.rule}`,
         role: "pos_rebate",
         side: oppositeSide,
         cents: component.rebate_cents,

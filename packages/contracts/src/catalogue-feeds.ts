@@ -1,6 +1,6 @@
 // Catalogue and sales-data feed contracts: ISBNs, feed config, records, and exports.
 import { z } from "zod";
-import { CurrencyCode, Identifier, IsoDate, IsoTimestamp, NonNegativeCents } from "./common.ts";
+import { CurrencyCode, HttpUrl, Identifier, IsoDate, IsoTimestamp, NonNegativeCents, San } from "./common.ts";
 
 export const CATALOGUE_FEED_KINDS = [
   "biblioshare",
@@ -15,9 +15,6 @@ export type CatalogueFeedKind = z.infer<typeof CatalogueFeedKind>;
 export const ONIX_VERSIONS = ["2.1", "3.0"] as const;
 export const OnixVersion = z.enum(ONIX_VERSIONS);
 export type OnixVersion = z.infer<typeof OnixVersion>;
-
-export const RetailerSan = z.string().regex(/^\d{7}$/, "expected a 7-digit retailer SAN");
-export type RetailerSan = z.infer<typeof RetailerSan>;
 
 function isbn13CheckDigit(first12: string): string {
   let sum = 0;
@@ -73,7 +70,7 @@ export const OnixFeedConfig = z.strictObject({
 });
 export const BncSalesDataFeedConfig = z.strictObject({
   kind: z.literal("bnc_salesdata"),
-  retailer_san: RetailerSan,
+  retailer_san: San,
   location_ids: z.array(Identifier).min(1).optional(),
 });
 export const MockCatalogueFeedConfig = z.strictObject({
@@ -141,7 +138,7 @@ export const CatalogueRecord = z.strictObject({
   prices: z.array(CataloguePrice),
   availability_code: z.string().trim().min(1).max(32).optional(),
   description: z.string().trim().min(1).max(20000).optional(),
-  cover_url: z.url().optional(),
+  cover_url: HttpUrl.optional(),
   source: CatalogueRecordSource,
 });
 export type CatalogueRecord = z.infer<typeof CatalogueRecord>;
@@ -201,7 +198,7 @@ export type SalesDataLine = z.infer<typeof SalesDataLine>;
 export const SalesDataReport = z
   .strictObject({
     report_id: Identifier,
-    retailer_san: RetailerSan,
+    retailer_san: San,
     location_id: Identifier.optional(),
     period_start: IsoDate,
     period_end: IsoDate,

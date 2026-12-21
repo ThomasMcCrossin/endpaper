@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   Base64,
+  CheckoutSessionResult,
+  EmailProviderConfig,
+  HttpUrl,
+  RefundRequest,
+  San,
+  canadianTaxDrafts,
   CatalogueRecord,
   EmailAttachment,
   FileName,
@@ -42,6 +48,35 @@ describe("identifiers and files", () => {
   });
 });
 
+describe("provider-specific shapes", () => {
+  it("rejects script URLs wherever a browser may follow them", () => {
+    const url = "javascript:alert(1)";
+    expect(HttpUrl.safeParse(url).success).toBe(false);
+    expect(CheckoutSessionResult.safeParse({ status: "pending", provider_ref: "cs_1", redirect_url: url }).success).toBe(false);
+  });
+  it("needs a way to continue only while a checkout is open", () => {
+    expect(CheckoutSessionResult.safeParse({ status: "failed", provider_ref: "cs_1" }).success).toBe(true);
+    expect(CheckoutSessionResult.safeParse({ status: "pending", provider_ref: "cs_1" }).success).toBe(false);
+  });
+  it("names the reader for a card-present refund", () => {
+    expect(RefundRequest.parse({ payment_ref: "pay_1", reader_id: "tmr_1" })).toEqual({ payment_ref: "pay_1", reader_id: "tmr_1" });
+  });
+  it("accepts temporary SES credentials", () => {
+    const ses = { kind: "ses", region: "ca-central-1", access_key_id: "id", secret_access_key: "secret", session_token: "token" };
+    expect(EmailProviderConfig.safeParse(ses).success).toBe(true);
+  });
+  it("accepts a SAN whose check character is X", () => {
+    expect(San.safeParse("123451X").success).toBe(true);
+    for (const bad of ["12345X1", "123451x", "123-4567", "123456"]) expect(San.safeParse(bad).success).toBe(false);
+  });
+  it("rejects a result that would produce an unusable retry delay", () => {
+    const policy = { max_attempts: 3, base_delay_seconds: 10, max_delay_seconds: 60, provider_deduplicates: false };
+    for (const retry_after_seconds of [Number.NaN, 12.5, -1]) {
+      expect(() => nextOutboxAction({ status: "deferred", code: "rate_limited", message: "slow", retry_after_seconds }, 1, policy)).toThrow();
+    }
+  });
+});
+
 it("sends a possibly delivered email to review, not failed, when attempts run out", () => {
   const policy = { max_attempts: 3, base_delay_seconds: 10, max_delay_seconds: 60, provider_deduplicates: true };
   expect(nextOutboxAction({ status: "unknown", message: "timeout" }, 2, policy)).toEqual({ action: "retry", delay_seconds: 20 });
@@ -49,17 +84,25 @@ it("sends a possibly delivered email to review, not failed, when attempts run ou
 });
 
 describe("PO box detection", () => {
-  it.each(["PO Box12", "POBox12", "P.O.Box #12", "Box45", "CP123", "C.P.123", "CP no 123", "BP7", "Case postale", "Case postale no 12", "12 Main St, CP 45"])(
+  it.each(["PO Box12", "POBox12", "P.O.Box #12", "Box45", "CP123", "C.P.123", "CP no 123", "BP7", "Case postale", "Case postale no 12", "12 Main St, CP 45", "RPO Main Box 45", "LCD 1 Box 45", "BDP Centre-ville Box 45", "POB 123", "P.O.B. 123", "Postal Box 45", "Post Box 45", "Boîte 45", "Case 45", "Succ Centre-ville, Boîte 45"])(
     "flags %s",
     (line) => expect(poBoxReason(line)).toBe("po_box"),
   );
-  it.each(["RR2", "R.R.#2", "RR No. 2", "Site 5 Comp 12 RR 2", "1234 RR 2"])("flags rural route %s", (line) => {
+  it.each(["RR2", "R.R.#2", "RR No. 2", "Site 5 Comp 12 RR 2", "1234 RR 2", "1234 R.R. 2", "12-1234 R.R. 2"])("flags rural route %s", (line) => {
     expect(poBoxReason(line)).toBe("rural_route");
   });
-  it.each(["123 Route 105, RR 1", "1234, rue Principale, RR 2", "12B Main St RR 3", "Example Farm, 1234 Highway 7, RR 2", "12 Boxwood Lane", "22 BP Plaza", "7 CP Rail Road"])(
+  it.each(["123 Route 105, RR 1", "1234, rue Principale, RR 2", "12B Main St RR 3", "Example Farm, 1234 Highway 7, RR 2", "12 Boxwood Lane", "22 BP Plaza", "7 CP Rail Road", "4-123 Main St, RR 2", "4-1234, rue Principale, RR 2", "1234 100 Street, RR 2", "10025 102 Ave\nRR 2", "1234 Station Road, RR 2", "1234 General Brock Pkwy, RR 2", "22 Post Box Lane"])(
     "accepts %s",
     (line) => expect(isPoBoxAddress(line)).toBe(false),
   );
+  it.each(["G.D. STN Main", "G.D. Succ Centre-ville", "GD RPO Main", "GD", "Poste restante"])("flags general delivery %s", (line) => {
+    expect(poBoxReason(line)).toBe("general_delivery");
+  });
+  it("ignores box-like business names at a street address, but not an explicit PO box", () => {
+    expect(poBoxReason({ company: "CP24", line1: "299 Queen St W" })).toBeNull();
+    expect(poBoxReason({ company: "Box 45 Publishing", line1: "123 Main St" })).toBeNull();
+    expect(poBoxReason({ company: "PO Box 45", line1: "123 Main St" })).toBe("po_box");
+  });
   it("does not treat a number in the company name as a civic address", () => {
     expect(poBoxReason({ company: "3 Brothers Books", line1: "RR 2" })).toBe("rural_route");
     expect(poBoxReason({ company: "3 Brothers Books", line1: "1234 Highway 7", line2: "RR 2" })).toBeNull();
@@ -108,6 +151,30 @@ describe("posting batches", () => {
     await expect(buildPostingBatch(drafts(), meta)).rejects.toThrow("tax_kind is required");
     expect((await buildPostingBatch(drafts("GST"), meta)).totals.balanced).toBe(true);
     expect((await buildPostingBatch(drafts(), { ...meta, system: "tmc-commerce" })).totals.balanced).toBe(true);
+  });
+
+  it("records a zero-rated export and keeps two provinces' GST lines apart", async () => {
+    const component = { tax_kind: "GST" as const, rule: "GST", base_cents: 100, gross_cents: 5, rebate_cents: 0, collected_cents: 5 };
+    const taxes = canadianTaxDrafts({
+      id_prefix: "sales",
+      side: "credit",
+      tax_class: "book",
+      components: [
+        { ...component, jurisdiction: "AB" },
+        { ...component, jurisdiction: "BC" },
+      ],
+    });
+    const zero = { tax_kind: "GST", jurisdiction: "EXPORT", rule: "EXPORT", tax_class: "book", base_cents: 200, gross_cents: 0, rebate_cents: 0, collected_cents: 0 } as const;
+    const batch = await buildPostingBatch(
+      [
+        { id: "cash", role: "till_cash", side: "debit", cents: 410, memo: "Cash" },
+        { id: "revenue", role: "revenue", side: "credit", cents: 200, memo: "Sales" },
+        { id: "revenue:export", role: "revenue", side: "credit", cents: 200, memo: "Exports", tax: zero },
+        ...taxes,
+      ],
+      meta,
+    );
+    expect(batch.totals).toEqual({ debits: "4.10", credits: "4.10", balanced: true, difference: "0.00", lines: 5 });
   });
 
   it("refuses to build a line whose amount disagrees with its tax detail", async () => {
