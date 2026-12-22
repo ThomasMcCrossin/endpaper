@@ -1,7 +1,7 @@
 // The migration importer against this store's tables. A preview writes only the plan; applying it checks
 // every record again as it writes, because the till keeps selling while an import runs.
 import {
-  applyPlan, ApplyRefused, buildReport, changedFields, fieldsOf, IMPORT_KINDS, planImport, PROFILE_NAMES,
+  applyPlan, ApplyRefused, buildReport, changedFields, fieldsOf, IMPORT_KINDS, inventoryKey, planImport, PROFILE_NAMES,
   type ApplyResult, type CreditEntry, type CustomerRecord, type Delimiter, type FileInput, type ImportKind, type ImportSink,
   type InventoryEntry, type Operation, type Plan, type PlanOptions, type Report, type Snapshot,
 } from "@endpaper/migration";
@@ -9,9 +9,14 @@ import { nowIso, type TenantContext } from "../context.ts";
 import type { Sql } from "../db/sql.ts";
 import { putBytes, readBytes } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
+import { readForm } from "../http.ts";
 import { allItems, getItem, putItem, putStock, toRecord } from "./items.ts";
 
 const PAGE = 2_000;
+// A Durable Object has 128 MB for everything it is doing, and planning holds every record several times over,
+// so both the upload and its rows are bounded. Measure with a capped heap before raising either.
+export const MAX_IMPORT_BYTES = 4_000_000;
+export const MAX_IMPORT_ROWS = 25_000;
 const CUSTOMER_COLUMNS = ["source_id", "card_code", "name", "email", "phone", "address", "city", "province", "postal_code", "marketing_consent"] as const;
 const CUSTOMERS = `SELECT ${CUSTOMER_COLUMNS.join(", ")} FROM customers`;
 const INVENTORY = "SELECT item, location, on_hand, unit_cost_cents FROM inventory";
@@ -79,7 +84,38 @@ function write(sql: Sql, op: Operation): void {
   }
 }
 
-export function importSink(ctx: TenantContext): ImportSink {
+const changed = () => conflict("import_conflict", "The store's data changed while the import ran. Preview the import again.");
+const same = (now: object | null, then: object | null): boolean => (now === null || then === null ? now === then : Object.keys(changedFields(now, then)).length === 0);
+
+/**
+ * A count at a location the file does not name would be counted twice, so a plan keeps those rows of the items
+ * it restocks as they were at preview.
+ */
+function otherStock(operations: readonly Operation[], inventory: readonly InventoryEntry[]): InventoryEntry[] {
+  const written = new Set<string>(), items = new Set<string>();
+  for (const op of operations) {
+    if (op.entity !== "inventory") continue;
+    written.add(op.key);
+    items.add(op.after.item);
+  }
+  return inventory.filter((row) => items.has(row.item) && !written.has(inventoryKey(row.item, row.location)));
+}
+
+/** Says whether an item's rows that the plan does not write are still as `others` has them. */
+export function stockGuard(operations: readonly Operation[], others: readonly InventoryEntry[]): (sql: Sql, item: string) => boolean {
+  const written = new Set(operations.flatMap((op) => (op.entity === "inventory" ? [op.key] : [])));
+  const kept = new Map(others.map((row) => [inventoryKey(row.item, row.location), row]));
+  const counts = new Map<string, number>();
+  for (const row of others) counts.set(row.item, (counts.get(row.item) ?? 0) + 1);
+  return (sql, item) => {
+    const rows = sql.all<InventoryEntry>(`${INVENTORY} WHERE item = ?`, item)
+      .filter((row) => !written.has(inventoryKey(row.item, row.location)));
+    return rows.length === (counts.get(item) ?? 0) && rows.every((row) => same(row, kept.get(inventoryKey(row.item, row.location)) ?? null));
+  };
+}
+
+/** Without a guard no stock is written. */
+export function importSink(ctx: TenantContext, guard?: ReturnType<typeof stockGuard>): ImportSink {
   const { sql } = ctx;
   return {
     async readSnapshot() {
@@ -92,9 +128,7 @@ export function importSink(ctx: TenantContext): ImportSink {
       sql.tx(() => {
         if (sql.get("SELECT 1 FROM import_batches WHERE plan_id = ? AND idempotency_key = ?", batch.plan_id, batch.idempotency_key)) return;
         for (const op of batch.operations) {
-          const now = current(sql, op);
-          const same = now === null || op.before === null ? now === op.before : Object.keys(changedFields(now, op.before)).length === 0;
-          if (!same) throw conflict("import_conflict", "The store's data changed while the import ran. Preview the import again.");
+          if (!same(current(sql, op), op.before) || (op.entity === "inventory" && !guard?.(sql, op.after.item))) throw changed();
           write(sql, op);
         }
         sql.run("INSERT INTO import_batches (plan_id, idempotency_key) VALUES (?, ?)", batch.plan_id, batch.idempotency_key);
@@ -113,6 +147,9 @@ async function alone<T>(ctx: TenantContext, run: () => Promise<T>): Promise<T> {
   try { return await run(); } finally { ctx.running.delete("import"); }
 }
 
+/** What a preview keeps: the plan, and the stock rows it relies on without writing them. */
+type StoredPlan = Omit<Plan, "creates" | "updates"> & { other_stock: InventoryEntry[] };
+
 // --- Preview -----------------------------------------------------------------------------------
 
 const DELIMITERS: Record<string, Delimiter> = { comma: ",", semicolon: ";", tab: "\t", pipe: "|" };
@@ -127,6 +164,29 @@ const CHOICES: Record<string, readonly string[]> = {
 const badField = (name: string, message: string) => new AppError(422, "invalid", "Check the import form.", { [name]: message });
 const isKind = (name: string): name is ImportKind => (IMPORT_KINDS as readonly string[]).includes(name);
 const planBytes = (planId: string): string => `import:${planId}`;
+
+const tooLarge = (size: string) => new AppError(413, "too_large",
+  `${size} Split the files and import them in parts: titles before their stock, customers before their credit, and all of one title's stock lines in the same part.`);
+
+/** The preview's form, refused as soon as it is known to be too large. */
+export async function readImportForm(request: Request): Promise<FormData> {
+  try {
+    return await readForm(request, MAX_IMPORT_BYTES);
+  } catch (error) {
+    if (error instanceof AppError && error.code === "too_large") throw tooLarge(`The import is larger than ${MAX_IMPORT_BYTES / 1_000_000} MB.`);
+    throw error;
+  }
+}
+
+/** Line ends of either sort, counted without decoding the file. */
+function lineCount(data: Uint8Array): number {
+  let lf = 0, cr = 0;
+  for (const byte of data) {
+    if (byte === 10) lf += 1;
+    else if (byte === 13) cr += 1;
+  }
+  return Math.max(lf, cr);
+}
 
 async function readUpload(form: FormData): Promise<{ files: Partial<Record<ImportKind, FileInput>>; options: PlanOptions }> {
   const uploads: [ImportKind, File][] = [];
@@ -154,9 +214,14 @@ async function readUpload(form: FormData): Promise<{ files: Partial<Record<Impor
 
   const delimiter = text.delimiter === undefined ? undefined : DELIMITERS[text.delimiter];
   const files: Partial<Record<ImportKind, FileInput>> = {};
+  let lines = 0;
   for (const [kind, file] of uploads) {
+    const data = new Uint8Array(await file.arrayBuffer());
+    lines += lineCount(data);
+    // One heading line a file is free.
+    if (lines > MAX_IMPORT_ROWS + uploads.length) throw tooLarge(`The files have more than ${MAX_IMPORT_ROWS.toLocaleString("en-CA")} lines between them.`);
     files[kind] = {
-      data: new Uint8Array(await file.arrayBuffer()),
+      data,
       name: file.name || kind,
       ...(delimiter === undefined ? {} : { delimiter }),
       ...(mappings[kind] ? { mapping: mappings[kind] } : {}),
@@ -178,8 +243,10 @@ export const previewImport = (ctx: TenantContext, form: FormData): Promise<Repor
 
 async function preview(ctx: TenantContext, form: FormData): Promise<Report & { apply: { ready: boolean } }> {
   const { files, options } = await readUpload(form);
-  const plan = await planImport({ files, options, existing: await importSink(ctx).readSnapshot() });
-  const { creates: _creates, updates: _updates, ...stored } = plan;
+  const existing = await importSink(ctx).readSnapshot();
+  const plan = await planImport({ files, options, existing });
+  const { creates: _creates, updates: _updates, ...kept } = plan;
+  const stored: StoredPlan = { ...kept, other_stock: otherStock(plan.operations, existing.inventory) };
   const bytes = new TextEncoder().encode(JSON.stringify(stored));
   const { sql } = ctx;
   sql.tx(() => {
@@ -214,7 +281,9 @@ async function apply(ctx: TenantContext, input: Record<string, unknown>): Promis
   if (!row) throw notFound("The import preview");
   if (row.status === "applied") return { ...JSON.parse(row.result!) as ApplyResult, plan_id, already_applied: true };
 
-  const stored = JSON.parse(new TextDecoder().decode(readBytes(sql, planBytes(plan_id)))) as Omit<Plan, "creates" | "updates">;
+  const { other_stock, ...stored } = JSON.parse(new TextDecoder().decode(readBytes(sql, planBytes(plan_id)))) as StoredPlan;
+  // Previewed under older rules, which did not keep these rows.
+  if (!other_stock) throw changed();
   const plan: Plan = {
     ...stored,
     creates: stored.operations.filter((op) => op.action === "create"),
@@ -222,7 +291,7 @@ async function apply(ctx: TenantContext, input: Record<string, unknown>): Promis
   };
   let result: ApplyResult;
   try {
-    result = await applyPlan(plan, importSink(ctx), { confirm_plan_id: plan_id, skip_bad_rows: skip_bad_rows === true });
+    result = await applyPlan(plan, importSink(ctx, stockGuard(plan.operations, other_stock)), { confirm_plan_id: plan_id, skip_bad_rows: skip_bad_rows === true });
   } catch (error) {
     if (error instanceof ApplyRefused) throw conflict(error.code, error.message);
     throw error;
