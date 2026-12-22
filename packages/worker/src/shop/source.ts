@@ -52,7 +52,7 @@ function profile(ctx: TenantContext, origin: string): StoreProfile {
   if (!setup) throw new AppError(409, "store_not_set_up", "Save the store profile before opening the online store.");
   const registered = gstRegistered(readSetting<TaxSettings>(ctx.sql, "setup.tax"));
   if (registered === null) {
-    throw new AppError(409, "tax_not_set", "Our online store is closed while we check our sales tax settings. Please visit us in person. / Notre boutique en ligne est fermée pour le moment. Venez nous voir en magasin.");
+    throw new AppError(409, "tax_not_set", "Our online store is closed for now. Please visit us in person. / Notre boutique en ligne est fermée pour le moment. Venez nous voir en magasin.");
   }
   const brand = readSetting<BrandSettings>(ctx.sql, "setup.brand");
   const name = brand?.display_name || setup.store_name;

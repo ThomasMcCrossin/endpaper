@@ -271,7 +271,7 @@ describe("GST/HST registration online", () => {
       const page = await handleTenant(ctx, new Request(`${ORIGIN}${path}`, { headers: { cookie } }));
       expect(page.status, path).toBe(503);
       const body = await page.text();
-      expect(body).toContain("closed while we check our sales tax settings");
+      expect(body).toContain("Our online store is closed for now");
       expect(body).not.toContain("$");
     }
     expect(await orderPort(ctx).submit({ ...sent, idempotency_key: "another" })).toEqual({ status: "rejected", reason: "other" });
