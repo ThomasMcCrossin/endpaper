@@ -11,5 +11,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "demo": "tsx src/demo.ts"
+  },
+  "devDependencies": {
+    "fast-check": "^4.3.0"
   }
 }
