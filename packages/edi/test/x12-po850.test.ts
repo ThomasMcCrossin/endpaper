@@ -974,7 +974,7 @@ describe("850 purchase order", () => {
 
     const noLines = valid.filter((seg) => !["PO1", "PID", "CTT"].includes(seg[0]!));
     const parsedNoLines = parse850Body(noLines);
-    expect(codesOf(parsedNoLines)).toEqual(["NO_LINES"]);
+    expect(codesOf(parsedNoLines)).toEqual(["NO_LINES", "NO_CTT"]);
     expect(parsedNoLines.lines).toEqual([]);
   });
 

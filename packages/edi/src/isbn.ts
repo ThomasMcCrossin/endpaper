@@ -1,5 +1,9 @@
 // ISBN helpers. Everything is stored as ISBN-13 digits.
-const digits = (s: string) => s.replace(/[^0-9Xx]/g, "").toUpperCase();
+// The only things dropped from a typed ISBN: one leading label, then spaces and hyphens or dashes.
+const LABEL = /^ISBN(?:[-\u2010-\u2015\u2212]1[03](?=[\s:]))?\s*:?/i;
+// Marks that a web page or spreadsheet can leave in copied text; nobody can see or delete them.
+const INVISIBLE = /[\u200b-\u200f\u202a-\u202e\u2060-\u2064]/g;
+const SEPARATORS = /[\s\-\u00ad\u2010-\u2015\u2212]/g;
 
 export function isValidIsbn13(s: string): boolean {
   // 979-0 is ISMN (printed music), not ISBN.
@@ -25,7 +29,8 @@ const isValidUpcA = (s: string) => [...s].reduce((a, ch, i) => a + Number(ch) * 
 // Strip an optional 2- or 5-digit EAN add-on suffix (e.g. "9780143127741 51700") before
 // validating. Spaces and hyphens are ignored when measuring the compact form.
 function stripEanAddon(raw: string): string {
-  const compact = raw.trim().replace(/[\s-]/g, "").toUpperCase();
+  const typed = raw.replace(INVISIBLE, "").trim().replace(LABEL, "").trim();
+  const compact = typed.replace(SEPARATORS, "").toUpperCase();
   const allDigits = (s: string) => /^\d*$/.test(s);
   if (compact.length === 18 && allDigits(compact)) return compact.slice(0, 13);
   if (compact.length === 15) {
@@ -34,17 +39,17 @@ function stripEanAddon(raw: string): string {
     if (!/^97[89]/.test(compact) && allDigits(compact.slice(10)) && isValidIsbn10(compact.slice(0, 10))) return compact.slice(0, 10);
   }
   // Twelve unbroken digits that check out as a UPC-A are a UPC-A, and 978/979 is a cut-off barcode.
-  const barcode = /^97[89]/.test(compact) || (/^\d{12}$/.test(raw.trim()) && isValidUpcA(compact));
+  const barcode = /^97[89]/.test(compact) || (/^\d{12}$/.test(typed) && isValidUpcA(compact));
   if (compact.length === 12 && !barcode && allDigits(compact.slice(10)) && isValidIsbn10(compact.slice(0, 10))) {
     return compact.slice(0, 10);
   }
   return compact;
 }
 
-// Returns the ISBN-13 for a typed or scanned ISBN-10/13 (hyphens and an optional EAN add-on
-// allowed), or null.
+// Returns the ISBN-13 for a typed or scanned ISBN-10/13 (an "ISBN" label, spaces, hyphens,
+// invisible marks and an optional EAN add-on allowed), or null when anything else is in the text.
 export function normalizeIsbn(input: string): string | null {
-  const d = digits(stripEanAddon(input));
+  const d = stripEanAddon(input);
   if (d.length === 13 && isValidIsbn13(d)) return d;
   if (d.length === 10 && isValidIsbn10(d)) return isbn10to13(d);
   return null;
