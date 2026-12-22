@@ -52,8 +52,8 @@ export function parseIsbnList(text: string): { lines: ListLine[]; problems: List
   let first = true;
   for (const line of text.split(/\r\n?|\n/)) {
     if (!line.trim()) continue;
-    // `ISBN13, Qty` is a heading too.
-    const heading = first && (!/\d/.test(line) || /^\W*(isbn|ean)\W?1[03]?\b(?!.*\d{4})/i.test(line));
+    // Only a line that names its column is a heading, such as `ISBN13, Qty`. A title typed by mistake is a problem.
+    const heading = first && /^\W*(?:isbn|ean|barcode)(?:\W?1[03])?(?!\w)\D*$/i.test(line);
     first = false;
     if (heading) continue;
     const read = readLine(line.trim());

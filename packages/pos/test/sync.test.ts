@@ -216,6 +216,23 @@ describe("outcomes", () => {
     expect((await store.syncState()).blocked).toBe("sign_in");
   });
 
+  it("sends a sale still in its retry wait once signed in, but only when the wait is set aside", async () => {
+    const { store } = await newTill();
+    await ring(store);
+    let status = 500;
+    const { transport, receiver } = wired((send) => (status === 200 ? send() : Promise.resolve(Response.json({}, { status }))));
+    const { sync } = harness(store, transport);
+    await sync.drain();
+    status = 401;
+    await sync.drain({ ignoreBackoff: true });
+    status = 200; // signed in; the till does this after a catalogue download when sync is blocked on sign-in
+    await sync.drain();
+    expect((await store.syncState()).blocked).toBe("sign_in");
+    await sync.drain({ ignoreBackoff: true });
+    expect(receiver.sales.size).toBe(1);
+    expect((await store.syncState()).blocked).toBeNull();
+  });
+
   it("honours Retry-After even when asked to send now", async () => {
     const { store } = await newTill();
     await ring(store);

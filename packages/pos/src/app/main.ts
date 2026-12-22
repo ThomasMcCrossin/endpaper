@@ -617,8 +617,8 @@ export async function start(options: AppOptions = {}): Promise<void> {
       profile = await store.profile();
       if (catalogueRefused) alertUser("");
       signedOut = catalogueRefused = false;
-      // Sales held for a sign-in can go now.
-      void drain();
+      // Sales held for a sign-in can go now, whatever wait an earlier failure left them with.
+      void drain((await store.syncState()).blocked === "sign_in");
       if (asked) announce("Catalogue updated.");
       render();
     } catch {

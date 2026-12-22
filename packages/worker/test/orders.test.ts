@@ -127,6 +127,18 @@ describe("automatic PO numbers", () => {
     expect(nextPoNumber(ctx)).toBe("PO-1005");
   });
 
+  it("does not go back to a deleted or changed number after a lower one is typed", async () => {
+    const { ctx, order } = await setup();
+    order("");
+    deleteOrder(ctx, order("").id); // PO-1002
+    const renamed = order("PO-1003");
+    updateOrder(ctx, renamed.id, { po_number: "PO-1004" });
+    deleteOrder(ctx, renamed.id);
+    order("PO-1000");
+    expect(order("").po_number).toBe("PO-1005");
+    expect(order("PO-1002").po_number).toBe("PO-1002"); // still the owner's to type
+  });
+
   it("goes on from the newest order when none has been remembered", async () => {
     const { ctx, order } = await setup();
     order("NL-7");

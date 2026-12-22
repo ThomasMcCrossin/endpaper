@@ -28,6 +28,9 @@ describe("a pasted list", () => {
     expect(lines(`ISBN, Copies\r\n\r\n${A}, 2\r\n   \n${B}\n`)).toEqual([{ isbn13: A, qty: 2 }, { isbn13: B, qty: 1 }]);
     for (const heading of ["ISBN13, Qty", '"ISBN-13"\t"Copies"', "EAN13;Qty", "ISBN 10 Qty"]) expect(parseIsbnList(`${heading}\n${A}`), heading).toMatchObject({ lines: [{ isbn13: A }], problems: [] });
     expect(refused(`ISBN13 ${B}`)).toBe("This is not a valid ISBN.");
+    // Text that is not a heading is never dropped, on its own or above good lines.
+    for (const line of ["The Great Gatsby", "ISBN13, 3", "Eanes"]) expect(refused(line)).toBeTruthy();
+    expect(parseIsbnList(`Titles\n${A}`)).toMatchObject({ lines: [{ isbn13: A }], problems: [{ text: "Titles" }] });
     expect(refused("not a heading 1")).toBe("This is not a valid ISBN.");
     expect(parseIsbnList(`${A}\nTitles`).problems).toHaveLength(1);
   });

@@ -45,8 +45,9 @@ const orderSchema = z.object({
 type OrderInput = z.output<typeof orderSchema>;
 // Only a new order may leave its number out: one is chosen when it is saved.
 const newOrderSchema = orderSchema.extend({ po_number: z.string({ error: "Enter a PO number." }).trim().default("") });
-/** Kept apart from the orders, so a deleted draft's number is not handed out again. */
 const LAST_PO = "orders.last_po_number";
+/** Marks a number whose order was deleted or renumbered. The supplier may have seen it, so it is not handed out again. */
+const retiredPo = (number: string): string => `orders.retired_po:${number}`;
 
 /** The last number used, counted on by one with its prefix and zero padding kept. Takes nothing. */
 export function nextPoNumber(ctx: TenantContext, maxLength = 22): string {
@@ -56,7 +57,7 @@ export function nextPoNumber(ctx: TenantContext, maxLength = 22): string {
     digits = String(BigInt(digits!) + 1n).padStart(digits!.length, "0");
     const number = [prefix + digits, digits].find((candidate) => candidate.length <= maxLength);
     if (!number) break;
-    if (!ctx.sql.get("SELECT 1 FROM orders WHERE po_number = ?", number)) return number;
+    if (!ctx.sql.get("SELECT 1 FROM orders WHERE po_number = ?", number) && readSetting(ctx.sql, retiredPo(number)) === null) return number;
   }
   throw invalid("po_number", "A PO number could not be chosen for this supplier. Enter one.");
 }
@@ -156,13 +157,14 @@ export function updateOrder(ctx: TenantContext, id: string, input: unknown): Ord
       ...changes,
     });
     save(ctx, id, data, true);
+    if (data.po_number !== row.po_number) writeSetting(ctx, retiredPo(row.po_number), true);
   });
   return getOrder(ctx, id);
 }
 
 export function deleteOrder(ctx: TenantContext, id: string): void {
   ctx.sql.tx(() => {
-    draft(ctx, id);
+    writeSetting(ctx, retiredPo(draft(ctx, id).po_number), true);
     // A reopened rejected order still has its document links.
     ctx.sql.run("DELETE FROM transaction_orders WHERE order_id = ?", id);
     ctx.sql.run("DELETE FROM order_facts WHERE order_id = ?", id);
