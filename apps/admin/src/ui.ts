@@ -33,6 +33,7 @@ const NAV: [string, string][] = [
   ["/admin/edi/partners", "Suppliers"],
   ["/pos/", "Till"],
   ["/admin/shop/orders", "Online orders"],
+  ["/admin/books", "Books"],
   ["/admin/setup/profile", "Store setup"],
 ];
 
