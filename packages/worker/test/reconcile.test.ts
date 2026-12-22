@@ -64,7 +64,7 @@ describe("reconcile", () => {
     const result = reconcile({ order, lines: [line(1, A, 2), line(2, B, 1)], facts: [
       fact("t1", "855", A, { shipping: 2 }), fact("t2", "856", A, { shipped: 3 }),
     ], received: counted([A, 3], [B, 1]) });
-    expect(codes(result)).toEqual(["SHIPPED_OVER_ORDER", "SHIPPED_NOT_ACKNOWLEDGED", "NOT_ACKNOWLEDGED"]);
+    expect(codes(result)).toEqual(["SHIPPED_OVER_ORDER", "SHIPPED_NOT_ACKNOWLEDGED", "COUNTED_OVER_ORDER", "NOT_ACKNOWLEDGED"]);
     expect(result.status).toBe("complete");
   });
 
@@ -168,5 +168,29 @@ describe("reconcile", () => {
       .toMatchObject({ status: "sent", exceptions: [{ code: "ORDER_REJECTED" }] });
     for (const status of ["draft", "frozen"] as const)
       expect(reconcile({ order: { ...order, status }, lines, facts: [fact("t1", "856", A, { shipped: 1 })], received: counted([A, 1]) }).status).toBe(status);
+  });
+
+  it("keeps an order open for more counted than due, unless the documents say that many shipped", () => {
+    const lines = [line(1, A, 2)];
+    const over = reconcile({ order, lines, facts: [], received: counted([A, 3]) });
+    expect([codes(over), over.status, over.counted]).toEqual([["COUNTED_OVER_ORDER"], "sent", true]);
+    const told = reconcile({ order, lines, facts: [fact("t1", "856", A, { shipped: 3 })], received: counted([A, 3]) });
+    expect([codes(told), told.status]).toEqual([["SHIPPED_OVER_ORDER", "COUNTED_OVER_ORDER"], "complete"]);
+    expect(reconcile({ order, lines, facts: [fact("t1", "856", A, { shipped: 2 })], received: counted([A, 3]) }).status).toBe("shipping");
+    // Cancelled copies are not due.
+    expect(codes(reconcile({ order, lines, facts: [fact("t1", "855", A, { shipping: 1, cancelled: 1 })], received: counted([A, 2]) }))).toContain("COUNTED_OVER_ORDER");
+  });
+
+  it("lets surplus stand for a substitute, using books not on the order first", () => {
+    const lines = [line(1, A, 2), line(2, B, 1)];
+    const facts = [fact("t1", "855", B, { substituted: 1 }), fact("t1", "855", A, { ordinal: 1, shipping: 2 })];
+    const check = (...books: [string, number][]) => reconcile({ order, lines, facts, received: counted(...books) });
+    expect([codes(check([A, 3])), check([A, 3]).status]).toEqual([["SUBSTITUTED"], "complete"]);
+    expect(codes(check([A, 4]))).toContain("COUNTED_OVER_ORDER");
+    expect(codes(check([A, 3], [C, 1]))).toContain("COUNTED_OVER_ORDER");
+  });
+
+  it("adds up an ISBN that is on two lines before calling a count too high", () => {
+    expect(codes(reconcile({ order, lines: [line(1, A, 2), line(2, A, 3)], facts: [], received: counted([A, 5]) }))).toEqual([]);
   });
 });

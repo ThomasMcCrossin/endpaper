@@ -150,7 +150,7 @@ export interface OrderLine {
 
 export type ExceptionCode =
   | "ORDER_REJECTED" | "NOT_ACKNOWLEDGED" | "ACK_SHORT" | "BACKORDERED" | "CANCELLED" | "SUBSTITUTED"
-  | "SHIPPED_OVER_ORDER" | "SHIPPED_NOT_ACKNOWLEDGED" | "INVOICED_NOT_SHIPPED" | "INVOICED_OVER_SHIPPED"
+  | "SHIPPED_OVER_ORDER" | "SHIPPED_NOT_ACKNOWLEDGED" | "COUNTED_OVER_ORDER" | "INVOICED_NOT_SHIPPED" | "INVOICED_OVER_SHIPPED"
   | "PRICE_ABOVE_ORDER" | "NOT_ORDERED" | "INVOICE_ARITHMETIC" | "CURRENCY_MISMATCH";
 
 export interface OrderException {
@@ -376,7 +376,10 @@ export interface ReceiptLine {
   /** Not offered at the till or online until someone settles its tax class. */
   needs_review: boolean;
 }
-/** One recorded count. It never changes, so sending the same command again returns the same receipt. */
+/**
+ * One recorded count. What was counted never changes, so sending the same command again returns the same
+ * receipt. A cancelled count took its copies back off stock; the three `voided_` fields say when and by whom.
+ */
 export interface Receipt extends Stamp {
   id: string;
   command_id: string;
@@ -390,6 +393,13 @@ export interface Receipt extends Stamp {
   unit_count: number;
   lines: ReceiptLine[];
   received_at: string;
+  voided_at: string | null;
+  voided_by_id: string | null;
+  voided_by_name: string | null;
+}
+export interface VoidResult {
+  status: "voided" | "already_voided";
+  receipt: Receipt;
 }
 export interface ReceivingResult {
   status: "recorded" | "already_recorded";

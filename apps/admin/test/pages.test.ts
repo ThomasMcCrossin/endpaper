@@ -1,7 +1,7 @@
 import { describe, expect, it, onTestFinished } from "vitest";
 import {
   ADMIN_JS, backupsPage, brandCss, canSee, closedStorePage, CONNECTED_PROVIDERS, countPage, errorPage, filePage, html, inboundPage, inspector, invoicesPage, loginPage, openOrdersPage, orderFormPage, orderPage, ordersPage,
-  outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, raw, receiptPage, setupPage, shipmentPage, shipmentsPage, shopOrdersPage, SETUP_STEPS, staffKeyPage, staffMemberPage, staffPage, taxReviewPage, url,
+  outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, raw, receiptPage, receiptsPage, setupPage, shipmentPage, shipmentsPage, shopOrdersPage, SETUP_STEPS, staffKeyPage, staffMemberPage, staffPage, taxReviewPage, url,
   type BackupStatus, type InspectorView, type OpenOrder, type OrderStatus, type OutboundStatus, type Receipt, type Role, type SetupState, type Shell, type StaffMember, type TaxReviewItem,
 } from "../src/index.ts";
 import { directory, file, order, outbound, overview, partner, setup, shell, shopOrder, view } from "./fixtures.ts";
@@ -17,7 +17,7 @@ const toCount = (over: Partial<OpenOrder> = {}): OpenOrder => ({
   ...over,
 });
 const receipt = (over: Partial<Receipt> = {}): Receipt => ({
-  actor_id: "st1", actor_name: "Robin Example", id: "rc1", command_id: "c1", order_id: "r1", po_number: "NL-1042", order_status: "shipping", reference: null, unit_count: 3, received_at: "2026-12-21T14:05:00Z",
+  actor_id: "st1", actor_name: "Robin Example", voided_at: null, voided_by_id: null, voided_by_name: null, id: "rc1", command_id: "c1", order_id: "r1", po_number: "NL-1042", order_status: "shipping", reference: null, unit_count: 3, received_at: "2026-12-21T14:05:00Z",
   lines: [{ isbn13: "9780000000019", title: "Small Harbours", quantity: 3, on_hand: 7, on_order: true, added: false, needs_review: false }], ...over,
 });
 const noForm = { values: {}, errors: {} };
@@ -76,6 +76,8 @@ describe("escaping", () => {
       countPage(s, { order: toCount({ id: EVIL, po_number: EVIL, partner_name: EVIL, shipments: [{ transaction_id: EVIL, shipment_id: EVIL, carton_count: 1 }],
         lines: [{ ...toCount().lines[1]!, title: EVIL, isbn13: EVIL }] }), command_id: EVIL, form }),
       receiptPage(s, receipt({ order_id: EVIL, po_number: EVIL, reference: EVIL, lines: [{ ...receipt().lines[0]!, title: EVIL, isbn13: EVIL }] })),
+      receiptPage(s, receipt({ id: EVIL, voided_at: EVIL, voided_by_name: EVIL })),
+      receiptsPage(s, { items: [receipt({ id: EVIL, order_id: EVIL, po_number: EVIL, actor_name: EVIL })], next_cursor: EVIL }, { order_id: EVIL }),
       outboundDetailPage(s, outbound({ id: EVIL, partner_name: EVIL, filename: EVIL, references: [EVIL], ack_issues: [EVIL], last_error: EVIL, status: "unknown" }), bad),
       filePage(s, f, bad),
       loginPage({ store_name: EVIL, error: EVIL }),
@@ -331,6 +333,34 @@ describe("counting deliveries", () => {
     expect(page).not.toContain("Tax not set");
     expect(receiptPage(shell, receipt({ order_status: "complete" }))).not.toContain('href="/admin/receiving/r1"');
     expect(receiptPage(shell, receipt({ lines: [{ ...receipt().lines[0]!, needs_review: true, added: true }] }))).toContain("Tax not set");
+  });
+});
+
+describe("cancelling a count", () => {
+  const as = (role: Role): Shell => ({ ...shell, actor: { name: "Robin Example", role } });
+
+  it("asks a manager to confirm, and offers an associate no button", () => {
+    const page = receiptPage(as("manager"), receipt());
+    expect(posts(page)).toEqual(["/admin/receiving/receipts/rc1/void"]);
+    expect(page).toMatch(/type="checkbox" name="confirm" value="true" required/);
+    expect(posts(receiptPage(as("associate"), receipt()))).toEqual([]);
+  });
+
+  it("says who cancelled a count, offers to count again and no second cancel", () => {
+    const page = receiptPage(as("owner"), receipt({ order_status: "complete", voided_at: "2026-12-22T10:00:00Z", voided_by_name: "Sam Example" }));
+    expect(posts(page)).toEqual([]);
+    expect(page).toContain("by Sam Example");
+    expect(page).toContain('href="/admin/receiving/r1"');
+  });
+
+  it("lists past counts, links them from receiving and the order, and keeps the order filter across pages", () => {
+    const page = receiptsPage(shell, { items: [receipt(), receipt({ id: "rc2", voided_at: "2026-12-22T10:00:00Z" })], next_cursor: "rc_2" }, { order_id: "r1" });
+    expect(page).toContain('href="/admin/receiving/receipts/rc2"');
+    expect(page).toContain("Cancelled");
+    expect(page).toContain('href="/admin/receiving/receipts?order_id=r1&amp;cursor=rc_2"');
+    expect(openOrdersPage(shell, { items: [], next_cursor: null })).toContain('href="/admin/receiving/receipts"');
+    expect(orderPage(shell, order({ status: "complete" }))).toContain('href="/admin/receiving/receipts?order_id=r1"');
+    expect(orderPage(shell, order({ status: "draft" }))).not.toContain("/admin/receiving/receipts");
   });
 });
 

@@ -15,7 +15,7 @@ import { type PreparedForm, prepareOrderForm, previewOrder } from "../edi/order-
 import { createOrder, deleteOrder, reopenRejected, updateOrder } from "../edi/orders.ts";
 import { cancelOutbound, flushOutbound, freezeOrders, markDelivered, queueAck, releaseOutbound, resolveUnknown, retryOutbound } from "../edi/outbound.ts";
 import { activatePartner, confirmSan, createPartner, pausePartner, updatePartner } from "../edi/partners.ts";
-import { receiveCount } from "../receiving.ts";
+import { receiveCount, voidReceipt } from "../receiving.ts";
 import { publish, saveStep, unpublish } from "../setup/steps.ts";
 import { closeShopOrder } from "../shop/orders.ts";
 import { EXTRA_ROWS_FROM, type Role, SETUP_STEPS, type SetupStep, type Shell, staffKeyPage, type StaffWithKey } from "@endpaper/admin";
@@ -258,10 +258,24 @@ export const ACTIONS: readonly Action[] = [
     path: "/receiving", access: "associate", form: countInput, formErrors: countErrors, onConflict: "/admin/receiving",
     run: (ctx, _params, input) => {
       const result = receiveCount(ctx, input);
-      const { id, unit_count } = result.receipt;
+      const { id, unit_count, voided_at } = result.receipt;
       const replayed = result.status === "already_recorded";
-      const notice = replayed ? "This count was already recorded, so nothing was added again." : `${plural(unit_count, "copy is", "copies are")} in stock.`;
+      const notice = voided_at ? "This count was cancelled, so nothing was added. To add these books, start a new count."
+        : replayed ? "This count was already recorded, so nothing was added again." : `${plural(unit_count, "copy is", "copies are")} in stock.`;
       return { ...done(result, `/admin/receiving/receipts/${id}`, notice), status: replayed ? 200 : 201 };
+    },
+  },
+
+  {
+    path: "/receiving/receipts/:id/void", access: "manager",
+    form: (tree) => {
+      if (!isOn(tree.confirm)) throw new AppError(422, "invalid", "Tick the box to confirm, then cancel the count.");
+      return {};
+    },
+    run: (ctx, { id }) => {
+      const result = voidReceipt(ctx, id!);
+      const notice = result.status === "voided" ? "The count is cancelled and its copies are off stock." : "This count was already cancelled, so nothing changed.";
+      return done(result, `/admin/receiving/receipts/${id}`, notice);
     },
   },
 

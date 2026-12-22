@@ -1,6 +1,7 @@
 import { render850, VirtualPartnerTransport } from "@endpaper/edi";
 import { describe, expect, it } from "vitest";
-import { getItem, putItem, putStock } from "../src/catalogue/items.ts";
+import { applyImport, previewImport } from "../src/catalogue/import.ts";
+import { getItem, listedCount, putItem, putStock, takeStock, toRecord } from "../src/catalogue/items.ts";
 import { writeSetting } from "../src/db/store.ts";
 import { ingestFile } from "../src/edi/inbound.ts";
 import { createOrder, getOrder } from "../src/edi/orders.ts";
@@ -9,7 +10,8 @@ import { activatePartner, confirmSan, createPartner } from "../src/edi/partners.
 import { recomputeOrder } from "../src/edi/reconcile.ts";
 import { AppError } from "../src/errors.ts";
 import { formTree } from "../src/http.ts";
-import { getOpenOrder, getReceipt, listOpenOrders, receiveCount } from "../src/receiving.ts";
+import { posCatalogue, resolveLine } from "../src/pos/catalogue.ts";
+import { getOpenOrder, getReceipt, listOpenOrders, listReceipts, receiveCount, voidReceipt } from "../src/receiving.ts";
 import { countInput } from "../src/tenant/actions.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
 
@@ -155,8 +157,8 @@ describe("counting a delivery", () => {
     expect(made.receipt).toMatchObject({ order_id: null, po_number: null, order_status: null, reference: null, lines: [{ added: true, needs_review: false, on_order: false }] });
     expect(getItem(ctx.sql, A)).toMatchObject({ isbn13: A, title: "Tide Tables", price_cents: 1500, tax_class: "zero", on_hand: 2, sku: null });
     expect(shelves(ctx, A)).toEqual([{ location: "", on_hand: 2, unit_cost_cents: null }]);
-    // A book already in the catalogue keeps its own details.
-    count(ctx, [{ isbn13: A, quantity: 1, title: "Other", price_cents: 1, tax_class: "book" }]);
+    // A book already in the catalogue keeps its own title. Repeating its price and tax class is fine.
+    count(ctx, [{ isbn13: A, quantity: 1, title: "Other", price_cents: 1500, tax_class: "zero" }]);
     expect(getItem(ctx.sql, A)).toMatchObject({ title: "Tide Tables", price_cents: 1500, tax_class: "zero", on_hand: 3 });
   });
 
@@ -316,5 +318,225 @@ describe("a practice order", () => {
     expect(written(ctx)).toEqual(before);
     count(ctx, [{ isbn13: A, quantity: 1 }], { order_id: real });
     expect(getOrder(ctx, real).status).toBe("complete");
+  });
+});
+
+const sam = { id: "staff_2", name: "Sam Example", role: "manager" } as const;
+const received = (ctx: TestTenant, id: string) => ctx.sql.all("SELECT isbn13, received FROM order_received WHERE order_id = ? ORDER BY isbn13", id);
+
+describe("counting more than was ordered", () => {
+  it("keeps the order open and says both ways out, until the count is cancelled and entered again", async () => {
+    const { ctx, sent } = await setup();
+    add(ctx, A);
+    const id = sent([[A, 20]]);
+    const wrong = count(ctx, [{ isbn13: A, quantity: 200 }], { order_id: id });
+    expect(wrong.receipt.order_status).toBe("sent");
+    expect(getOrder(ctx, id).exceptions).toMatchObject([{ code: "COUNTED_OVER_ORDER", isbn13: A, message: expect.stringMatching(/200 copies.*20 are due.*cancel the count and enter it again.*without an order/) }]);
+    voidReceipt(ctx, wrong.receipt.id);
+    expect(getOrder(ctx, id)).toMatchObject({ status: "sent", exceptions: [] });
+    expect(count(ctx, [{ isbn13: A, quantity: 20 }], { order_id: id }).receipt.order_status).toBe("complete");
+    expect(onHand(ctx, A)).toBe(20);
+  });
+
+  it("raises no excess for a huge number of a book not on the order", async () => {
+    const { ctx, sent } = await setup();
+    add(ctx, A);
+    add(ctx, B);
+    const id = sent([[A, 1]]);
+    count(ctx, [{ isbn13: A, quantity: 1 }, { isbn13: B, quantity: 999 }], { order_id: id });
+    expect(getOrder(ctx, id)).toMatchObject({ status: "complete", exceptions: [] });
+  });
+});
+
+describe("cancelling a count", () => {
+  it("takes the copies off the shelf and the order once, and the old command stays used", async () => {
+    const { ctx, sent } = await setup();
+    add(ctx, A, { floor: 1 });
+    add(ctx, B);
+    const id = sent([[A, 2], [B, 1]]);
+    const input = { command_id: "undo", order_id: id, lines: [{ isbn13: A, quantity: 2 }, { isbn13: B, quantity: 1 }, { isbn13: C, quantity: 1, title: "New", price_cents: 500 }] };
+    const first = receiveCount(ctx, input);
+    expect(getOrder(ctx, id).status).toBe("complete");
+    ctx.at("2026-12-22T10:00:00.000Z");
+    const voided = voidReceipt({ ...ctx, actor: sam }, first.receipt.id);
+    expect(voided).toMatchObject({ status: "voided", receipt: { voided_at: "2026-12-22T10:00:00.000Z", voided_by_id: "staff_2", voided_by_name: "Sam Example" } });
+    expect({ ...voided.receipt, voided_at: null, voided_by_id: null, voided_by_name: null }).toEqual(first.receipt);
+    expect([onHand(ctx, A), onHand(ctx, B), onHand(ctx, C)]).toEqual([1, 0, 0]);
+    expect(getItem(ctx.sql, C)).toMatchObject({ title: "New" });
+    expect(received(ctx, id)).toEqual([]);
+    expect(getOrder(ctx, id).status).toBe("sent");
+    expect(listOpenOrders(ctx).items).toMatchObject([{ id, received: 0, outstanding: 3, lines: [{ isbn13: A }, { isbn13: B }] }]);
+
+    const before = written(ctx);
+    ctx.at("2026-12-23T10:00:00.000Z");
+    expect(voidReceipt(ctx, first.receipt.id)).toEqual({ status: "already_voided", receipt: voided.receipt });
+    expect(receiveCount(ctx, input)).toEqual({ status: "already_recorded", receipt: voided.receipt });
+    expect(written(ctx)).toEqual(before);
+    expect(failure(() => voidReceipt(ctx, "rc_missing")).status).toBe(404);
+  });
+
+  it("goes below zero for copies sold since, and totals right when another shelf is now the fullest", async () => {
+    const { ctx } = await setup();
+    add(ctx, A, { back: 2, floor: 5 });
+    add(ctx, B);
+    const made = count(ctx, [{ isbn13: A, quantity: 4 }, { isbn13: B, quantity: 2 }]);
+    ctx.sql.tx(() => {
+      putStock(ctx.sql, { item: A, location: "back", on_hand: 20, unit_cost_cents: 900 });
+      takeStock(ctx.sql, B, 2);
+    });
+    voidReceipt(ctx, made.receipt.id);
+    expect([onHand(ctx, A), onHand(ctx, B)]).toEqual([25, -2]);
+    expect(shelves(ctx, A)).toMatchObject([{ location: "back", on_hand: 16 }, { location: "floor", on_hand: 9 }]);
+  });
+
+  it("never makes an order's count negative when a restore lost counts", async () => {
+    const { ctx, sent } = await setup();
+    add(ctx, A);
+    add(ctx, B);
+    const id = sent([[A, 5], [B, 5]]);
+    const made = count(ctx, [{ isbn13: A, quantity: 3 }, { isbn13: B, quantity: 3 }], { order_id: id });
+    ctx.sql.run("UPDATE order_received SET received = 1 WHERE order_id = ? AND isbn13 = ?", id, A);
+    ctx.sql.run("DELETE FROM order_received WHERE order_id = ? AND isbn13 = ?", id, B);
+    voidReceipt(ctx, made.receipt.id);
+    expect(received(ctx, id)).toEqual([]);
+  });
+
+  it("lists counts newest first, for one order or all, a page at a time", async () => {
+    const { ctx, sent } = await setup();
+    add(ctx, A);
+    const id = sent([[A, 9]]);
+    const made = [id, undefined, id].map((order_id, i) => {
+      ctx.at(`2026-12-22T1${i}:00:00.000Z`);
+      return count(ctx, [{ isbn13: A, quantity: 1 }], order_id ? { order_id } : {}).receipt.id;
+    });
+    voidReceipt(ctx, made[0]!);
+    const all = listReceipts(ctx, { limit: 2 });
+    expect(all.items.map((r) => r.id)).toEqual([made[2], made[1]]);
+    expect(listReceipts(ctx, { limit: 2, cursor: all.next_cursor }).items).toMatchObject([{ id: made[0], voided_at: expect.any(String) }]);
+    const one = listReceipts(ctx, { order_id: id, limit: 1 });
+    expect(one.items.map((r) => r.id)).toEqual([made[2]]);
+    expect(listReceipts(ctx, { order_id: id, cursor: one.next_cursor }).items.map((r) => r.id)).toEqual([made[0]]);
+    expect(listReceipts(ctx, { order_id: "po_none" }).items).toEqual([]);
+    expect(failure(() => listReceipts(ctx, { cursor: "x' OR 1=1" }))).toMatchObject({ status: 400, code: "bad_cursor" });
+  });
+});
+
+/** As the importer stores a book whose ISBN was given as the SKU. */
+function bare(ctx: TestTenant, sku: string, more: { tax_class?: "book" | "needs_review"; on_hand?: number } = {}) {
+  ctx.sql.tx(() => {
+    putItem(ctx.sql, `sku:${sku}`, {
+      isbn13: null, sku, title: "Harbour Song", contributors: null, publisher: null, format: null, product_type: null,
+      price_cents: 1800, tax_class: more.tax_class ?? "book", publication_date: null,
+    });
+    if (more.on_hand !== undefined) putStock(ctx.sql, { item: `sku:${sku}`, location: "floor", on_hand: more.on_hand, unit_cost_cents: 900 });
+  });
+  return getItem(ctx.sql, `sku:${sku}`)!;
+}
+// An ISBN-10 and the ISBN-13 of the same made-up book.
+const [TEN, THIRTEEN] = ["000-000-0108", "9780000000101"];
+
+describe("a book imported with its ISBN as the SKU", () => {
+  it.each(["0000000108", TEN, "000 000 0108", "978-0-00-000010-1"])("takes the ISBN from a count and stays one item: %s", async (sku) => {
+    const { ctx } = await setup();
+    const before = bare(ctx, sku, { on_hand: 2 });
+    const listed = listedCount(ctx.sql);
+    const made = count(ctx, [{ isbn13: THIRTEEN, quantity: 3 }]);
+    expect(made.receipt.lines).toMatchObject([{ isbn13: THIRTEEN, added: false, on_hand: 5 }]);
+    expect(getItem(ctx.sql, `sku:${sku}`)).toBeNull();
+    expect(getItem(ctx.sql, THIRTEEN)).toMatchObject({ id: before.id, sku, isbn13: THIRTEEN, on_hand: 5 });
+    expect(shelves(ctx, THIRTEEN)).toMatchObject([{ location: "floor", on_hand: 5 }]);
+    expect(shelves(ctx, `sku:${sku}`)).toEqual([]);
+    expect(listedCount(ctx.sql)).toBe(listed + 1);
+    expect(ctx.sql.all("SELECT rowid FROM catalogue_search WHERE catalogue_search MATCH 'harbour'")).toEqual([{ rowid: before.id }]);
+    expect(ctx.sql.all("SELECT id FROM catalogue_items WHERE id > 0")).toHaveLength(1);
+    voidReceipt(ctx, made.receipt.id);
+    expect(onHand(ctx, THIRTEEN)).toBe(2);
+  });
+
+  it("matches a final X, and ignores an equal SKU on an item that has its own ISBN", async () => {
+    const { ctx } = await setup();
+    bare(ctx, "000000006x");
+    count(ctx, [{ isbn13: "000000006X", quantity: 1 }]);
+    expect(ctx.sql.all("SELECT sku, isbn13 FROM catalogue_items WHERE id > 0")).toEqual([{ sku: "000000006x", isbn13: "9780000000064" }]);
+    ctx.sql.tx(() => putItem(ctx.sql, A, { ...toRecord(getItem(ctx.sql, "9780000000064")!), isbn13: A, sku: "0000000108" }));
+    expect(count(ctx, [{ isbn13: THIRTEEN, quantity: 1, title: "Other", price_cents: 100 }]).receipt.lines[0]).toMatchObject({ added: true });
+  });
+
+  it("chooses neither of two items and creates none", async () => {
+    const { ctx } = await setup();
+    bare(ctx, "0000000108");
+    bare(ctx, THIRTEEN, { on_hand: 1 });
+    const before = written(ctx);
+    const refused = failure(() => count(ctx, [{ isbn13: THIRTEEN, quantity: 1, title: "T", price_cents: 100 }]));
+    expect(refused.fields).toEqual({ "lines.0.isbn13": expect.stringMatching(/share ISBN.*Fix the catalogue first/) });
+    expect(written(ctx)).toEqual(before);
+  });
+
+  it("is shown on an order as the catalogue book it is, at its own price", async () => {
+    const { ctx, sent } = await setup();
+    bare(ctx, TEN);
+    const id = sent([[THIRTEEN, 1]]);
+    expect(getOpenOrder(ctx, id).lines).toMatchObject([{ in_catalogue: true, price_cents: 1800 }]);
+  });
+
+  it("is still found by a till sale made before the re-key", async () => {
+    const { ctx } = await setup();
+    writeSetting(ctx, "setup.tax", { gst_hst_number: "123456782RT0001", gst_hst_registered: true });
+    bare(ctx, TEN);
+    const sold = posCatalogue(ctx).items[0]!;
+    count(ctx, [{ isbn13: THIRTEEN, quantity: 1 }]);
+    expect(resolveLine(ctx.sql, { sku: sold.sku, isbn: sold.isbn ?? null, barcode: null })).toBe(THIRTEEN);
+    // A line that carries only the SKU as it was then.
+    expect(resolveLine(ctx.sql, { sku: TEN, isbn: null, barcode: null })).toBe(THIRTEEN);
+    expect(resolveLine(ctx.sql, { sku: "0000000108", isbn: null, barcode: null })).toBeNull();
+  });
+
+  it.each([
+    ["changes stock it had", 2, "inventory", "sku,on hand\n000-000-0108,7\n"],
+    ["first counts an uncounted book", undefined, "inventory", "sku,on hand\n000-000-0108,7\n"],
+    ["changes its details", 2, "catalogue", "sku,title,price\n000-000-0108,New Title,30.00\n"],
+  ])("refuses an import previewed before the re-key that %s", async (_what, on_hand, kind, csv) => {
+    const { ctx } = await setup();
+    bare(ctx, TEN, on_hand === undefined ? {} : { on_hand });
+    const data = new FormData();
+    data.set(kind, new File([csv], "import.csv"));
+    const plan = await previewImport(ctx, data);
+    expect(plan.apply.ready).toBe(true);
+    count(ctx, [{ isbn13: THIRTEEN, quantity: 1 }]);
+    const before = written(ctx);
+    await expect(applyImport(ctx, { plan_id: plan.plan_id })).rejects.toMatchObject({ status: 409 });
+    expect(written(ctx)).toEqual(before);
+  });
+});
+
+describe("a count of a book already in the catalogue", () => {
+  const associate = { id: "staff_1", name: "Robin Example", role: "associate" } as const;
+
+  it("refuses a price or tax class that differs, on every line, all together", async () => {
+    const { ctx } = await setup();
+    add(ctx, A);
+    const before = written(ctx);
+    const refused = failure(() => count(ctx, [
+      { isbn13: A, quantity: 1, price_cents: 1800 }, { isbn13: A, quantity: 1, price_cents: 1900, tax_class: "zero" }, { isbn13: B, quantity: 1 },
+    ]));
+    expect(refused.fields).toEqual({
+      "lines.1.price_cents": expect.stringMatching(/\$18\.00.*blank/), "lines.1.tax_class": expect.stringMatching(/as a book.*blank/),
+      "lines.2.title": expect.any(String), "lines.2.price_cents": expect.any(String),
+    });
+    expect(written(ctx)).toEqual(before);
+  });
+
+  it("lets a manager settle a tax class that was waiting, and not an associate", async () => {
+    const { ctx } = await setup();
+    bare(ctx, TEN, { tax_class: "needs_review" });
+    const input = { command_id: "settle", lines: [{ isbn13: THIRTEEN, quantity: 1, tax_class: "zero" }] };
+    expect(failure(() => receiveCount({ ...ctx, actor: associate }, input)).fields).toEqual({ "lines.0.tax_class": expect.stringContaining("A manager sets") });
+    expect(failure(() => receiveCount(ctx, { ...input, lines: [...input.lines, { isbn13: THIRTEEN, quantity: 1, tax_class: "book" }] })).fields)
+      .toEqual({ "lines.1.tax_class": expect.any(String) });
+    const made = receiveCount({ ...ctx, actor: sam }, input);
+    expect(made.receipt.lines[0]).toMatchObject({ needs_review: false });
+    expect(getItem(ctx.sql, THIRTEEN)).toMatchObject({ tax_class: "zero", isbn13: THIRTEEN });
+    // A replay is answered before the book is looked at.
+    expect(receiveCount({ ...ctx, actor: associate }, input)).toMatchObject({ status: "already_recorded" });
   });
 });

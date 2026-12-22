@@ -1,5 +1,6 @@
 // What the till downloads, and how a sold line finds its way back to the item it came from.
 import type { StoreProfile, TaxSettings } from "@endpaper/admin";
+import { normalizeIsbn } from "@endpaper/edi";
 import { CATALOGUE_SCHEMA, type CatalogueItem, type CatalogueSnapshot, type NeedsReviewItem } from "@endpaper/pos/catalogue";
 import { MAX_UNIT_CENTS } from "@endpaper/pos/sale";
 import { parseScan } from "@endpaper/pos/scan";
@@ -82,5 +83,10 @@ export function resolveLine(sql: Sql, line: { sku: string | null; isbn: string |
   const id = GENERATED.exec(line.sku ?? "")?.[1];
   if (id !== undefined) return selectItems(sql, "WHERE id = ?", Number(id))[0]?.key ?? null;
   if (line.isbn !== null && getItem(sql, line.isbn)) return line.isbn;
-  return line.sku === null ? null : getItem(sql, `sku:${line.sku}`)?.key ?? null;
+  if (line.sku === null) return null;
+  const own = getItem(sql, `sku:${line.sku}`);
+  if (own) return own.key;
+  // Sold under a SKU that was an ISBN, before a count re-keyed the item to it.
+  const rekeyed = normalizeIsbn(line.sku);
+  return rekeyed && getItem(sql, rekeyed)?.sku === line.sku ? rekeyed : null;
 }

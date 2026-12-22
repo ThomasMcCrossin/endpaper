@@ -85,8 +85,8 @@ The owner adds people under **Staff** in the admin. Each gets a personal sign-in
 
 | Role | May |
 |---|---|
-| `associate` | Read orders, files, deliveries and supplier settings, never passwords; write draft orders; count deliveries; use the till; close online orders; stop all sending |
-| `manager` | Also prepare, release, retry and cancel files, start sending again, deal with held files and receipts owed, settle tax classes, list till sales |
+| `associate` | Read orders, files, deliveries and supplier settings, never passwords; write draft orders; count deliveries and read past counts; use the till; close online orders; stop all sending |
+| `manager` | Also prepare, release, retry and cancel files, start sending again, deal with held files and receipts owed, settle tax classes, cancel delivery counts, list till sales |
 | `owner` | Also staff, adding and changing suppliers, setup, imports, bookkeeping, backups, and releasing the hold after a restore |
 
 A request beyond someone's role answers 403. A route that names no role is the owner's alone. The key from the operator API always works as an owner, and issuing a new one signs everyone out.
@@ -252,7 +252,9 @@ Stock goes up only when someone counts the books. A supplier's shipping notice (
 | `GET /api/receiving/open?limit=&cursor=` | Sent orders with copies still to count, newest first |
 | `GET /api/receiving/open/:id` | One order, book by book: ordered, expected from shipping notices, counted and outstanding |
 | `POST /api/receiving` | Add a count to stock |
+| `GET /api/receiving/receipts?order_id=&limit=&cursor=` | Past counts, newest first, for one order or all. Also **Past counts** in the admin |
 | `GET /api/receiving/receipts/:id` | What one count added |
+| `POST /api/receiving/receipts/:id/void` | Cancel a count. A manager or the owner |
 
 ```bash
 curl https://books.example.com/api/receiving -H "authorization: Bearer $OWNER_KEY" -H "content-type: application/json" \
@@ -263,6 +265,10 @@ curl https://books.example.com/api/receiving -H "authorization: Bearer $OWNER_KE
 - `command_id` names one count. It answers 201 when recorded. Sending the same count again answers 200 with the same receipt and adds nothing; a different count under the same id is refused.
 - Leave out `order_id` for a delivery with no purchase order, including extra copies for a finished order.
 - Books that are not on the order, such as extras and substitutes, can be counted against it.
+- More copies of an ordered book than are due is a difference on the order (`COUNTED_OVER_ORDER`). It keeps the order from completing unless the supplier's documents say that many shipped.
+- Cancelling a count takes its copies off stock and off the order, which may then need counting again. It happens once; a repeat answers 200 and changes nothing. Stock goes below zero if copies were sold since, and a book the count added stays in the catalogue. Its `command_id` stays used.
+- A book already in the catalogue keeps its details. A `price_cents` or `tax_class` that differs from the item's is refused; leave it out. A manager or the owner can give a `tax_class` to an item that is waiting for one. A different `title` is ignored, since supplier and store titles rarely match.
+- An item with no ISBN whose SKU is the counted ISBN, in its 10 or 13 digit form, is that book: the count gives it the ISBN and keeps its SKU. If two items share it, nothing is added until the catalogue is fixed.
 - Copies go to the location that holds the most. An item that was never counted becomes counted.
 - A book missing from the catalogue is added to it. Its title and price come from the line (`title`, `price_cents`), or from the order when it has a description and a Canadian list price. Without a `tax_class` (`book`, `standard` or `zero`), the till and shop leave it out until you [settle one](#importing-a-catalogue).
 - One problem in any line means nothing is added.

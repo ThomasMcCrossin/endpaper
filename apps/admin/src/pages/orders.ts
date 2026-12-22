@@ -139,6 +139,7 @@ const EXCEPTIONS: Record<ExceptionCode, string> = {
   SUBSTITUTED: "Substituted",
   SHIPPED_OVER_ORDER: "Shipped too many",
   SHIPPED_NOT_ACKNOWLEDGED: "Shipped without confirmation",
+  COUNTED_OVER_ORDER: "Counted too many",
   INVOICED_NOT_SHIPPED: "Billed, not shipped",
   INVOICED_OVER_SHIPPED: "Billed more than shipped",
   PRICE_ABOVE_ORDER: "Price higher than ordered",
@@ -158,6 +159,7 @@ export function orderPage(shell: Shell, order: OrderDetail): string {
     manages && order.status === "rejected" ? action(`${base}/reopen`, "Reopen as draft", { tone: "primary" }) : null,
     order.status === "frozen" && outbound ? linkButton(outbound, manages ? "Review and release" : "See the file waiting to go", manages) : null,
     order.status !== "frozen" && outbound ? linkButton(outbound, "See the sent file") : null,
+    order.status !== "draft" && order.status !== "frozen" ? linkButton(url`/admin/receiving/receipts?order_id=${order.id}`, "Counts for this order") : null,
   ];
   const differs = new Set(order.exceptions.map((e) => e.isbn13).filter(Boolean));
   const short = (n: number) => (n ? html`<strong>${n}</strong>` : html`<span class="muted">0</span>`);

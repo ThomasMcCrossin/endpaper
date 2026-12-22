@@ -225,6 +225,41 @@ describe("receiving deliveries in the Workers runtime", () => {
     expect(await stock()).toEqual({ ...before, [A]: (before[A] as number) + 1, [B]: (before[B] as number) + 2 });
   });
 
+  it("lets a manager cancel a count in a browser, once, and lists it", async () => {
+    const order = await draft(manual, "NL-3007", [line(A, "Tides of Fundy", 2)]);
+    await send(manual, order);
+    const before = (await stock())[A] as number;
+    const made = ok(await store.post("/receiving", { command_id: "count-0007", order_id: order, lines: [{ isbn13: A, quantity: 20 }] })).receipt;
+    expect(ok(await store.get(`/edi/orders/${order}`)).exceptions).toMatchObject([{ code: "COUNTED_OVER_ORDER" }]);
+
+    const robin = ok(await store.post("/staff", { name: "Robin Example", email: "robin@example.com", role: "associate" })).sign_in_key;
+    const refused = await app.fetch(`${store.origin}/api/receiving/receipts/${made.id}/void`, { method: "POST", headers: { authorization: `Bearer ${robin}`, "content-type": "application/json" }, body: "{}" });
+    expect(refused.status).toBe(403);
+
+    const browser = new Browser(app, store.origin);
+    await browser.visit("/admin/login");
+    await browser.submit("/admin/login", { key: store.owner_key });
+    await browser.visit(`/admin/receiving/receipts/${made.id}`);
+    await browser.submit(`/admin/receiving/receipts/${made.id}/void`, {});
+    expect(browser.html).toContain("Tick the box to confirm");
+    expect((await stock())[A]).toBe(before + 20);
+    await browser.submit(`/admin/receiving/receipts/${made.id}/void`, { confirm: true });
+    expect(browser.path).toBe(`/admin/receiving/receipts/${made.id}`);
+    expect(browser.html).toContain("This count was cancelled");
+    expect((await stock())[A]).toBe(before);
+
+    const again = await store.post(`/receiving/receipts/${made.id}/void`, {});
+    expect([again.status, again.body.status]).toEqual([200, "already_voided"]);
+    expect((await stock())[A]).toBe(before);
+    expect(ok(await store.get(`/receiving/receipts?order_id=${order}`)).items).toMatchObject([{ id: made.id, voided_at: expect.any(String) }]);
+    expect((await store.get("/receiving/receipts?cursor=%27")).status).toBe(400);
+    expect((await other.get(`/receiving/receipts?order_id=${order}`)).body.items).toEqual([]);
+    expect((await other.post(`/receiving/receipts/${made.id}/void`, {})).status).toBe(404);
+    await browser.visit(`/admin/receiving/receipts?order_id=${order}`);
+    expect(browser.html).toContain(`href="/admin/receiving/receipts/${made.id}"`);
+    ok(await store.post("/receiving", { command_id: "count-0008", order_id: order, lines: [{ isbn13: A, quantity: 2 }] }));
+  });
+
   it("reads few rows for the open orders however many are complete", async () => {
     await app.sql(store, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500)
       INSERT INTO orders (id, partner_id, po_number, order_date, currency, backorder, status, line_count, unit_count, created_at, updated_at)
