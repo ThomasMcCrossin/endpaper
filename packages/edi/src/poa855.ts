@@ -7,10 +7,10 @@ import { isbn10to13, isValidIsbn10, isValidIsbn13 } from "./isbn.ts";
 import { CBISAC_ACK_CODES, CREDIT_HOLD_CODES, CBISAC_DRAFT_ACK_CODES, type AckEffect } from "./ack-codes.ts";
 import { inboundUsageAccepted, isValidSan, x12ToCents, type X12Finding, type X12Group, type X12Interchange, type X12Segment, type X12Transaction } from "./x12.ts";
 
-export const EDI_855_ADAPTER = "x12-855-cbisac4010/4";
+export const EDI_855_ADAPTER = "x12-855-cbisac4010/5";
 
 export interface Edi855Ack {
-  status: string; // ACK01: IA or IR
+  status: string; // ACK01: IA, IB or IR
   qty: number | null;
   uom: string;
   date_qualifier: string; // 067 delivery, 068 ship
@@ -21,7 +21,7 @@ export interface Edi855Ack {
   cbisac: boolean; // ACK27/28 are BI/ACK, so `code` has its CBISAC meaning
   list: string; // ACK27/ACK28 as sent
   meaning: string | null;
-  effect: AckEffect | null; // null: unknown or draft code, review decides
+  effect: AckEffect | null; // null: no status this reader can apply, so the document is held
 }
 
 export interface Edi855Line {
@@ -65,6 +65,8 @@ export interface Edi855 {
 const SUBSTITUTION_CODES = ["IS", "AN", "BC"];
 const MAX_LINES = 2000; // line count limit for one acknowledgement
 const present = (v: string) => v.trim() !== "";
+// What ACK01 alone means, for a line that sends no detailed status (ACK29).
+const ACK01_EFFECT: ReadonlyMap<string, AckEffect> = new Map<string, AckEffect>([["IA", "shipping"], ["IB", "backordered"], ["IR", "cancelled"]]);
 const ISBN_QUALIFIERS = ["IB", "EN", "UK"];
 const UNITS = ["UN", "EA"]; // the 855's only units: one copy each
 // CBISAC ACK07/09 name a substitute in their own codes: AI ISBN-10, RR ISBN-13/EAN, SR EAN/UCC-14.
@@ -199,12 +201,14 @@ export function parse855(tx: X12Transaction, element = "*"): Edi855 {
         }
         if (isbnsOf(subs).size > 1) err("ID_CONFLICT", `Line ${line.line_no}: the substitute identifiers name different books; the acknowledgement is held.`, seg);
         if (!UNITS.includes(ack.uom)) err("UNIT", `Line ${line.line_no}: ACK unit '${ack.uom || "-"}' is not a single copy (UN or EA).`, seg);
-        if (ack.effect && (ack.status === "IR") !== (ack.effect === "cancelled"))
+        // ACK01 speaks only when ACK29 is empty: a code that can't be applied is never replaced by it.
+        if (!code) ack.effect = ACK01_EFFECT.get(ack.status) ?? null;
+        if (ack.effect && ((ack.status === "IR") !== (ack.effect === "cancelled") || (ack.status === "IB" && ack.effect !== "backordered")))
           warn("ACK_CONFLICT", `Line ${line.line_no}: ACK01 '${ack.status}' and status '${code}' (${ack.effect}) disagree; the detailed status is used.`, seg);
-        if (!["IA", "IR"].includes(ack.status)) warn("ACK01", `Line ${line.line_no}: ACK01 '${ack.status}' is not IA or IR.`, seg);
-        if (!code) warn("NO_ACK29", `Line ${line.line_no}: no detailed status (ACK29); using ACK01 only.`, seg);
+        if (code && !ACK01_EFFECT.has(ack.status)) warn("ACK01", `Line ${line.line_no}: ACK01 '${ack.status}' is not IA, IB or IR.`, seg);
+        if (!code && !ack.effect) err("NO_EFFECT", `Line ${line.line_no}: no detailed status (ACK29), and ACK01 '${ack.status || "-"}' is not IA, IB or IR, so it is unknown what will happen to these copies. The acknowledgement is held.`, seg);
+        else if (!code) warn("NO_ACK29", `Line ${line.line_no}: no detailed status (ACK29); using ACK01 only.`, seg);
         else if (!known) warn("UNKNOWN_ACK29", `Line ${line.line_no}: status code '${code}' is ${CBISAC_DRAFT_ACK_CODES.has(code) ? "only in the v3.6 draft list" : "not on the CBISAC v3.5 list"}.`, seg);
-        if (!code && ack.status === "IR") ack.effect = "cancelled";
         if (ack.qty === null) err("ACK02", `Line ${line.line_no}: acknowledged quantity '${e(2)}' is not a whole number.`, seg);
         line.acks.push(ack);
         break;
@@ -231,13 +235,14 @@ export function parse855(tx: X12Transaction, element = "*"): Edi855 {
   if (!out.po_number) err("NO_PO", "BAK03 carries no purchase order number.", null);
   if (!out.lines.length) err("NO_LINES", "The acknowledgement has no PO1 lines.", null);
   if (out.lines.length > MAX_LINES) err("TOO_MANY_LINES", `The acknowledgement has ${out.lines.length} lines; the limit is ${MAX_LINES}, so it is held.`, null);
-  if (out.ctt_lines !== null && out.ctt_lines !== out.lines.length) warn("CTT01", `CTT01 says ${out.ctt_lines} lines; the document has ${out.lines.length}.`, null);
+  if (out.ctt_lines !== null && out.ctt_lines !== out.lines.length) err("CTT01", `CTT01 says ${out.ctt_lines} lines; the document has ${out.lines.length}. The acknowledgement is held.`, null);
   const units = out.lines.reduce((s, l) => s + (l.qty_ordered ?? 0), 0);
-  if (out.ctt_units !== null && out.ctt_units !== units) warn("CTT02", `CTT02 says ${out.ctt_units} units; the PO1 lines total ${units}.`, null);
+  if (out.ctt_units !== null && out.ctt_units !== units) err("CTT02", `CTT02 says ${out.ctt_units} units; the PO1 lines total ${units}. The acknowledgement is held.`, null);
   for (const l of out.lines) {
-    if (!l.acks.length) { warn("NO_ACK", `Line ${l.line_no}: no ACK status.`, null); continue; }
+    if (!l.acks.length) { err("NO_ACK", `Line ${l.line_no}: no ACK status, so the supplier has not said what will happen to it. The acknowledgement is held.`, null); continue; }
     const acked = l.acks.reduce((s, a) => s + (a.qty ?? 0), 0);
-    if (l.qty_ordered !== null && acked !== l.qty_ordered) warn("ACK_SUM", `Line ${l.line_no}: statuses cover ${acked} of ${l.qty_ordered} ordered.`, null);
+    if (l.qty_ordered !== null && acked > l.qty_ordered) err("ACK_EXCEEDS", `Line ${l.line_no}: statuses cover ${acked} but only ${l.qty_ordered} were ordered. The acknowledgement is held.`, null);
+    else if (l.qty_ordered !== null && acked < l.qty_ordered) warn("ACK_SUM", `Line ${l.line_no}: statuses cover ${acked} of ${l.qty_ordered} ordered.`, null);
   }
   const isbns = out.lines.map((l) => l.isbn13).filter(Boolean);
   if (new Set(isbns).size !== isbns.length) warn("REPEATED_ISBN", "An ISBN appears on more than one line; match by hand.", null);
@@ -306,6 +311,7 @@ export interface Edi855LineSummary {
   qty_substituted: number;
   substitute_isbns: string[];
   substitution_codes: string[];
+  suggested_isbns: string[]; // other books named on cancelled copies: nothing is coming
   credit_hold: boolean;
   credit_hold_codes: string[];
   non_returnable: boolean;
@@ -391,8 +397,10 @@ export function summarize855(poa: Edi855, transactionFindings: X12Finding[] = []
   // A substitution ships another item: the ordered ISBN is not coming for that quantity. AN and BC
   // mean a new edition or ISBN even when no identifier is sent. A substitute id naming the ordered
   // book itself (ISBN-10, hyphens) is not a substitution; one unreadable as an ISBN is, so review sees it.
-  const substituted = (l: Edi855Line) => l.acks.filter((a) => (a.cbisac && SUBSTITUTION_CODES.includes(a.code))
-    || a.substitutes.some((x) => { const isbn = pickIsbn13([x]); return isbn === null || isbn !== l.isbn13; }));
+  // Cancelled copies are never substituted: another book named on them is only a suggestion.
+  const otherBooks = (l: Edi855Line, a: Edi855Ack) => a.substitutes.filter((x) => { const isbn = pickIsbn13([x]); return isbn === null || isbn !== l.isbn13; });
+  const substituted = (l: Edi855Line) => l.acks.filter((a) => a.effect !== "cancelled"
+    && ((a.cbisac && SUBSTITUTION_CODES.includes(a.code)) || otherBooks(l, a).length > 0));
 
   // PO1 repeats the original order; CTP carries the current list price and discount (spec: "The CTP
   // segment will specify current price and discount"), so the current net is list × multiplier.
@@ -440,7 +448,14 @@ export function summarize855(poa: Edi855, transactionFindings: X12Finding[] = []
       const sub = a.substitutes.map((x) => `${x.wire} ${x.id}`).join(", ") || "an item not named";
       add("warning", "SUBSTITUTION", `Line ${no} (${l.isbn13 ?? "no ISBN"}): ${a.qty ?? "?"} ${a.code ? `(${a.code}) ` : ""}will come as ${sub} instead. They are not expected under the ordered ISBN; add the substitute on review if you accept it.`, line);
     }
-    const substituteIsbns = [...new Set(subs.flatMap((a) => a.substitutes).map((x) => pickIsbn13([x])).filter((x): x is string => x !== null))];
+    const isbnList = (ids: Edi855Ack["substitutes"]) => [...new Set(ids.map((x) => pickIsbn13([x])).filter((x): x is string => x !== null))];
+    const suggestions = l.acks.filter((a) => a.effect === "cancelled").map((a) => ({ a, others: otherBooks(l, a) })).filter((s) => s.others.length > 0);
+    for (const { a, others } of suggestions) {
+      const named = [...new Set(others.map((x) => { const isbn = pickIsbn13([x]); return isbn ? `ISBN ${isbn}` : `${x.wire} ${x.id}`; }))].join(", ");
+      add("warning", "SUGGESTION", `Line ${no} (${l.isbn13 ?? "no ISBN"}): ${a.qty ?? "?"}${a.code ? ` (${a.code})` : ""} cancelled, so nothing is coming. The supplier suggests ${named}; order it separately if wanted.`, line);
+    }
+    const substituteIsbns = isbnList(subs.flatMap((a) => a.substitutes));
+    const suggestedIsbns = isbnList(suggestions.flatMap((s) => s.others));
     const substitutionCodes = [...new Set(subs.filter((a) => a.cbisac && SUBSTITUTION_CODES.includes(a.code)).map((a) => a.code))];
 
     const p = pricing(l);
@@ -514,6 +529,7 @@ export function summarize855(poa: Edi855, transactionFindings: X12Finding[] = []
       qty_shipping: qtyShipping, qty_backordered: qtyBackordered, qty_cancelled: qtyCancelled,
       qty_separate: qtySeparate, qty_substituted: qtySubstituted,
       substitute_isbns: substituteIsbns, substitution_codes: substitutionCodes,
+      suggested_isbns: suggestedIsbns,
       credit_hold: heldAcks.length > 0, credit_hold_codes: creditHoldCodes,
       non_returnable: l.acks.some((a) => a.cbisac && a.code === "WI"),
       free_qty: free, free: free > 0,

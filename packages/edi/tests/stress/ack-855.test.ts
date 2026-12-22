@@ -50,7 +50,8 @@ describe("several statuses on one line", () => {
       const want = { ...NONE };
       for (const a of acks) want[family(a.code)] += a.qty;
       expect(buckets(s)).toEqual(want);
-      expect(s.issues.some((i) => i.code === "ACK_SUM")).toBe(total !== ordered);
+      expect(s.issues.some((i) => i.code === "ACK_SUM")).toBe(total < ordered);
+      expect(s.hold_codes.includes("ACK_EXCEEDS")).toBe(total > ordered);
     }), 200);
   });
 
