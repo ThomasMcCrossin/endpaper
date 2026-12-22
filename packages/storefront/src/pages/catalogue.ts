@@ -10,7 +10,7 @@ function authors(title: Title): string {
   return (named.length > 0 ? named : title.contributors).map((c) => c.name).join(", ");
 }
 
-function cover(page: Page, title: Title, eager: boolean): SafeHtml {
+function cover(_page: Page, title: Title, eager: boolean): SafeHtml {
   const url = safeUrl(title.cover?.url);
   if (title.cover && url) {
     return html`<div class="cover"><img src="${url}" alt="" width="${title.cover.width}" height="${title.cover.height}"${eager ? null : html` loading="lazy"`} decoding="async"></div>`;

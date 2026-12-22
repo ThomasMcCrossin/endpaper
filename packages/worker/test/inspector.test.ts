@@ -20,7 +20,7 @@ const order = (st02: string) => ({
 function file(delimiters?: X12Delimiters, count = 1): string {
   return renderX12Group({
     sender_id: "S1000012", receiver_id: "S2000024", isa13: 7, gs06: 3, usage: "T", date: "20261221", time: "1500",
-    functional_id: "PO", delimiters,
+    functional_id: "PO", ...(delimiters === undefined ? {} : { delimiters }),
     transactions: Array.from({ length: count }, (_, i) => order(String(1001 + i).padStart(4, "0"))),
   });
 }
