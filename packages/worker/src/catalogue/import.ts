@@ -3,7 +3,7 @@
 import {
   applyPlan, ApplyRefused, buildReport, changedFields, fieldsOf, IMPORT_KINDS, inventoryKey, planImport, PROFILE_NAMES,
   type ApplyResult, type CreditEntry, type CustomerRecord, type Delimiter, type FileInput, type ImportKind, type ImportSink,
-  type InventoryEntry, type Operation, type Plan, type PlanOptions, type Report, type Snapshot,
+  type InventoryEntry, type Operation, type Plan, type PlanOptions, type Report, type Snapshot, wantedMatcher, type Wanted,
 } from "@endpaper/migration";
 import { nowIso, type TenantContext } from "../context.ts";
 import type { Sql } from "../db/sql.ts";
@@ -25,26 +25,38 @@ const CREDIT = "SELECT customer, balance_cents FROM store_credit";
 type CustomerRow = Omit<CustomerRecord, "marketing_consent"> & { marketing_consent: number | null };
 const toCustomer = (row: CustomerRow): CustomerRecord => ({ ...row, marketing_consent: row.marketing_consent === null ? null : row.marketing_consent === 1 });
 
-/** Every row of a table, a page at a time. `next` reads the page after the given row. */
-function pages<T>(next: (last: T | null) => T[]): T[] {
-  const all: T[] = [];
+/** The rows of a table that pass `keep`, read a page at a time. `next` reads the page after the given row. */
+function pages<T>(next: (last: T | null) => T[], keep: (row: T) => boolean): T[] {
+  const kept: T[] = [];
   for (let last: T | null = null; ;) {
     const rows: T[] = next(last);
-    for (const row of rows) all.push(row);
-    if (rows.length < PAGE) return all;
+    for (const row of rows) if (keep(row)) kept.push(row);
+    if (rows.length < PAGE) return kept;
     last = rows[rows.length - 1]!;
   }
 }
 
-function snapshot(sql: Sql): Snapshot {
-  return {
-    catalogue: Array.from(allItems(sql), toRecord),
-    inventory: pages<InventoryEntry>((last) =>
-      sql.all<InventoryEntry>(`${INVENTORY} WHERE (item, location) > (?, ?) ORDER BY item, location LIMIT ?`, last?.item ?? "", last?.location ?? "", PAGE)),
-    customers: pages<CustomerRecord>((last) =>
-      sql.all<CustomerRow>(`${CUSTOMERS} WHERE source_id > ? ORDER BY source_id LIMIT ?`, last?.source_id ?? "", PAGE).map(toCustomer)),
-    store_credit: pages<CreditEntry>((last) => sql.all<CreditEntry>(`${CREDIT} WHERE customer > ? ORDER BY customer LIMIT ?`, last?.customer ?? "", PAGE)),
-  };
+/**
+ * With `wanted`, only the records those identifiers can match, so memory follows the files and not the size of
+ * the store. Every table is still walked a page at a time, so a record that has come to match since is seen.
+ */
+function snapshot(sql: Sql, wanted?: Wanted): Snapshot {
+  const match = wanted && wantedMatcher(wanted);
+  const catalogue: Snapshot["catalogue"] = [], items = new Set<string>();
+  for (const item of allItems(sql)) {
+    if (match && !match.item(item)) continue;
+    catalogue.push(toRecord(item));
+    items.add(item.key);
+  }
+  const inventory = pages<InventoryEntry>((last) =>
+    sql.all<InventoryEntry>(`${INVENTORY} WHERE (item, location) > (?, ?) ORDER BY item, location LIMIT ?`, last?.item ?? "", last?.location ?? "", PAGE),
+  (row) => !match || items.has(row.item));
+  const customers = pages<CustomerRow>((last) => sql.all<CustomerRow>(`${CUSTOMERS} WHERE source_id > ? ORDER BY source_id LIMIT ?`, last?.source_id ?? "", PAGE),
+    (row) => !match || match.customer(row)).map(toCustomer);
+  const people = new Set(customers.map((c) => c.source_id));
+  const store_credit = pages<CreditEntry>((last) => sql.all<CreditEntry>(`${CREDIT} WHERE customer > ? ORDER BY customer LIMIT ?`, last?.customer ?? "", PAGE),
+    (row) => !match || people.has(row.customer) || match.named(row.customer));
+  return { catalogue, inventory, customers, store_credit };
 }
 
 function current(sql: Sql, op: Operation): object | null {
@@ -114,12 +126,12 @@ export function stockGuard(operations: readonly Operation[], others: readonly In
   };
 }
 
-/** Without a guard no stock is written. */
-export function importSink(ctx: TenantContext, guard?: ReturnType<typeof stockGuard>): ImportSink {
+/** Without a guard no stock is written. Without `wanted` the snapshot is the whole store. */
+export function importSink(ctx: TenantContext, guard?: ReturnType<typeof stockGuard>, wanted?: Wanted): ImportSink {
   const { sql } = ctx;
   return {
     async readSnapshot() {
-      return snapshot(sql);
+      return snapshot(sql, wanted);
     },
     async appliedKeys(plan_id) {
       return sql.all<{ idempotency_key: string }>("SELECT idempotency_key FROM import_batches WHERE plan_id = ?", plan_id).map((row) => row.idempotency_key);
@@ -147,8 +159,8 @@ async function alone<T>(ctx: TenantContext, run: () => Promise<T>): Promise<T> {
   try { return await run(); } finally { ctx.running.delete("import"); }
 }
 
-/** What a preview keeps: the plan, and the stock rows it relies on without writing them. */
-type StoredPlan = Omit<Plan, "creates" | "updates"> & { other_stock: InventoryEntry[] };
+/** What a preview keeps: the plan, what it looked up, and the stock rows it relies on without writing them. */
+type StoredPlan = Omit<Plan, "creates" | "updates"> & { other_stock: InventoryEntry[]; wanted: Wanted };
 
 // --- Preview -----------------------------------------------------------------------------------
 
@@ -178,14 +190,11 @@ export async function readImportForm(request: Request): Promise<FormData> {
   }
 }
 
-/** Line ends of either sort, counted without decoding the file. */
+/** Line ends of every sort, mixed or not and a CR LF pair as one, counted without decoding the file. */
 function lineCount(data: Uint8Array): number {
-  let lf = 0, cr = 0;
-  for (const byte of data) {
-    if (byte === 10) lf += 1;
-    else if (byte === 13) cr += 1;
-  }
-  return Math.max(lf, cr);
+  let ends = 0;
+  for (let i = 0; i < data.length; i += 1) if (data[i] === 10 || (data[i] === 13 && data[i + 1] !== 10)) ends += 1;
+  return ends;
 }
 
 async function readUpload(form: FormData): Promise<{ files: Partial<Record<ImportKind, FileInput>>; options: PlanOptions }> {
@@ -243,10 +252,17 @@ export const previewImport = (ctx: TenantContext, form: FormData): Promise<Repor
 
 async function preview(ctx: TenantContext, form: FormData): Promise<Report & { apply: { ready: boolean } }> {
   const { files, options } = await readUpload(form);
-  const existing = await importSink(ctx).readSnapshot();
-  const plan = await planImport({ files, options, existing });
+  let wanted!: Wanted, inventory!: InventoryEntry[];
+  const plan = await planImport({
+    files, options,
+    existing: (asked) => {
+      const found = snapshot(ctx.sql, wanted = asked);
+      inventory = found.inventory;
+      return found;
+    },
+  });
   const { creates: _creates, updates: _updates, ...kept } = plan;
-  const stored: StoredPlan = { ...kept, other_stock: otherStock(plan.operations, existing.inventory) };
+  const stored: StoredPlan = { ...kept, wanted, other_stock: otherStock(plan.operations, inventory) };
   const bytes = new TextEncoder().encode(JSON.stringify(stored));
   const { sql } = ctx;
   sql.tx(() => {
@@ -281,9 +297,9 @@ async function apply(ctx: TenantContext, input: Record<string, unknown>): Promis
   if (!row) throw notFound("The import preview");
   if (row.status === "applied") return { ...JSON.parse(row.result!) as ApplyResult, plan_id, already_applied: true };
 
-  const { other_stock, ...stored } = JSON.parse(new TextDecoder().decode(readBytes(sql, planBytes(plan_id)))) as StoredPlan;
-  // Previewed under older rules, which did not keep these rows.
-  if (!other_stock) throw changed();
+  const { other_stock, wanted, ...stored } = JSON.parse(new TextDecoder().decode(readBytes(sql, planBytes(plan_id)))) as StoredPlan;
+  // Previewed under older rules, which did not keep these.
+  if (!other_stock || !wanted) throw changed();
   const plan: Plan = {
     ...stored,
     creates: stored.operations.filter((op) => op.action === "create"),
@@ -291,7 +307,7 @@ async function apply(ctx: TenantContext, input: Record<string, unknown>): Promis
   };
   let result: ApplyResult;
   try {
-    result = await applyPlan(plan, importSink(ctx, stockGuard(plan.operations, other_stock)), { confirm_plan_id: plan_id, skip_bad_rows: skip_bad_rows === true });
+    result = await applyPlan(plan, importSink(ctx, stockGuard(plan.operations, other_stock), wanted), { confirm_plan_id: plan_id, skip_bad_rows: skip_bad_rows === true });
   } catch (error) {
     if (error instanceof ApplyRefused) throw conflict(error.code, error.message);
     throw error;

@@ -226,7 +226,7 @@ curl https://books.example.com/api/import/apply -H "authorization: Bearer $OWNER
 - Other preview fields: `locale`, `date_order`, `delimiter`, `allow_existing_balances`, and `map.<file>.<field>` to choose a column, where `<file>` is `catalogue`, `inventory`, `customers` or `store_credit`. They mean what they do in [`@endpaper/migration`](../migration/README.md).
 - Rows with errors stop the import. Fix them, or add `"skip_bad_rows": true` to the second call.
 - Repeating the second call changes nothing. If it is interrupted, repeat it and it finishes.
-- If anything changed since the preview, a till sale included, the import is refused and nothing sold is overwritten. Preview again. That includes stock of an imported title at a location the files do not name, so a count made meanwhile is not added twice.
+- If anything the files touch changed since the preview, a till sale included, the import is refused and nothing sold is overwritten. Preview again. That includes stock of an imported title at a location the files do not name, so a count made meanwhile is not added twice.
 - Only the latest preview is kept, and only one preview or import runs at a time.
 
 Some items cannot be given a tax class from the file, such as audiobooks. Neither the till nor the shop offers them until someone decides: `GET /api/catalogue/review` lists them, and `POST /api/catalogue/tax-class` with `{"key": "…", "tax_class": "book"}` (or `standard`, `zero`) settles one. In the admin, a manager or the owner does this at `/admin/catalogue/tax-review`, reached from the overview and from a count's receipt.
