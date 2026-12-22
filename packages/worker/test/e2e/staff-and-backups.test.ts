@@ -62,7 +62,8 @@ describe("staff and backups in the Workers runtime", () => {
     ok(await as("Sam").post(`/edi/outbound/${file.id}/release`));
     ok(await as("Sam").post(`/edi/partners/${partner}/poll`));
 
-    const count = { command_id: "count-1", order_id: order, lines: [{ isbn13: BOOK, quantity: 3, tax_class: "book" }] };
+    // A practice order brings no books, so these came without one.
+    const count = { command_id: "count-1", lines: [{ isbn13: BOOK, quantity: 3, title: "Harbour Lights", price_cents: 1800, tax_class: "book" }] };
     expect(ok(await as("Robin").post("/receiving", count)).receipt).toMatchObject({ actor_id: ids.Robin, actor_name: "Robin Example" });
     const again = await as("Sam").post("/receiving", count);
     expect([again.status, again.body.receipt.actor_name]).toEqual([200, "Robin Example"]);
