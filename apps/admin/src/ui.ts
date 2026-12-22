@@ -18,8 +18,6 @@ export interface FormState {
   notes?: string[];
 }
 
-export const emptyForm = (): FormState => ({ values: {}, errors: {} });
-
 // --- Page frame --------------------------------------------------------------------------------
 
 const NAV: [string, string][] = [
@@ -239,7 +237,7 @@ export function radios(form: FormState, name: string, legend: string, choices: [
 }
 
 /** Wraps a form with its error summary; summary entries link to the fields actually on the page. */
-export function formBlock(form: FormState, target: string, body: Child, options: { guard?: boolean; unsaved?: boolean; className?: string } = {}): SafeHtml {
+export function formBlock(form: FormState, target: string, body: Child, options: { guard?: boolean; unsaved?: boolean; className?: string; validate?: boolean } = {}): SafeHtml {
   const content = html`${body}`;
   const markup = content.toString();
   const errors = Object.entries(form.errors);
@@ -252,5 +250,5 @@ export function formBlock(form: FormState, target: string, body: Child, options:
           : ""
       }</div>`
     : "";
-  return html`<form method="post" action="${target}" class="${options.className ?? "form"}" novalidate${options.guard ? raw(" data-guard") : ""}${options.unsaved ? raw(" data-unsaved") : ""}>${summary}${content}</form>`;
+  return html`<form method="post" action="${target}" class="${options.className ?? "form"}"${options.validate ? "" : raw(" novalidate")}${options.guard ? raw(" data-guard") : ""}${options.unsaved ? raw(" data-unsaved") : ""}>${summary}${content}</form>`;
 }

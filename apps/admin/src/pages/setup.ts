@@ -2,7 +2,7 @@ import { html, raw, url, type SafeHtml } from "../html.ts";
 import { money } from "../format.ts";
 import { SETUP_STEPS, type ProviderChoice, type ProviderField, type ProviderOption, type SetupState, type SetupStep, type TaxPreview } from "../models.ts";
 import {
-  checkbox, emptyState, fieldId, formBlock, layout, linkButton, mark, pageHead, radios, section, selectField, table, textField, type FormState, type Shell,
+  checkbox, emptyState, fieldId, formBlock, layout, linkButton, mark, pageHead, radios, selectField, table, textField, type FormState, type Shell,
 } from "../ui.ts";
 
 const PROVINCES: [string, string][] = [
@@ -24,6 +24,9 @@ const INTRO: Record<SetupStep, string> = {
   accounting: "Whether sales and purchases are exported to your bookkeeping.",
   publish: "Check everything, then open your online store.",
 };
+
+/** Service kinds with a working adapter. A branch that ships one adds it here. */
+export const CONNECTED_PROVIDERS = new Set(["mock"]);
 
 function taxTable(preview: TaxPreview): SafeHtml {
   const { book, merchandise } = preview;
@@ -47,12 +50,16 @@ ${table("Tax examples", [{ label: "Example" }, { label: "Price", numeric: true }
 function providerSection(
   form: FormState, group: "payments" | "email" | "shipping", title: string, options: ProviderOption[], saved: ProviderChoice | undefined, keys: boolean,
 ): SafeHtml {
-  const usable = (o: ProviderOption) => keys || o.kind === "mock";
+  const connected = (o: ProviderOption) => CONNECTED_PROVIDERS.has(o.kind);
+  // A store's saved choice stays selectable, so the step can be saved without changing it.
+  const usable = (o: ProviderOption) => o.kind === saved?.kind || (connected(o) && (keys || o.kind === "mock"));
+  const kept = options.find((o) => o.kind === saved?.kind && !connected(o) && saved.has_credential);
   const chosen = form.values[`${group}.kind`] ?? saved?.kind ?? "mock";
   const fields = new Map<string, { field: ProviderField; kinds: number[]; choices: Set<string> }>();
   options.forEach((option, i) => {
     if (!usable(option)) return;
     for (const field of option.fields) {
+      if (field.secret && !connected(option)) continue;
       const entry = fields.get(field.name) ?? { field, kinds: [], choices: new Set<string>() };
       entry.kinds.push(i);
       field.options?.forEach((c) => entry.choices.add(c));
@@ -62,8 +69,9 @@ function providerSection(
   const name = `${group}.kind`;
   return html`<fieldset class="provider" id="${fieldId(name)}" tabindex="-1"><legend>${title}</legend>${form.errors[name] ? html`<p class="field-error">${form.errors[name]}</p>` : ""}
 <div class="kinds">${options.map(
-    (o, i) => html`<label class="check"><input type="radio" class="k${i}" name="${name}" value="${o.kind}"${o.kind === chosen ? raw(" checked") : ""}${usable(o) ? "" : raw(" disabled")}><span>${o.label}</span></label>`,
+    (o, i) => html`<label class="check"><input type="radio" class="k${i}" name="${name}" value="${o.kind}"${o.kind === chosen ? raw(" checked") : ""}${usable(o) ? "" : raw(" disabled")}><span>${o.label}${connected(o) ? "" : html`<small>Not connected yet</small>`}</span></label>`,
   )}</div>
+${kept ? html`<p class="hint">The keys you saved for ${kept.label} are kept while it stays selected.</p>` : ""}
 ${[...fields].map(([key, { field, kinds, choices }]) => {
     const fieldName = `${group}.${key}`;
     const label = field.required ? field.label : `${field.label} (optional)`;
@@ -104,7 +112,7 @@ function stepBody(state: SetupState, step: SetupStep, form: FormState): SafeHtml
       const t = state.tax;
       return [
         state.tax_preview ? taxTable(state.tax_preview) : emptyState("No rates to show yet.", html`<a href="/admin/setup/profile">Save your store profile first</a>, then the rates for your province appear here.`),
-        textField(form, "gst_hst_number", "GST/HST number", { value: t?.gst_hst_number ?? "", hint: "Leave empty if you are not registered." }),
+        textField(form, "gst_hst_number", "GST/HST number", { value: t?.gst_hst_number ?? "", required: true, hint: "A store that is not registered for GST/HST cannot use the till or online store yet, because both would charge the tax." }),
         textField(form, "provincial_tax_number", "Provincial tax number", { value: t?.provincial_tax_number ?? "", hint: "Only if your province has its own sales tax registration." }),
         html`<div id="f-confirmed" tabindex="-1">${checkbox("confirmed", "I have checked these taxes and they are right for my store", form.values.confirmed === "true" || (!Object.keys(form.values).length && !!t), "true", raw(" required"))}${form.errors.confirmed ? html`<p class="field-error">${form.errors.confirmed}</p>` : ""}</div>`,
       ];
@@ -126,8 +134,9 @@ function stepBody(state: SetupState, step: SetupStep, form: FormState): SafeHtml
       ], state.catalogue?.source ?? "empty");
     case "providers": {
       const { providers: saved, provider_options: options, credentials_available: keys } = state;
+      const needsKey = [...options.payments, ...options.email, ...options.shipping].some((o) => o.kind !== "mock" && CONNECTED_PROVIDERS.has(o.kind));
       return [
-        keys ? html`` : html`<p class="notice">Only practice services can be saved for now. Whoever hosts your store needs to set a credential key before real accounts can be connected.</p>`,
+        keys || !needsKey ? html`` : html`<p class="notice">Only practice services can be saved for now. Whoever hosts your store needs to set a credential key before real accounts can be connected.</p>`,
         providerSection(form, "payments", "Taking payments", options.payments, saved?.payments, keys),
         providerSection(form, "email", "Sending email", options.email, saved?.email, keys),
         providerSection(form, "shipping", "Shipping parcels", options.shipping, saved?.shipping, keys),
@@ -171,8 +180,10 @@ ${listed
 function publishStep(state: SetupState, form: FormState): SafeHtml {
   const steps = state.steps.filter((s) => s.step !== "publish");
   const missing = steps.filter((s) => s.required && !s.complete);
+  // Saved details for a service with no adapter do not make it work.
+  const unconnected = Object.values(state.providers ?? {}).some((p) => !CONNECTED_PROVIDERS.has(p.kind));
   return html`<ul class="checklist">${steps.map(
-    (s) => html`<li>${s.complete ? mark("ok", "Done") : s.required ? mark("warn", "Still needed") : mark("off", "Skipped")}<a href="${url`/admin/setup/${s.step}`}">${s.title}</a>${s.required ? "" : html`<span class="muted">optional</span>`}</li>`,
+    (s) => html`<li>${s.step === "providers" && unconnected ? mark("warn", "Not connected yet") : s.complete ? mark("ok", "Done") : s.required ? mark("warn", "Still needed") : mark("off", "Skipped")}<a href="${url`/admin/setup/${s.step}`}">${s.title}</a>${s.required ? "" : html`<span class="muted">optional</span>`}</li>`,
   )}</ul>
 ${state.published_at
     ? html`<p>${mark("ok", "Published")} Your online store is open.</p>`
@@ -201,6 +212,6 @@ export function setupPage(shell: Shell, state: SetupState, step: SetupStep, form
           html`<div class="actions wizard">${previous ? linkButton(url`/admin/setup/${previous}`, "Back") : ""}<button class="primary">Save and continue</button>${
             optional && next ? html`<a href="${url`/admin/setup/${next}`}">Skip for now</a>` : ""
           }</div>`,
-        ], { guard: true, className: step === "suppliers" || step === "tax" ? "form wide" : "form" }),
+        ], { guard: true, validate: step === "tax", className: step === "suppliers" || step === "tax" ? "form wide" : "form" }),
   ]);
 }

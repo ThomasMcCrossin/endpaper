@@ -22,6 +22,23 @@ function segmentRow(s: InspectorSegment): SafeHtml {
   )}</dl>${findingList(s.findings)}</div></li>`;
 }
 
+/** The page's segments, each joined with the separators of the envelope it came from. */
+function rawSegments({ envelopes, segments }: InspectorView): string {
+  // A page can start mid-file: an envelope begins at its ISA, two segments before its first transaction (ISA, GS, ST).
+  const first = segments[0]?.index ?? 0;
+  let envelope = [...envelopes].reverse().find((e) => {
+    const st = e.groups.flatMap((g) => g.transactions)[0]?.first_segment;
+    return st !== undefined && st - 2 <= first;
+  }) ?? envelopes[0];
+  if (!envelope) return "";
+  return segments.map((s) => {
+    // An ISA on the page says exactly where the next envelope starts.
+    if (s.id === "ISA") envelope = envelopes.find((e) => e.isa13 === s.elements[12]?.value) ?? envelope;
+    const { element, segment } = envelope!.delimiters;
+    return [s.id, ...s.elements.map((e) => e.value)].join(element) + segment.replace(/[\r\n]+$/, "");
+  }).join("\n");
+}
+
 /** `offset` counts segments skipped, so segment number N starts the page at offset N - 1. */
 export function inspector(view: InspectorView, basePath: string): SafeHtml {
   const shown = new Set(view.segments.map((s) => s.index));
@@ -29,10 +46,8 @@ export function inspector(view: InspectorView, basePath: string): SafeHtml {
   // Going back by what is shown can overlap on a short last page but never skips a segment.
   const size = view.next_offset === null ? view.segments.length : view.next_offset - view.offset;
   const previous = view.offset > 0 ? Math.max(0, view.offset - Math.max(1, size)) : null;
-  const delimiters = view.envelopes[0]?.delimiters;
-  const rawText = delimiters
-    ? view.segments.map((s) => [s.id, ...s.elements.map((e) => e.value)].join(delimiters.element) + delimiters.segment.replace(/[\r\n]+$/, "")).join("\n")
-    : "";
+  const separators = [...new Map(view.envelopes.map((e) => [JSON.stringify(e.delimiters), e.delimiters])).values()];
+  const rawText = rawSegments(view);
 
   const paging = view.offset > 0 || view.next_offset !== null
     ? html`<nav class="pager" aria-label="Segment pages">${previous === null ? "" : html`<a href="${basePath}?offset=0#wire">First</a><a href="${basePath}?offset=${previous}#wire">Previous</a>`}
@@ -41,9 +56,9 @@ ${view.next_offset === null ? "" : html`<a href="${basePath}?offset=${view.next_
     : "";
 
   return html`<div class="inspector">
-<p class="muted">${view.ok ? mark("ok", "Readable X12") : mark("bad", "Framing error")} ${byteSize(view.byte_length)}, ${view.segment_total} segments${
-    delimiters ? html`. Separators: element <code>${delimiters.element}</code> component <code>${delimiters.component}</code> segment <code>${JSON.stringify(delimiters.segment).slice(1, -1)}</code>` : ""
-  }</p>
+<p class="muted">${view.ok ? mark("ok", "Readable X12") : mark("bad", "Framing error")} ${byteSize(view.byte_length)}, ${view.segment_total} segments${separators.map(
+    (d, i) => html`${i ? "; also" : ". Separators:"} element <code>${d.element}</code> component <code>${d.component}</code> segment <code>${JSON.stringify(d.segment).slice(1, -1)}</code>`,
+  )}</p>
 ${findingList(view.file_findings)}
 ${view.raw_preview === null ? "" : html`<h3>Start of the file, as text</h3><pre class="raw">${view.raw_preview}</pre>`}
 ${view.envelopes.length ? html`<ul class="tree" aria-label="Envelopes">${view.envelopes.map(

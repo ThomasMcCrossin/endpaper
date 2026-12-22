@@ -1,8 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import {
-  ADMIN_JS, brandCss, closedStorePage, countPage, errorPage, filePage, html, inboundPage, inspector, invoicesPage, loginPage, openOrdersPage, orderFormPage, orderPage, ordersPage,
-  outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, raw, receiptPage, setupPage, shipmentPage, shipmentsPage, shopOrdersPage, SETUP_STEPS, url,
-  type OpenOrder, type OrderStatus, type OutboundStatus, type Receipt,
+  ADMIN_JS, brandCss, closedStorePage, CONNECTED_PROVIDERS, countPage, errorPage, filePage, html, inboundPage, inspector, invoicesPage, loginPage, openOrdersPage, orderFormPage, orderPage, ordersPage,
+  outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, raw, receiptPage, setupPage, shipmentPage, shipmentsPage, shopOrdersPage, SETUP_STEPS, taxReviewPage, url,
+  type InspectorView, type OpenOrder, type OrderStatus, type OutboundStatus, type Receipt, type SetupState, type TaxReviewItem,
 } from "../src/index.ts";
 import { directory, file, order, outbound, overview, partner, setup, shell, shopOrder, view } from "./fixtures.ts";
 
@@ -181,6 +181,16 @@ describe("forms", () => {
     expect(page).not.toContain("hunter2");
   });
 
+  it("keeps a directory entry's defaults until the supplier form is submitted", () => {
+    const ticked = (values: Record<string, string>) => {
+      const page = partnerFormPage(shell, { partner: null, directory, form: { values, errors: {} } });
+      return [...page.matchAll(/type="checkbox" name="([^"]+)" value="([^"]+)" checked/g)].map((m) => (m[1] === "documents" ? m[2] : m[1]));
+    };
+    const prefill = { distributor_id: "maple", name: "Maple Book Distribution", san: "2000024" };
+    expect(ticked(prefill)).toEqual(["850", "855", "856", "auto_997"]);
+    expect(ticked({ ...prefill, environment: "sandbox", "transport.kind": "manual" })).toEqual([]);
+  });
+
   it("wires errors on dotted order lines and keeps eight blank rows", () => {
     const blank = orderFormPage(shell, { order: null, partners: [partner()], form: noForm });
     expect(blank.match(/name="lines\.\d+\.isbn13"/g)).toHaveLength(8);
@@ -320,12 +330,56 @@ describe("setup wizard for a brand-new store", () => {
   });
 
   it("posts each provider field once and disables real providers without a credential key", () => {
+    // As a branch that ships these adapters would.
+    for (const kind of ["cardco", "cardco_connect"]) CONNECTED_PROVIDERS.add(kind);
+    onTestFinished(() => { for (const kind of ["cardco", "cardco_connect"]) CONNECTED_PROVIDERS.delete(kind); });
     const page = setupPage(shell, setup({ credentials_available: true }), "providers", noForm);
     expect(page.match(/name="payments\.secret_key"/g)).toHaveLength(1);
     expect(page).toContain("pf for-k1 for-k2");
     const locked = setupPage(shell, setup(), "providers", noForm);
     expect(locked).not.toContain('name="payments.secret_key"');
     expect(locked).toContain('value="cardco" disabled');
+  });
+
+  it("offers only connected services to a new store and takes no keys for the rest", () => {
+    const page = setupPage(shell, setup({ credentials_available: true }), "providers", noForm);
+    expect(page).toContain('value="mock" checked>');
+    for (const kind of ["cardco", "cardco_connect"]) expect(page).toContain(`value="${kind}" disabled`);
+    expect(page.match(/Not connected yet/g)).toHaveLength(2);
+    for (const name of ["secret_key", "account_id", "environment"]) expect(page).not.toContain(`name="payments.${name}"`);
+    expect(page).not.toContain('type="password"');
+    expect(setupPage(shell, setup(), "providers", noForm)).not.toContain("credential key");
+  });
+
+  it("lets a store that saved an unconnected service save the step again without its keys", () => {
+    const saved: SetupState["providers"] = {
+      payments: { kind: "cardco", settings: { environment: "live" }, has_credential: true },
+      email: { kind: "mock", settings: {}, has_credential: false },
+      shipping: { kind: "mock", settings: {}, has_credential: false },
+    };
+    for (const credentials_available of [true, false]) {
+      const page = setupPage(shell, setup({ providers: saved, credentials_available }), "providers", noForm);
+      expect(page).toContain('value="cardco" checked>');
+      expect(page).toContain('value="cardco_connect" disabled');
+      expect(page).toMatch(/name="payments\.environment"[\s\S]*?<option value="live" selected>/);
+      expect(page).not.toContain('name="payments.secret_key"');
+      expect(page).toContain("keys you saved for Card processor are kept");
+    }
+    const state = setup({ providers: saved });
+    for (const s of state.steps) s.complete = true;
+    const list = setupPage(shell, state, "publish", noForm);
+    expect(list).toMatch(/Not connected yet<\/span><a href="\/admin\/setup\/providers"/);
+    expect(list).toMatch(/Done<\/span><a href="\/admin\/setup\/tax"/);
+  });
+
+  it("requires a GST/HST number and says what an unregistered store cannot do", () => {
+    const page = setupPage(shell, setup(), "tax", noForm);
+    expect(page).toMatch(/name="gst_hst_number"[^>]* required/);
+    expect(page).toContain("cannot use the till or online store yet, because both would charge the tax");
+    expect(page).not.toContain("Leave empty if you are not registered");
+    // The attribute does nothing on a form marked novalidate.
+    expect(page).not.toContain("novalidate");
+    expect(setupPage(shell, setup(), "profile", noForm)).toContain("novalidate");
   });
 
   it("lists directory suppliers plus one blank row", () => {
@@ -349,7 +403,69 @@ describe("setup wizard for a brand-new store", () => {
   });
 });
 
+describe("public pages", () => {
+  it("says the store is closed in English and French", () => {
+    const page = closedStorePage("Northern Leaf Books");
+    expect(page).toContain('<p lang="en-CA">Our online store is not open yet.');
+    expect(page).toContain('<p lang="fr-CA">Notre boutique en ligne');
+  });
+
+  it("gives the error page's fixed text in both languages", () => {
+    const page = errorPage({ status: 404, title: "Page not found", message: "Gone.", store_name: "Northern Leaf Books" });
+    expect(page).toContain('<span lang="fr-CA">Erreur 404</span>');
+    expect(page).toContain('<span lang="en-CA">Back to the overview</span> · <span lang="fr-CA">Retour');
+  });
+});
+
+describe("tax class review", () => {
+  const held = (over: Partial<TaxReviewItem> = {}): TaxReviewItem => ({
+    id: 7, key: "isbn:9780000000019", isbn13: "9780000000019", sku: null, title: "Small Harbours", contributors: null, publisher: null,
+    format: "Paperback", product_type: null, price_cents: 2499, tax_class: "needs_review", publication_date: null, on_hand: 2, ...over,
+  });
+  const items = [held(), held({ id: 8, key: "sku:2", isbn13: null, sku: "S-2", title: "Winter Birds" })];
+
+  it("posts one labelled form per item with the key and the chosen class", () => {
+    const page = taxReviewPage(shell, { items, next_cursor: "8" }, noForm);
+    expect(posts(page)).toEqual(["/admin/catalogue/tax-class", "/admin/catalogue/tax-class"]);
+    for (const form of page.match(/<form method="post" action="\/admin\/catalogue[\s\S]*?<\/form>/g)!) {
+      expect([...form.matchAll(/ name="([^"]+)"/g)].map((m) => m[1])).toEqual(["key", "tax_class"]);
+    }
+    expect([...page.matchAll(/<option value="([^"]*)"/g)].slice(0, 4).map((m) => m[1])).toEqual(["", "book", "standard", "zero"]);
+    expect(page).toContain('<label for="f-tax-class-7">Sales tax for Small Harbours</label>');
+    expect(page).toContain('<label for="f-tax-class-8">Sales tax for Winter Birds</label>');
+    expect(page).toContain('href="/admin/catalogue/tax-review?cursor=8"');
+  });
+
+  it("shows what failed, and has an empty state", () => {
+    const failed = taxReviewPage(shell, { items, next_cursor: null }, { values: { key: "sku:2", tax_class: "zero" }, errors: { tax_class: "Pick another." }, message: "Choose a tax class." });
+    expect(failed).toContain("Pick another.");
+    expect(failed.match(/<option value="zero" selected>/g)).toHaveLength(1);
+    expect(taxReviewPage(shell, { items: [], next_cursor: null }, noForm)).toContain('class="empty"');
+  });
+
+  it("stays inert with hostile data", () => {
+    expectInert(taxReviewPage(shell, { items: [held({ key: EVIL, title: EVIL, isbn13: EVIL, format: EVIL })], next_cursor: EVIL }, { values: { key: EVIL }, errors: { [EVIL]: EVIL }, message: EVIL }));
+  });
+});
+
 describe("inspector and shipments", () => {
+  it("writes each envelope's segments with its own separators", () => {
+    const one = view();
+    const two: InspectorView = view({
+      segment_total: 18,
+      envelopes: [one.envelopes[0]!, { ...one.envelopes[0]!, isa13: "000000018", delimiters: { element: "|", component: ":", segment: "!" },
+        groups: [{ ...one.envelopes[0]!.groups[0]!, transactions: [{ st01: "855", st02: "0001", first_segment: 12, segment_count: 5, ok: true }] }] }],
+      segments: [...one.segments, ...one.segments.map((s) => ({ ...s, index: s.index + 9, elements: s.elements.map((e, i) => (s.id === "ISA" && i === 12 ? { ...e, value: "000000018" } : e)) }))],
+    });
+    const rawText = (data: InspectorView) => /id="raw-text" tabindex="0">([\s\S]*?)<\/pre>/.exec(String(inspector(data, "/admin/edi/files/f2")))![1]!;
+    const text = rawText(two);
+    expect(text).toContain("ST*855*0001~");
+    expect(text).toContain("ISA|00|");
+    expect(text).toContain("IEA|1|000000017!");
+    // A later page holds no ISA to go by.
+    expect(rawText({ ...two, offset: 11, segments: two.segments.slice(11, 13) })).toBe("ST|855|0001!\nBAK|00|AC|NL-1042|20261214!");
+  });
+
   const page = (over: Parameters<typeof view>[0]) => String(inspector(view(over), "/admin/edi/files/f2"));
 
   it("pages by segment offset", () => {

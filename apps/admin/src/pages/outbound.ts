@@ -1,4 +1,4 @@
-import { html, raw, url, type SafeHtml } from "../html.ts";
+import { html, url, type SafeHtml } from "../html.ts";
 import { byteSize, documentName, environmentName, when } from "../format.ts";
 import type { InspectorView, OutboundInterchange, OutboundStatus, Page } from "../models.ts";
 import { action, emptyState, environmentMark, facts, layout, linkButton, mark, pageHead, pager, section, table, type Shell } from "../ui.ts";
