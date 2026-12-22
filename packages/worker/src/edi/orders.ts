@@ -6,7 +6,7 @@ import { type TenantContext, nowIso } from "../context.ts";
 import { cursorId, type PageRequest, pageLimit, readSetting, toPage, writeSetting } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { invalid, parseInput, storeIdentity } from "./partners.ts";
-import { lineProgress } from "./reconcile.ts";
+import { lineProgress, receivedCopies } from "./reconcile.ts";
 
 export interface OrderRow {
   id: string; partner_id: string; po_number: string; order_date: string; currency: "CAD" | "USD";
@@ -198,7 +198,7 @@ function summary(row: NamedOrderRow): OrderSummary {
 export function getOrder(ctx: TenantContext, id: string): OrderDetail {
   const row = ctx.sql.get<NamedOrderRow>(`${NAMED} WHERE id = ?`, id);
   if (!row) throw notFound("The purchase order");
-  const progress = lineProgress(ctx, id);
+  const progress = lineProgress(ctx, id), received = receivedCopies(ctx, id);
   const documents = ctx.sql.all<{ transaction_id: string; file_id: string; st01: string; reference: string; status: TransactionStatus; received_at: string }>(
     `SELECT t.id AS transaction_id, t.file_id, t.st01, t.reference, t.status, t.received_at
      FROM transaction_orders o CROSS JOIN transactions t ON t.id = o.transaction_id WHERE o.order_id = ? ORDER BY o.transaction_id`,
@@ -211,6 +211,7 @@ export function getOrder(ctx: TenantContext, id: string): OrderDetail {
       ...line,
       ordered: qty,
       ...(progress.get(line.isbn13) ?? { acknowledged: null, backordered: 0, cancelled: 0, substituted: 0, shipped: 0, invoiced: 0 }),
+      received: received.get(line.isbn13) ?? 0,
     })),
     exceptions: JSON.parse(row.exceptions) as OrderException[],
     documents,

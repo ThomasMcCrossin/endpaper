@@ -1,12 +1,25 @@
 import { describe, expect, it } from "vitest";
 import {
-  ADMIN_JS, brandCss, closedStorePage, errorPage, filePage, html, inboundPage, inspector, invoicesPage, loginPage, orderFormPage, orderPage, ordersPage,
-  outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, raw, setupPage, shipmentPage, shipmentsPage, shopOrdersPage, SETUP_STEPS, url,
-  type OrderStatus, type OutboundStatus,
+  ADMIN_JS, brandCss, closedStorePage, countPage, errorPage, filePage, html, inboundPage, inspector, invoicesPage, loginPage, openOrdersPage, orderFormPage, orderPage, ordersPage,
+  outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, raw, receiptPage, setupPage, shipmentPage, shipmentsPage, shopOrdersPage, SETUP_STEPS, url,
+  type OpenOrder, type OrderStatus, type OutboundStatus, type Receipt,
 } from "../src/index.ts";
 import { directory, file, order, outbound, overview, partner, setup, shell, shopOrder, view } from "./fixtures.ts";
 
 const EVIL = `"'><script>alert(1)</script><img src=x onerror=alert(2)>`;
+const toCount = (over: Partial<OpenOrder> = {}): OpenOrder => ({
+  id: "r1", partner_id: "p1", partner_name: "Maple Book Distribution", po_number: "NL-1042", order_date: "2026-12-14", status: "shipping",
+  ordered: 8, expected: 5, received: 1, outstanding: 7, shipments: [{ transaction_id: "t2", shipment_id: "SHP-7781", carton_count: 2 }],
+  lines: [
+    { isbn13: "9780000000019", title: "Small Harbours", ordered: 6, acknowledged: 6, expected: 5, received: 1, outstanding: 5, in_catalogue: true, price_cents: 2499 },
+    { isbn13: "9780000000026", title: "Winter Birds", ordered: 2, acknowledged: null, expected: 0, received: 0, outstanding: 2, in_catalogue: false, price_cents: 3200 },
+  ],
+  ...over,
+});
+const receipt = (over: Partial<Receipt> = {}): Receipt => ({
+  id: "rc1", command_id: "c1", order_id: "r1", po_number: "NL-1042", order_status: "shipping", reference: null, unit_count: 3, received_at: "2026-12-21T14:05:00Z",
+  lines: [{ isbn13: "9780000000019", title: "Small Harbours", quantity: 3, on_hand: 7, on_order: true, added: false, needs_review: false }], ...over,
+});
 const noForm = { values: {}, errors: {} };
 const posts = (page: string) => [...page.matchAll(/<form method="post" action="([^"]*)"/g)].map((m) => m[1]!).filter((target) => target !== "/admin/logout");
 
@@ -53,6 +66,10 @@ describe("escaping", () => {
       ordersPage(s, { items: [o], next_cursor: EVIL }, { status: EVIL, partner_id: EVIL }, [p]),
       orderFormPage(s, { order: o, partners: [p], form, next_po: EVIL }),
       orderPage(s, o),
+      openOrdersPage(s, { items: [toCount({ id: EVIL, po_number: EVIL, partner_name: EVIL })], next_cursor: EVIL }),
+      countPage(s, { order: toCount({ id: EVIL, po_number: EVIL, partner_name: EVIL, shipments: [{ transaction_id: EVIL, shipment_id: EVIL, carton_count: 1 }],
+        lines: [{ ...toCount().lines[1]!, title: EVIL, isbn13: EVIL }] }), command_id: EVIL, form }),
+      receiptPage(s, receipt({ order_id: EVIL, po_number: EVIL, reference: EVIL, lines: [{ ...receipt().lines[0]!, title: EVIL, isbn13: EVIL }] })),
       outboundDetailPage(s, outbound({ id: EVIL, partner_name: EVIL, filename: EVIL, references: [EVIL], ack_issues: [EVIL], last_error: EVIL, status: "unknown" }), bad),
       filePage(s, f, bad),
       loginPage({ store_name: EVIL, error: EVIL }),
@@ -223,6 +240,59 @@ describe("online orders", () => {
   });
 });
 
+describe("counting deliveries", () => {
+  const count = (order: OpenOrder | null, form = noForm as { values: Record<string, string>; errors: Record<string, string> }) =>
+    countPage({ ...shell, path: "/admin/receiving/r1" }, { order, command_id: "c1", form });
+
+  it("lists what is still to come, and says when there is no shipping notice", () => {
+    const page = openOrdersPage(shell, { items: [toCount(), toCount({ id: "r2", expected: null })], next_cursor: "c2" });
+    expect(page).toContain('href="/admin/receiving/r1"');
+    expect(page.match(/No notice/g)).toHaveLength(1);
+    expect(page).toContain('href="/admin/receiving?cursor=c2"');
+  });
+
+  it("shows the notice as a hint and never fills in a count from it", () => {
+    const page = count(toCount());
+    expect(posts(page)).toEqual(["/admin/receiving"]);
+    expect(page).toMatch(/href="\/admin\/receiving" aria-current="page"/);
+    expect(page).toContain('name="command_id" value="c1"');
+    expect(page).toContain('name="order_id" value="r1"');
+    expect(page).toContain('href="/admin/edi/shipments/t2"');
+    const counts = [...page.matchAll(/name="lines\.\d+\.quantity" type="text" value="([^"]*)"/g)].map((m) => m[1]);
+    expect(counts.length).toBeGreaterThan(2);
+    expect(counts.every((value) => value === "")).toBe(true);
+  });
+
+  it("asks for a title, price and tax class only for a book that is new to the catalogue", () => {
+    const page = count(toCount());
+    expect(page).not.toContain('name="lines.0.price"');
+    expect(page).toMatch(/name="lines\.1\.title"[^>]*value="Winter Birds"/);
+    expect(page).toMatch(/name="lines\.1\.price"[^>]*value="32\.00"/);
+  });
+
+  it("keeps a typed count with its book when the list has changed", () => {
+    const page = count(toCount(), { values: { "lines.0.isbn13": "9780000000026", "lines.0.quantity": "2x" }, errors: { "lines.0.quantity": "Enter a whole number." } });
+    expect(page).toMatch(/name="lines\.0\.isbn13" value="9780000000026">[\s\S]*?name="lines\.0\.quantity"[^>]*value="2x"/);
+    expect(page).toMatch(/name="lines\.1\.isbn13" value="9780000000019"/);
+    expect(page).toContain('href="#f-lines-0-quantity"');
+  });
+
+  it("takes a delivery without an order", () => {
+    const page = count(null);
+    expect(page).not.toContain('name="order_id"');
+    expect(page.match(/name="lines\.\d+\.isbn13"/g)).toHaveLength(8);
+  });
+
+  it("confirms what was added and what to do next", () => {
+    const page = receiptPage(shell, receipt());
+    expect(page).toContain("3 copies added to stock");
+    expect(page).toContain('href="/admin/receiving/r1"');
+    expect(page).not.toContain("Tax not set");
+    expect(receiptPage(shell, receipt({ order_status: "complete" }))).not.toContain('href="/admin/receiving/r1"');
+    expect(receiptPage(shell, receipt({ lines: [{ ...receipt().lines[0]!, needs_review: true, added: true }] }))).toContain("Tax not set");
+  });
+});
+
 describe("setup wizard for a brand-new store", () => {
   it.each([...SETUP_STEPS])("renders %s", (step) => {
     const page = setupPage({ ...shell, published: false, path: `/admin/setup/${step}` }, setup(), step, noForm);
@@ -273,7 +343,7 @@ describe("setup wizard for a brand-new store", () => {
     const none = { items: [], next_cursor: null };
     for (const page of [
       overviewPage(shell, overview({ attention: [], partners: [], recent_inbound: [], recent_outbound: [] })),
-      partnersPage(shell, [], []), ordersPage(shell, none, {}, []), outboundPage(shell, none), inboundPage(shell, none), shipmentsPage(shell, none), invoicesPage(shell, none),
+      partnersPage(shell, [], []), ordersPage(shell, none, {}, []), outboundPage(shell, none), inboundPage(shell, none), shipmentsPage(shell, none), invoicesPage(shell, none), openOrdersPage(shell, none),
     ]) expect(page).toContain('class="empty"');
   });
 });

@@ -162,6 +162,29 @@ The Worker serves the till app at `/pos/`; there is nothing else to host. The pa
 
 The app is embedded in `src/pos-app.generated.ts`, which is committed. After changing anything it is built from (`packages/pos`, or what that imports), run `npm run build:till --workspace @endpaper/worker` and commit the result; a test fails until you do. `npm run dev`, `check` and `deploy` run it first.
 
+## Receiving deliveries
+
+Stock goes up only when someone counts the books. A supplier's shipping notice (856) shows what should be in the box; it never changes stock.
+
+| Request | What it does |
+|---|---|
+| `GET /api/receiving/open?limit=&cursor=` | Sent orders with copies still to count, newest first |
+| `GET /api/receiving/open/:id` | One order, book by book: ordered, expected from shipping notices, counted and outstanding |
+| `POST /api/receiving` | Add a count to stock |
+| `GET /api/receiving/receipts/:id` | What one count added |
+
+```bash
+curl https://books.example.com/api/receiving -H "authorization: Bearer $OWNER_KEY" -H "content-type: application/json" \
+  -d '{"command_id": "count-0001", "order_id": "…", "reference": "Packing slip 12", "lines": [{"isbn13": "9780000000019", "quantity": 2}]}'
+```
+
+- `command_id` names one count. It answers 201 when recorded. Sending the same count again answers 200 with the same receipt and adds nothing; a different count under the same id is refused.
+- Leave out `order_id` for a delivery with no purchase order, including extra copies for a finished order.
+- Books that are not on the order, such as extras and substitutes, can be counted against it.
+- Copies go to the location that holds the most. An item that was never counted becomes counted.
+- A book missing from the catalogue is added to it. Its title and price come from the line (`title`, `price_cents`), or from the order when it has a description and a Canadian list price. Without a `tax_class` (`book`, `standard` or `zero`), the till and shop leave it out until you [settle one](#importing-a-catalogue).
+- One problem in any line means nothing is added.
+
 ## Online store
 
 Publishing in the setup wizard opens the shop at `/`, in English and French. Before that, visitors see a closed page. It lists every item with an ISBN and a settled tax class. Items with none in stock are shown as special orders.
@@ -180,7 +203,7 @@ The wizard saves the choices. The adapters that take payments, send email, ship 
 
 ## What it costs to run
 
-Durable Objects bill each SQLite row visited. Lists and most shop pages read one page from an index, a shop search visits its matches, the work queue reads only open items, and a store with nothing due has no alarm. An import preview, an import and a till catalogue download each read the whole catalogue. Every response carries `x-endpaper-rows-read`, and the tests fail a query that scans a table that grows.
+Durable Objects bill each SQLite row visited. Lists and most shop pages read one page from an index, the list of orders to count also reads each listed order's lines, a shop search visits its matches, the work queue reads only open items, and a store with nothing due has no alarm. An import preview, an import and a till catalogue download each read the whole catalogue. Every response carries `x-endpaper-rows-read`, and the tests fail a query that scans a table that grows.
 
 ## Tests
 

@@ -1,5 +1,5 @@
-// What the applied documents say about an order, against what was ordered. `reconcile` is pure and
-// ignores the order facts arrive in; `recomputeOrder` stores its answer.
+// What the applied documents say about an order, and what has been counted, against what was ordered.
+// `reconcile` is pure and ignores the order facts arrive in; `recomputeOrder` stores its answer.
 import type { ExceptionCode, OrderException, OrderStatus } from "@endpaper/admin";
 import { type TenantContext, nowIso } from "../context.ts";
 
@@ -38,8 +38,13 @@ const CODE_ORDER: readonly ExceptionCode[] = [
   "SHIPPED_OVER_ORDER", "SHIPPED_NOT_ACKNOWLEDGED", "INVOICED_NOT_SHIPPED", "INVOICED_OVER_SHIPPED",
   "PRICE_ABOVE_ORDER", "NOT_ORDERED", "INVOICE_ARITHMETIC", "CURRENCY_MISMATCH",
 ];
-/** Expected answers from a supplier, which do not stop an order from being complete. */
-const SETTLED: ReadonlySet<ExceptionCode> = new Set(["BACKORDERED", "CANCELLED", "SUBSTITUTED", "ACK_SHORT"]);
+/**
+ * Exceptions which do not stop an order from being complete: expected answers from a supplier, and
+ * doubts about whether or how many books will arrive, which completion's count of them settles.
+ */
+const SETTLED: ReadonlySet<ExceptionCode> = new Set([
+  "BACKORDERED", "CANCELLED", "SUBSTITUTED", "ACK_SHORT", "NOT_ACKNOWLEDGED", "SHIPPED_OVER_ORDER", "SHIPPED_NOT_ACKNOWLEDGED",
+]);
 
 const none = (): LineProgress => ({ acknowledged: null, backordered: 0, cancelled: 0, substituted: 0, shipped: 0, invoiced: 0 });
 const byText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
@@ -70,13 +75,30 @@ function progressOf(facts: readonly OrderFact[]): Map<string, LineProgress> {
   return out;
 }
 
+/**
+ * Copies the supplier is replacing that have not been counted. The replacement's ISBN is not on the order, so
+ * any counted copy beyond what its own line is due stands for one.
+ */
+export function substitutesToCome(lines: readonly { isbn13: string; qty: number }[], progress: ReadonlyMap<string, LineProgress>, received: ReadonlyMap<string, number>): number {
+  let substituted = 0, surplus = [...received.values()].reduce((sum, count) => sum + count, 0);
+  for (const { isbn13, qty } of lines) {
+    const p = progress.get(isbn13) ?? none();
+    substituted += Math.min(p.substituted, qty);
+    surplus -= Math.min(received.get(isbn13) ?? 0, Math.max(0, qty - p.cancelled - p.substituted));
+  }
+  return Math.max(0, substituted - surplus);
+}
+
 /** Compares exact dollar fractions with whole cents, so no amount passes through a float. */
 function above(numerator: string | null, denominator: string | null, cents: number): boolean {
   if (numerator === null || denominator === null) return false;
   return BigInt(numerator) * 100n > BigInt(cents) * BigInt(denominator);
 }
 
-export function reconcile({ order, lines, facts }: { order: ReconcileOrder; lines: readonly ReconcileLine[]; facts: readonly OrderFact[] }): { status: OrderStatus; exceptions: OrderException[] } {
+/** `received` is the copies counted for each ISBN. It is never added to what the documents say shipped. */
+export function reconcile({ order, lines, facts, received = new Map() }: {
+  order: ReconcileOrder; lines: readonly ReconcileLine[]; facts: readonly OrderFact[]; received?: ReadonlyMap<string, number>;
+}): { status: OrderStatus; exceptions: OrderException[]; counted: boolean } {
   const sorted = [...facts].sort((a, b) => byText(a.transaction_id, b.transaction_id) || a.ordinal - b.ordinal);
   const progress = progressOf(sorted);
   const has855 = sorted.some((fact) => fact.st01 === "855");
@@ -100,13 +122,15 @@ export function reconcile({ order, lines, facts }: { order: ReconcileOrder; line
 
   const ordered = new Set(lines.map((line) => line.isbn13));
   const inOrder = [...lines].sort((a, b) => a.line_no - b.line_no);
-  let complete = inOrder.length > 0;
+  let counted = inOrder.length > 0; // nothing is left to count
   inOrder.forEach((line, at) => {
     const isbn = line.isbn13;
     const p = progress.get(isbn) ?? none();
     const answered = p.acknowledged !== null;
     const accounted = (p.acknowledged ?? 0) + p.backordered + p.cancelled + p.substituted;
-    const outstanding = line.qty - p.shipped - p.cancelled - p.substituted;
+    const arrived = received.get(isbn) ?? 0;
+    const due = Math.max(0, line.qty - p.cancelled - p.substituted);
+    const outstanding = due - Math.max(p.shipped, arrived); // neither shipped nor arrived
     const say = (code: ExceptionCode, message: string, transaction_id: string | null = null) => add(at, code, `Line ${line.line_no} (${isbn}): ${message}`, isbn, transaction_id);
 
     if (has855 && !answered) say("NOT_ACKNOWLEDGED", "the supplier's acknowledgement leaves this book out. Ask them whether it is coming.");
@@ -120,7 +144,11 @@ export function reconcile({ order, lines, facts }: { order: ReconcileOrder; line
 
     for (const fact of sorted) {
       if (fact.st01 !== "810" || fact.isbn13 !== isbn) continue;
-      if (p.invoiced > 0 && p.shipped === 0)
+      // Once copies are counted the bill is checked against them alone: a shipment notice may never come.
+      if (arrived > 0) {
+        if (p.invoiced > arrived)
+          say("INVOICED_OVER_SHIPPED", `billed for ${p.invoiced} copies but ${arrived} have been counted. Do not pay for the rest unless they arrive.`, fact.transaction_id);
+      } else if (p.invoiced > 0 && p.shipped === 0)
         say("INVOICED_NOT_SHIPPED", `billed for ${p.invoiced} copies with no shipment notice. Do not pay until the books arrive.`, fact.transaction_id);
       else if (p.shipped > 0 && p.invoiced > p.shipped)
         say("INVOICED_OVER_SHIPPED", `billed for ${p.invoiced} copies but ${p.shipped} shipped. Ask the supplier for a credit.`, fact.transaction_id);
@@ -130,8 +158,9 @@ export function reconcile({ order, lines, facts }: { order: ReconcileOrder; line
       if (overpriced && (!fact.currency || fact.currency === order.currency))
         say("PRICE_ABOVE_ORDER", `the invoice's ${line.price_basis === "NT" ? "net" : "list"} price is higher than the order's. Check it with the supplier before paying.`, fact.transaction_id);
     }
-    if (outstanding > 0 || p.invoiced !== p.shipped) complete = false;
+    if (arrived < due) counted = false;
   });
+  if (substitutesToCome(lines, progress, received) > 0) counted = false;
 
   const extras = lines.length + 1;
   for (const fact of sorted) {
@@ -147,10 +176,10 @@ export function reconcile({ order, lines, facts }: { order: ReconcileOrder; line
 
   let status: OrderStatus;
   if (order.status === "draft" || order.status === "frozen") status = order.status;
-  else if (order.ack_result === "rejected" && !sorted.length) status = "rejected";
-  else if (complete && exceptions.every((e) => SETTLED.has(e.code))) status = "complete";
+  else if (order.ack_result === "rejected" && !sorted.length && ![...received.values()].some((n) => n > 0)) status = "rejected";
+  else if (counted && exceptions.every((e) => SETTLED.has(e.code))) status = "complete";
   else status = has810 ? "invoiced" : has856 ? "shipping" : has855 ? "acknowledged" : "sent";
-  return { status, exceptions };
+  return { status, exceptions, counted };
 }
 
 function readFacts(ctx: TenantContext, order_id: string): OrderFact[] {
@@ -163,6 +192,12 @@ function readFacts(ctx: TenantContext, order_id: string): OrderFact[] {
 /** Copies at each step for every ISBN the applied documents name. */
 export function lineProgress(ctx: TenantContext, order_id: string): Map<string, LineProgress> {
   return progressOf(readFacts(ctx, order_id));
+}
+
+/** Copies counted for every ISBN with a count against the order. */
+export function receivedCopies(ctx: TenantContext, order_id: string): Map<string, number> {
+  const rows = ctx.sql.all<{ isbn13: string; received: number }>("SELECT isbn13, received FROM order_received WHERE order_id = ?", order_id);
+  return new Map(rows.map((row) => [row.isbn13, row.received]));
 }
 
 /** An invoice agrees when nothing on any of its orders is held against it and every PO it names is ours. */
@@ -190,10 +225,10 @@ export function recomputeOrder(ctx: TenantContext, order_id: string): void {
       "SELECT line_no, isbn13, qty, price_basis, unit_price_cents FROM order_lines WHERE order_id = ? ORDER BY line_no", order_id,
     );
     const facts = readFacts(ctx, order_id);
-    const { status, exceptions } = reconcile({ order, lines, facts });
+    const { status, exceptions, counted } = reconcile({ order, lines, facts, received: receivedCopies(ctx, order_id) });
     ctx.sql.run(
-      "UPDATE orders SET status = ?, exceptions = ?, exception_count = ?, updated_at = ? WHERE id = ?",
-      status, JSON.stringify(exceptions), exceptions.length, nowIso(ctx), order_id,
+      "UPDATE orders SET status = ?, exceptions = ?, exception_count = ?, counted = ?, updated_at = ? WHERE id = ?",
+      status, JSON.stringify(exceptions), exceptions.length, Number(counted), nowIso(ctx), order_id,
     );
     for (const id of new Set(facts.filter((f) => f.st01 === "810").map((f) => f.transaction_id))) refreshInvoiceMatch(ctx, id);
   });

@@ -76,6 +76,7 @@ export interface DirectoryEntry {
 
 /**
  * draft -> frozen (its 850 bytes are fixed) -> sent -> acknowledged -> shipping -> invoiced -> complete.
+ * Documents move an order as far as invoiced. Counting the books makes it complete, unless every copy was cancelled.
  * A cancelled interchange returns its orders to draft.
  */
 export type OrderStatus = "draft" | "frozen" | "sent" | "acknowledged" | "shipping" | "invoiced" | "complete" | "rejected";
@@ -110,6 +111,8 @@ export interface OrderLine {
   substituted: number;
   shipped: number;
   invoiced: number;
+  /** Copies counted by hand. Never taken from a document. */
+  received: number;
 }
 
 export type ExceptionCode =
@@ -287,6 +290,73 @@ export interface Invoice {
   /** `matched` agrees with the order and the shipment and adds up. */
   match: "matched" | "exceptions" | "held";
   received_at: string;
+}
+
+// --- Counting deliveries into stock --------------------------------------------------------------
+
+export interface OpenOrderLine {
+  isbn13: string;
+  title: string;
+  /** 0 for a book that a shipping notice or a count names but the order does not. */
+  ordered: number;
+  acknowledged: number | null;
+  /** Copies the shipping notices (856) list. A hint only: null when no notice has come for this order. */
+  expected: number | null;
+  /** Copies counted so far. */
+  received: number;
+  /** Copies still to come: ordered less counted, cancelled and substituted. */
+  outstanding: number;
+  in_catalogue: boolean;
+  /** The selling price: the catalogue's, else the order's Canadian list price, else null. */
+  price_cents: number | null;
+}
+/** A purchase order with copies still to count. */
+export interface OpenOrder {
+  id: string;
+  partner_id: string;
+  partner_name: string;
+  po_number: string;
+  order_date: string;
+  status: OrderStatus;
+  ordered: number;
+  expected: number | null;
+  received: number;
+  /** The lines' copies still to come, and substitutes not yet counted. */
+  outstanding: number;
+  shipments: { transaction_id: string; shipment_id: string; carton_count: number }[];
+  lines: OpenOrderLine[];
+}
+
+export interface ReceiptLine {
+  isbn13: string;
+  title: string;
+  quantity: number;
+  /** Stock right after this count. */
+  on_hand: number;
+  on_order: boolean;
+  /** The count put this book in the catalogue. */
+  added: boolean;
+  /** Not offered at the till or online until someone settles its tax class. */
+  needs_review: boolean;
+}
+/** One recorded count. It never changes, so sending the same command again returns the same receipt. */
+export interface Receipt {
+  id: string;
+  command_id: string;
+  /** Null for a delivery without a purchase order. */
+  order_id: string | null;
+  po_number: string | null;
+  /** The order's status right after this count. */
+  order_status: OrderStatus | null;
+  /** Packing slip number or a note. */
+  reference: string | null;
+  unit_count: number;
+  lines: ReceiptLine[];
+  received_at: string;
+}
+export interface ReceivingResult {
+  status: "recorded" | "already_recorded";
+  receipt: Receipt;
 }
 
 // --- Failure and retry queue -------------------------------------------------------------------
