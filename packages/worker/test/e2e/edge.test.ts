@@ -232,8 +232,13 @@ describe("failures inside a store", () => {
       VALUES ('out_due', 'tp_x', '850', 'sandbox', 'file_x', 'x', 1, 'x', 1, 1, '[]', '{}', 'queued', '2000-01-01T00:00:00.000Z', '2000-01-01T00:00:00.000Z')`);
     await app.sql(store, "DELETE FROM settings WHERE key = ?", "send_hold"); // nothing is sent under a hold
     await app.sql(store, "CREATE TRIGGER broken BEFORE UPDATE ON outbound BEGIN SELECT RAISE(ABORT, 'broken'); END");
+    await app.sql(store, "DELETE FROM settings WHERE key = ?", "backup.schedule"); // so a copy is due as soon as this run notes a change
+    const copies = async () => (await app.sql(store, "SNAPSHOTS")).length;
+    const taken = await copies();
     const started = Date.now();
     await app.sql(store, "ALARM");
+    // The steps after the one that failed still ran.
+    expect(await copies()).toBe(taken + 1);
     const [{ at }] = await app.sql(store, "ALARM") as [{ at: number }];
     expect(at).toBeGreaterThan(started + 4 * 60_000);
     expect(at).toBeLessThan(Date.now() + 6 * 60_000);
