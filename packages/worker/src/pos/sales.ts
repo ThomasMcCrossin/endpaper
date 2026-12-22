@@ -111,22 +111,24 @@ export function recordSale(
   } catch {
     throw new AppError(400, "bad_json", "The sale is not valid JSON.");
   }
-  const parsed = saleSchema.safeParse(json);
-  if (!parsed.success) throw badSale(parsed.error.issues[0]!.path.join(".") || "the document");
-  const sale = parsed.data as SaleDocument;
-  if (sale.sale_id !== key) throw badSale("sale_id");
+  const named = (typeof json === "object" && json !== null ? json : {}) as Record<string, unknown>;
+  if (named.schema !== SALE_SCHEMA) throw badSale("schema");
+  if (!key || named.sale_id !== key) throw badSale("sale_id");
 
   /** The answer for a key already on file, or null for a new one. */
   const replay = () => {
-    const stored = ctx.sql.get<{ body: string }>("SELECT body FROM sales WHERE command_id = ?", sale.sale_id);
+    const stored = ctx.sql.get<{ body: string }>("SELECT body FROM sales WHERE command_id = ?", key);
     if (!stored) return null;
     if (stored.body !== body) throw conflict("idempotency_conflict", "A different sale is already stored under this sale number.");
-    return { status: 200 as const, body: { sale_id: sale.sale_id, status: "already_accepted" as const } };
+    return { status: 200 as const, body: { sale_id: key, status: "already_accepted" as const } };
   };
-  // A stored sale is answered before it is recomputed, so a replay still succeeds after tax code changes.
+  // A stored sale is answered before it is checked, so a replay still succeeds after the checks or tax rules change.
   const answered = replay();
   if (answered) return answered;
 
+  const parsed = saleSchema.safeParse(json);
+  if (!parsed.success) throw badSale(parsed.error.issues[0]!.path.join(".") || "the document");
+  const sale = parsed.data as SaleDocument;
   checkTenders(sale);
   if (!addsUp(sale)) throw new AppError(422, "totals_mismatch", "The amounts on this sale do not add up, so it was not recorded.");
 

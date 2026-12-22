@@ -165,6 +165,25 @@ describe("recording sales", () => {
     expect(failure(() => post(ctx, paid("4111-1111-1111-1111")))).toMatchObject({ status: 422, code: "bad_sale" });
   });
 
+  it("answers for a stored sale before checking the document", () => {
+    const ctx = stocked(), doc = ring(ctx);
+    post(ctx, doc);
+    const { currency: _currency, ...broken } = doc;
+    expect(failure(() => recordSale(ctx, doc.sale_id, bytes(broken)))).toMatchObject({ status: 409, code: "idempotency_conflict" });
+  });
+
+  it("finds a book by an ISBN-10 kept as a SKU, and one scanned before the till knew it", () => {
+    const ctx = store();
+    const key = add(ctx, { sku: "0-00-000001-9" }), id = getItem(ctx.sql, key)!.id;
+    const [item] = parseCatalogue(posCatalogue(ctx)).items;
+    expect(item).toMatchObject({ sku: `ITEM.${id}`, isbn: "9780000000019" });
+    expect(resolveLine(ctx.sql, { sku: item!.sku, isbn: item!.isbn!, barcode: null })).toBe(key);
+    add(ctx, { isbn13: ISBN });
+    expect(resolveLine(ctx.sql, { sku: item!.sku, isbn: ISBN, barcode: null })).toBe(key);
+    expect(resolveLine(ctx.sql, { sku: null, isbn: ISBN, barcode: null })).toBe(ISBN);
+    expect(resolveLine(ctx.sql, { sku: null, isbn: null, barcode: null })).toBeNull();
+  });
+
   it("refuses unreadable documents without repeating what was in them", () => {
     const ctx = stocked();
     const doc = ring(ctx, (cart, total) => sale.addStandaloneCardTender(cart, total, "A-77"));

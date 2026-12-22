@@ -139,11 +139,11 @@ curl https://books.example.com/api/import/apply -H "authorization: Bearer $OWNER
 ```
 
 - Any of the four files may be left out. Together they may be up to 8 MB; send a larger catalogue in parts.
-- Other preview fields: `locale`, `date_order`, `delimiter`, `allow_existing_balances`, and `map.<file>.<field>` to choose a column. They mean what they do in [`@endpaper/migration`](../migration/README.md).
+- Other preview fields: `locale`, `date_order`, `delimiter`, `allow_existing_balances`, and `map.<file>.<field>` to choose a column, where `<file>` is `catalogue`, `inventory`, `customers` or `store_credit`. They mean what they do in [`@endpaper/migration`](../migration/README.md).
 - Rows with errors stop the import. Fix them, or add `"skip_bad_rows": true` to the second call.
 - Repeating the second call changes nothing. If it is interrupted, repeat it and it finishes.
 - If anything changed since the preview, a till sale included, the import is refused and nothing sold is overwritten. Preview again.
-- Only the latest preview is kept.
+- Only the latest preview is kept, and only one preview or import runs at a time.
 
 Some items cannot be given a tax class from the file, such as audiobooks. Neither the till nor the shop offers them until someone decides: `GET /api/catalogue/review` lists them, and `POST /api/catalogue/tax-class` with `{"key": "…", "tax_class": "book"}` (or `standard`, `zero`) settles one.
 
@@ -161,7 +161,7 @@ This Worker does not serve the till app itself. It has to be on the same origin 
 
 Publishing in the setup wizard opens the shop at `/`, in English and French. Before that, visitors see a closed page. It lists every item with an ISBN and a settled tax class. Items with none in stock are shown as special orders.
 
-There is no payment adapter yet, so orders are for pickup and paid at the till. They appear under **Online orders** in the admin, or `GET /api/shop/orders`; `POST /api/shop/orders/:id/close` with `{"outcome": "collected"}` or `"cancelled"` closes one. An order does not reserve stock, and nobody is emailed. Anyone can place one, so put a rate limit in front of `/checkout`, and of `/search`, where a one-letter search visits every match.
+There is no payment adapter yet, so orders are for pickup and paid at the till. They appear under **Online orders** in the admin, or `GET /api/shop/orders`; `POST /api/shop/orders/:id/close` with `{"outcome": "collected"}` or `"cancelled"` closes one. An order does not reserve stock, and nobody is emailed. Anyone can place one, so put a rate limit in front of `/checkout`. Limit `/search` and `/sitemap.xml` too: a search visits every match, and the sitemap up to 5,000 titles. The first two also exist under `/fr`.
 
 Categories, events, gift cards, shipping, cover images and opening hours are not stored yet, so the shop leaves them out.
 
@@ -175,7 +175,7 @@ The wizard saves the choices. The adapters that take payments, send email, ship 
 
 ## What it costs to run
 
-Durable Objects bill each SQLite row visited. Lists and shop pages read one page from an index, the work queue reads only open items, and a store with nothing due has no alarm. An import preview, an import and a till catalogue download each read the whole catalogue. Every response carries `x-endpaper-rows-read`, and the tests fail a query that scans a table that grows.
+Durable Objects bill each SQLite row visited. Lists and most shop pages read one page from an index, a shop search visits its matches, the work queue reads only open items, and a store with nothing due has no alarm. An import preview, an import and a till catalogue download each read the whole catalogue. Every response carries `x-endpaper-rows-read`, and the tests fail a query that scans a table that grows.
 
 ## Tests
 

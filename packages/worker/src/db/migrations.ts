@@ -145,7 +145,7 @@ const V2 = [
     publication_date TEXT, on_hand INTEGER, in_stock INTEGER GENERATED ALWAYS AS (coalesce(on_hand, 0) > 0) VIRTUAL
   )`,
   // The online store lists items with an ISBN whose tax class is settled, books on the shelf first.
-  `CREATE INDEX catalogue_listed ON catalogue_items (in_stock DESC, publication_date DESC, id DESC) WHERE isbn13 IS NOT NULL AND tax_class <> 'needs_review'`,
+  `CREATE INDEX catalogue_listed ON catalogue_items (in_stock DESC, publication_date DESC, id DESC, isbn13) WHERE isbn13 IS NOT NULL AND tax_class <> 'needs_review'`,
   `CREATE INDEX catalogue_review ON catalogue_items (id) WHERE tax_class = 'needs_review'`,
   // Listed items only, so its match count is the shopper's result count. rowid is catalogue_items.id.
   `CREATE VIRTUAL TABLE catalogue_search USING fts5 (title, contributors, publisher, tokenize = 'unicode61 remove_diacritics 2')`,

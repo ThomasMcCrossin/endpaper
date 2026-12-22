@@ -103,6 +103,7 @@ describe("storefront source", () => {
     expect((await get(`/books/${REVIEW}`)).status).toBe(404);
     expect(await source.getTitles([REVIEW, "sku:BM-1", SHELF])).toMatchObject([{ isbn13: SHELF }]);
     expect((await source.searchTitles({ query: "harbour", page: 1, page_size: 10 })).total).toBe(2);
+    for (const page of [1, 2, 3]) expect((await source.searchTitles({ query: "harbour", page, page_size: 1 })).total, `page ${page}`).toBe(2);
     expect((await source.listSitemapEntries({ limit: 10 })).isbn13).toEqual([SHELF, ETE, ORDERABLE]);
   });
 

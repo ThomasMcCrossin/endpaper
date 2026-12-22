@@ -68,9 +68,12 @@ function profile(ctx: TenantContext, origin: string): StoreProfile {
   };
 }
 
-/** Shopper text as an FTS5 query: quoted prefix words only, so none of it can be read as query syntax. */
+/**
+ * Shopper text as an FTS5 query: quoted words only, so none of it can be read as query syntax. Words match by
+ * prefix, except single characters, which would match most of the catalogue.
+ */
 const match = (query: string): string =>
-  query.normalize("NFKC").split(/[^\p{L}\p{N}]+/u).filter(Boolean).slice(0, MAX_WORDS).map((word) => `"${word}"*`).join(" ");
+  query.normalize("NFKC").split(/[^\p{L}\p{N}]+/u).filter(Boolean).slice(0, MAX_WORDS).map((word) => `"${word}"${[...word].length > 1 ? "*" : ""}`).join(" ");
 
 export function storefrontSource(ctx: TenantContext, origin: string): StorefrontSource {
   const title = (isbn13: string): Title | null => {
@@ -93,7 +96,9 @@ export function storefrontSource(ctx: TenantContext, origin: string): Storefront
       const found = ctx.sql.all<{ id: number }>("SELECT rowid AS id FROM catalogue_search WHERE catalogue_search MATCH ? ORDER BY rank LIMIT ? OFFSET ?", words, page_size, offset);
       return {
         items: found.flatMap(({ id }) => selectItems(ctx.sql, "WHERE id = ?", id).map(toTitle)),
-        total: ctx.sql.get<{ n: number }>("SELECT count(*) AS n FROM catalogue_search WHERE catalogue_search MATCH ?", words)!.n,
+        // A page that is not full is the last one, which says how many there are without visiting them again.
+        total: found.length < page_size && (found.length > 0 || offset === 0) ? offset + found.length
+          : ctx.sql.get<{ n: number }>("SELECT count(*) AS n FROM catalogue_search WHERE catalogue_search MATCH ?", words)!.n,
       };
     },
 

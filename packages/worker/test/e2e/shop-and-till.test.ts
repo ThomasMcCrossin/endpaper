@@ -179,6 +179,8 @@ describe("import, till and online store in the Workers runtime", () => {
     expect((await app.fetch(`${store.origin}/`)).rowsRead).toBeLessThan(60);
     expect((await app.fetch(`${store.origin}/search`)).rowsRead).toBeLessThan(80);
     expect((await app.fetch(`${store.origin}/search`)).text).toContain("1503 books");
+    expect((await app.fetch(`${store.origin}/search?q=orchard`)).rowsRead).toBeLessThan(40);
+    expect((await app.fetch(`${store.origin}/sitemap.xml`)).rowsRead).toBeLessThan(1520); // the index alone
     expect((await app.fetch(`${store.origin}/books/${BOOK}`)).rowsRead).toBeLessThan(20);
     expect(ok(await store.get("/pos/catalogue")).items).toHaveLength(1503);
   });

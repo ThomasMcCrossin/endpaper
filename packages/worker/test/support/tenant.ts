@@ -63,6 +63,7 @@ export function testTenant(options: { now?: string; vault?: Vault | null; sftp?:
     sql,
     now: () => new Date(clock),
     id: (prefix) => timeOrderedId(prefix, clock.getTime()),
+    running: new Set(),
     vault: options.vault ?? null,
     sftp: options.sftp ?? null,
     at: (iso) => { clock = new Date(iso); },

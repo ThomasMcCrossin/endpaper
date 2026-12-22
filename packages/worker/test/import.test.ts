@@ -64,6 +64,16 @@ describe("import", () => {
     expect(getItem(ctx.sql, ISBN)?.on_hand).toBe(5);
   });
 
+  it("runs one import at a time and lets go after a failure", async () => {
+    const ctx = testTenant();
+    const report = await previewImport(ctx, bookmanager());
+    const [first, second, third] = await Promise.allSettled([applyImport(ctx, { plan_id: report.plan_id }), applyImport(ctx, { plan_id: report.plan_id }), previewImport(ctx, bookmanager())]);
+    expect(first).toMatchObject({ status: "fulfilled", value: { already_applied: false, operations_written: 4 } });
+    for (const refused of [second, third]) expect(refused).toMatchObject({ status: "rejected", reason: { status: 409, code: "import_running" } });
+    await expect(applyImport(ctx, { plan_id: "missing" })).rejects.toMatchObject({ status: 404 });
+    expect(await applyImport(ctx, { plan_id: report.plan_id })).toMatchObject({ already_applied: true });
+  });
+
   it("masks personal details in the preview", async () => {
     const report = JSON.stringify(await previewImport(testTenant(), bookmanager()));
     expect(report).not.toContain("pat@example.com");

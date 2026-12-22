@@ -103,6 +103,16 @@ export function importSink(ctx: TenantContext): ImportSink {
   };
 }
 
+/**
+ * One preview or import at a time. Both await hashing between their reads and writes, and other requests
+ * run in those gaps. Till sales may; a second import must not.
+ */
+async function alone<T>(ctx: TenantContext, run: () => Promise<T>): Promise<T> {
+  if (ctx.running.has("import")) throw conflict("import_running", "Another import is running. Try again when it has finished.");
+  ctx.running.add("import");
+  try { return await run(); } finally { ctx.running.delete("import"); }
+}
+
 // --- Preview -----------------------------------------------------------------------------------
 
 const DELIMITERS: Record<string, Delimiter> = { comma: ",", semicolon: ";", tab: "\t", pipe: "|" };
@@ -164,7 +174,9 @@ async function readUpload(form: FormData): Promise<{ files: Partial<Record<Impor
 }
 
 /** Plan the uploaded files and keep that one plan. Nothing in the store changes. */
-export async function previewImport(ctx: TenantContext, form: FormData): Promise<Report & { apply: { ready: boolean } }> {
+export const previewImport = (ctx: TenantContext, form: FormData): Promise<Report & { apply: { ready: boolean } }> => alone(ctx, () => preview(ctx, form));
+
+async function preview(ctx: TenantContext, form: FormData): Promise<Report & { apply: { ready: boolean } }> {
   const { files, options } = await readUpload(form);
   const plan = await planImport({ files, options, existing: await importSink(ctx).readSnapshot() });
   const { creates: _creates, updates: _updates, ...stored } = plan;
@@ -173,6 +185,7 @@ export async function previewImport(ctx: TenantContext, form: FormData): Promise
   sql.tx(() => {
     for (const { id } of sql.all<{ id: string }>("SELECT id FROM import_plans WHERE status = 'planned' ORDER BY id LIMIT ?", PAGE)) {
       sql.run("DELETE FROM blob_chunks WHERE owner_id = ?", planBytes(id));
+      sql.run("DELETE FROM import_batches WHERE plan_id = ?", id);
       sql.run("DELETE FROM import_plans WHERE id = ?", id);
     }
     // An id names files and the data they were planned on. Seeing one again means the data is back as it was
@@ -187,8 +200,12 @@ export async function previewImport(ctx: TenantContext, form: FormData): Promise
 
 // --- Apply -------------------------------------------------------------------------------------
 
+type Applied = ApplyResult & { plan_id: string; already_applied: boolean };
+
 /** Apply a previewed plan. Calling again with the same plan finishes an interrupted run. */
-export async function applyImport(ctx: TenantContext, input: Record<string, unknown>): Promise<ApplyResult & { plan_id: string; already_applied: boolean }> {
+export const applyImport = (ctx: TenantContext, input: Record<string, unknown>): Promise<Applied> => alone(ctx, () => apply(ctx, input));
+
+async function apply(ctx: TenantContext, input: Record<string, unknown>): Promise<Applied> {
   const { plan_id, skip_bad_rows } = input;
   if (typeof plan_id !== "string") throw badField("plan_id", "Preview the import first.");
   if (skip_bad_rows !== undefined && typeof skip_bad_rows !== "boolean") throw badField("skip_bad_rows", "Use true or false.");

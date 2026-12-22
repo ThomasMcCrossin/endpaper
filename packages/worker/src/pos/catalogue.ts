@@ -31,11 +31,13 @@ export function posCatalogue(ctx: TenantContext): CatalogueSnapshot {
     const own = scan?.kind === "sku" && scan.sku === item.sku && !GENERATED.test(scan.sku) && !used.has(scan.sku);
     const sku = own ? item.sku! : `ITEM.${item.id}`;
     used.add(sku);
+    // An ISBN-10, or one with hyphens or an add-on, may have been imported as the SKU.
+    const isbn = item.isbn13 ?? (scan?.kind === "isbn" ? scan.isbn : null);
     items.push({
       sku,
       title: item.title.slice(0, MAX_TITLE) || sku,
       ...(item.contributors?.length ? { author: item.contributors.join(", ") } : {}),
-      ...(item.isbn13 ? { isbn: item.isbn13 } : {}),
+      ...(isbn ? { isbn } : {}),
       ...(scan?.kind === "ean" ? { barcode: item.sku! } : {}),
       price_cents: item.price_cents,
       tax_class: item.tax_class,
@@ -56,11 +58,13 @@ export function posCatalogue(ctx: TenantContext): CatalogueSnapshot {
   };
 }
 
-/** The catalogue key of a sold line, or null when it was typed by hand or is not in the catalogue. */
+/**
+ * The catalogue key of a sold line, or null when it is not in the catalogue. A line typed by hand has no
+ * SKU, but keeps the ISBN of a book that was scanned before the till had heard of it.
+ */
 export function resolveLine(sql: Sql, line: { sku: string | null; isbn: string | null; barcode: string | null }): string | null {
-  if (line.sku === null) return null;
-  if (line.isbn !== null && getItem(sql, line.isbn)) return line.isbn;
-  const id = GENERATED.exec(line.sku)?.[1];
+  const id = GENERATED.exec(line.sku ?? "")?.[1];
   if (id !== undefined) return selectItems(sql, "WHERE id = ?", Number(id))[0]?.key ?? null;
-  return getItem(sql, `sku:${line.sku}`)?.key ?? null;
+  if (line.isbn !== null && getItem(sql, line.isbn)) return line.isbn;
+  return line.sku === null ? null : getItem(sql, `sku:${line.sku}`)?.key ?? null;
 }

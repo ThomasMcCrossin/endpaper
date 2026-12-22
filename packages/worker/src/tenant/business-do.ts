@@ -20,6 +20,7 @@ interface TenantRecord { tenant_id: string; name: string; status: TenantStatus }
 export class BusinessDO extends DurableObject<Env> {
   private readonly driver;
   private vault: Promise<Vault> | null = null;
+  private readonly running = new Set<string>();
 
   /**
    * Opens SFTP sessions for this deployment. The Worker bundles no SSH client: subclass this object
@@ -42,6 +43,7 @@ export class BusinessDO extends DurableObject<Env> {
       sql: new Sql(this.driver),
       now: () => new Date(),
       id: (prefix) => timeOrderedId(prefix, Date.now()),
+      running: this.running,
       vault: await this.vault,
       sftp: this.sftp,
     };

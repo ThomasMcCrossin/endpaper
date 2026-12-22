@@ -27,7 +27,7 @@ export function shopOrdersPage(shell: Shell, page: Page<ShopOrder>, filter: { al
               o.reference,
               when(o.created_at),
               html`${o.customer.name}<br>${o.customer.email}${o.customer.phone ? html`<br>${o.customer.phone}` : ""}`,
-              html`<ul class="items">${o.lines.map((l) => html`<li><span class="qty">${l.quantity} ×</span> ${l.title} <code>${l.isbn13}</code></li>`)}</ul>`,
+              html`${o.lines.map((l) => html`<div>${l.quantity} × ${l.title} <code>${l.isbn13}</code></div>`)}`,
               money(o.total_cents),
               html`${STATUS[o.status]}${o.status === "open" ? closeButtons(o) : ""}`,
             ],
