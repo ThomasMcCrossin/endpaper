@@ -19,7 +19,7 @@ The build is not locked to the runtime: every domain package is plain TypeScript
 - `packages/edi` (`@endpaper/edi`) — X12 CBISAC 4010 framing, validation, document parsers/builders, multi-transaction staging and 997 correlation, the `EdiTransport` interface with SFTP and virtual-partner adapters, and the Canadian distributor directory. Zero runtime dependencies.
 - `packages/domain` (`@endpaper/domain`) — integer-cent money arithmetic and 13-jurisdiction Canadian sales tax. Zero runtime dependencies.
 - `packages/contracts` (`@endpaper/contracts`) — interfaces and schemas for payments, email, shipping, catalogue feeds, optional AI and accounting export. Depends only on `zod`.
-- `packages/worker` (`@endpaper/worker`) — the Cloudflare Worker: hostname routing, the operator API, `BusinessDO` with its schema, the EDI control plane and the setup wizard.
+- `packages/worker` (`@endpaper/worker`) — the Cloudflare Worker: hostname routing, the operator API, `BusinessDO` with its schema, the EDI control plane, the setup wizard, and the store-side halves of the next three packages: `StorefrontSource`, `OrderPort`, the till's two endpoints and `ImportSink`.
 - `apps/admin` (`@endpaper/admin`) — the admin screens as pure functions from data to HTML, and the types they share with the worker's JSON API.
 - `packages/storefront` (`@endpaper/storefront`) — a `fetch(request)` handler that renders the public shop. Store data and order submission come through the `StorefrontSource` and `OrderPort` interfaces. Depends on `domain`.
 - `packages/pos` (`@endpaper/pos`) — the browser till: IndexedDB sale queue, service worker and sync. Its README defines the two server endpoints and the idempotency rules they must follow. Depends on `domain` and the ISBN helpers in `edi`.

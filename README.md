@@ -19,7 +19,7 @@ The Canadian book trade runs on standards, not proprietary APIs. Endpaper treats
 - [`packages/domain`](./packages/domain/README.md) (`@endpaper/domain`): money arithmetic and Canadian sales tax for all 13 provinces and territories
 - [`packages/contracts`](./packages/contracts/README.md) (`@endpaper/contracts`): interfaces for payments, email, shipping, catalogue feeds, optional AI and accounting export
 - `packages/edi` (`@endpaper/edi`): the EDI foundation described below, a pure TypeScript package with no runtime dependencies
-- [`packages/worker`](./packages/worker/README.md) (`@endpaper/worker`): the server, a Cloudflare Worker with one private database per bookstore, the EDI control plane and the setup wizard
+- [`packages/worker`](./packages/worker/README.md) (`@endpaper/worker`): the server, a Cloudflare Worker with one private database per bookstore, the EDI control plane, the setup wizard, catalogue import, the till's server side and the online store
 - [`apps/admin`](./apps/admin/README.md) (`@endpaper/admin`): the admin screens
 - [`packages/storefront`](./packages/storefront/README.md) (`@endpaper/storefront`): server-rendered shop in English and French that works without JavaScript
 - [`packages/pos`](./packages/pos/README.md) (`@endpaper/pos`): installable till that keeps selling offline and sends each sale once

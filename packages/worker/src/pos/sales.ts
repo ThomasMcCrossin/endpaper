@@ -1,0 +1,146 @@
+// Takes in the till's finished sales. The till was possibly offline and the customer has gone home, so
+// a sale is checked for adding up, never against today's prices or stock.
+import { PROVINCES } from "@endpaper/domain";
+import {
+  assertApprovalRef, buildSale, MAX_QUANTITY, MAX_UNIT_CENTS, SALE_SCHEMA, type Cart, type SaleDocument,
+} from "@endpaper/pos/sale";
+import { z } from "zod";
+import { takeStock } from "../catalogue/items.ts";
+import { nowIso, type TenantContext } from "../context.ts";
+import { AppError, conflict } from "../errors.ts";
+import { MAX_TITLE, resolveLine } from "./catalogue.ts";
+
+const id = z.string().regex(/^[A-Za-z0-9-]{1,64}$/);
+const text = (max: number) => z.string().max(max);
+const cents = z.int();
+const price = z.int().min(0).max(MAX_UNIT_CENTS);
+const isTimeZone = (zone: string): boolean => {
+  try { new Intl.DateTimeFormat("en-CA", { timeZone: zone }); return true; } catch { return false; }
+};
+const isPrintedInstant = (value: string): boolean => {
+  const at = new Date(value);
+  return !Number.isNaN(at.getTime()) && at.toISOString() === value;
+};
+
+const discount = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("percent"), percent: z.int().min(0).max(100) }),
+  z.strictObject({ kind: z.literal("cents"), cents: price }),
+]);
+const tender = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("cash"), tendered_cents: cents }),
+  z.strictObject({ kind: z.literal("card"), amount_cents: cents, approval_ref: text(200), terminal: z.enum(["standalone", "integrated"]) }),
+]);
+const saleSchema = z.strictObject({
+  schema: z.literal(SALE_SCHEMA),
+  sale_id: id,
+  register_id: id,
+  receipt_number: id,
+  sold_at: z.string().refine(isPrintedInstant),
+  business_date: text(10),
+  currency: z.literal("CAD"),
+  store: z.strictObject({
+    name: text(200), address: z.array(text(400)).max(10), gst_hst_number: text(40),
+    province: z.enum(PROVINCES as [string, ...string[]]), time_zone: text(64).refine(isTimeZone),
+  }),
+  lines: z.array(z.strictObject({
+    line_id: id, sku: text(64).nullable(), isbn: text(32).nullable(), barcode: text(64).nullable(), title: text(MAX_TITLE),
+    unit_cents: price, tax_class: z.enum(["book", "standard", "zero", "exempt"]), quantity: z.int().min(1).max(MAX_QUANTITY),
+    discount: discount.nullable(), discount_cents: cents, net_cents: cents, tax_cents: cents, note: text(200),
+  })).min(1).max(5_000),
+  totals: z.strictObject({
+    subtotal_cents: cents, discount_cents: cents, tax_cents: cents, total_cents: cents, cash_rounding_cents: cents,
+    tax_components: z.array(z.strictObject({
+      kind: text(8), jurisdiction: text(8), rate_tenths_bp: cents, base_cents: cents, gross_cents: cents, rebate_cents: cents, collected_cents: cents,
+    })).max(20),
+  }),
+  tenders: z.array(tender).max(100),
+  change_cents: cents,
+  note: text(500),
+});
+
+const CARD_NUMBER = /^\s*\d(?:[ -]?\d){11,18}\s*$/;
+const badSale = (path: string): AppError => new AppError(422, "bad_sale", `This sale could not be read. Check "${path}".`);
+
+/** Equality of parsed JSON, ignoring the order of object keys. */
+function same(a: unknown, b: unknown): boolean {
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null) return a === b;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length
+    && keys.every((key) => key in b && same((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]));
+}
+
+function checkTenders(sale: SaleDocument): void {
+  sale.tenders.forEach((paid, i) => {
+    if (paid.kind === "cash") {
+      if (paid.tendered_cents < 0 || paid.tendered_cents % 5 !== 0) throw badSale(`tenders.${i}.tendered_cents`);
+      return;
+    }
+    if (paid.amount_cents <= 0) throw badSale(`tenders.${i}.amount_cents`);
+    // A cashier types the standalone kind. An integrated terminal's reference may be a long id of any shape.
+    if (paid.terminal === "integrated" && !CARD_NUMBER.test(paid.approval_ref)) return;
+    try { assertApprovalRef(paid.approval_ref); } catch { throw badSale(`tenders.${i}.approval_ref`); }
+  });
+}
+
+/** Ring the sale up again with the till's own code. Anything that comes out differently is refused. */
+function addsUp(sale: SaleDocument): boolean {
+  const cart: Cart = {
+    lines: sale.lines.map(({ line_id, discount_cents: _discount, net_cents: _net, tax_cents: _tax, ...line }) => ({ id: line_id, ...line })),
+    note: sale.note, tenders: sale.tenders, card: null, next_line: sale.lines.length + 1,
+  };
+  try {
+    const built = buildSale(cart, {
+      sale_id: sale.sale_id, register_id: sale.register_id, receipt_number: sale.receipt_number,
+      sold_at: new Date(sale.sold_at), store: sale.store,
+    });
+    return built.ok && same(built.sale, sale);
+  } catch (error) {
+    if (error instanceof RangeError) return false;
+    throw error;
+  }
+}
+
+export function recordSale(
+  ctx: TenantContext, key: string | null, bytes: Uint8Array,
+): { status: 200 | 201; body: { sale_id: string; status: "accepted" | "already_accepted" } } {
+  let body: string, json: unknown;
+  try {
+    // A byte order mark is kept, so what is stored is exactly what was sent.
+    body = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    json = JSON.parse(body);
+  } catch {
+    throw new AppError(400, "bad_json", "The sale is not valid JSON.");
+  }
+  const parsed = saleSchema.safeParse(json);
+  if (!parsed.success) throw badSale(parsed.error.issues[0]!.path.join(".") || "the document");
+  const sale = parsed.data as SaleDocument;
+  if (sale.sale_id !== key) throw badSale("sale_id");
+
+  /** The answer for a key already on file, or null for a new one. */
+  const replay = () => {
+    const stored = ctx.sql.get<{ body: string }>("SELECT body FROM sales WHERE command_id = ?", sale.sale_id);
+    if (!stored) return null;
+    if (stored.body !== body) throw conflict("idempotency_conflict", "A different sale is already stored under this sale number.");
+    return { status: 200 as const, body: { sale_id: sale.sale_id, status: "already_accepted" as const } };
+  };
+  // A stored sale is answered before it is recomputed, so a replay still succeeds after tax code changes.
+  const answered = replay();
+  if (answered) return answered;
+
+  checkTenders(sale);
+  if (!addsUp(sale)) throw new AppError(422, "totals_mismatch", "The amounts on this sale do not add up, so it was not recorded.");
+
+  return ctx.sql.tx(() => {
+    const raced = replay();
+    if (raced) return raced;
+    ctx.sql.run(
+      "INSERT INTO sales (command_id, register_id, receipt_number, sold_at, business_date, tax_cents, total_cents, body, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      sale.sale_id, sale.register_id, sale.receipt_number, sale.sold_at, sale.business_date, sale.totals.tax_cents, sale.totals.total_cents, body, nowIso(ctx),
+    );
+    for (const line of sale.lines) {
+      const item = resolveLine(ctx.sql, line);
+      if (item !== null) takeStock(ctx.sql, item, line.quantity);
+    }
+    return { status: 201 as const, body: { sale_id: sale.sale_id, status: "accepted" as const } };
+  });
+}
