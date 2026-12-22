@@ -213,12 +213,14 @@ export const getTransaction = (ctx: TenantContext, id: string): EdiTransactionSu
 export function applyHeld(ctx: TenantContext, transaction_id: string): EdiTransactionSummary {
   return ctx.sql.tx(() => {
     const row = heldTransaction(ctx, transaction_id);
-    if (!["855", "856", "810"].includes(row.st01))
+    if (!["997", "855", "856", "810"].includes(row.st01))
       throw conflict("cannot_apply", "Only an acknowledgement, shipment notice or invoice can be accepted by hand.");
     const partner = getPartner(ctx, row.partner_id);
     const staged = stageInterchanges(readBytes(ctx.sql, row.file_id));
-    const group = staged.groups.find((g) => g.transactions.some((t) => `${partner.id}/${t.key}` === row.wire_key));
-    const tx = group?.transactions.find((t) => `${partner.id}/${t.key}` === row.wire_key);
+    // An accepted reuse of a control number carries "\n" + its id after the key.
+    const key = row.wire_key.replace(`\n${row.id}`, "");
+    const group = staged.groups.find((g) => g.transactions.some((t) => `${partner.id}/${t.key}` === key));
+    const tx = group?.transactions.find((t) => `${partner.id}/${t.key}` === key);
     if (!group || !tx) throw conflict("cannot_apply", "The document could not be found in the stored file.");
 
     ctx.sql.run("DELETE FROM transactions WHERE id = ?", row.id);

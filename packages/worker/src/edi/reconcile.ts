@@ -167,7 +167,7 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
     if (fact.isbn13 && ordered.has(fact.isbn13)) continue;
     add(extras, "NOT_ORDERED", fact.isbn13
       ? `The ${fact.st01} names ${fact.isbn13}, which is not on this order. Check whether you want it before accepting or paying.`
-      : `The ${fact.st01} has a line with no readable ISBN. Open the document and match it by hand.`, fact.isbn13, fact.transaction_id);
+      : `The ${fact.st01} has a line with no readable ISBN or no PO number of an order here. Open the document and match it by hand.`, fact.isbn13, fact.transaction_id);
   }
 
   found.sort((a, b) => a.at - b.at || byText(a.isbn, b.isbn) || CODE_ORDER.indexOf(a.exception.code) - CODE_ORDER.indexOf(b.exception.code)

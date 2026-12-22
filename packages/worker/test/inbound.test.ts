@@ -154,6 +154,9 @@ describe("documents over time", () => {
     const { ids, bytes } = await order(ctx, p, { "PO-1": [[A, 2]] });
     const first = await answers(bytes);
     const again = await answers(bytes, { lastSequence: 500 });
+    // The practice partner numbers cartons from its sequence; a resend carries the same carton.
+    const carton = /MAN\*GM\*\d+/.exec(new TextDecoder().decode(first["856"]))![0];
+    again["856"] = edit(again["856"], (t) => t.replace(/MAN\*GM\*\d+/, carton));
     for (const doc of ["855", "856", "810"] as const) await upload(ctx, first[doc]);
     for (const doc of ["855", "856", "810"] as const) {
       const resent = await upload(ctx, again[doc]);
