@@ -7,10 +7,10 @@ import {
 } from "@endpaper/migration";
 import { nowIso, type TenantContext } from "../context.ts";
 import type { Sql } from "../db/sql.ts";
-import { putBytes, readBytes } from "../db/store.ts";
+import { putBytes, readBytes, writeSetting } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { readForm } from "../http.ts";
-import { allItems, getItem, putItem, putStock, toRecord } from "./items.ts";
+import { allItems, getItem, putItem, putStock, STOCK_IMPORTED, toRecord } from "./items.ts";
 
 const PAGE = 2_000;
 // A Durable Object has 128 MB for everything it is doing, and planning holds every record several times over,
@@ -143,6 +143,8 @@ export function importSink(ctx: TenantContext, guard?: ReturnType<typeof stockGu
           if (!same(current(sql, op), op.before) || (op.entity === "inventory" && !guard?.(sql, op.after.item))) throw changed();
           write(sql, op);
         }
+        // So that cancelling an earlier delivery count asks before it takes copies off what the import set.
+        if (batch.operations.some((op) => op.entity === "inventory")) writeSetting(ctx, STOCK_IMPORTED, nowIso(ctx));
         sql.run("INSERT INTO import_batches (plan_id, idempotency_key) VALUES (?, ?)", batch.plan_id, batch.idempotency_key);
       });
     },
@@ -192,8 +194,15 @@ export async function readImportForm(request: Request): Promise<FormData> {
 
 /** Line ends of every sort, mixed or not and a CR LF pair as one, counted without decoding the file. */
 function lineCount(data: Uint8Array): number {
+  // A UTF-16 byte order mark: then a line end is a whole 16-bit unit, never one byte of another character.
+  const little = data[0] === 0xff && data[1] === 0xfe, big = data[0] === 0xfe && data[1] === 0xff;
+  const width = little || big ? 2 : 1;
+  const unit = (i: number) => (width === 1 ? data[i] : little ? data[i]! | (data[i + 1]! << 8) : (data[i]! << 8) | data[i + 1]!);
   let ends = 0;
-  for (let i = 0; i < data.length; i += 1) if (data[i] === 10 || (data[i] === 13 && data[i + 1] !== 10)) ends += 1;
+  for (let i = 0; i < data.length; i += width) {
+    const at = unit(i);
+    if (at === 10 || (at === 13 && unit(i + width) !== 10)) ends += 1;
+  }
   return ends;
 }
 

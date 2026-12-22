@@ -210,7 +210,7 @@ describe("daily journal", () => {
     expect((await verifyPostingBatch(batch)).ok).toBe(true);
   });
 
-  it("leaves a journal already filed under the current rule's id byte for byte", async () => {
+  it("serves a journal filed under the current rule's id as stored, without building it again", async () => {
     const ctx = store();
     record(ctx, toteAt(15000));
     // As filed when such tax still carried that id.

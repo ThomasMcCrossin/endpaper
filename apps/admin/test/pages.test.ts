@@ -344,6 +344,23 @@ describe("cancelling a count", () => {
     expect(posts(page)).toEqual(["/admin/receiving/receipts/rc1/void"]);
     expect(page).toMatch(/type="checkbox" name="confirm" value="true" required/);
     expect(posts(receiptPage(as("associate"), receipt()))).toEqual([]);
+    expect(page).not.toContain('name="stock"');
+  });
+
+  it("asks what happens to stock after an import, with neither answer chosen", () => {
+    const page = receiptPage(as("manager"), receipt(), true);
+    expect([...page.matchAll(/<input type="radio" name="stock" value="(\w+)" required>/g)].map((m) => m[1])).toEqual(["take", "keep"]);
+    expect(page).not.toContain("checked");
+    expect(page).toContain("Stock was imported after this count");
+    expect(page).not.toContain("back off stock");
+  });
+
+  it("says whether a cancelled count's copies came off stock", () => {
+    const voided = { voided_at: "2026-12-22T10:00:00Z", voided_by_name: "Sam Example" };
+    expect(receiptPage(shell, receipt(voided))).toContain("Its copies were taken back off stock.");
+    const kept = receiptPage(shell, receipt({ ...voided, stock_kept: true }));
+    expect(kept).toContain("Stock was left as a later import had set it.");
+    expect(kept).not.toContain("back off stock");
   });
 
   it("says who cancelled a count, offers to count again and no second cancel", () => {

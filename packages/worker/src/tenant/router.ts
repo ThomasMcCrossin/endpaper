@@ -27,7 +27,7 @@ import { AppError, conflict, MethodError, notFound } from "../errors.ts";
 import { errorJson, formTree, formValues, json, matchPath, MAX_FORM_BYTES, MAX_RESTORE_FORM_BYTES, MAX_UPLOAD_BYTES, page, type Params, readBody, readChunks, readForm, readJson, seeOther } from "../http.ts";
 import { posApp } from "../pos-app.ts";
 import { posCatalogue } from "../pos/catalogue.ts";
-import { getOpenOrder, getReceipt, listOpenOrders, listReceipts } from "../receiving.ts";
+import { getOpenOrder, getReceipt, listOpenOrders, listReceipts, stockImportedSince } from "../receiving.ts";
 import { listSales, recordSale } from "../pos/sales.ts";
 import { getSetup } from "../setup/steps.ts";
 import { localDate } from "../setup/tax-preview.ts";
@@ -177,7 +177,7 @@ const SCREENS: readonly Row<Screen>[] = [
   ["/receiving/new", (ctx, shell, _params, _url, form) => countPage(shell, { order: null, command_id: ctx.id("count"), form }), "associate"],
   ["/receiving/:id", (ctx, shell, { id }, _url, form) => countPage(shell, { order: getOpenOrder(ctx, id!), command_id: ctx.id("count"), form }), "associate"],
   ["/receiving/receipts", (ctx, shell, _params, url) => receiptsPage(shell, listReceipts(ctx, receiptFilter(url)), receiptFilter(url)), "associate"],
-  ["/receiving/receipts/:id", (ctx, shell, { id }) => receiptPage(shell, getReceipt(ctx, id!)), "associate"],
+  ["/receiving/receipts/:id", (ctx, shell, { id }) => { const receipt = getReceipt(ctx, id!); return receiptPage(shell, receipt, stockImportedSince(ctx, receipt)); }, "associate"],
   ["/shop/orders", (ctx, shell, _params, url) => shopOrdersPage(shell, listShopOrders(ctx, shopFilter(url)), { all: url.searchParams.has("all") }), "associate"],
   ["/staff", (ctx, shell, _params, _url, form) => staffPage(shell, listStaff(ctx), form)],
   ["/staff/:id", (ctx, shell, { id }, _url, form) => staffMemberPage(shell, getStaff(ctx, id!), form)],

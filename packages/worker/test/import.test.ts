@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs";
-import { type CatalogueRecord, planBatches, planImport } from "@endpaper/migration";
+import { type CatalogueRecord, planBatches, planImport, type Wanted } from "@endpaper/migration";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyImport, importSink, previewImport, stockGuard } from "../src/catalogue/import.ts";
-import { getItem, putItem, putStock, setTaxClass, takeStock } from "../src/catalogue/items.ts";
+import { adoptIsbn, getItem, putItem, putStock, setTaxClass, takeStock } from "../src/catalogue/items.ts";
 import { putBytes, readBytes } from "../src/db/store.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
 
@@ -161,6 +161,30 @@ describe("import", () => {
     spy.mockRestore();
     expect(stored(ctx)).toEqual([{ location: "", on_hand: 4 }]);
     expect(getItem(ctx.sql, ISBN)?.on_hand).toBe(4);
+  });
+
+  it("refuses stock for an item a count gave its ISBN while the import applied", async () => {
+    const ctx = testTenant();
+    await load(ctx, form({ catalogue: "sku,title,price\nMUG-1,Harbour Mug,12.00\n" }));
+    const report = await previewImport(ctx, form({ inventory: "sku,on hand\nMUG-1,4\n" }));
+    const spy = meanwhile(() => ctx.sql.tx(() => adoptIsbn(ctx.sql, getItem(ctx.sql, "sku:MUG-1")!, ISBN)));
+    await expect(applyImport(ctx, { plan_id: report.plan_id })).rejects.toMatchObject({ status: 409, code: "import_conflict" });
+    spy.mockRestore();
+    expect(stored(ctx, "sku:MUG-1")).toEqual([]);
+    expect(getItem(ctx.sql, ISBN)).toMatchObject({ sku: "MUG-1", on_hand: null });
+  });
+
+  it("plans from the worker's narrowed snapshot as from the whole store, with credit for a customer not stored", async () => {
+    const ctx = testTenant();
+    ctx.sql.run("INSERT INTO store_credit (customer, balance_cents) VALUES ('c9', 500)");
+    const files = { customers: { data: "Customer ID,Name\nc9,Rowan Vale\n" }, store_credit: { data: "Customer ID,Balance\nc9,7.00\n" } };
+    let wanted!: Wanted;
+    await planImport({ files, existing: (asked) => (wanted = asked, { ...empty }) });
+    const some = await planImport({ files, existing: await importSink(ctx, undefined, wanted).readSnapshot() });
+    const all = await planImport({ files, existing: await snapshot(ctx) });
+    const outcome = ({ operations, unchanged, blocked, findings }: typeof all) => ({ operations, unchanged, blocked, findings });
+    expect(outcome(some)).toEqual(outcome(all));
+    expect(all.blocked.map((b) => b.codes[0])).toEqual(["existing_balance"]);
   });
 
   it("refuses a sale at a location the files do not name, during the apply or before it", async () => {

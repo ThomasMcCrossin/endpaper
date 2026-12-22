@@ -139,7 +139,7 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
   take(sql.all<{ id: string; partner_id: string; po_number: string; exception_count: number; updated_at: string }>(
     "SELECT id, partner_id, po_number, exception_count, updated_at FROM orders WHERE exception_count > 0 AND status NOT IN ('complete', 'rejected') ORDER BY id DESC LIMIT ?", EACH + 1), (row) => ({
     kind: "order_exceptions", title: `${row.po_number} has ${row.exception_count} ${row.exception_count === 1 ? "difference" : "differences"} to check`,
-    detail: "What the supplier confirmed, shipped or billed does not match the order.", ref_id: row.id, partner_name: partner(row.partner_id), since: row.updated_at,
+    detail: "What was confirmed, shipped, billed or counted does not match the order.", ref_id: row.id, partner_name: partner(row.partner_id), since: row.updated_at,
   }));
   // One line for all of them, counted only far enough to say "more than".
   const unclassed = sql.all("SELECT id FROM catalogue_items WHERE tax_class = 'needs_review' ORDER BY id LIMIT ?", EACH + 1).length;

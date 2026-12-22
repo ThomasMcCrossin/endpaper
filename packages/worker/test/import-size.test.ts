@@ -76,6 +76,24 @@ describe("import size", () => {
     await expect(previewImport(testTenant(), form({ catalogue: mixed }))).rejects.toMatchObject(refused);
   });
 
+  /** With a byte order mark. The title has bytes of 10 and 13 inside characters that are not line ends. */
+  const utf16 = (count: number, end: string, little: boolean) => {
+    const text = "\ufeff" + ["sku,title,price", ...Array.from({ length: count }, (_, i) => `s${i},\u010a\u0a05\u0d00\u0d05,1`)].join(end) + end;
+    const out = new DataView(new ArrayBuffer(text.length * 2));
+    for (let i = 0; i < text.length; i += 1) out.setUint16(i * 2, text.charCodeAt(i), little);
+    const files = new FormData();
+    files.set("catalogue", new File([out.buffer], "c.csv"));
+    return files;
+  };
+
+  it.each([
+    ["little-endian", "CR LF", true, "\r\n"], ["little-endian", "LF", true, "\n"], ["big-endian", "CR LF", false, "\r\n"], ["big-endian", "LF", false, "\n"],
+  ] as const)("counts a %s UTF-16 file with %s line ends by whole characters", async (_order, _ends, little, end) => {
+    const report = await previewImport(testTenant(), utf16(13_000, end, little));
+    expect(report.counts.catalogue.create).toBe(13_000);
+    await expect(previewImport(testTenant(), utf16(MAX_IMPORT_ROWS + 1, end, little))).rejects.toMatchObject(refused);
+  }, 60_000);
+
   it("takes exactly as many rows as the limit", async () => {
     const report = await previewImport(testTenant(), form({ catalogue: rows(MAX_IMPORT_ROWS, "\r\n") }));
     expect(report.counts.catalogue.create).toBe(MAX_IMPORT_ROWS);

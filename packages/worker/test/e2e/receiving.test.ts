@@ -274,4 +274,41 @@ describe("receiving deliveries in the Workers runtime", () => {
     expect(reply.rowsRead).toBeGreaterThan(0);
     expect(reply.rowsRead).toBeLessThan(60);
   });
+
+  // Last: an import that writes stock makes every earlier count of the store ask before it is cancelled.
+  it("asks in the browser what happens to stock after an import, and answers a cancelled count sent again", async () => {
+    const browser = new Browser(app, store.origin);
+    await browser.visit("/admin/login");
+    await browser.submit("/admin/login", { key: store.owner_key });
+    await browser.visit("/admin/receiving/new");
+    const filled = browser.html;
+    await browser.submit("/admin/receiving", { "lines.0.isbn13": A, "lines.0.quantity": "20" });
+    const receipt = browser.path, voidPath = `${receipt}/void`;
+    const data = new FormData();
+    data.set("inventory", new File([`isbn,on hand\n${A},2\n`], "inventory.csv", { type: "text/csv" }));
+    data.set("allow_existing_balances", "true");
+    const encoded = new Response(data);
+    const report = ok(await app.fetch(`${store.origin}/api/import/preview`, {
+      method: "POST", headers: { authorization: `Bearer ${store.owner_key}`, "content-type": encoded.headers.get("content-type")! }, body: await encoded.arrayBuffer(),
+    }));
+
+    // The page was opened before the import, so it has no question yet: the refusal leads back to one that has.
+    await browser.visit(receipt);
+    expect(browser.html).not.toContain('name="stock"');
+    ok(await store.post("/import/apply", { plan_id: report.plan_id }));
+    const before = await stock();
+    await browser.submit(voidPath, { confirm: true });
+    expect(browser.path).toBe(receipt);
+    expect(browser.html).toContain("Stock was imported after this count, so nothing was changed.");
+    expect(browser.html).toContain('name="stock" value="keep"');
+    await browser.submit(voidPath, { confirm: true, stock: "keep" });
+    expect(browser.html).toContain("The count is cancelled. Stock was left as the import set it.");
+    expect(await stock()).toEqual(before);
+
+    browser.html = filled; // the back button, then the cancelled count again
+    await browser.submit("/admin/receiving", { "lines.0.isbn13": A, "lines.0.quantity": "20" });
+    expect(browser.path).toBe(receipt);
+    expect(browser.html).toContain("This count was cancelled, so nothing was added.");
+    expect(await stock()).toEqual(before);
+  });
 });

@@ -396,6 +396,8 @@ export interface Receipt extends Stamp {
   voided_at: string | null;
   voided_by_id: string | null;
   voided_by_name: string | null;
+  /** Set when it was cancelled with stock left as a later import had set it. */
+  stock_kept?: boolean;
 }
 export interface VoidResult {
   status: "voided" | "already_voided";

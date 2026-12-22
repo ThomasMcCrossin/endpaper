@@ -274,11 +274,12 @@ export const ACTIONS: readonly Action[] = [
     path: "/receiving/receipts/:id/void", access: "manager",
     form: (tree) => {
       if (!isOn(tree.confirm)) throw new AppError(422, "invalid", "Tick the box to confirm, then cancel the count.");
-      return {};
+      return tree.stock === undefined ? {} : { stock: tree.stock };
     },
-    run: (ctx, { id }) => {
-      const result = voidReceipt(ctx, id!);
-      const notice = result.status === "voided" ? "The count is cancelled and its copies are off stock." : "This count was already cancelled, so nothing changed.";
+    run: (ctx, { id }, input) => {
+      const result = voidReceipt(ctx, id!, input.stock);
+      const notice = result.status !== "voided" ? "This count was already cancelled, so nothing changed."
+        : result.receipt.stock_kept ? "The count is cancelled. Stock was left as the import set it." : "The count is cancelled and its copies are off stock.";
       return done(result, `/admin/receiving/receipts/${id}`, notice);
     },
   },

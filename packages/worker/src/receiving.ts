@@ -5,9 +5,9 @@ import { normalizeIsbn } from "@endpaper/edi";
 import { MAX_UNIT_CENTS } from "@endpaper/pos/sale";
 import { z } from "zod";
 import { hasRole } from "./auth.ts";
-import { addStock, adoptIsbn, bareSkuItems, type CatalogueItem, getItem, putItem, takeStock, toRecord } from "./catalogue/items.ts";
+import { addStock, adoptIsbn, bareSkuItems, type CatalogueItem, getItem, putItem, STOCK_IMPORTED, takeStock, toRecord } from "./catalogue/items.ts";
 import { nowIso, type TenantContext } from "./context.ts";
-import { cursorId, type PageRequest, pageLimit, toPage } from "./db/store.ts";
+import { cursorId, type PageRequest, pageLimit, readSetting, toPage } from "./db/store.ts";
 import { orderLines, type OrderRow, readOrderRow } from "./edi/orders.ts";
 import { getPartner, invalid, parseInput } from "./edi/partners.ts";
 import { lineProgress, receivedCopies, recomputeOrder, substitutesToCome } from "./edi/reconcile.ts";
@@ -256,22 +256,34 @@ export function listReceipts(ctx: TenantContext, request: PageRequest & { order_
   return toPage(rows, limit, receiptOf);
 }
 
+/** An import may have set stock to a figure that already allows for this count's copies, or lacks them. */
+export const stockImportedSince = (ctx: TenantContext, receipt: Receipt): boolean =>
+  (readSetting<string>(ctx.sql, STOCK_IMPORTED) ?? "") >= receipt.received_at;
+
 /**
  * Take a count back, once: its copies come off the shelf and off the order, which may need counting again. Stock
  * goes below zero if copies were sold since. The command id stays used, and a book the count added stays.
+ * After a stock import a person says whether the copies come off stock ("take") or stock stays ("keep").
  */
-export function voidReceipt(ctx: TenantContext, id: string): VoidResult {
+export function voidReceipt(ctx: TenantContext, id: string, stock?: unknown): VoidResult {
   return ctx.sql.tx((): VoidResult => {
     const receipt = getReceipt(ctx, id);
     if (receipt.voided_at) return { status: "already_voided", receipt };
+    if (stock !== undefined && stock !== "take" && stock !== "keep") throw invalid("stock", "Choose whether to take the copies off stock (take) or keep stock as it is (keep).");
+    if (stock === undefined && stockImportedSince(ctx, receipt)) throw new AppError(409, "stock_imported",
+      "Stock was imported after this count, so nothing was changed. Choose what happens to stock: “take” takes these copies off it, and “keep” leaves it as the import set it. The count is cancelled either way.",
+      { stock: "Send take or keep." });
+    const keep = stock === "keep";
     for (const { isbn13, quantity } of receipt.lines) {
-      takeStock(ctx.sql, isbn13, quantity);
+      if (!keep) takeStock(ctx.sql, isbn13, quantity);
       if (!receipt.order_id) continue;
       // A restored backup may be missing counts, so this never goes below zero. No copies, no row.
       ctx.sql.run("UPDATE order_received SET received = max(0, received - ?) WHERE order_id = ? AND isbn13 = ?", quantity, receipt.order_id, isbn13);
       ctx.sql.run("DELETE FROM order_received WHERE order_id = ? AND isbn13 = ? AND received = 0", receipt.order_id, isbn13);
     }
     ctx.sql.run("UPDATE receipts SET voided_at = ?, voided_by_id = ?, voided_by_name = ? WHERE id = ?", nowIso(ctx), ctx.actor?.id ?? null, ctx.actor?.name ?? null, id);
+    // Kept in the stored receipt, so the page can still say it and a backup carries it.
+    if (keep) ctx.sql.run("UPDATE receipts SET result = json_set(result, '$.stock_kept', json('true')) WHERE id = ?", id);
     if (receipt.order_id) recomputeOrder(ctx, receipt.order_id);
     return { status: "voided", receipt: getReceipt(ctx, id) };
   });

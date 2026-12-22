@@ -107,7 +107,8 @@ export function countPage(shell: Shell, data: { order: OpenOrder | null; command
   ]);
 }
 
-export function receiptPage(shell: Shell, receipt: Receipt): string {
+/** `imported`: stock was imported after this count, so cancelling asks what to do with stock. */
+export function receiptPage(shell: Shell, receipt: Receipt, imported = false): string {
   const review = receipt.lines.some((l) => l.needs_review);
   const voided = receipt.voided_at !== null;
   return layout(shell, voided ? "Count cancelled" : "Count recorded", [
@@ -116,7 +117,7 @@ export function receiptPage(shell: Shell, receipt: Receipt): string {
       html`${copies(receipt.unit_count)} added to stock ${when(receipt.received_at)}`,
       [receipt.order_id && (voided || receipt.order_status !== "complete") ? linkButton(url`/admin/receiving/${receipt.order_id}`, voided ? "Count this order again" : "Count more for this order") : null, linkButton("/admin/receiving", "Next delivery", true)],
     ),
-    voided ? html`<p class="banner">This count was cancelled ${when(receipt.voided_at)} by ${receipt.voided_by_name ?? "someone not recorded"}. Its copies were taken back off stock.</p>` : "",
+    voided ? html`<p class="banner">This count was cancelled ${when(receipt.voided_at)} by ${receipt.voided_by_name ?? "someone not recorded"}. ${receipt.stock_kept ? "Stock was left as a later import had set it." : "Its copies were taken back off stock."}</p>` : "",
     facts([
       ["Order", receipt.order_id ? orderLink(receipt.order_id, receipt.po_number ?? "") : "None"],
       ...(receipt.order_status ? [["Order status after this count", orderStatusMark(receipt.order_status)] as [string, SafeHtml]] : []),
@@ -136,8 +137,12 @@ export function receiptPage(shell: Shell, receipt: Receipt): string {
       })),
     ),
     voided ? "" : section("Counted by mistake?", canSee(shell, "manager")
-      ? html`<p>Cancelling takes these copies back off stock${receipt.order_id ? " and off the order" : ""}. Then count the delivery again.</p>
-<form method="post" action="${url`/admin/receiving/receipts/${receipt.id}/void`}"><label class="check"><input type="checkbox" name="confirm" value="true" required><span>Yes, take ${copies(receipt.unit_count)} back off stock</span></label><button class="danger">Cancel this count</button></form>`
+      ? html`<p>${imported
+          ? `Stock was imported after this count, so choose what happens to stock.${receipt.order_id ? " The copies come off the order either way." : ""}`
+          : `Cancelling takes these copies back off stock${receipt.order_id ? " and off the order" : ""}.`} Then count the delivery again.</p>
+<form method="post" action="${url`/admin/receiving/receipts/${receipt.id}/void`}">${imported ? html`<fieldset><legend>Stock</legend>
+<label class="check"><input type="radio" name="stock" value="take" required><span>Take ${copies(receipt.unit_count)} off stock<small>Right if the import did not set stock for these books.</small></span></label>
+<label class="check"><input type="radio" name="stock" value="keep" required><span>Keep stock as it is<small>Right if the import set stock for these books.</small></span></label></fieldset>` : ""}<label class="check"><input type="checkbox" name="confirm" value="true" required><span>${imported ? "Yes, cancel this count" : `Yes, take ${copies(receipt.unit_count)} back off stock`}</span></label><button class="danger">Cancel this count</button></form>`
       : html`<p>A manager or the owner can cancel this count.</p>`),
   ]);
 }

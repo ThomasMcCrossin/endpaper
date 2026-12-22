@@ -42,7 +42,7 @@ const CODE_ORDER: readonly ExceptionCode[] = [
 /**
  * Exceptions which do not stop an order from being complete: expected answers from a supplier, and
  * doubts about whether or how many books will arrive, which completion's count of them settles. A count
- * over the order is one only when the documents say that many shipped; `reconcile` checks that itself.
+ * over the order is one only when shipping notices (856) say that many shipped; `reconcile` checks that itself.
  */
 const SETTLED: ReadonlySet<ExceptionCode> = new Set([
   "BACKORDERED", "CANCELLED", "SUBSTITUTED", "ACK_SHORT", "NOT_ACKNOWLEDGED", "SHIPPED_OVER_ORDER", "SHIPPED_NOT_ACKNOWLEDGED", "COUNTED_OVER_ORDER",
@@ -148,7 +148,7 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
   const ordered = new Set(lines.map((line) => line.isbn13));
   const inOrder = [...lines].sort((a, b) => a.line_no - b.line_no);
   const excess = countedOver(inOrder, progress, received);
-  let unexplained = false; // more counted than due, and no document says that many shipped
+  let unexplained = false; // more counted than due, and no shipping notice says that many shipped
   let counted = inOrder.length > 0; // nothing is left to count
   inOrder.forEach((line, at) => {
     const isbn = line.isbn13;

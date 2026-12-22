@@ -1,8 +1,10 @@
 import { render850, VirtualPartnerTransport } from "@endpaper/edi";
 import { describe, expect, it } from "vitest";
+import { buildBackup, restoreBackup } from "../src/backup.ts";
 import { applyImport, previewImport } from "../src/catalogue/import.ts";
 import { getItem, listedCount, putItem, putStock, takeStock, toRecord } from "../src/catalogue/items.ts";
 import { writeSetting } from "../src/db/store.ts";
+import { attention } from "../src/edi/attention.ts";
 import { ingestFile } from "../src/edi/inbound.ts";
 import { createOrder, getOrder } from "../src/edi/orders.ts";
 import { freezeOrders, releaseOutbound } from "../src/edi/outbound.ts";
@@ -332,6 +334,8 @@ describe("counting more than was ordered", () => {
     const wrong = count(ctx, [{ isbn13: A, quantity: 200 }], { order_id: id });
     expect(wrong.receipt.order_status).toBe("sent");
     expect(getOrder(ctx, id).exceptions).toMatchObject([{ code: "COUNTED_OVER_ORDER", isbn13: A, message: expect.stringMatching(/200 copies.*20 are due.*cancel the count and enter it again.*without an order/) }]);
+    // The queue of work must not blame the supplier for the store's own count.
+    expect(attention(ctx).items).toMatchObject([{ kind: "order_exceptions", detail: expect.stringContaining("or counted") }]);
     voidReceipt(ctx, wrong.receipt.id);
     expect(getOrder(ctx, id)).toMatchObject({ status: "sent", exceptions: [] });
     expect(count(ctx, [{ isbn13: A, quantity: 20 }], { order_id: id }).receipt.order_status).toBe("complete");
@@ -418,6 +422,70 @@ describe("cancelling a count", () => {
     expect(listReceipts(ctx, { order_id: id, cursor: one.next_cursor }).items.map((r) => r.id)).toEqual([made[0]]);
     expect(listReceipts(ctx, { order_id: "po_none" }).items).toEqual([]);
     expect(failure(() => listReceipts(ctx, { cursor: "x' OR 1=1" }))).toMatchObject({ status: 400, code: "bad_cursor" });
+  });
+});
+
+describe("cancelling a count after an import", () => {
+  const load = async (ctx: TestTenant, name: "catalogue" | "inventory", body: string) => {
+    const form = new FormData();
+    form.set(name, new File([body], `${name}.csv`));
+    form.set("allow_existing_balances", "true");
+    await applyImport(ctx, { plan_id: (await previewImport(ctx, form)).plan_id });
+  };
+  const stockFile = (ctx: TestTenant, on_hand: number) => load(ctx, "inventory", `isbn,on hand,location\n${A},${on_hand},floor\n`);
+  async function imported() {
+    const { ctx, sent } = await setup();
+    add(ctx, A, { floor: 0 });
+    const id = sent([[A, 30]]);
+    const made = count(ctx, [{ isbn13: A, quantity: 20 }], { order_id: id });
+    await stockFile(ctx, 2);
+    return { ctx, id, receipt: made.receipt };
+  }
+
+  it("asks what to do with stock, and changes nothing without a usable answer", async () => {
+    const { ctx, receipt } = await imported();
+    const before = written(ctx);
+    expect(failure(() => voidReceipt(ctx, receipt.id))).toMatchObject({ status: 409, code: "stock_imported", message: expect.stringMatching(/Stock was imported after this count.*take.*keep/) });
+    for (const stock of ["", "KEEP", null, true, 1, ["keep"], { keep: true }])
+      expect(failure(() => voidReceipt(ctx, receipt.id, stock))).toMatchObject({ status: 422, fields: { stock: expect.any(String) } });
+    expect(written(ctx)).toEqual(before);
+    expect(getReceipt(ctx, receipt.id).voided_at).toBeNull();
+  });
+
+  it.each([["keep", 2, true], ["take", -18, undefined]] as const)("cancels the order's count either way: %s", async (stock, on_hand, kept) => {
+    const { ctx, id, receipt } = await imported();
+    const voided = voidReceipt(ctx, receipt.id, stock);
+    expect(voided).toMatchObject({ status: "voided", receipt: { voided_at: expect.any(String) } });
+    expect(voided.receipt.stock_kept).toBe(kept);
+    expect(onHand(ctx, A)).toBe(on_hand);
+    expect(received(ctx, id)).toEqual([]);
+    expect(getReceipt(ctx, receipt.id).stock_kept).toBe(kept);
+    // A repeat answers as before, whatever it carries.
+    for (const again of [undefined, "take", "keep", "nonsense"]) expect(voidReceipt(ctx, receipt.id, again)).toEqual({ status: "already_voided", receipt: voided.receipt });
+    expect(onHand(ctx, A)).toBe(on_hand);
+  });
+
+  it("does not ask when no import wrote stock since the count", async () => {
+    const { ctx } = await setup();
+    add(ctx, A, { floor: 0 });
+    await stockFile(ctx, 2);
+    ctx.at("2027-01-05T10:00:00.000Z");
+    const made = count(ctx, [{ isbn13: A, quantity: 20 }]);
+    await load(ctx, "catalogue", `isbn,title,price\n${B},Northern Leaf Almanac,10.00\n`);
+    expect(voidReceipt(ctx, made.receipt.id).status).toBe("voided");
+    expect(onHand(ctx, A)).toBe(2);
+  });
+
+  it("still knows after a backup is restored", async () => {
+    const { ctx, receipt } = await imported();
+    const other = count(ctx, [{ isbn13: A, quantity: 1 }]).receipt;
+    await stockFile(ctx, 5);
+    voidReceipt(ctx, receipt.id, "keep");
+    const backup = await buildBackup(ctx);
+    ctx.sql.run("DELETE FROM settings WHERE key = 'stock.imported_at'");
+    await restoreBackup(ctx, backup.chunks, { confirm: "Northern Leaf Books" });
+    expect(getReceipt(ctx, receipt.id).stock_kept).toBe(true);
+    expect(failure(() => voidReceipt(ctx, other.id)).code).toBe("stock_imported");
   });
 });
 
