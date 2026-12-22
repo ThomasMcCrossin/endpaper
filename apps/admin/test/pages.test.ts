@@ -527,7 +527,7 @@ describe("setup wizard for a brand-new store", () => {
       expect(page.includes('href="/admin/setup/tax"'), role).toBe(role === "owner");
       expect(page.includes("The owner can answer it."), role).toBe(role !== "owner");
       expect(page).toContain("Shop closed");
-      expect(page).toContain("Check sales tax");
+      expect(page).toContain("Check till sale");
       expect(page).not.toContain("sale-1");
     }
   });

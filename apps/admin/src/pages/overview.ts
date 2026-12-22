@@ -18,7 +18,7 @@ const ATTENTION: Record<AttentionKind, [Tone, string]> = {
   tax_review: ["warn", "Tax class needed"],
   digest_failed: ["bad", "Daily email"],
   tax_not_set: ["bad", "Shop closed"],
-  sale_flagged: ["warn", "Check sales tax"],
+  sale_flagged: ["warn", "Check till sale"],
   mailbox_failing: ["bad", "Mailbox not checked"],
 };
 

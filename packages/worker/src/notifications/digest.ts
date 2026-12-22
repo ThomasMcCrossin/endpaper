@@ -27,7 +27,7 @@ const HEADINGS: Record<Exclude<AttentionKind, "digest_failed">, string> = {
   ack_due: "Receipts to send",
   order_exceptions: "Orders that differ",
   tax_review: "Tax classes",
-  sale_flagged: "Sales tax to check",
+  sale_flagged: "Till sales to check",
 };
 
 interface Setup { profile: StoreProfile; kind: string; settings: Record<string, string> }

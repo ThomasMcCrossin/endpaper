@@ -275,7 +275,17 @@ describe("the daily email", () => {
     );
     await sendDigest(ctx);
     expect(sent[0]!.subject).toBe("3 things need you at Northern Leaf Books");
-    expect(sent[0]!.text).toMatch(/Shop and till closed\n- Your online shop and till are closed[\s\S]*Files not processed[\s\S]*Sales tax to check\n- Check the tax on receipt R-7 of 2026-12-21/);
+    expect(sent[0]!.text).toMatch(/Shop and till closed\n- Your online shop and till are closed[\s\S]*Files not processed[\s\S]*Till sales to check\n- Check the tax on receipt R-7 of 2026-12-21/);
+  });
+
+  it("does not call a sale with a wrong date a tax problem", async () => {
+    const { ctx, sent } = await store("mock");
+    ctx.sql.run(
+      `INSERT INTO sales (command_id, register_id, receipt_number, sold_at, business_date, tax_cents, total_cents, body, received_at, flag)
+       VALUES ('sale-1', 'till-1', 'R-7', '2031-12-21T14:00:00.000Z', '2031-12-21', 0, 0, '{}', '2026-12-21T14:00:00.000Z', 'future_dated')`,
+    );
+    await sendDigest(ctx);
+    expect(sent[0]!.text).toContain("Till sales to check\n- Check the date on receipt R-7 of 2031-12-21\n  The till's clock was ahead");
   });
 
   it("names a mailbox that keeps failing", async () => {
