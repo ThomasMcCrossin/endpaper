@@ -17,6 +17,9 @@ The build is not locked to the runtime: every domain package is plain TypeScript
 - `packages/edi` (`@endpaper/edi`) — X12 CBISAC 4010 framing, validation, document parsers/builders, multi-transaction staging and 997 correlation, the `EdiTransport` interface with SFTP and virtual-partner adapters, and the Canadian distributor directory. Zero runtime dependencies.
 - `packages/domain` (`@endpaper/domain`) — integer-cent money arithmetic and 13-jurisdiction Canadian sales tax. Zero runtime dependencies.
 - `packages/contracts` (`@endpaper/contracts`) — interfaces and schemas for payments, email, shipping, catalogue feeds, optional AI and accounting export. Depends only on `zod`.
+- `packages/storefront` (`@endpaper/storefront`) — a `fetch(request)` handler that renders the public shop. Store data and order submission come through the `StorefrontSource` and `OrderPort` interfaces. Depends on `domain`.
+- `packages/pos` (`@endpaper/pos`) — the browser till: IndexedDB sale queue, service worker and sync. Its README defines the two server endpoints and the idempotency rules they must follow. Depends on `domain` and the ISBN helpers in `edi`.
+- `packages/migration` (`@endpaper/migration`) — CSV parsing, validation and import planning. Writing goes through an `ImportSink` that the runtime supplies. Depends on `domain` and the ISBN helpers in `edi`.
 - Future: `packages/onix` (ONIX 3.x metadata ingestion).
 
 Packages depend on pure shared primitives rather than on each other's internals or on a web framework.
