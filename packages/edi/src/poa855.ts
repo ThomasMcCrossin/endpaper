@@ -426,6 +426,9 @@ export function summarize855(poa: Edi855, transactionFindings: X12Finding[] = []
   const lines: Edi855LineSummary[] = [];
   const counts = { ordered: 0, shipping: 0, backordered: 0, cancelled: 0, separate: 0, substituted: 0 };
 
+  // Codes parse855 already reported, so each status is not searched for in every issue.
+  const reportedCodes = new Set(issues.filter((x) => x.code === "UNKNOWN_ACK29").map((x) => /status code '(.*)' is /s.exec(x.message)?.[1]));
+
   poa.lines.forEach((l, i) => {
     const line = i + 1;
     const no = lineNo(line);
@@ -454,10 +457,12 @@ export function summarize855(poa: Edi855, transactionFindings: X12Finding[] = []
       const known = CBISAC_ACK_CODES.has(a.code);
       const draft = !known && CBISAC_DRAFT_ACK_CODES.has(a.code);
       const unknown = !!a.code && !known && !draft;
-      if (draft && !issues.some((x) => x.code === "UNKNOWN_ACK29" && x.message.includes(`'${a.code}'`)))
+      if (draft && !reportedCodes.has(a.code))
         add("warning", "DRAFT_ACK29", `Line ${no}: status code '${a.code}' is only in the v3.6 draft list.`, line);
-      if (unknown && !issues.some((x) => x.code === "UNKNOWN_ACK29" && x.message.includes(`'${a.code}'`)))
+      if (unknown && !reportedCodes.has(a.code)) {
         add("warning", "UNKNOWN_ACK29", `Line ${no}: status code '${a.code}' is not on the CBISAC v3.5 list.`, line);
+        reportedCodes.add(a.code);
+      }
       return { status: a.status, code: a.code, qty: a.qty, uom: a.uom, cbisac: a.cbisac, list: a.list, meaning: a.meaning, effect: a.effect, known, draft, unknown };
     });
 
@@ -488,7 +493,8 @@ export function summarize855(poa: Edi855, transactionFindings: X12Finding[] = []
     if (evidenceTruncated)
       add("warning", "EVIDENCE_CUT", `Line ${no}: its ${l.segments.length} segments run past the 2000-character evidence limit; read the rest in the source file.`, line);
 
-    const sumEffect = (effect: AckEffect) => l.acks.filter((a) => a.effect === effect && !subs.includes(a)).reduce((s, a) => s + (a.qty ?? 0), 0);
+    const replaced = new Set(subs);
+    const sumEffect = (effect: AckEffect) => l.acks.filter((a) => a.effect === effect && !replaced.has(a)).reduce((s, a) => s + (a.qty ?? 0), 0);
     const qtySubstituted = subs.reduce((s, a) => s + (a.qty ?? 0), 0);
     const qtyShipping = sumEffect("shipping");
     const qtyBackordered = sumEffect("backordered");

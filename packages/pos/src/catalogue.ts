@@ -1,0 +1,104 @@
+import { isProvince, type TaxClass } from "@endpaper/domain";
+import { normalizeIsbn } from "@endpaper/edi/isbn";
+import { MAX_UNIT_CENTS, type StoreProfile } from "./sale.ts";
+import { parseScan } from "./scan.ts";
+
+export const CATALOGUE_SCHEMA = "endpaper.pos_catalogue/1";
+
+export interface CatalogueItem {
+  sku: string;
+  title: string;
+  author?: string;
+  isbn?: string;
+  barcode?: string;
+  price_cents: number;
+  tax_class: TaxClass;
+}
+
+export interface CatalogueSnapshot {
+  schema: typeof CATALOGUE_SCHEMA;
+  generated_at: string;
+  store: StoreProfile;
+  items: CatalogueItem[];
+}
+
+const TAX_CLASSES: readonly string[] = ["book", "standard", "zero", "exempt"];
+
+function fail(what: string): never {
+  throw new Error(`Catalogue not usable: ${what}`);
+}
+
+function text(value: unknown, what: string): string {
+  return typeof value === "string" && value !== "" ? value : fail(what);
+}
+
+function record(value: unknown, what: string): Record<string, unknown> {
+  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : fail(what);
+}
+
+function parseProfile(value: unknown): StoreProfile {
+  const store = record(value, "store");
+  const province = text(store.province, "store.province");
+  if (!isProvince(province)) fail("store.province");
+  const time_zone = text(store.time_zone, "store.time_zone");
+  try {
+    new Intl.DateTimeFormat("en-CA", { timeZone: time_zone });
+  } catch {
+    fail("store.time_zone");
+  }
+  if (!Array.isArray(store.address)) fail("store.address");
+  return {
+    name: text(store.name, "store.name"),
+    address: store.address.map((line) => text(line, "store.address")),
+    gst_hst_number: text(store.gst_hst_number, "store.gst_hst_number"),
+    province,
+    time_zone,
+  };
+}
+
+function parseItem(value: unknown, index: number): CatalogueItem {
+  const raw = record(value, `item ${index}`);
+  const price = raw.price_cents;
+  if (typeof price !== "number" || !Number.isSafeInteger(price) || price < 0 || price > MAX_UNIT_CENTS) {
+    fail(`item ${index} price_cents`);
+  }
+  if (typeof raw.tax_class !== "string" || !TAX_CLASSES.includes(raw.tax_class)) {
+    fail(`item ${index} tax_class`);
+  }
+  const item: CatalogueItem = {
+    sku: text(raw.sku, `item ${index} sku`),
+    title: text(raw.title, `item ${index} title`),
+    price_cents: price,
+    tax_class: raw.tax_class as TaxClass,
+  };
+  if (typeof raw.author === "string" && raw.author !== "") item.author = raw.author;
+  // A bad code is left off the item, which is then found by SKU or title.
+  if (typeof raw.isbn === "string") {
+    const isbn = normalizeIsbn(raw.isbn);
+    if (isbn !== null) item.isbn = isbn;
+  }
+  if (typeof raw.barcode === "string") {
+    const scan = parseScan(raw.barcode);
+    if (scan.kind === "ean") item.barcode = scan.ean;
+    else if (scan.kind === "isbn") item.isbn ??= scan.isbn;
+  }
+  return item;
+}
+
+export function parseCatalogue(value: unknown): CatalogueSnapshot {
+  const raw = record(value, "not an object");
+  if (raw.schema !== CATALOGUE_SCHEMA) fail("unknown schema");
+  if (!Array.isArray(raw.items)) fail("items");
+  return {
+    schema: CATALOGUE_SCHEMA,
+    generated_at: text(raw.generated_at, "generated_at"),
+    store: parseProfile(raw.store),
+    items: raw.items.map(parseItem),
+  };
+}
+
+/** Lower-case words without accents, for prefix search. */
+export function searchWords(value: string): string[] {
+  const plain = value.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+  return [...new Set(plain.split(/[^\p{L}\p{N}]+/u).filter((word) => word !== ""))];
+}

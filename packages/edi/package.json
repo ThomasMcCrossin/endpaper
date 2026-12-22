@@ -5,11 +5,15 @@
   "license": "AGPL-3.0-only",
   "description": "Pure TypeScript X12 CBISAC 4010 EDI framing, SAN/SSCC/ISBN validation, 850/855/856/810/997 parsers and renderers, and virtual partner transport",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./isbn": "./src/isbn.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "demo": "tsx src/demo.ts"
+  },
+  "devDependencies": {
+    "fast-check": "^4.3.0"
   }
 }
