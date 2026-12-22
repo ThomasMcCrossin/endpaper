@@ -1,7 +1,11 @@
 // The failure and retry queue: everything that is waiting for a person, from indexes that hold only
 // open work. Reads are bounded however much history a store has.
-import type { AttentionItem, EdiOverview } from "@endpaper/admin";
+import type { AttentionItem, EdiOverview, StoreProfile } from "@endpaper/admin";
+import type { EmailMessage } from "@endpaper/contracts";
 import type { TenantContext } from "../context.ts";
+import { readSetting } from "../db/store.ts";
+import { localInstant, nextDate } from "../local-time.ts";
+import { localDate } from "../setup/tax-preview.ts";
 import { getSendHold } from "./holds.ts";
 import { listFiles } from "./inbound.ts";
 import { listOutbound } from "./outbound.ts";
@@ -9,11 +13,40 @@ import { listPartners } from "./partners.ts";
 
 const EACH = 20;
 const ACK_OVERDUE_MS = 24 * 3_600_000;
+const REPLY_OVERDUE_MS = 72 * 3_600_000;
 const RECENT_MS = 7 * 86_400_000;
+
+/** The day's progress of the daily email. Kept here because digest.ts imports this module. */
+export const DIGEST_KEY = "notify.digest";
+export interface DigestState {
+  date: string;
+  /** The email service that made the attempts. */
+  service: string;
+  status: "clear" | "sending" | "retry" | "sent" | "failed" | "review";
+  attempts: number;
+  next_attempt_at: string | null;
+  message: EmailMessage | null;
+  error: string | null;
+}
+
+/** Today's or yesterday's daily email, when it did not get through. */
+function digestProblem(ctx: TenantContext): AttentionItem | null {
+  const state = readSetting<DigestState>(ctx.sql, DIGEST_KEY);
+  if (state?.status !== "failed" && state?.status !== "review") return null;
+  const profile = readSetting<StoreProfile>(ctx.sql, "setup.profile");
+  if (!profile) return null;
+  const today = localDate(ctx.now(), profile.timezone);
+  if (state.date !== today && nextDate(state.date) !== today) return null;
+  return {
+    kind: "digest_failed", title: `The daily email for ${state.date} ${state.status === "failed" ? "was not sent" : "may not have arrived"}`,
+    detail: state.error ?? "", ref_id: "", partner_name: null, since: localInstant(state.date, 8, profile.timezone).toISOString(),
+  };
+}
 
 export function attention(ctx: TenantContext): { items: AttentionItem[]; truncated: boolean } {
   const { sql } = ctx;
-  const names = new Map(listPartners(ctx).map((partner) => [partner.id, partner.name]));
+  const partners = listPartners(ctx);
+  const names = new Map(partners.map((partner) => [partner.id, partner.name]));
   const items: AttentionItem[] = [];
   let truncated = false;
   const take = <R>(rows: R[], map: (row: R) => AttentionItem) => {
@@ -23,6 +56,8 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
   type Sent = { id: string; partner_id: string; filename: string; refs: string; last_error: string | null; ack_status: string; created_at: string; sent_at: string | null; acknowledged_at: string | null };
   const partner = (id: string | null) => (id ? names.get(id) ?? null : null);
   const refs = (row: Sent) => (JSON.parse(row.refs) as string[]).join(", ");
+  const digest = digestProblem(ctx);
+  if (digest) items.push(digest);
   // Those three statuses share a partial index, which SQLite uses only when its whole condition is repeated.
   const columns = "id, partner_id, filename, refs, last_error, ack_status, created_at, sent_at, acknowledged_at";
 
@@ -55,6 +90,18 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
     kind: "ack_overdue", title: `No receipt yet for ${refs(row)}`, detail: "Suppliers usually confirm within a day. Ask whether the order arrived.",
     ref_id: row.id, partner_name: partner(row.partner_id), since: row.sent_at ?? row.created_at,
   }));
+  // Only suppliers who send a confirmation or a shipping notice can be late with one. A file with no
+  // receipt at all is already listed above.
+  const replying = partners.filter((p) => p.documents.includes("855") || p.documents.includes("856")).map((p) => p.id);
+  take(sql.all<{ partner_id: string; po_number: string; outbound_id: string; sent_at: string }>(
+    `SELECT orders.partner_id, orders.po_number, orders.outbound_id, outbound.sent_at
+     FROM json_each(?) CROSS JOIN orders INDEXED BY orders_partner_status ON orders.partner_id = json_each.value AND orders.status = 'sent'
+     CROSS JOIN outbound ON outbound.id = orders.outbound_id
+     WHERE outbound.status = 'sent' AND outbound.ack_status <> 'none' AND outbound.sent_at < ? ORDER BY orders.id LIMIT ?`,
+    JSON.stringify(replying), new Date(ctx.now().getTime() - REPLY_OVERDUE_MS).toISOString(), EACH + 1), (row) => ({
+    kind: "reply_overdue", title: `No reply yet to ${row.po_number}`, detail: "It was sent more than three days ago. Ask the supplier when to expect it.",
+    ref_id: row.outbound_id, partner_name: partner(row.partner_id), since: row.sent_at,
+  }));
   take(sql.all<{ id: string; partner_id: string | null; filename: string; hold_reason: string | null; received_at: string }>(
     "SELECT id, partner_id, filename, hold_reason, received_at FROM files WHERE status = 'held' ORDER BY id LIMIT ?", EACH + 1), (row) => ({
     kind: "file_held", title: `${row.filename} was not processed`, detail: row.hold_reason ?? "", ref_id: row.id, partner_name: partner(row.partner_id), since: row.received_at,
@@ -74,6 +121,13 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
     kind: "order_exceptions", title: `${row.po_number} has ${row.exception_count} ${row.exception_count === 1 ? "difference" : "differences"} to check`,
     detail: "What the supplier confirmed, shipped or billed does not match the order.", ref_id: row.id, partner_name: partner(row.partner_id), since: row.updated_at,
   }));
+  // One line for all of them, counted only far enough to say "more than".
+  const unclassed = sql.all("SELECT id FROM catalogue_items WHERE tax_class = 'needs_review' ORDER BY id LIMIT ?", EACH + 1).length;
+  if (unclassed) items.push({
+    kind: "tax_review",
+    title: unclassed > EACH ? `More than ${EACH} items need a tax class` : `${unclassed} ${unclassed === 1 ? "item needs" : "items need"} a tax class`,
+    detail: "The till and online store leave them out until each has one.", ref_id: "", partner_name: null, since: ctx.now().toISOString(),
+  });
   return { items, truncated };
 }
 

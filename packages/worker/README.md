@@ -189,9 +189,38 @@ curl https://books.example.com/api/receiving -H "authorization: Bearer $OWNER_KE
 
 Publishing in the setup wizard opens the shop at `/`, in English and French. Before that, visitors see a closed page. It lists every item with an ISBN and a settled tax class. Items with none in stock are shown as special orders.
 
-There is no payment adapter yet, so orders are for pickup and paid at the till. They appear under **Online orders** in the admin, or `GET /api/shop/orders`; `POST /api/shop/orders/:id/close` with `{"outcome": "collected"}` or `"cancelled"` closes one. An order does not reserve stock, and nobody is emailed. Anyone can place one, so put a rate limit in front of `/checkout`. Limit `/search` and `/sitemap.xml` too: a search visits every match, and the sitemap up to 5,000 titles. The first two also exist under `/fr`, and a Quebec store, which opens in French, has them under `/en` as well.
+There is no payment adapter yet, so orders are for pickup and paid at the till. They appear under **Online orders** in the admin, or `GET /api/shop/orders`; `POST /api/shop/orders/:id/close` with `{"outcome": "collected"}` or `"cancelled"` closes one. An order does not reserve stock, and nobody is emailed about it. Anyone can place one, so put a rate limit in front of `/checkout`. Limit `/search` and `/sitemap.xml` too: a search visits every match, and the sitemap up to 5,000 titles. The first two also exist under `/fr`, and a Quebec store, which opens in French, has them under `/en` as well.
 
 Categories, events, gift cards, shipping, cover images and opening hours are not stored yet, so the shop leaves them out.
+
+## Books
+
+With the BorealBooks export turned on in the setup wizard, each day's till sales become one balanced `books.posting_batch/1` journal. The owner checks and files it under **Books** in the admin, and BorealBooks collects it with the owner key.
+
+| Request | What it does |
+|---|---|
+| `GET /api/books/journal?date=YYYY-MM-DD` | The latest filed revision, or 404 when nothing is filed |
+| `…&revision=N` | One filed revision |
+| `…&draft=1` | What filing now would contain |
+| `…&format=csv` or `&format=envelope` | As a spreadsheet, or as `{status, revision, filed_at, reason, payload_sha256, batch}` |
+| `GET /api/books/journal/revisions?date=` | Every filing of that day, newest first |
+| `POST /api/books/journal/file` | File a day: `{"date", "reason", "command_id"}`. Add the draft's `payload_sha256` as `"draft_sha256"` to file only what you looked at. |
+| `POST /api/books/journal/notify` | Send the notice for `{"date", "revision"}` again |
+| `POST /api/books/webhook` | `{"url", "secret"}` for signed `journal.filed` notices. A blank `url` turns them off. |
+
+- The plain answer is the contract's batch and nothing else, because a reader checks its hash and refuses unknown fields. Its `final` field is true only when filed. The `x-journal-status`, `x-journal-revision` and `x-journal-payload-sha256` headers say the same, and `format=envelope` puts the status in the JSON in words.
+- A filed revision never changes. If a till that was offline sends a sale later, the page says so, and filing again adds the next revision.
+- A filed day cannot be filed again under a different store identifier or legal entity, because BorealBooks would count it twice.
+- Repeating a filing with the same `command_id` returns the first answer. Filing before the day is over needs `"confirm_provisional": true`.
+- Lines name what the money is, such as `till_cash` or `tax_component`. BorealBooks decides which accounts they go to.
+- Online orders are paid at the till, so their money is in the till sales. They are not posted a second time.
+- A notice is sent once when a day is filed. If it fails, the filing stands, and the page offers to send the notice again.
+
+## Daily email
+
+At 8:00 store time, a store with something waiting gets one email at its contact address: held files, orders with no reply after three days, items that need a tax class, and the rest of the overview's list. On a clear day nothing is sent.
+
+It uses the email service chosen in the setup wizard, and the contact address is also the sender, so the service must be allowed to send from it. Resend and Postmark are built in. For SES or SMTP, override `email` in your own `BusinessDO`, as for SFTP. An email that is refused shows up in the overview. One that may have arrived is not sent again unless the service removes duplicates, as Resend does.
 
 ## Setup wizard
 
@@ -199,11 +228,11 @@ Eight steps: store profile, sales tax, brand, catalogue, services, suppliers, bo
 
 Changing the province asks for the tax confirmation again. It does not close a store that is already published.
 
-The wizard saves the choices. The adapters that take payments, send email, ship parcels and export to BorealBooks are not part of this package.
+The wizard saves the choices. The adapters that take payments and ship parcels are not part of this package.
 
 ## What it costs to run
 
-Durable Objects bill each SQLite row visited. Lists and most shop pages read one page from an index, the list of orders to count also reads each listed order's lines, a shop search visits its matches, the work queue reads only open items, and a store with nothing due has no alarm. An import preview, an import and a till catalogue download each read the whole catalogue. Every response carries `x-endpaper-rows-read`, and the tests fail a query that scans a table that grows.
+Durable Objects bill each SQLite row visited. Lists and most shop pages read one page from an index, the list of orders to count also reads each listed order's lines, a shop search visits its matches, the work queue reads only open items, a journal reads one day's sales, and a store with nothing due has no alarm. One with an email service wakes at least once a day. An import preview, an import and a till catalogue download each read the whole catalogue. Every response carries `x-endpaper-rows-read`, and the tests fail a query that scans a table that grows.
 
 ## Tests
 

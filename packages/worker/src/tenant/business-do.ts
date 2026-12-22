@@ -1,4 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
+import type { EmailProvider, EmailProviderConfig } from "@endpaper/contracts";
 import type { SftpConnect } from "@endpaper/edi";
 import { setOwnerKeyHash } from "../auth.ts";
 import { type SftpIdentity, type TenantContext, timeOrderedId, type Vault } from "../context.ts";
@@ -10,8 +11,12 @@ import { duePolls, pollPartner } from "../edi/inbound.ts";
 import { flushOutbound, nextWake } from "../edi/outbound.ts";
 import { type Env, TENANT_HEADER } from "../env.ts";
 import { secure } from "../http.ts";
+import { nextDigestAt, sendDigest } from "../notifications/digest.ts";
+import { createEmailProvider } from "../notifications/email.ts";
 import { createVault } from "../vault.ts";
 import { handleTenant } from "./router.ts";
+
+const outgoing: TenantContext["fetch"] = (url, init) => fetch(url, init);
 
 type TenantStatus = "active" | "suspended" | "closed";
 interface TenantRecord { tenant_id: string; name: string; status: TenantStatus }
@@ -28,6 +33,13 @@ export class BusinessDO extends DurableObject<Env> {
    * for and must not let one store's settings reach a private network.
    */
   protected sftp: ((identity: SftpIdentity) => SftpConnect) | null = null;
+
+  /**
+   * Builds the sender for a store's email settings. Resend, Postmark and practice email are built in:
+   * subclass this object and replace this to send through another service. Return null for a kind it
+   * cannot send with.
+   */
+  protected email: (config: EmailProviderConfig) => EmailProvider | null = (config) => createEmailProvider(config, outgoing);
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -46,6 +58,8 @@ export class BusinessDO extends DurableObject<Env> {
       running: this.running,
       vault: await this.vault,
       sftp: this.sftp,
+      fetch: outgoing,
+      email: this.email,
     };
   }
 
@@ -66,11 +80,11 @@ export class BusinessDO extends DurableObject<Env> {
     return response;
   }
 
-  /** Set the alarm for the next due send or mailbox check. An idle store has no alarm. */
+  /** Set the alarm for the next due send, mailbox check or daily email. An idle store has no alarm. */
   private async schedule(context: TenantContext): Promise<void> {
     // It may have been suspended or closed while the request ran.
     if (this.record()?.status !== "active") return;
-    const wake = nextWake(context);
+    const wake = [nextWake(context), nextDigestAt(context)].filter((at) => at !== null).sort()[0] ?? null;
     const current = await this.ctx.storage.getAlarm();
     if (wake === null) { if (current !== null) await this.ctx.storage.deleteAlarm(); return; }
     const at = Math.max(Date.parse(wake), Date.now() + 1_000);
@@ -87,6 +101,7 @@ export class BusinessDO extends DurableObject<Env> {
       try { await pollPartner(context, partner); } catch (error) { console.error("mailbox check failed", partner, error); }
     }
     await flushOutbound(context);
+    try { await sendDigest(context); } catch (error) { console.error("daily email failed", error); }
     await this.schedule(context);
   }
 

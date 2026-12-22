@@ -78,4 +78,37 @@ describe("what needs a person", () => {
     const plan = ctx.sql.all<{ detail: string }>("EXPLAIN QUERY PLAN SELECT id FROM orders WHERE exception_count > 0 AND status NOT IN ('complete', 'rejected') ORDER BY id DESC LIMIT 21");
     expect(plan.map((row) => row.detail).join()).toContain("orders_to_check");
   });
+
+  it("chases a confirmed send that has had no reply for three days", async () => {
+    const { ctx, send } = await setup();
+    const { order, out } = await send("PO-1");
+    ctx.sql.run("UPDATE outbound SET status = 'sent', sent_at = '2026-12-21T15:00:00.000Z', ack_status = 'accepted' WHERE id = ?", out);
+    ctx.sql.run("UPDATE orders SET status = 'sent' WHERE id = ?", order);
+    ctx.at("2026-12-24T15:00:00.000Z");
+    expect(kinds(ctx)).toEqual([]);
+    ctx.at("2026-12-24T15:00:01.000Z");
+    expect(attention(ctx).items).toMatchObject([{ kind: "reply_overdue", title: "No reply yet to PO-1", ref_id: out, partner_name: "Maple Book Distribution" }]);
+
+    // Without a receipt it is listed once, as the missing receipt.
+    ctx.sql.run("UPDATE outbound SET ack_status = 'none' WHERE id = ?", out);
+    expect(kinds(ctx)).toEqual(["ack_overdue"]);
+    ctx.sql.run("UPDATE outbound SET ack_status = 'accepted' WHERE id = ?", out);
+    ctx.sql.run("UPDATE orders SET status = 'acknowledged' WHERE id = ?", order);
+    expect(kinds(ctx)).toEqual([]);
+    // A supplier who only bills has no reply to be late with.
+    ctx.sql.run("UPDATE orders SET status = 'sent' WHERE id = ?", order);
+    ctx.sql.run("UPDATE partners SET documents = ?", JSON.stringify(["850", "810", "997"]));
+    expect(kinds(ctx)).toEqual([]);
+  });
+
+  it("counts items without a tax class in one line", () => {
+    const ctx = testTenant();
+    const add = (n: number) => ctx.sql.run("INSERT INTO catalogue_items (key, title, price_cents, tax_class) VALUES (?, 'A book', 100, 'needs_review')", `sku:${n}`);
+    add(0);
+    expect(attention(ctx).items).toMatchObject([{ kind: "tax_review", title: "1 item needs a tax class", ref_id: "", partner_name: null, since: "2026-12-21T15:00:00.000Z" }]);
+    for (let n = 1; n < 20; n += 1) add(n);
+    expect(attention(ctx).items.map((item) => item.title)).toEqual(["20 items need a tax class"]);
+    for (let n = 20; n < 40; n += 1) add(n);
+    expect(attention(ctx)).toMatchObject({ truncated: false, items: [{ title: "More than 20 items need a tax class" }] });
+  });
 });

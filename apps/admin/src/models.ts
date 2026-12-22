@@ -361,13 +361,14 @@ export interface ReceivingResult {
 
 // --- Failure and retry queue -------------------------------------------------------------------
 
-export type AttentionKind = "send_failed" | "send_unknown" | "manual_delivery" | "ack_overdue" | "ack_rejected" | "file_held" | "document_held" | "ack_due" | "order_exceptions";
+export type AttentionKind = "send_failed" | "send_unknown" | "manual_delivery" | "ack_overdue" | "ack_rejected" | "file_held" | "document_held" | "ack_due" | "order_exceptions"
+  | "reply_overdue" | "tax_review" | "digest_failed";
 
 export interface AttentionItem {
   kind: AttentionKind;
   title: string;
   detail: string;
-  /** What to open: the order for `order_exceptions`, the obligation for `ack_due`, the file for `file_held` and `document_held`, else the outbound file. */
+  /** What to open: the order for `order_exceptions`, the obligation for `ack_due`, the file for `file_held` and `document_held`, empty for `tax_review` and `digest_failed`, else the outbound file. */
   ref_id: string;
   partner_name: string | null;
   since: string;
@@ -387,6 +388,54 @@ export interface EdiOverview {
   partners: Partner[];
   recent_outbound: OutboundInterchange[];
   recent_inbound: EdiFileSummary[];
+}
+
+// --- Books export ------------------------------------------------------------------------------
+
+export type JournalStatus = "draft" | "filed";
+/** Whether BorealBooks was told about a filed revision. */
+export interface JournalNotice { status: "sent" | "failed"; at: string; error: string | null }
+export interface JournalRevision {
+  business_date: string;
+  revision: number;
+  status: "filed";
+  batch_id: string;
+  payload_sha256: string;
+  reason: string;
+  filed_at: string;
+  /** Null when no notice was attempted. */
+  notice: JournalNotice | null;
+}
+/** The parts of a `books.posting_batch/1` the page shows. Amounts are decimal text such as "12.34". */
+export interface JournalBatchView {
+  payload_sha256: string;
+  timezone: string;
+  lines: { role: string; side: "debit" | "credit"; amount: string; category?: string | undefined; memo: string }[];
+  totals: { debits: string; credits: string; balanced: boolean };
+}
+export interface JournalDay {
+  date: string;
+  /** The day is not over at the store, so more sales may come. */
+  provisional: boolean;
+  /** What `batch` is: the live draft, or one filed revision. */
+  status: JournalStatus;
+  revision: number | null;
+  batch: JournalBatchView;
+  /** Newest first. */
+  revisions: JournalRevision[];
+  /** Something is filed, and filing now would make a different journal. */
+  changed_since_filed: boolean;
+  sale_count: number;
+  /** Online orders handed over this day. They are paid at the till, so the till sales already hold them. */
+  collected_orders: { count: number; total_cents: number };
+}
+/** Everything the books page needs. `day` is null, with the reason, when no journal can be built. */
+export interface BooksView {
+  date: string;
+  day: JournalDay | null;
+  problem: string | null;
+  /** Null when BorealBooks is not told about filings. The secret is never shown. */
+  webhook_url: string | null;
 }
 
 // --- Online store orders -----------------------------------------------------------------------

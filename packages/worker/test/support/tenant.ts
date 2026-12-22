@@ -1,6 +1,7 @@
 // A tenant database on node:sqlite for fast service tests. Every statement is planned first, and a
 // full scan of a table that grows fails the test, because a Durable Object bills each visited row.
 import type { DatabaseSync } from "node:sqlite";
+import type { EmailProvider } from "@endpaper/contracts";
 import type { SftpConnect } from "@endpaper/edi";
 import { type SftpIdentity, type TenantContext, timeOrderedId, type Vault } from "../../src/context.ts";
 import { migrate } from "../../src/db/migrations.ts";
@@ -54,7 +55,7 @@ export interface TestTenant extends TenantContext {
   at(iso: string): void;
 }
 
-export function testTenant(options: { now?: string; vault?: Vault | null; sftp?: (identity: SftpIdentity) => SftpConnect } = {}): TestTenant {
+export function testTenant(options: { now?: string; vault?: Vault | null; sftp?: (identity: SftpIdentity) => SftpConnect; fetch?: TenantContext["fetch"]; email?: EmailProvider } = {}): TestTenant {
   const sql = new Sql(new NodeSqlDriver());
   migrate(sql);
   let clock = new Date(options.now ?? "2026-12-21T15:00:00.000Z");
@@ -66,6 +67,8 @@ export function testTenant(options: { now?: string; vault?: Vault | null; sftp?:
     running: new Set(),
     vault: options.vault ?? null,
     sftp: options.sftp ?? null,
+    fetch: options.fetch ?? (() => Promise.reject(new Error("This test gave no fetch."))),
+    email: () => options.email ?? null,
     at: (iso) => { clock = new Date(iso); },
   };
 }
