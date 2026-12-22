@@ -28,11 +28,11 @@ You provide both. They are documented in `src/types.ts`.
 
 - The store's primary language (`default_locale`) is served without a prefix. The other language, if any, is under `/en` or `/fr`. A single-language store has no prefix.
 - A French-first store with both languages redirects its old `/fr` addresses to the unprefixed ones.
-- The cart is a cookie of ISBNs, gift card amounts and quantities. Prices are read from the source on every render.
+- The cart is a cookie of ISBNs, gift card amounts and quantities, plus the order's idempotency key. Prices are read from the source on every render.
 - Catalogue pages are publicly cacheable and hold nothing about the visitor. Cart, checkout and order pages are not stored.
 - A hosted payment redirect is shown as a link on an interstitial page, because `form-action 'self'` blocks redirects after a form post.
 - The cart is cleared when the order port answers accepted or already placed. It is kept after a payment redirect.
-- A rejected order keeps its idempotency key, so a retry after a lost response cannot place a second one.
+- The idempotency key stays with the cart until the shopper changes the items or quantities, so reloading checkout and submitting again after a lost response or a rejection cannot place a second order. A quantity the store caps or a title it drops keeps the key.
 - With shipping off, checkout and the order-received page say to pick up and pay in store.
 - A store with `gst_hst_registered: false` charges no GST or HST.
 

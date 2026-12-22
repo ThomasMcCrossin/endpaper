@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createStorefront } from "../src/index.ts";
 import type { RejectionReason } from "../src/types.ts";
 import { createOrders, createSource, isbn, store, titles } from "./fixtures.ts";
-import { hidden, setup } from "./helpers.ts";
+import { cookieOf, hidden, setup } from "./helpers.ts";
 
 const cookie = `ep_cart=${isbn(1)}:1`;
 const person = { name: "Pat Sample", email: "pat@example.com", phone: "", intent: "order" };
@@ -101,7 +101,7 @@ describe("checkout", () => {
     const response = await shop.post("/checkout", fields, { cookie });
     expect(response.status).toBe(200);
     expect(response.headers.get("location")).toBeNull();
-    expect(response.headers.get("set-cookie")).toBeNull();
+    expect(cookieOf(response)).toBe(`ep_cart=k${fields.key}.${isbn(1)}:1`);
     expect(await response.text()).toContain('href="https://pay.example.com/s/abc?x=1&amp;y=2"');
   });
 
@@ -125,7 +125,7 @@ describe("checkout", () => {
       expect(response.status).toBe(409);
       expect(page).toContain('class="notice" role="alert"');
       expect(hidden(page, "key")).toBe(fields.key);
-      expect(response.headers.get("set-cookie")).toBeNull();
+      expect(cookieOf(response)).toBe(`ep_cart=k${fields.key}.${isbn(1)}:1`);
     },
   );
 
@@ -260,5 +260,75 @@ describe("an order placed earlier under the same key", () => {
     expect(page).toContain("NL-1000");
     expect(page).toContain("Changes you made after that were not added.");
     expect(page).toContain('href="/fr/order-received?ref=NL-1000&amp;earlier=1"');
+  });
+});
+
+describe("reloading checkout after a lost response", () => {
+  /** A browser: keeps the latest cart cookie it received and resends the checkout page's hidden fields. */
+  function browser(shop: ReturnType<typeof setup>, start: string) {
+    const jar = { cookie: start };
+    const keep = (response: Response) => {
+      jar.cookie = cookieOf(response) || jar.cookie;
+      return response;
+    };
+    const load = async () => {
+      const page = await keep(await shop.get("/checkout", jar)).text();
+      return { ...person, key: hidden(page, "key"), total: hidden(page, "total"), cart: hidden(page, "cart"), fulfilment: "pickup" };
+    };
+    return { jar, keep, load };
+  }
+  const keys = (shop: ReturnType<typeof setup>) => shop.orders.submitted.map((order) => order.idempotency_key);
+
+  it("submits again under the same key", async () => {
+    const shop = setup();
+    const { jar, load } = browser(shop, cookie);
+    const first = await load();
+    await shop.post("/checkout", first, jar); // the answer never arrives
+    const second = await load();
+    expect(second.key).toBe(first.key);
+    expect((await shop.post("/checkout", second, jar)).status).toBe(303);
+    expect(keys(shop)).toEqual([first.key, first.key]);
+  });
+
+  it("keeps the key when the store caps the quantity in between", async () => {
+    const shop = setup();
+    const { jar, load } = browser(shop, `ep_cart=${isbn(1)}:2`);
+    const first = await load();
+    await shop.post("/checkout", first, jar);
+    shop.source.getTitles = createSource({
+      titles: titles.map((t) => ({ ...t, availability: { status: "in_stock" as const, quantity: 1 } })),
+    }).getTitles;
+    const second = await load();
+    expect(jar.cookie).toBe(`ep_cart=k${first.key}.${isbn(1)}:1`);
+    await shop.post("/checkout", second, jar);
+    expect(keys(shop)).toEqual([first.key, first.key]);
+  });
+
+  it("uses a new key once the shopper adds a book", async () => {
+    const shop = setup();
+    const { jar, keep, load } = browser(shop, cookie);
+    const first = await load();
+    keep(await shop.post("/cart", { action: "add", item: isbn(3), quantity: "1" }, jar));
+    expect((await load()).key).not.toBe(first.key);
+  });
+
+  it("remembers the key after a failed submit from a cart without one", async () => {
+    const shop = setup();
+    shop.orders.port.submit = async () => Promise.reject(new Error("timeout"));
+    const { jar, keep, load } = browser(shop, cookie);
+    const fields = { ...(await load()), key: "01234567-89ab-4cde-8f01-23456789abcd" };
+    jar.cookie = cookie;
+    expect(keep(await shop.post("/checkout", fields, jar)).status).toBe(502);
+    expect((await load()).key).toBe(fields.key);
+  });
+
+  it("does not replace the cookie's key with the one from an older page", async () => {
+    const shop = setup({ result: { status: "rejected", reason: "other" } });
+    const { load } = browser(shop, cookie);
+    const fields = await load();
+    const newer = { cookie: `ep_cart=k01234567-89ab-4cde-8f01-23456789abcd.${isbn(1)}:1` };
+    const response = await shop.post("/checkout", fields, newer);
+    expect(response.headers.get("set-cookie")).toBeNull();
+    expect(keys(shop)).toEqual([fields.key]);
   });
 });
