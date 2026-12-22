@@ -322,6 +322,8 @@ async function apply(ctx: TenantContext, input: Record<string, unknown>): Promis
     throw error;
   }
   sql.tx(() => {
+    // A file that names the stock already there writes nothing, but it has set that stock all the same.
+    if (plan.unchanged.some((row) => row.entity === "inventory")) writeSetting(ctx, STOCK_IMPORTED, nowIso(ctx));
     sql.run("UPDATE import_plans SET status = 'applied', applied_at = ?, result = ? WHERE id = ?", nowIso(ctx), JSON.stringify(result), plan_id);
     sql.run("DELETE FROM blob_chunks WHERE owner_id = ?", planBytes(plan_id));
   });

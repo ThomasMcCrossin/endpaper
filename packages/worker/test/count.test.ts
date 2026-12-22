@@ -465,7 +465,16 @@ describe("cancelling a count after an import", () => {
     expect(onHand(ctx, A)).toBe(on_hand);
   });
 
-  it("does not ask when no import wrote stock since the count", async () => {
+  it("asks when the import only confirmed the stock already there", async () => {
+    const { ctx } = await setup();
+    add(ctx, A, { floor: 0 });
+    const { receipt } = count(ctx, [{ isbn13: A, quantity: 20 }]);
+    await stockFile(ctx, 20);
+    expect(failure(() => voidReceipt(ctx, receipt.id)).code).toBe("stock_imported");
+    expect(onHand(ctx, A)).toBe(20);
+  });
+
+  it("does not ask when no import named stock since the count", async () => {
     const { ctx } = await setup();
     add(ctx, A, { floor: 0 });
     await stockFile(ctx, 2);

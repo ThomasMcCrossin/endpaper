@@ -92,7 +92,7 @@ export function adoptIsbn(sql: Sql, item: CatalogueItem, isbn13: string): void {
 
 // --- Stock -------------------------------------------------------------------------------------
 
-/** The setting holding when an import last wrote stock. */
+/** The setting holding when an import last wrote or confirmed stock. */
 export const STOCK_IMPORTED = "stock.imported_at";
 
 /** Set the count at one location. Call inside a transaction. */
