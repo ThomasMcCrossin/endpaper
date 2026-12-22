@@ -248,7 +248,7 @@ describe("staff and backups in the Workers runtime", () => {
     expect((await send("wrong")).status).toBe(422);
     const asked = await send("Northern Leaf Books");
     expect(asked.status).toBe(409);
-    expect(await asked.text()).toContain("type exactly: Northern Leaf Books from another store");
+    expect(asked.text).toContain("type exactly: Northern Leaf Books from another store");
     expect((await send("Northern Leaf Books from another store")).headers.get("location")).toBe("/admin/edi");
     await owner.visit("/admin/edi"); // still signed in
     expect(owner.html).toContain('action="/admin/edi/restore-hold/release"');
