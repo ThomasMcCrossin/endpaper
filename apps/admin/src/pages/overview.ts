@@ -19,6 +19,7 @@ const ATTENTION: Record<AttentionKind, [Tone, string]> = {
   digest_failed: ["bad", "Daily email"],
   tax_not_set: ["bad", "Shop closed"],
   sale_flagged: ["warn", "Check sales tax"],
+  mailbox_failing: ["bad", "Mailbox not checked"],
 };
 
 function attentionAction(shell: Shell, item: AttentionItem): SafeHtml | null {
@@ -42,6 +43,8 @@ function attentionAction(shell: Shell, item: AttentionItem): SafeHtml | null {
       return canSee(shell, "owner") ? linkButton("/admin/setup/providers", "Check email settings") : null;
     case "tax_not_set":
       return canSee(shell, "owner") ? linkButton("/admin/setup/tax", "Answer the sales tax question", true) : html`<p class="muted">The owner can answer it.</p>`;
+    case "mailbox_failing":
+      return linkButton(url`/admin/edi/partners/${item.ref_id}`, "Open the supplier");
     case "sale_flagged":
       return null;
     case "tax_review":

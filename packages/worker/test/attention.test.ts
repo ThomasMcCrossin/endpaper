@@ -57,6 +57,23 @@ describe("what needs a person", () => {
     ]));
   });
 
+  it("lists a mailbox that failed three checks in a row, while the supplier is active and has one", async () => {
+    const { ctx } = await setup();
+    const { id } = ctx.sql.get<{ id: string }>(`UPDATE partners SET transport = '{"kind":"virtual"}', last_error = 'Sign-in failed.' RETURNING id`)!;
+    const down = (checks: number) => writeSetting(ctx, `edi.poll_down:${id}`, { checks, since: "2026-12-21T13:00:00.000Z" });
+    down(2);
+    expect(kinds(ctx)).toEqual([]);
+    down(3);
+    expect(attention(ctx).items).toEqual([{
+      kind: "mailbox_failing", title: "The mailbox failed its last 3 checks", ref_id: id, partner_name: "Maple Book Distribution", since: "2026-12-21T13:00:00.000Z",
+      detail: "Confirmations, shipping notices and invoices may be waiting there. Sign-in failed.",
+    }]);
+    ctx.sql.run("UPDATE partners SET status = 'paused' WHERE id = ?", id);
+    expect(kinds(ctx)).toEqual([]);
+    ctx.sql.run(`UPDATE partners SET status = 'active', transport = '{"kind":"manual"}' WHERE id = ?`, id);
+    expect(kinds(ctx)).toEqual([]);
+  });
+
   it("says when there is more than it lists", async () => {
     const { ctx, send } = await setup();
     for (let n = 0; n < 21; n += 1) await send(`PO-${n}`);
@@ -130,6 +147,8 @@ describe("what needs a person", () => {
     expect(attention(ctx).items[0]!.detail).toMatch(/other tax rates.*reopening it online.*books/);
     sale(ctx, 40, "2026-12-21T14:30:00.000Z", "store_settings");
     expect(attention(ctx).items[0]!.detail).toMatch(/another province or GST\/HST registration.*reopening it online.*books/);
+    sale(ctx, 41, "2026-12-21T14:40:00.000Z", "future_dated");
+    expect(attention(ctx).items[0]).toMatchObject({ title: "Check the date on receipt R-41 of 2026-12-20", detail: expect.stringMatching(/clock was ahead.*check the day and the tax/) });
     const plan = ctx.sql.all<{ detail: string }>("EXPLAIN QUERY PLAN SELECT command_id FROM sales WHERE flag IS NOT NULL AND received_at >= '2026' ORDER BY received_at DESC LIMIT 21");
     expect(plan.map((row) => row.detail).join()).toContain("sales_flagged");
     for (let n = 5; n < 30; n += 1) sale(ctx, n, "2026-12-21T14:30:00.000Z");

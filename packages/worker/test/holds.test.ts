@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { buildBackup, restoreBackup } from "../src/backup.ts";
 import { writeSetting } from "../src/db/store.ts";
 import { getSendHold, placeSendHold, releaseSendHold } from "../src/edi/holds.ts";
 import { createOrder, deleteOrder, getOrder, listOrders, reopenRejected, updateOrder } from "../src/edi/orders.ts";
@@ -172,7 +173,7 @@ describe("orders that may be in files the backup lacks", () => {
     await expect(send([a])).rejects.toMatchObject({ code: "may_have_been_sent" });
   });
 
-  it("stay in question when moved to another supplier, and forget deleted drafts", async () => {
+  it("stay in question when moved to another supplier, and so do deleted drafts", async () => {
     const { ctx, draft, restore, send, entries } = await restored();
     const [a, b] = [draft(), draft()];
     const other = await createPartner(ctx, { name: "Other", san: "1697978", environment: "sandbox", transport: { kind: "manual" } });
@@ -181,7 +182,23 @@ describe("orders that may be in files the backup lacks", () => {
     await expect(send([a], {}, other.id)).rejects.toMatchObject({ code: "may_have_been_sent", message: expect.stringContaining("Maple") });
     deleteOrder(ctx, b);
     await send([a], { confirm_not_received: true }, other.id);
-    expect(entries()).toEqual([]);
+    expect(entries()).toEqual([{ missing: 1, order_ids: [b] }]);
+  });
+
+  it("still ask about a deleted draft that the same backup brings back", async () => {
+    const { ctx, draft, restore, send } = await restored();
+    const [a, b] = [draft(), draft()];
+    const { chunks } = await buildBackup(ctx);
+    const again = async () => {
+      await restoreBackup(ctx, chunks, { confirm: "Northern Leaf Books" });
+      restore(1);
+    };
+    await again();
+    deleteOrder(ctx, b);
+    await send([a], { confirm_not_received: true });
+    await again();
+    expect(getOrder(ctx, b).status).toBe("draft");
+    await expect(send([b])).rejects.toMatchObject({ code: "may_have_been_sent" });
   });
 
   it("are checked again when a restore is released while the file is prepared", async () => {

@@ -8,7 +8,7 @@ import { localInstant, nextDate } from "../local-time.ts";
 import { gstRegistered } from "../setup/steps.ts";
 import { localDate } from "../setup/tax-preview.ts";
 import { getSendHold } from "./holds.ts";
-import { listFiles } from "./inbound.ts";
+import { listFiles, mailboxDown } from "./inbound.ts";
 import { listOutbound } from "./outbound.ts";
 import { listPartners } from "./partners.ts";
 
@@ -16,6 +16,8 @@ const EACH = 20;
 const ACK_OVERDUE_MS = 24 * 3_600_000;
 const REPLY_OVERDUE_MS = 72 * 3_600_000;
 const RECENT_MS = 7 * 86_400_000;
+/** One or two failed checks are often a passing outage. */
+const MAILBOX_CHECKS = 3;
 
 /** The day's progress of the daily email. Kept here because digest.ts imports this module. */
 export const DIGEST_KEY = "notify.digest";
@@ -41,6 +43,18 @@ function digestProblem(ctx: TenantContext): AttentionItem | null {
   return {
     kind: "digest_failed", title: `The daily email for ${state.date} ${state.status === "failed" ? "was not sent" : "may not have arrived"}`,
     detail: state.error ?? "", ref_id: "", partner_name: null, since: localInstant(state.date, 8, profile.timezone).toISOString(),
+  };
+}
+
+/** What to check on a sale the till sent with something out of place. */
+function flagged(flag: string, receipt: string): { title: string; detail: string } {
+  if (flag === "future_dated") return {
+    title: `Check the date on ${receipt}`,
+    detail: "The till's clock was ahead, so this sale is dated later than it was received. Correct the clock on that till, and have whoever does the books check the day and the tax.",
+  };
+  return {
+    title: `Check the tax on ${receipt}`,
+    detail: `${flag === "store_settings" ? "The till went by another province or GST/HST registration than your store has now." : "The till used other tax rates than this version of Endpaper."} Update that till by reopening it online, and have whoever does the books check the tax.`,
   };
 }
 
@@ -74,8 +88,7 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
   take(sql.all<{ command_id: string; receipt_number: string; business_date: string; received_at: string; flag: string }>(
     "SELECT command_id, receipt_number, business_date, received_at, flag FROM sales WHERE flag IS NOT NULL AND received_at >= ? ORDER BY received_at DESC LIMIT ?",
     new Date(ctx.now().getTime() - RECENT_MS).toISOString(), EACH + 1), (row) => ({
-    kind: "sale_flagged", title: `Check the tax on receipt ${row.receipt_number} of ${row.business_date}`,
-    detail: `${row.flag === "store_settings" ? "The till went by another province or GST/HST registration than your store has now." : "The till used other tax rates than this version of Endpaper."} Update that till by reopening it online, and have whoever does the books check the tax.`,
+    kind: "sale_flagged", ...flagged(row.flag, `receipt ${row.receipt_number} of ${row.business_date}`),
     ref_id: row.command_id, partner_name: null, since: row.received_at,
   }));
   // Those three statuses share a partial index, which SQLite uses only when its whole condition is repeated.
@@ -121,6 +134,16 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
     JSON.stringify(replying), new Date(ctx.now().getTime() - REPLY_OVERDUE_MS).toISOString(), EACH + 1), (row) => ({
     kind: "reply_overdue", title: `No reply yet to ${row.po_number}`, detail: "It was sent more than three days ago. Ask the supplier when to expect it.",
     ref_id: row.outbound_id, partner_name: partner(row.partner_id), since: row.sent_at,
+  }));
+  // A paused supplier is not checked, and one who moved to uploads has no mailbox.
+  const down = partners.filter((p) => p.status === "active" && p.transport.kind !== "manual").flatMap((p) => {
+    const state = mailboxDown(ctx, p.id);
+    return state && state.checks >= MAILBOX_CHECKS ? [{ ...state, partner: p }] : [];
+  });
+  take(down, (row) => ({
+    kind: "mailbox_failing", title: `The mailbox failed its last ${row.checks} checks`,
+    detail: `Confirmations, shipping notices and invoices may be waiting there. ${row.partner.last_error ?? ""}`.trim(),
+    ref_id: row.partner.id, partner_name: row.partner.name, since: row.since,
   }));
   take(sql.all<{ id: string; partner_id: string | null; filename: string; hold_reason: string | null; received_at: string }>(
     "SELECT id, partner_id, filename, hold_reason, received_at FROM files WHERE status = 'held' ORDER BY id LIMIT ?", EACH + 1), (row) => ({

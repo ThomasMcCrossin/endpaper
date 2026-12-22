@@ -139,3 +139,27 @@ describe("an invoice number seen before", () => {
     expect(totals(ctx)).toHaveLength(1);
   });
 });
+
+describe("a shipment notice whose order HL number repeats", () => {
+  it("gives the packs under it no parent, and files no copies under either order", async () => {
+    const { ctx, p, id } = await setup();
+    const other = await invoiced(ctx, p, "PO-2", 1);
+    const practice = new VirtualPartnerTransport({ now: () => new Date(NOW) });
+    const [out] = ctx.sql.all<{ file_id: string }>("SELECT file_id FROM outbound WHERE partner_id = ? ORDER BY id LIMIT 1", p.id);
+    await practice.put({ filename: "850.edi", payload: readBytes(ctx.sql, out!.file_id) });
+    const object = (await practice.list()).find((o) => o.document_type === "856")!;
+    // A second order and its carton, numbered 2 like the first order.
+    const second = `HL*2*1*O~PRF*PO-2***20261221~HL*5*2*P~MAN*GM*000000001202612220~HL*6*5*I~LIN*1*EN*${A}~SN1**1*UN~PID*F~`;
+    const bytes = edit(await practice.get(object.id), (t) => t
+      .replace(/CTT\*\d+\*\d+/, `${second.replaceAll("~", "\n")}CTT*7*4`).replace(/SE\*(\d+)/, (_, n) => `SE*${Number(n) + 8}`));
+    const held = await send(ctx, bytes);
+    expect(held).toMatchObject({ status: "held" });
+    expect(applyHeld(ctx, held.id).status).toBe("applied");
+    expect(ctx.sql.all<{ hl: number; parent_hl: number | null }>(
+      "SELECT hl, parent_hl FROM shipment_packs WHERE transaction_id = ? AND hl IN (2, 5) ORDER BY hl", held.id,
+    )).toEqual([{ hl: 2, parent_hl: null }, { hl: 5, parent_hl: null }]);
+    for (const order of [id, other.id]) expect(getOrder(ctx, order).lines[0]!.shipped).toBe(0);
+    expect(ctx.sql.all("SELECT po_number FROM shipment_items WHERE transaction_id = ? AND hl IN (3, 6)", held.id))
+      .toEqual([{ po_number: null }, { po_number: null }]);
+  });
+});
