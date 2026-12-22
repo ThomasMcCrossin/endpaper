@@ -33,6 +33,7 @@ export class BusinessDO extends Base {
   snapshots = SNAPSHOTS ? async ({ chunks, ...about }) => { this.taken.push({ ...about, text: await new Blob(chunks).text() }); } : null;
   async testSql(query, bindings) {
     if (query === "SNAPSHOTS") return this.taken;
+    if (query === "PURGE") { await this.purge(); return []; }
     if (query === "ALARM") { const at = await this.ctx.storage.getAlarm(); await this.alarm(); return [{ at }]; }
     return this.ctx.storage.sql.exec(query, ...bindings).toArray();
   }

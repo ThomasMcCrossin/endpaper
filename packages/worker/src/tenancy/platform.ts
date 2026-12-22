@@ -191,7 +191,11 @@ async function deleteStore(request: Request, deps: PlatformDeps, id: string): Pr
     if (external_id) await adapter!.remove(external_id);
     await deps.directory.removeHostname(id, host);
   }
-  await deps.tenant(id).purge();
+  // A resume sent before the store was closed may only now have reached it, so close it again: the object
+  // erases nothing else, and repeating the delete must always be able to finish.
+  const object = deps.tenant(id);
+  await object.setStatus("closed");
+  await object.purge();
   await deps.directory.deleteTenant(id);
   return reply(200, { deleted: id });
 }
