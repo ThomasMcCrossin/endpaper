@@ -42,6 +42,9 @@ export const POSTING_ROLES = [
   "cash_drop", // cash dropped to the safe or bank
   "due_to_cafe", // amounts collected on behalf of an in-store cafe
   "cafe_paid", // amounts paid to an in-store cafe
+  "accounts_payable", // owed to a supplier for a bill
+  "inventory", // new stock held for sale
+  "cost_of_goods_sold", // cost of the stock sold
 ] as const;
 export const PostingRole = z.enum(POSTING_ROLES);
 export type PostingRole = z.infer<typeof PostingRole>;
@@ -54,8 +57,7 @@ export const BATCH_KINDS = ["daily_journal", "inventory_cogs", "supplier_bill_ed
 export const BatchKind = z.enum(BATCH_KINDS);
 export type BatchKind = z.infer<typeof BatchKind>;
 
-// The second value is a wire alias of the same connector family.
-export const SOURCE_SYSTEMS = ["endpaper", "tmc-commerce"] as const;
+export const SOURCE_SYSTEMS = ["endpaper"] as const;
 export const SourceSystem = z.enum(SOURCE_SYSTEMS);
 export type SourceSystem = z.infer<typeof SourceSystem>;
 
@@ -162,15 +164,30 @@ export const JournalTax = z
   });
 export type JournalTax = z.infer<typeof JournalTax>;
 
-export const JournalLine = z.strictObject({
-  key: z.uuid(),
-  role: PostingRole,
-  side: PostingSide,
-  amount: PositiveDecimalAmount,
-  category: Identifier.optional(),
-  memo: z.string().min(1),
-  tax: JournalTax.optional(),
-});
+/** A zero-rated export charges nothing, but its base must still reach the books. */
+function isExportRecord(role: PostingRole, jurisdiction: TaxJurisdiction | undefined, hasBase: boolean, hasGross: boolean): boolean {
+  return role === "tax_component" && jurisdiction === "EXPORT" && hasBase && !hasGross;
+}
+
+export const JournalLine = z
+  .strictObject({
+    key: z.uuid(),
+    role: PostingRole,
+    side: PostingSide,
+    amount: DecimalAmount,
+    category: Identifier.optional(),
+    memo: z.string().min(1),
+    tax: JournalTax.optional(),
+  })
+  .superRefine((line, ctx) => {
+    const { role, tax } = line;
+    if (line.amount === "0.00" && !isExportRecord(role, tax?.jurisdiction, tax?.base !== "0.00", tax?.gross !== "0.00")) {
+      ctx.addIssue({ code: "custom", path: ["amount"], message: "expected a positive decimal amount" });
+    }
+    if ((role === "tax_component" || role === "pos_rebate") && !tax) {
+      ctx.addIssue({ code: "custom", path: ["tax"], message: `${role} lines need tax detail` });
+    }
+  });
 export type JournalLine = z.infer<typeof JournalLine>;
 
 export const PostingBatchSource = z.strictObject({
@@ -223,8 +240,7 @@ export const PostingBatch = z
       else credits += amount;
 
       if (line.tax) {
-        // Only the older producer alias may omit tax_kind.
-        if (batch.source.system === "endpaper" && line.tax.tax_kind === undefined) {
+        if (line.tax.tax_kind === undefined) {
           ctx.addIssue({ code: "custom", path: ["lines", index, "tax", "tax_kind"], message: "tax_kind is required" });
         }
         if (line.role === "tax_component") {
@@ -416,7 +432,8 @@ export async function buildPostingBatch(drafts: PostingDraft[], meta: PostingBat
   let credits = 0n;
 
   for (const draft of parsedDrafts) {
-    if (draft.cents === 0) continue;
+    const { tax } = draft;
+    if (draft.cents === 0 && !isExportRecord(draft.role, tax?.jurisdiction, tax?.base_cents !== 0, tax?.gross_cents !== 0)) continue;
     let side = draft.side;
     let absoluteCents = draft.cents;
     if (absoluteCents < 0) {

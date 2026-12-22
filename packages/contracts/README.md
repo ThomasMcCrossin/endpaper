@@ -4,7 +4,7 @@ TypeScript interfaces and Zod schemas for every external integration. No adapter
 
 | Module | Contract | Rule callers can rely on |
 | --- | --- | --- |
-| `payments` | `PaymentProvider`, `runPaymentAttempt` | An attempt is persisted before the provider is called. An unknown outcome is reconciled, never repeated. |
+| `payments` | `PaymentProvider`, `runPaymentAttempt` | An attempt is persisted before the provider is called. An unknown outcome is reconciled (`getStatus`, or `findByIdempotencyKey` without a provider reference), never repeated. |
 | `email` | `EmailProvider`, `nextOutboxAction` | Adapters try once. The outbox owns retries and deduplication. |
 | `shipping` | `ShippingProvider`, `isPoBoxAddress` | Courier-only services can be filtered out for PO box, rural route, and general delivery addresses. |
 | `catalogue-feeds` | `CatalogueFeedProvider`, `SalesDataExporter` | Endpoints come from configuration. Missing feed fields stay missing. |
@@ -16,7 +16,7 @@ TypeScript interfaces and Zod schemas for every external integration. No adapter
 
 `buildPostingBatch` turns integer-cent drafts into a batch. `batch_id` and each line `key` are UUIDv5 values, and `payload_sha256` covers the canonical JSON of every other member (sorted keys, no whitespace). A receiver calls `verifyPostingBatch`, then `assertPostable`, and maps each role to its own account.
 
-Federal and provincial taxes are separate lines. `canadianTaxDrafts` produces them, along with any point-of-sale rebate. Amounts come from the caller; this package does not calculate tax.
+Federal and provincial taxes are separate lines. `canadianTaxDrafts` produces them, along with any point-of-sale rebate. Amounts come from the caller; this package does not calculate tax. Every `tax_component` and `pos_rebate` line carries its tax detail. A zero-rated export keeps a `0.00` `tax_component` line so its base is recorded.
 
 ## Webhooks
 

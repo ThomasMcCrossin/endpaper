@@ -97,12 +97,12 @@ describe("CatalogueFeedConfig", () => {
     expect(
       CatalogueFeedConfig.parse({
         kind: "bnc_salesdata",
-        retailer_san: "1234567",
+        retailer_san: "1234560",
         location_ids: ["store-1", "store-2"],
       }),
     ).toEqual({
       kind: "bnc_salesdata",
-      retailer_san: "1234567",
+      retailer_san: "1234560",
       location_ids: ["store-1", "store-2"],
     });
     expect(CatalogueFeedConfig.parse({ kind: "mock" })).toEqual({ kind: "mock" });
@@ -115,7 +115,7 @@ describe("CatalogueFeedConfig", () => {
     ["bad ONIX version", { kind: "onix", source_label: "Example", onix_version: "3.1" }],
     ["short retailer SAN", { kind: "bnc_salesdata", retailer_san: "123456" }],
     ["non-numeric retailer SAN", { kind: "bnc_salesdata", retailer_san: "12345AB" }],
-    ["empty location ids", { kind: "bnc_salesdata", retailer_san: "1234567", location_ids: [] }],
+    ["empty location ids", { kind: "bnc_salesdata", retailer_san: "1234560", location_ids: [] }],
     ["extra field", { kind: "mock", token: "secret" }],
     ["unknown kind", { kind: "other" }],
   ])("rejects config with %s", (_label, input) => {
@@ -190,7 +190,7 @@ describe("CatalogueRecord", () => {
 
 const reportInput = {
   report_id: "report-2026-01",
-  retailer_san: "1234567",
+  retailer_san: "1234560",
   location_id: "store-1",
   period_start: "2026-01-01",
   period_end: "2026-01-31",

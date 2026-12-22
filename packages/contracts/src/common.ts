@@ -28,7 +28,18 @@ export const Identifier = z
 export const HttpUrl = z.url({ protocol: /^https?$/ });
 
 /** Standard Address Number without the hyphen: six digits and a mod-11 check character. */
-export const San = z.string().regex(/^\d{6}[\dX]$/, "expected a 7-character SAN such as 1234567 or 123456X");
+export const San = z
+  .string()
+  .regex(/^\d{6}[\dX]$/, "expected a 7-character SAN such as 1000012 or 100008X")
+  .refine(hasSanCheckDigit, "SAN check digit does not match");
+
+// Weights 7 down to 2 over the first six digits; a check value of 10 is written X.
+function hasSanCheckDigit(san: string): boolean {
+  let sum = 0;
+  for (let i = 0; i < 6; i++) sum += Number(san[i]) * (7 - i);
+  const check = (11 - (sum % 11)) % 11;
+  return san[6] === (check === 10 ? "X" : String(check));
+}
 
 /** Free text that ends up in a header or on one line. */
 export const SingleLineText = z.string().regex(/^[^\u0000-\u001f\u007f]*$/, "must not contain control characters");
