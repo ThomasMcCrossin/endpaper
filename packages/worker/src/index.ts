@@ -8,6 +8,7 @@ import { handlePlatform } from "./tenancy/platform.ts";
 import { REGISTRY_NAME, remoteDirectory } from "./tenancy/registry-do.ts";
 
 export { BusinessDO } from "./tenant/business-do.ts";
+export type { SftpIdentity } from "./context.ts";
 export { TenantRegistry } from "./tenancy/registry-do.ts";
 
 const hosts = new HostCache();

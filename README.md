@@ -19,6 +19,8 @@ The Canadian book trade runs on standards, not proprietary APIs. Endpaper treats
 - [`packages/domain`](./packages/domain/README.md) (`@endpaper/domain`): money arithmetic and Canadian sales tax for all 13 provinces and territories
 - [`packages/contracts`](./packages/contracts/README.md) (`@endpaper/contracts`): interfaces for payments, email, shipping, catalogue feeds, optional AI and accounting export
 - `packages/edi` (`@endpaper/edi`): the EDI foundation described below, a pure TypeScript package with no runtime dependencies
+- [`packages/worker`](./packages/worker/README.md) (`@endpaper/worker`): the server, a Cloudflare Worker with one private database per bookstore, the EDI control plane and the setup wizard
+- [`apps/admin`](./apps/admin/README.md) (`@endpaper/admin`): the admin screens
 
 ## `@endpaper/edi`
 
@@ -58,7 +60,7 @@ Each SAN and document list in `distributors.ts` cites the public page it came fr
 
 ## Quickstart
 
-Requires Node.js 20 or newer.
+Requires Node.js 22.19 or newer.
 
 ```bash
 git clone https://github.com/ThomasMcCrossin/endpaper.git
@@ -70,6 +72,8 @@ npm run check:oss
 ```
 
 `npm run edi:demo` runs synthetic purchase orders through the virtual partner transport, first one order and then two in a single interchange. It needs no credentials or network. `npm run check:oss` runs the repository clean-room and secret-hygiene guard.
+
+To run the server and create a store, follow [`packages/worker`](./packages/worker/README.md).
 
 ## Roadmap highlights
 

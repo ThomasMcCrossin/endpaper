@@ -4,7 +4,7 @@ Thanks for helping build Endpaper. We welcome contributions from developers, boo
 
 ## Development workflow
 
-Requires Node.js 20 or newer.
+Requires Node.js 22.19 or newer.
 
 ```bash
 npm install
