@@ -181,9 +181,15 @@ describe("planImport", () => {
       expect(second.operations).toEqual([]);
     });
 
-    it("keeps a plain ISBN on its own book", async () => {
+    it("does not put a book whose ISBN is in the SKU column on that item", async () => {
+      const p = await plan({ catalogue: `ISBN,SKU,Title,Price\nN/A,${isbn(1)},A Novel,25.00\n` }, undefined, stored("N/A"));
+      expect(codes(p)).toEqual(["identifier_conflict"]);
+      expect(p.operations).toEqual([]);
+    });
+
+    it.each(["0306406152", '"=""0306406152"""'])("keeps the ISBN %s on its own book", async (cell) => {
       const book = { isbn13: "9780306406157", sku: null, title: "New", price_cents: 100, tax_class: "book" };
-      const files = { catalogue: "ISBN,Title,Price\n0306406152,New,3.00\n" };
+      const files = { catalogue: `ISBN,Title,Price\n${cell},New,3.00\n` };
       const known = await plan(files, undefined, stored("0306406152", [book]));
       expect(codes(known)).toEqual([]);
       expect(known.updates.map((u) => u.after)).toMatchObject([{ isbn13: "9780306406157", title: "New", price_cents: 300 }]);

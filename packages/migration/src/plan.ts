@@ -4,6 +4,7 @@ import { IMPORT_KINDS, type Finding, type ImportKind } from "./finding.ts";
 import {
   collapseDuplicates,
   parseFile,
+  parseIdentifier,
   unwrapCell,
   type CatalogueRecord,
   type CreditRecord,
@@ -219,14 +220,17 @@ export async function planImport({ files, existing = emptySnapshot(), options = 
     const { record, isbn_cell } = row;
     if (!isbn_cell) return row;
     const cell = unwrapCell(isbn_cell);
+    const read = parseIdentifier(isbn_cell);
+    const holdsIsbn = read.ok && read.value.isbn13 !== null;
+    // Without an ISBN in it, the cell names the item only if it is the row's one identifier. "N/A" beside a SKU or ISBN does not.
+    if (!holdsIsbn && (record.isbn13 !== null || record.sku !== cell)) return row;
     // Digits and hyphens were always read as an ISBN, so another item's equal SKU is a coincidence.
-    if (record.isbn13 !== null && PLAIN_ISBN.test(isbn_cell.trim())) return row;
-    // With no ISBN in the cell and a SKU of its own, the row is known by that SKU, not by "N/A" or a UPC.
-    if (record.isbn13 === null && record.sku !== cell) return row;
+    const plain = holdsIsbn && PLAIN_ISBN.test(cell);
+    if (plain && cell === isbn_cell.trim()) return row;
     const warn = (code: string, message: string, fix: string) => findings.push({ severity: "warning", code, message, fix, file: entity, line: row.line });
 
     const hit = resolveItem(record);
-    const written = [isbn_cell, cell].find((sku) => sku !== record.isbn13 && sku !== record.sku && bySku.has(sku));
+    const written = (plain ? [isbn_cell] : [isbn_cell, cell]).find((sku) => sku !== record.isbn13 && sku !== record.sku && bySku.has(sku));
     if (written === undefined) {
       if (record.isbn13 === null || typeof hit !== "string" || isbnOf.get(hit) !== null) return row;
       warn("isbn_not_added", `This item is stored without an ISBN, so the row was matched by its SKU and ${record.isbn13} was not added.`, "Add the ISBN to the item.");
