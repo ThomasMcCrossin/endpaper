@@ -15,11 +15,20 @@ export interface CatalogueItem {
   tax_class: TaxClass;
 }
 
+export interface NeedsReviewItem {
+  sku: string;
+  title: string;
+  isbn?: string;
+  barcode?: string;
+}
+
 export interface CatalogueSnapshot {
   schema: typeof CATALOGUE_SCHEMA;
   generated_at: string;
   store: StoreProfile;
   items: CatalogueItem[];
+  /** Items the server sent without a settled tax class; not for sale until someone sets it. */
+  needs_review?: NeedsReviewItem[];
 }
 
 const TAX_CLASSES: readonly string[] = ["book", "standard", "zero", "exempt"];
@@ -56,6 +65,27 @@ function parseProfile(value: unknown): StoreProfile {
   };
 }
 
+// A bad code is left off the item, which is then found by SKU or title.
+function parseCodes(raw: Record<string, unknown>): { isbn?: string; barcode?: string } {
+  const codes: { isbn?: string; barcode?: string } = {};
+  if (typeof raw.isbn === "string") {
+    const isbn = normalizeIsbn(raw.isbn);
+    if (isbn !== null) codes.isbn = isbn;
+  }
+  if (typeof raw.barcode === "string") {
+    const scan = parseScan(raw.barcode);
+    if (scan.kind === "ean") codes.barcode = scan.ean;
+    else if (scan.kind === "isbn") codes.isbn ??= scan.isbn;
+  }
+  return codes;
+}
+
+// Never fails: an item held for review must not stop the catalogue loading.
+function parseHeld(raw: Record<string, unknown>): NeedsReviewItem {
+  const string = (value: unknown) => (typeof value === "string" ? value : "");
+  return { sku: string(raw.sku), title: string(raw.title), ...parseCodes(raw) };
+}
+
 function parseItem(value: unknown, index: number): CatalogueItem {
   const raw = record(value, `item ${index}`);
   const price = raw.price_cents;
@@ -72,28 +102,26 @@ function parseItem(value: unknown, index: number): CatalogueItem {
     tax_class: raw.tax_class as TaxClass,
   };
   if (typeof raw.author === "string" && raw.author !== "") item.author = raw.author;
-  // A bad code is left off the item, which is then found by SKU or title.
-  if (typeof raw.isbn === "string") {
-    const isbn = normalizeIsbn(raw.isbn);
-    if (isbn !== null) item.isbn = isbn;
-  }
-  if (typeof raw.barcode === "string") {
-    const scan = parseScan(raw.barcode);
-    if (scan.kind === "ean") item.barcode = scan.ean;
-    else if (scan.kind === "isbn") item.isbn ??= scan.isbn;
-  }
-  return item;
+  return Object.assign(item, parseCodes(raw));
 }
 
 export function parseCatalogue(value: unknown): CatalogueSnapshot {
   const raw = record(value, "not an object");
   if (raw.schema !== CATALOGUE_SCHEMA) fail("unknown schema");
   if (!Array.isArray(raw.items)) fail("items");
+  const items: CatalogueItem[] = [];
+  const held: NeedsReviewItem[] = [];
+  raw.items.forEach((value: unknown, index) => {
+    const entry = record(value, `item ${index}`);
+    if (entry.tax_class === "needs_review") held.push(parseHeld(entry));
+    else items.push(parseItem(entry, index));
+  });
   return {
     schema: CATALOGUE_SCHEMA,
     generated_at: text(raw.generated_at, "generated_at"),
     store: parseProfile(raw.store),
-    items: raw.items.map(parseItem),
+    items,
+    ...(held.length > 0 && { needs_review: held }),
   };
 }
 

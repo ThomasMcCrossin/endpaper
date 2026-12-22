@@ -1,9 +1,9 @@
 // Files coming in, by upload or from a partner's mailbox. The exact bytes are stored before anything
 // else can fail, and in the same transaction as what was filed from them.
 import type {
-  AckObligation, EdiFileDetail, EdiFileSummary, EdiTransactionSummary, Environment, FileStatus, Finding, Page, Partner,
+  AckObligation, EdiFileDetail, EdiFileSummary, EdiTransactionSummary, FileStatus, Finding, Page, Partner,
 } from "@endpaper/admin";
-import { acknowledgeGroup, MAX_X12_BYTES, stageInterchanges, type StagedFile, type StagedGroup, type StagedTransaction } from "@endpaper/edi";
+import { acknowledgeGroup, inboundUsageAccepted, MAX_X12_BYTES, stageInterchanges, type StagedFile, type StagedGroup, type StagedTransaction } from "@endpaper/edi";
 import { type TenantContext, nowIso } from "../context.ts";
 import { cursorId, pageLimit, type PageRequest, putBytes, readBytes, sha256, toPage } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
@@ -42,10 +42,16 @@ function route(ctx: TenantContext, staged: StagedFile, partner_id: string | unde
     return held("This file mixes more than one sender or both test and live data. Ask the supplier to send them separately.");
   const { sender_id, usage } = interchanges[0]!;
   if (usage !== "P" && usage !== "T") return held("This file does not say whether it is test or live data. Ask the supplier to correct it.");
-  const environment: Environment = usage === "P" ? "production" : "sandbox";
-  const partner = findPartnerByMailbox(ctx, sender_id, environment);
+  // Practice partners may mark their replies P, so sandbox takes P too. Production never takes T.
+  // The partner a file was collected for wins; otherwise production comes first,
+  // unless it is still being set up and has sent nothing to be answered.
+  const found = (["production", "sandbox"] as const)
+    .filter((environment) => inboundUsageAccepted(environment, usage))
+    .map((environment) => findPartnerByMailbox(ctx, sender_id, environment))
+    .filter((p) => !!p);
+  const partner = found.find((p) => p.id === partner_id) ?? found.find((p) => p.status !== "setup") ?? found[0];
   if (!partner) {
-    const kind = environment === "production" ? "live" : "test";
+    const kind = usage === "P" ? "live" : "test";
     return held(`No trading partner is set up for ${kind} files from ${sender_id}. Add or update the partner, then process the file again.`);
   }
   if (partner_id && partner_id !== partner.id)

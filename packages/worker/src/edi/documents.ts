@@ -2,11 +2,12 @@
 // A document is applied whole or held whole, with a reason staff can act on.
 import type { Finding, Partner, TransactionStatus } from "@endpaper/admin";
 import {
-  correlate997, invoice810Arithmetic, multiply810, summarize855,
+  correlate997, invoice810Arithmetic, multiply810, stageInterchanges, summarize855,
   type AsnNode, type Edi810, type Edi810TaxDecision, type Edi855, type Edi856, type Exact810,
   type SentGroup, type StagedGroup, type StagedTransaction,
 } from "@endpaper/edi";
 import { type TenantContext, nowIso } from "../context.ts";
+import { readBytes } from "../db/store.ts";
 import { markOutboundDelivered } from "./outbound.ts";
 import { recomputeOrder, refreshInvoiceMatch } from "./reconcile.ts";
 
@@ -172,12 +173,57 @@ const wireKey = (input: DocumentInput): string => `${input.partner.id}/${input.s
 
 function alreadyApplied(ctx: TenantContext, input: DocumentInput, reference: string): boolean {
   if (ctx.sql.get("SELECT id FROM transactions WHERE wire_key = ? AND status = 'applied'", wireKey(input))) return true;
-  const st01 = input.staged.st01;
-  if (st01 !== "810" && st01 !== "856") return false;
+  if (input.staged.st01 !== "856") return false;
   return ctx.sql.get(
-    "SELECT id FROM transactions WHERE partner_id = ? AND st01 = ? AND reference = ? AND status = 'applied' AND st01 IN ('810', '856')",
-    input.partner.id, st01, reference,
+    "SELECT id FROM transactions WHERE partner_id = ? AND st01 = '856' AND reference = ? AND status = 'applied' AND st01 IN ('810', '856')",
+    input.partner.id, reference,
   ) !== null;
+}
+
+/** What a document says, whatever its envelope, control numbers and delimiters. */
+const contentOf = (staged: StagedTransaction, component: string): string => JSON.stringify(
+  staged.transaction.segments.filter((s) => s.id !== "ST" && s.id !== "SE")
+    .map((s) => [s.id, ...s.elements.map((e) => e.split(component))]),
+);
+
+interface Filed { id: string; file_id: string; wire_key: string; received_at: string }
+
+// The last earlier file read for each incoming group, so one holding many invoices is staged once.
+const earlierFiles = new WeakMap<StagedGroup, { file_id: string; contents: Map<string, string> }>();
+
+function filedContent(ctx: TenantContext, input: DocumentInput, filed: Filed): string | undefined {
+  let read = earlierFiles.get(input.group);
+  if (read?.file_id !== filed.file_id) {
+    const contents = new Map<string, string>();
+    for (const g of stageInterchanges(readBytes(ctx.sql, filed.file_id)).groups)
+      for (const t of g.transactions) contents.set(`${input.partner.id}/${t.key}`, contentOf(t, g.interchange.delimiters.component));
+    read = { file_id: filed.file_id, contents };
+    earlierFiles.set(input.group, read);
+  }
+  return read.contents.get(filed.wire_key);
+}
+
+/** Versions of this invoice since replaced, found through the orders the new document names. */
+function earlierVersions(ctx: TenantContext, input: DocumentInput, reference: string, orders: Iterable<Order>): Filed[] {
+  const out = new Map<string, Filed>();
+  for (const order of orders)
+    for (const row of ctx.sql.all<Filed>(
+      `SELECT t.id, t.file_id, t.wire_key, t.received_at FROM transaction_orders o CROSS JOIN transactions t ON t.id = o.transaction_id
+       WHERE o.order_id = ? AND t.st01 = '810' AND t.partner_id = ? AND t.reference = ? AND t.status = 'superseded'`,
+      order.id, input.partner.id, reference,
+    )) out.set(row.id, row);
+  // Side by side, so each file is read once.
+  return [...out.values()].sort((a, b) => (a.file_id < b.file_id ? -1 : 1));
+}
+
+/** Take a corrected invoice's predecessor out of the counts. Its document and file stay as the record. */
+function retire(ctx: TenantContext, filed: Filed, orderIds: readonly string[], received_at: string): void {
+  ctx.sql.run(
+    "UPDATE transactions SET status = 'superseded', hold_reason = ? WHERE id = ?",
+    `Replaced by a corrected version of this invoice received ${received_at.slice(0, 10)}.`, filed.id,
+  );
+  for (const order_id of orderIds) ctx.sql.run("DELETE FROM order_facts WHERE order_id = ? AND transaction_id = ?", order_id, filed.id);
+  ctx.sql.run("DELETE FROM invoices WHERE transaction_id = ?", filed.id);
 }
 
 /** The one row every transaction gets, whatever became of it. */
@@ -304,9 +350,9 @@ export function applyDocument(ctx: TenantContext, input: DocumentInput): Documen
   const doc = staged.document;
   const { findings, holds, reference } = documentFindings(staged);
   const orders = doc.type === "997" ? new Map<string, Order>() : knownOrders(ctx, partner, staged.po_references);
-  const finish = (status: TransactionStatus, hold_reason: string | null): DocumentResult => {
+  const finish = (status: TransactionStatus, hold_reason: string | null, notes: readonly Finding[] = []): DocumentResult => {
     const result = { status, hold_reason };
-    recordTransaction(ctx, input, result, reference, staged.po_references, findings);
+    recordTransaction(ctx, input, result, reference, staged.po_references, [...findings, ...notes]);
     linkOrders(ctx, input.transaction_id, orders.values());
     // A held invoice is still listed, so it is not forgotten.
     if (status === "held" && doc.type === "810") writeInvoice(ctx, input, doc.value, true);
@@ -314,7 +360,17 @@ export function applyDocument(ctx: TenantContext, input: DocumentInput): Documen
   };
 
   if (staged.syntax_errors.length || input.group.syntax_errors.length) return finish("held", DAMAGED);
-  if (alreadyApplied(ctx, input, reference)) return finish("superseded", "This repeats a document that is already filed. Nothing to do.");
+  // The applied invoice with this number. Different content under it is a correction.
+  const filed = doc.type !== "810" ? null : ctx.sql.get<Filed>(
+    "SELECT id, file_id, wire_key, received_at FROM transactions WHERE partner_id = ? AND st01 = '810' AND reference = ? AND status = 'applied' AND st01 IN ('810', '856')",
+    partner.id, reference,
+  );
+  const content = filed ? contentOf(staged, input.group.interchange.delimiters.component) : "";
+  const wired = filed ? ctx.sql.get<{ id: string }>("SELECT id FROM transactions WHERE wire_key = ? AND status = 'applied'", wireKey(input)) : null;
+  const repeated = filed
+    ? (wired !== null && wired.id !== filed.id) || filedContent(ctx, input, filed) === content
+    : alreadyApplied(ctx, input, reference);
+  if (repeated) return finish("superseded", "This repeats a document that is already filed. Nothing to do.");
   if (doc.type === "997") return applyAck(ctx, input, findings, reference);
   if (doc.type === "850") return finish("held", "This is a purchase order sent to the store, which is not filed. Dismiss it, and tell the sender if it was a mistake.");
   if (doc.type === "unsupported") return finish("held", `Document type ${staged.st01} is not one the store uses. Ask the supplier what it is, then dismiss it.`);
@@ -324,18 +380,37 @@ export function applyDocument(ctx: TenantContext, input: DocumentInput): Documen
     return finish("held", `No sent order from this supplier matches PO ${staged.po_references.join(", ") || "(none named)"}. Check the PO number with them.`);
 
   for (const order of orders.values()) proveDelivery(ctx, order.outbound_id);
-  if (holds && !input.accept) return finish("held", contentReason(findings));
+
+  let replaced: string[] = [];
+  let doubt: string | null = null;
+  const notes: Finding[] = [];
+  if (filed) {
+    const earlier = earlierVersions(ctx, input, reference, orders.values());
+    replaced = ctx.sql.all<{ order_id: string }>("SELECT order_id FROM transaction_orders WHERE transaction_id = ?", filed.id).map((r) => r.order_id);
+    if (earlier.some((v) => filedContent(ctx, input, v) === content))
+      doubt = `This is an earlier version of invoice ${reference}, which has since been corrected. Dismiss it, unless the supplier says it should count again.`;
+    else if (![...orders.values()].some((o) => replaced.includes(o.id)))
+      doubt = `Invoice ${reference} is already filed for a different order. Ask the supplier whether this corrects it or reuses the number, then accept it to replace the filed one, or dismiss it.`;
+    const first = earlier.reduce((min, v) => (v.received_at < min ? v.received_at : min), filed.received_at);
+    notes.push({
+      severity: "warning", code: "INVOICE_REVISED", offset: null,
+      message: `This corrects invoice ${reference}, first filed ${first.slice(0, 10)}. The earlier version no longer counts. If you already paid it, settle the difference with the supplier.`,
+    });
+  }
+  // Both reasons are given: accepting the document settles both.
+  if (!input.accept && (holds || doubt)) return finish("held", [doubt, holds ? contentReason(findings) : null].filter(Boolean).join(" "));
 
   const rows = doc.type === "855" ? facts855(doc.value, orders)
     : doc.type === "856" ? facts856(doc.value, orders)
     : facts810(doc.value, orders);
   if (doc.type === "855" && repeats855(ctx, rows)) return finish("superseded", "This says the same as the acknowledgement already filed. Nothing to do.");
 
-  const result = finish("applied", null);
+  if (filed) retire(ctx, filed, replaced, input.received_at);
+  const result = finish("applied", null, notes);
   writeFacts(ctx, input, rows);
   if (doc.type === "856") writeShipment(ctx, input, doc.value, orders);
   if (doc.type === "810") writeInvoice(ctx, input, doc.value, false);
-  for (const order of orders.values()) recomputeOrder(ctx, order.id);
+  for (const id of new Set([...replaced, ...[...orders.values()].map((o) => o.id)])) recomputeOrder(ctx, id);
   if (doc.type === "810") refreshInvoiceMatch(ctx, input.transaction_id);
   return result;
 }

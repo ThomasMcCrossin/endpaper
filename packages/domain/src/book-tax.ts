@@ -129,6 +129,14 @@ const PRINTED_TERMS: ReadonlySet<string> = new Set([
   "printed-book",
   "print",
   "boxed-set",
+  "trade-paper",
+  "pb",
+  "hc",
+  "tpb",
+  "mmb",
+  "mmpb",
+  "tp",
+  "hb",
 ]);
 
 const GENERIC_BOOK_TERMS: ReadonlySet<string> = new Set(["book", "books"]);
