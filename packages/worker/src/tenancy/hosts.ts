@@ -22,25 +22,25 @@ const MISSING_MS = 10_000;
 /** Per isolate. A change made elsewhere is seen when the entry expires. */
 export class HostCache {
   private readonly entries = new Map<string, { value: ResolvedHost | null; expires: number }>();
-  private forgotten = 0;
+  private cleared = 0;
 
   constructor(private readonly now: () => number = Date.now) {}
 
   async resolve(host: string, load: (host: string) => Promise<ResolvedHost | null>): Promise<ResolvedHost | null> {
     const hit = this.entries.get(host);
     if (hit && hit.expires > this.now()) return hit.value;
-    const epoch = this.forgotten;
+    const epoch = this.cleared;
     const value = await load(host);
-    // A forget while loading means this answer may already be old.
-    if (epoch !== this.forgotten) return value;
+    // A clear while loading means this answer may already be old.
+    if (epoch !== this.cleared) return value;
     this.entries.delete(host);
     if (this.entries.size >= MAX_ENTRIES) this.entries.delete(this.entries.keys().next().value!);
     this.entries.set(host, { value, expires: this.now() + (value ? FOUND_MS : MISSING_MS) });
     return value;
   }
 
-  forget(host: string): void {
-    this.forgotten += 1;
-    this.entries.delete(host);
+  clear(): void {
+    this.cleared += 1;
+    this.entries.clear();
   }
 }

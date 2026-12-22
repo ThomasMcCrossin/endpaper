@@ -43,13 +43,13 @@ describe("HostCache", () => {
     await cache.resolve("h1", load);
     expect(load).not.toHaveBeenCalled();
     await cache.resolve("h0", load);
-    cache.forget("h1000");
+    cache.clear();
     await cache.resolve("h1000", load);
     expect(load).toHaveBeenCalledTimes(2);
   });
-  it("does not cache an answer loaded across a forget, or a failed load", async () => {
+  it("does not cache an answer loaded across a clear, or a failed load", async () => {
     const cache = new HostCache(() => 0);
-    await cache.resolve("a.example", async () => { cache.forget("a.example"); return found; });
+    await cache.resolve("a.example", async () => { cache.clear(); return found; });
     await expect(cache.resolve("b.example", async () => { throw new Error("down"); })).rejects.toThrow("down");
     const load = vi.fn(async () => null);
     await cache.resolve("a.example", load);

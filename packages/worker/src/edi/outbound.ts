@@ -6,9 +6,9 @@ import {
 } from "@endpaper/edi";
 import { z } from "zod";
 import { type TenantContext, nowIso } from "../context.ts";
-import { cursorId, groupCounter, isaCounter, type PageRequest, pageLimit, putBytes, readBytes, sha256, takeNumbers, toPage } from "../db/store.ts";
+import { cursorId, groupCounter, isaCounter, type PageRequest, pageLimit, putBytes, readBytes, readSetting, sha256, takeNumbers, toPage } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
-import { getSendHold } from "./holds.ts";
+import { getSendHold, restoresSettled } from "./holds.ts";
 import { edi850Order, orderLines, readOrderRow } from "./orders.ts";
 import { getPartner, parseInput, storeIdentity } from "./partners.ts";
 import { NotSentError, openTransport } from "./transports.ts";
@@ -58,11 +58,19 @@ export function listOutbound(ctx: TenantContext, page: PageRequest): Page<Outbou
 
 interface Numbers { isa13: number; gs06: number }
 
-/** After a restore the counters are behind what partners have seen, so no new file may be numbered. */
-function requireTrustedNumbers(ctx: TenantContext): void {
+/**
+ * After a restore the counters are behind what partners have seen, so no new file may be numbered.
+ * Returns how many restores have been settled: a number reserved before one is no good after it.
+ */
+function requireTrustedNumbers(ctx: TenantContext): number {
   if (getSendHold(ctx)?.reason === "restore")
     throw conflict("restore_hold", "Data was restored, so control numbers cannot be trusted yet. Release the hold first; it asks for each supplier's last number.");
+  return restoresSettled(ctx);
 }
+function requireSameNumbers(ctx: TenantContext, epoch: number): void {
+  if (requireTrustedNumbers(ctx) !== epoch) throw changed();
+}
+const changed = () => conflict("changed", "The orders, supplier or control numbers changed while the file was being prepared. Try again.");
 
 /** Taken in their own transaction before rendering. A number lost to a failure is never reused. */
 function reserveNumbers(ctx: TenantContext, partnerId: string, count: number): Numbers[] {
@@ -147,7 +155,7 @@ function draftsOf(ctx: TenantContext, partnerId: string, ids: string[]) {
 
 export async function freezeOrders(ctx: TenantContext, input: unknown): Promise<OutboundInterchange[]> {
   const { partner_id, order_ids } = parseInput(freezeSchema, input);
-  requireTrustedNumbers(ctx);
+  const epoch = requireTrustedNumbers(ctx);
   draftsOf(ctx, partner_id, order_ids);
   storeIdentity(ctx);
   const multi = getPartner(ctx, partner_id).supports_multi_st;
@@ -185,10 +193,11 @@ export async function freezeOrders(ctx: TenantContext, input: unknown): Promise<
   }
 
   const ids = ctx.sql.tx(() => {
+    requireSameNumbers(ctx, epoch);
     const { partner, items } = build();
-    if (items.some((item, i) => item.text !== prepared.items[i]!.text))
-      throw conflict("changed", "The orders or partner changed while the file was being prepared. Try again.");
+    if (items.some((item, i) => item.text !== prepared.items[i]!.text)) throw changed();
     return items.map((item, i) => {
+      assertFits(files[i]!.bytes, partner);
       const id = insert(ctx, partner, item, files[i]!.bytes, files[i]!.hash, "frozen");
       for (const order of item.orders)
         ctx.sql.run("UPDATE orders SET status = 'frozen', outbound_id = ?, st02 = ?, updated_at = ? WHERE id = ?", id, order.st02, nowIso(ctx), order.id);
@@ -212,23 +221,33 @@ function dueObligation(ctx: TenantContext, id: string): { obligation: Obligation
 }
 
 export async function queueAck(ctx: TenantContext, obligationId: string): Promise<OutboundInterchange> {
-  const { obligation, partner } = dueObligation(ctx, obligationId);
-  requireTrustedNumbers(ctx);
-  const store = storeIdentity(ctx);
-  const [numbers] = reserveNumbers(ctx, partner.id, 1);
-  const item: Rendered = {
-    ...numbers!,
-    kind: "997",
-    text: checked(() => render997({ ...envelope(store, partner, numbers!, ctx.now()), qualifier: partner.qualifier, st02: "0001" }, JSON.parse(obligation.body) as FunctionalAckBody)),
-    refs: [`${obligation.group_code} ${obligation.group_control}`],
-    orders: [],
+  const epoch = requireTrustedNumbers(ctx);
+  storeIdentity(ctx);
+  const [numbers] = reserveNumbers(ctx, dueObligation(ctx, obligationId).partner.id, 1);
+  const at = ctx.now();
+  const build = () => {
+    const { obligation, partner } = dueObligation(ctx, obligationId);
+    const item: Rendered = {
+      ...numbers!,
+      kind: "997",
+      text: checked(() => render997(
+        { ...envelope(storeIdentity(ctx), partner, numbers!, at), qualifier: partner.qualifier, st02: "0001" }, JSON.parse(obligation.body) as FunctionalAckBody,
+      )),
+      refs: [`${obligation.group_code} ${obligation.group_control}`],
+      orders: [],
+    };
+    return { partner, item };
   };
-  const bytes = new TextEncoder().encode(item.text);
-  assertFits(bytes, partner);
+  const prepared = build();
+  const bytes = new TextEncoder().encode(prepared.item.text);
+  assertFits(bytes, prepared.partner);
   const hash = await sha256(bytes);
   const id = ctx.sql.tx(() => {
-    const current = dueObligation(ctx, obligationId).partner;
-    const out = insert(ctx, current, item, bytes, hash, current.transport.kind === "manual" ? "manual" : "queued");
+    requireSameNumbers(ctx, epoch);
+    const { partner, item } = build();
+    if (item.text !== prepared.item.text) throw changed();
+    assertFits(bytes, partner);
+    const out = insert(ctx, partner, item, bytes, hash, partner.transport.kind === "manual" ? "manual" : "queued");
     ctx.sql.run("UPDATE ack_obligations SET status = 'queued', outbound_id = ? WHERE id = ?", out, obligationId);
     return out;
   });
@@ -339,11 +358,16 @@ function sweepInterrupted(ctx: TenantContext): number {
   ).length;
 }
 
+/** A hold, or a store that is suspended or closed, stops every send. */
+function sendingStopped(ctx: TenantContext): boolean {
+  return getSendHold(ctx) !== null || (readSetting<{ status: string }>(ctx.sql, "tenant")?.status ?? "active") !== "active";
+}
+
 /** Take the next due file, so no other request can send it too. */
 function claim(ctx: TenantContext): NamedRow | null {
   return ctx.sql.tx(() => {
     for (;;) {
-      if (getSendHold(ctx)) return null;
+      if (sendingStopped(ctx)) return null;
       const due = ctx.sql.get<{ id: string }>(
         "SELECT id FROM outbound WHERE status = 'queued' AND next_attempt_at <= ? ORDER BY next_attempt_at LIMIT 1", nowIso(ctx),
       );
@@ -359,17 +383,41 @@ function claim(ctx: TenantContext): NamedRow | null {
   });
 }
 
-/** Read the stored bytes and hand them to the partner's transport. */
-async function transmit(ctx: TenantContext, row: NamedRow): Promise<void> {
+const sameClaim = (row: NamedRow, claimed: NamedRow): boolean =>
+  row.status === "sending" && row.attempts === claimed.attempts && row.next_attempt_at === claimed.next_attempt_at;
+
+/**
+ * Opening a transport waits, and a hold, a pause or an edit may have come in meanwhile. Unless the
+ * file may still go exactly as claimed, put it back without using up an attempt.
+ */
+function mayStillGo(ctx: TenantContext, claimed: NamedRow, partner: Partner): boolean {
+  return ctx.sql.tx(() => {
+    if (!sameClaim(readRow(ctx, claimed.id), claimed)) return false;
+    const current = getPartner(ctx, claimed.partner_id);
+    const active = current.status === "active", manual = current.transport.kind === "manual";
+    if (active && !sendingStopped(ctx) && JSON.stringify(current.transport) === JSON.stringify(partner.transport)) return true;
+    ctx.sql.run(
+      "UPDATE outbound SET status = ?, next_attempt_at = ?, attempts = attempts - 1 WHERE id = ?",
+      manual ? "manual" : "queued", manual || !active ? null : nowIso(ctx), claimed.id,
+    );
+    return false;
+  });
+}
+
+/** Read the stored bytes and hand them to the partner's transport. False when the file may no longer go. */
+async function transmit(ctx: TenantContext, row: NamedRow): Promise<boolean> {
+  const partner = getPartner(ctx, row.partner_id);
   let transport;
   let payload;
   try {
     payload = readBytes(ctx.sql, row.file_id);
-    transport = await openTransport(ctx, getPartner(ctx, row.partner_id));
+    transport = await openTransport(ctx, partner);
   } catch (error) {
     throw new NotSentError(reasonOf(error));
   }
+  if (!mayStillGo(ctx, row, partner)) return false;
   await transport.put({ filename: row.filename, payload });
+  return true;
 }
 
 function record(ctx: TenantContext, claimed: NamedRow, outcome: { error: unknown } | null): keyof FlushResult | null {
@@ -381,7 +429,7 @@ function record(ctx: TenantContext, claimed: NamedRow, outcome: { error: unknown
       return "sent";
     }
     // Something else settled this claim while the send was running; leave its answer.
-    if (row.status !== "sending" || row.attempts !== claimed.attempts || row.next_attempt_at !== claimed.next_attempt_at) return null;
+    if (!sameClaim(row, claimed)) return null;
     if (!(outcome.error instanceof NotSentError)) {
       ctx.sql.run(
         "UPDATE outbound SET status = 'unknown', next_attempt_at = NULL, last_error = ? WHERE id = ?",
@@ -389,8 +437,13 @@ function record(ctx: TenantContext, claimed: NamedRow, outcome: { error: unknown
       );
       return "unknown";
     }
+    const partner = getPartner(ctx, row.partner_id);
+    if (partner.transport.kind === "manual") { // switched while the send was running
+      ctx.sql.run("UPDATE outbound SET status = 'manual', next_attempt_at = NULL, attempts = 0, last_error = NULL WHERE id = ?", row.id);
+      return null;
+    }
     const wait = BACKOFF_MINUTES[row.attempts - 1];
-    const active = getPartner(ctx, row.partner_id).status === "active";
+    const active = partner.status === "active";
     ctx.sql.run(
       "UPDATE outbound SET status = ?, next_attempt_at = ?, last_error = ? WHERE id = ?",
       wait === undefined ? "failed" : "queued",
@@ -403,14 +456,14 @@ function record(ctx: TenantContext, claimed: NamedRow, outcome: { error: unknown
 
 export async function flushOutbound(ctx: TenantContext, limit = 10): Promise<FlushResult> {
   const result: FlushResult = { sent: 0, retried: 0, failed: 0, unknown: 0 };
-  if (getSendHold(ctx)) return result;
+  if (sendingStopped(ctx)) return result;
   result.unknown = sweepInterrupted(ctx);
   for (let i = 0; i < limit; i += 1) {
     const row = claim(ctx);
     if (!row) break;
     let outcome: { error: unknown } | null = null;
     try {
-      await transmit(ctx, row);
+      if (!await transmit(ctx, row)) continue;
     } catch (error) {
       outcome = { error };
     }

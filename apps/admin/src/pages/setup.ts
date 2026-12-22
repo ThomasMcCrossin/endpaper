@@ -67,13 +67,14 @@ function providerSection(
 ${[...fields].map(([key, { field, kinds, choices }]) => {
     const fieldName = `${group}.${key}`;
     const label = field.required ? field.label : `${field.label} (optional)`;
-    const stored = field.secret && saved?.has_credential;
+    // A stored key belongs to the service it was entered for.
+    const stored = field.secret && saved?.has_credential ? options.find((o, i) => o.kind === saved.kind && kinds.includes(i)) : undefined;
     const input = choices.size
       ? selectField(form, fieldName, label, [...choices].map((c): [string, string] => [c, c]), { value: saved?.settings[key] ?? "" })
       : textField(form, fieldName, label, {
           type: field.secret ? "password" : "text",
           value: saved?.settings[key] ?? "",
-          hint: field.secret ? (stored ? "One is stored. Leave blank to keep it." : "Stored encrypted. It is never shown again.") : undefined,
+          hint: field.secret ? (stored ? `One is stored for ${stored.label}. Leave blank to keep it.` : "Stored encrypted. It is never shown again.") : undefined,
         });
     return html`<div class="pf ${kinds.map((i) => `for-k${i}`).join(" ")}">${input}</div>`;
   })}</fieldset>`;

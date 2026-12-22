@@ -78,13 +78,21 @@ const filledLines = (tree: FormTree) => formRows(tree.lines).filter(({ row }) =>
 const orderErrors = (tree: FormTree, fields: Record<string, string>): Record<string, string> =>
   Object.fromEntries(Object.entries(onFormRows("lines", filledLines(tree), fields)).map(([name, message]) => [name.replace(/\.unit_price_cents$/, ".unit_price"), message]));
 
+/** `$1,234.50`. A comma anywhere else, as in `24,95`, is refused below: guessing would misprice an order. */
+const plainPrice = (typed: string): string => {
+  const price = typed.replace(/^\$\s*/, "");
+  return /^\d{1,3}(,\d{3})+(\.\d*)?$/.test(price) ? price.replaceAll(",", "") : price;
+};
+
 export function orderInput(tree: FormTree): Input {
   const { lines: _lines, ...header } = tree;
   return {
     ...header,
+    // Left blank, these are cleared. Without a value here an edit would keep the old one.
+    promo_code: text(tree.promo_code) || null, cancel_after: text(tree.cancel_after) || null,
     lines: filledLines(tree).map(({ row }) => ({
       isbn13: text(row.isbn13), description: text(row.description), qty: number(row.qty), price_basis: row.price_basis,
-      unit_price_cents: x12ToCents(text(row.unit_price).replace(/[$,]/g, "")),
+      unit_price_cents: x12ToCents(plainPrice(text(row.unit_price))),
     })),
   };
 }

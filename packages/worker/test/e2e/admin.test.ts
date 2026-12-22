@@ -42,7 +42,7 @@ describe("the admin screens in the Workers runtime", () => {
     await browser.submit("/admin/setup/providers", { "email.kind": "resend", "email.api_key": "example-not-a-key" });
     expect(browser.path).toBe("/admin/setup/suppliers");
     await browser.visit("/admin/setup/providers");
-    expect(browser.html).toContain("One is stored");
+    expect(browser.html).toContain("One is stored for Resend");
     expect(browser.html).not.toContain("example-not-a-key");
     await browser.submit("/admin/setup/providers");
     expect(browser.path).toBe("/admin/setup/suppliers");
@@ -88,9 +88,15 @@ describe("the admin screens in the Workers runtime", () => {
     const bad = [...browser.html.matchAll(/id="f-lines-(\d+)-isbn13-error"/g)].map(([, n]) => n);
     expect(bad).toEqual(["2"]);
     expect(browser.valueOf(target, "lines.0.unit_price")).toBe("$24.95");
-    await browser.submit(target, { "lines.2.isbn13": "9780000000026" });
+    // A decimal comma must never become 100 times the price.
+    await browser.submit(target, { "lines.2.isbn13": "9780000000026", "lines.0.unit_price": "24,95" });
+    expect(browser.errorFor("lines.0.unit_price")).toContain("such as 24.95");
+    await browser.submit(target, { "lines.0.unit_price": "$24.95", promo_code: "FALL" });
     expect(browser.path).toMatch(/^\/admin\/edi\/orders\/po_/);
     order = browser.path.split("/").pop()!;
+    await browser.visit(`${browser.path}/edit`);
+    await browser.submit(`/admin/edi/orders/${order}/edit`, { promo_code: "" });
+    expect((await store.get(`/edi/orders/${order}`)).body.promo_code).toBeNull();
     expect((await store.get(`/edi/orders/${order}`)).body.lines).toMatchObject([{ ordered: 3, unit_price_cents: 2495 }, { ordered: 1, unit_price_cents: 1999 }]);
 
     await browser.visit("/admin/edi/orders");

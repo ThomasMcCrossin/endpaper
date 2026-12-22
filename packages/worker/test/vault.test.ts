@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createVault, deleteCredential, hasCredential, readCredential, saveCredential } from "../src/vault.ts";
+import { createVault, deleteCredential, hasCredential, readCredential, sealCredential } from "../src/vault.ts";
 import { testTenant } from "./support/tenant.ts";
 
 const key = btoa("k".repeat(32));
@@ -8,8 +8,8 @@ const secret = "synthetic-sftp-password";
 describe("credential vault", () => {
   it("saves, replaces, reads and deletes a credential without storing the text", async () => {
     const ctx = testTenant({ vault: await createVault(key, "tenant_test") });
-    await saveCredential(ctx, "partner:a", "old");
-    await saveCredential(ctx, "partner:a", secret);
+    (await sealCredential(ctx, "partner:a", "old"))();
+    (await sealCredential(ctx, "partner:a", secret))();
     expect(await readCredential(ctx, "partner:a")).toBe(secret);
     const row = ctx.sql.get<{ ciphertext: Uint8Array }>("SELECT ciphertext FROM credentials WHERE name = ?", "partner:a")!;
     expect(new TextDecoder().decode(row.ciphertext)).not.toContain(secret);
@@ -29,13 +29,13 @@ describe("credential vault", () => {
   });
   it("tells staff to re-enter a credential that will not open", async () => {
     const ctx = testTenant({ vault: await createVault(key, "tenant_test") });
-    await saveCredential(ctx, "a", secret);
+    (await sealCredential(ctx, "a", secret))();
     ctx.sql.run("UPDATE credentials SET name = ? WHERE name = ?", "b", "a");
     await expect(readCredential(ctx, "b")).rejects.toMatchObject({ status: 503, code: "credentials_unreadable" });
   });
   it("cannot store or read without a deployment key", async () => {
     const ctx = testTenant();
-    await expect(saveCredential(ctx, "a", secret)).rejects.toMatchObject({ status: 503, code: "credentials_unavailable" });
+    await expect(sealCredential(ctx, "a", secret)).rejects.toMatchObject({ status: 503, code: "credentials_unavailable" });
     expect(hasCredential(ctx, "a")).toBe(false);
     expect(await readCredential(ctx, "a")).toBeNull();
   });

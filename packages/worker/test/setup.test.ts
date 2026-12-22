@@ -227,11 +227,25 @@ describe("suppliers", () => {
     expect((await saveStep(ctx, "suppliers", { partners: [] })).partners).toHaveLength(2);
   });
 
-  it("reports the first failing entry by index and keeps the earlier ones", async () => {
+  it("reports the first failing entry by index and saves none of them", async () => {
     const ctx = testTenant();
     const error = await failure(saveStep(ctx, "suppliers", { partners: [SUPPLIER, { distributor_id: "nimbus" }, {}] }));
     expect(error.message).toMatch(/^Supplier 2:/);
     expect(Object.keys(error.fields)).toEqual(["partners.1.san"]);
+    expect(getSetup(ctx).partners).toHaveLength(0);
+  });
+
+  it("adds a live supplier, moved by hand until it has a connection", async () => {
+    const { partners } = await saveStep(testTenant(), "suppliers", { partners: [{ ...SUPPLIER, environment: "production" }] });
+    expect(partners).toMatchObject([{ environment: "production", transport: { kind: "manual" }, status: "setup" }]);
+  });
+
+  it("says so when two chosen distributors share a SAN, and ignores spaces round a mailbox", async () => {
+    const ctx = testTenant();
+    const error = await failure(saveStep(ctx, "suppliers", { partners: [{ distributor_id: "raincoast" }, { ...SUPPLIER, san: "1150871" }] }));
+    expect(error.fields["partners.1.san"]).toContain("Raincoast");
+    expect(getSetup(ctx).partners).toHaveLength(0);
+    for (let n = 0; n < 2; n += 1) await saveStep(ctx, "suppliers", { partners: [{ ...SUPPLIER, mailbox_id: " S2000024 " }] });
     expect(getSetup(ctx).partners).toHaveLength(1);
   });
 

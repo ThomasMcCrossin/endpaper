@@ -155,12 +155,12 @@ function facts810(invoice: Edi810, orders: Map<string, Order>): FactRow[] {
 
 /** An 855 that says exactly what the last one said adds nothing, however it was enveloped. */
 function repeats855(ctx: TenantContext, rows: readonly FactRow[]): boolean {
-  const key = (r: { isbn13: string | null; shipping?: number; backordered?: number; cancelled?: number; substituted?: number }) =>
-    [r.isbn13, r.shipping, r.backordered, r.cancelled, r.substituted].join("|");
+  const key = (r: { isbn13: string | null; shipping?: number; backordered?: number; cancelled?: number; substituted?: number; currency: string | null }) =>
+    [r.isbn13, r.shipping, r.backordered, r.cancelled, r.substituted, r.currency].join("|");
   const orderIds = [...new Set(rows.map((r) => r.order_id))];
   return orderIds.length > 0 && orderIds.every((id) => {
     const applied = ctx.sql.all<FactRow & { transaction_id: string; st01: string }>(
-      "SELECT order_id, transaction_id, st01, isbn13, shipping, backordered, cancelled, substituted FROM order_facts WHERE order_id = ?", id,
+      "SELECT order_id, transaction_id, st01, isbn13, shipping, backordered, cancelled, substituted, currency FROM order_facts WHERE order_id = ?", id,
     ).filter((r) => r.st01 === "855");
     const latest = applied.reduce((max, r) => (r.transaction_id > max ? r.transaction_id : max), "");
     const before = applied.filter((r) => r.transaction_id === latest).map(key).sort().join(";");

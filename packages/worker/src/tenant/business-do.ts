@@ -66,6 +66,8 @@ export class BusinessDO extends DurableObject<Env> {
 
   /** Set the alarm for the next due send or mailbox check. An idle store has no alarm. */
   private async schedule(context: TenantContext): Promise<void> {
+    // It may have been suspended or closed while the request ran.
+    if (this.record()?.status !== "active") return;
     const wake = nextWake(context);
     const current = await this.ctx.storage.getAlarm();
     if (wake === null) { if (current !== null) await this.ctx.storage.deleteAlarm(); return; }
@@ -78,6 +80,7 @@ export class BusinessDO extends DurableObject<Env> {
     if (tenant?.status !== "active") return;
     const context = await this.context(tenant.tenant_id);
     for (const partner of duePolls(context)) {
+      if (this.record()?.status !== "active") return;
       // A partner that cannot be reached records its own error and next check; the rest still run.
       try { await pollPartner(context, partner); } catch (error) { console.error("mailbox check failed", partner, error); }
     }
@@ -114,6 +117,9 @@ export class BusinessDO extends DurableObject<Env> {
 
   /** Erase everything. The platform API allows it only for a closed tenant. */
   async purge(): Promise<void> {
+    // Checked here too: the store may have been resumed since the platform API looked.
+    const status = this.record()?.status ?? "closed";
+    if (status !== "closed") throw new Error(`This store is ${status}, so it was not erased.`);
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
     // The object may keep running, so leave it an empty database rather than none.

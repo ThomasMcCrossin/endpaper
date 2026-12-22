@@ -44,7 +44,7 @@ function holdBanner(overview: EdiOverview): SafeHtml | null {
 <p>Your data was restored from a backup, so ask each supplier for the last interchange control number they received from you, to avoid reusing one.</p>
 <form method="post" action="/admin/edi/hold/release" class="form">
 ${overview.partners.map(
-    (p) => html`<div class="field short"><label for="f-last_control-${p.id}">Last control number ${p.name} received</label><input id="f-last_control-${p.id}" name="last_control.${p.id}" type="number" min="0" max="999999999" required></div>`,
+    (p) => html`<div class="field short"><label for="f-last_control-${p.id}">Last control number ${p.name} received</label><input id="f-last_control-${p.id}" name="last_control.${p.id}" type="number" min="0" max="999999000" required></div>`,
   )}
 <button class="primary">Record numbers and start sending</button>
 </form></div>`;

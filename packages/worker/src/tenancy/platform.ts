@@ -159,6 +159,7 @@ async function createStore(request: Request, deps: PlatformDeps): Promise<Respon
     await object.provision({ tenant_id: id, name: input.name, owner_key_hash });
     await attachHostname(deps, id, input.hostname);
   } catch (error) {
+    await attempt(() => object.setStatus("closed")); // only a closed store can be erased
     await attempt(() => object.purge());
     await attempt(async () => {
       await deps.directory.setTenantStatus(id, "closed", deps.now().toISOString());

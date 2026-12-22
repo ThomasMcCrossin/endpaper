@@ -154,6 +154,20 @@ describe("documents over time", () => {
     expect(listInvoices(ctx).items).toHaveLength(1);
   });
 
+  it("files a repeated answer that changes only the currency", async () => {
+    const ctx = tenant();
+    const p = await partner(ctx);
+    const { ids, bytes } = await order(ctx, p, { "PO-1": [[A, 2]] });
+    const docs = await answers(bytes);
+    await upload(ctx, docs["855"]);
+    const inUsd = edit(docs["855"], (t) => t.replace(/CUR\*SE\*CAD/, "CUR*SE*USD").replace(/^(ISA(?:\*[^*]*){12}\*)\d{9}/, "$1000000900")
+      .replace(/^(GS(?:\*[^*]*){5}\*)\d+/m, "$1900").replace(/^(GE\*\d+\*)\d+/m, "$1900").replace(/^(IEA\*1\*)\d+/m, "$1000000900"));
+    expect(new TextDecoder().decode(inUsd)).toContain("CUR*SE*USD");
+    const file = await upload(ctx, inUsd);
+    expect(only(ctx, file.file_id).status).toBe("applied");
+    expect(getOrder(ctx, ids[0]!).exceptions.map((e) => e.code)).toContain("CURRENCY_MISMATCH");
+  });
+
   it("flags an invoice that arrives before the shipment notice, then matches it", async () => {
     const ctx = tenant();
     const p = await partner(ctx);

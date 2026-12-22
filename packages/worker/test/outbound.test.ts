@@ -302,6 +302,43 @@ describe("sending", () => {
     throws(() => markDelivered(ctx, queued.id), { status: 409 });
   });
 
+  // Opening a connection waits, so each of these arrives after the file was claimed.
+  it.each<[string, (ctx: TestTenant, partner: string, out: string) => unknown, string]>([
+    ["a hold", (ctx) => placeSendHold(ctx, { reason: "operator", note: "Stop" }), "queued"],
+    ["a pause", (ctx, partner) => pausePartner(ctx, partner), "queued"],
+    ["proof of delivery", (ctx, _partner, out) => markOutboundDelivered(ctx, out), "sent"],
+    ["a suspended store", (ctx) => writeSetting(ctx, "tenant", { status: "suspended" }), "queued"],
+  ])("sends nothing when %s arrives while the connection opens", async (_name, interrupt, status) => {
+    const { ctx, partner, remote, queue } = await setup();
+    const { id } = await queue();
+    const flushing = flushOutbound(ctx);
+    expect(getOutbound(ctx, id).status).toBe("sending");
+    interrupt(ctx, partner.id, id);
+    expect(await flushing).toEqual({ sent: 0, retried: 0, failed: 0, unknown: 0 });
+    expect(remote.state.files.size).toBe(0);
+    expect(getOutbound(ctx, id)).toMatchObject({ status, attempts: status === "sent" ? 1 : 0 });
+  });
+
+  it("hands a claimed file to a person when the partner becomes manual meanwhile", async () => {
+    const { ctx, partner, remote, queue } = await setup();
+    const { id } = await queue();
+    const flushing = flushOutbound(ctx);
+    await updatePartner(ctx, partner.id, { transport: { kind: "manual" } });
+    await flushing;
+    expect([getOutbound(ctx, id).status, remote.state.files.size]).toEqual(["manual", 0]);
+  });
+
+  it("numbers nothing across a restore that is settled while the file is prepared", async () => {
+    const { ctx, partner, order } = await setup();
+    const { id } = order("PO-1");
+    const freezing = freezeOrders(ctx, { partner_id: partner.id, order_ids: [id] });
+    placeSendHold(ctx, { reason: "restore", note: "Restored" });
+    releaseSendHold(ctx, { last_control_numbers: { [partner.id]: 50 } });
+    await expect(freezing).rejects.toMatchObject({ code: "changed" });
+    expect(getOrder(ctx, id).status).toBe("draft");
+    expect((await freezeOrders(ctx, { partner_id: partner.id, order_ids: [id] }))[0]!.isa13).toBe(51);
+  });
+
   it("accepts a partner's document as proof of delivery, whatever we thought had happened", async () => {
     const { ctx, queue, freeze } = await setup();
     const queued = await queue("PO-1");

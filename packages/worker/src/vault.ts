@@ -37,10 +37,11 @@ export async function createVault(keyBase64: string, tenantId: string): Promise<
 const unavailable = (): AppError =>
   new AppError(503, "credentials_unavailable", "This installation cannot store credentials yet. Ask the operator to set the credential key.");
 
-export async function saveCredential(ctx: TenantContext, name: string, plaintext: string): Promise<void> {
+/** Seal now, store later: call the result inside the transaction that saves what the credential belongs to. */
+export async function sealCredential(ctx: TenantContext, name: string, plaintext: string): Promise<() => void> {
   if (!ctx.vault) throw unavailable();
   const { iv, ciphertext } = await ctx.vault.seal(name, plaintext);
-  ctx.sql.run(
+  return () => ctx.sql.run(
     "INSERT INTO credentials (name, iv, ciphertext, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (name) DO UPDATE SET iv = excluded.iv, ciphertext = excluded.ciphertext, updated_at = excluded.updated_at",
     name, iv, ciphertext, nowIso(ctx),
   );

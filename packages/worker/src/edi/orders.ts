@@ -30,7 +30,7 @@ const lineSchema = z.object({
   description: z.string().max(200, "Use 200 characters or fewer.").default(""),
   qty: whole("Enter a whole number of copies, at least 1.", 999_999),
   price_basis: z.enum(["SR", "NT"], { error: "Choose SR (list price) or NT (net cost)." }).default("SR"),
-  unit_price_cents: whole("Enter a price above zero.", 100_000_000),
+  unit_price_cents: whole("Enter a price above zero, such as 24.95.", 100_000_000),
 });
 const orderSchema = z.object({
   partner_id: z.string({ error: "Choose a trading partner." }).min(1, "Choose a trading partner."),

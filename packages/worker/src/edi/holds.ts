@@ -2,11 +2,12 @@
 import type { SendHold } from "@endpaper/admin";
 import { z } from "zod";
 import { type TenantContext, nowIso } from "../context.ts";
-import { deleteSetting, groupCounter, isaCounter, raiseCounter, readSetting, writeSetting } from "../db/store.ts";
+import { deleteSetting, groupCounter, isaCounter, raiseCounter, readSetting, takeNumbers, writeSetting } from "../db/store.ts";
 import { AppError } from "../errors.ts";
 import { parseInput } from "./partners.ts";
 
 const KEY = "send_hold";
+const RESTORES = "restores_settled";
 
 const holdSchema = z.object({
   reason: z.enum(["operator", "restore"], { error: "Choose why sending is held." }),
@@ -36,6 +37,10 @@ export function placeSendHold(ctx: TenantContext, input: unknown): SendHold {
   });
 }
 
+/** Goes up each time a restore hold is released. */
+export const restoresSettled = (ctx: TenantContext): number =>
+  ctx.sql.get<{ value: number }>("SELECT value FROM counters WHERE name = ?", RESTORES)?.value ?? 0;
+
 /**
  * The backup says these files were never sent, but the partner has already seen their numbers. Ask
  * a person about each instead of risking a second copy of an order.
@@ -59,10 +64,11 @@ export function releaseSendHold(ctx: TenantContext, input: unknown = {}): void {
     const hold = getSendHold(ctx);
     if (!hold) return;
     if (hold.reason === "restore") {
-      const partners = ctx.sql.all<{ id: string; name: string }>("SELECT id, name FROM partners ORDER BY id");
+      const partners = ctx.sql.all<{ id: string; name: string; status: string }>("SELECT id, name, status FROM partners ORDER BY id");
       const fields: Record<string, string> = {};
-      for (const { id, name } of partners) {
-        if (numbers[id] === undefined && ctx.sql.get("SELECT 1 FROM outbound WHERE partner_id = ? LIMIT 1", id))
+      for (const { id, name, status } of partners) {
+        // The backup may be older than a partner's first file, so having none here proves nothing.
+        if (numbers[id] === undefined && (status !== "setup" || ctx.sql.get("SELECT 1 FROM outbound WHERE partner_id = ? LIMIT 1", id)))
           fields[`last_control_numbers.${id}`] = `Ask ${name} for the last interchange control number (ISA13) they received from you.`;
       }
       for (const id of Object.keys(numbers)) {
@@ -76,6 +82,7 @@ export function releaseSendHold(ctx: TenantContext, input: unknown = {}): void {
         raiseCounter(ctx.sql, groupCounter(id), last);
         questionUnsent(ctx, id, last);
       }
+      takeNumbers(ctx.sql, RESTORES);
     }
     deleteSetting(ctx.sql, KEY);
   });

@@ -37,6 +37,8 @@ const V1 = [
   `CREATE INDEX orders_partner_status ON orders (partner_id, status, id)`,
   `CREATE INDEX orders_outbound ON orders (outbound_id) WHERE outbound_id IS NOT NULL`,
   `CREATE INDEX orders_exceptions ON orders (id) WHERE exception_count > 0`,
+  // The ones still open, for the queue of work. The overview repeats this condition exactly.
+  `CREATE INDEX orders_to_check ON orders (id) WHERE exception_count > 0 AND status NOT IN ('complete', 'rejected')`,
   `CREATE TABLE order_lines (
     order_id TEXT NOT NULL, line_no INTEGER NOT NULL, isbn13 TEXT NOT NULL, description TEXT NOT NULL,
     qty INTEGER NOT NULL, price_basis TEXT NOT NULL, unit_price_cents INTEGER NOT NULL,
@@ -115,7 +117,7 @@ const V1 = [
   `CREATE INDEX outbound_open ON outbound (status, id) WHERE status IN ('frozen', 'sending', 'manual', 'failed', 'unknown')`,
   // 850s that went out and have not been answered.
   `CREATE INDEX outbound_unacked ON outbound (sent_at) WHERE kind = '850' AND status = 'sent' AND ack_status = 'none'`,
-  `CREATE INDEX outbound_ack_bad ON outbound (id) WHERE ack_status IN ('errors', 'partial', 'rejected', 'unreported')`,
+  `CREATE INDEX outbound_ack_bad ON outbound (acknowledged_at) WHERE ack_status IN ('errors', 'unreported')`,
 
   `CREATE TABLE ack_obligations (
     id TEXT PRIMARY KEY, file_id TEXT NOT NULL, partner_id TEXT NOT NULL, group_code TEXT NOT NULL, group_control TEXT NOT NULL,

@@ -3,7 +3,7 @@ import { writeSetting } from "../src/db/store.ts";
 import { getSendHold, placeSendHold, releaseSendHold } from "../src/edi/holds.ts";
 import { createOrder } from "../src/edi/orders.ts";
 import { freezeOrders, getOutbound } from "../src/edi/outbound.ts";
-import { createPartner } from "../src/edi/partners.ts";
+import { activatePartner, createPartner } from "../src/edi/partners.ts";
 import { testTenant } from "./support/tenant.ts";
 
 async function setup() {
@@ -68,6 +68,13 @@ describe("send hold", () => {
     releaseSendHold(ctx, { last_control_numbers: { [partner.id]: 2 } });
     expect([first, second, third].map((row) => getOutbound(ctx, row!.id).status)).toEqual(["unknown", "unknown", "frozen"]);
     expect(getOutbound(ctx, first!.id).last_error).toContain("before the restore");
+  });
+
+  it("asks about an active partner even when the backup shows nothing sent", async () => {
+    const { ctx, partner } = await setup();
+    activatePartner(ctx, partner.id);
+    placeSendHold(ctx, { reason: "restore", note: "Restored" });
+    throws(() => releaseSendHold(ctx), { status: 422 });
   });
 
   it("asks nothing of a partner that has been sent nothing", async () => {

@@ -63,4 +63,19 @@ describe("what needs a person", () => {
     const { items, truncated } = attention(ctx);
     expect([items.length, truncated]).toEqual([20, true]);
   });
+
+  it("keeps showing an open problem behind many settled ones, from small indexes", async () => {
+    const { ctx, send } = await setup();
+    const open = await send("PO-0");
+    ctx.sql.run("UPDATE orders SET exception_count = 1 WHERE id = ?", open.order);
+    ctx.sql.run("UPDATE outbound SET status = 'sent', ack_status = 'errors', acknowledged_at = ? WHERE id = ?", "2026-12-21T14:00:00.000Z", open.out);
+    for (let n = 1; n <= 25; n += 1) {
+      const { order, out } = await send(`PO-${n}`);
+      ctx.sql.run("UPDATE orders SET exception_count = 1, status = 'complete' WHERE id = ?", order);
+      ctx.sql.run("UPDATE outbound SET status = 'sent', ack_status = 'errors', acknowledged_at = '2026-11-01T00:00:00.000Z' WHERE id = ?", out);
+    }
+    expect(attention(ctx)).toMatchObject({ truncated: false, items: [{ kind: "ack_rejected", ref_id: open.out }, { kind: "order_exceptions", ref_id: open.order }] });
+    const plan = ctx.sql.all<{ detail: string }>("EXPLAIN QUERY PLAN SELECT id FROM orders WHERE exception_count > 0 AND status NOT IN ('complete', 'rejected') ORDER BY id DESC LIMIT 21");
+    expect(plan.map((row) => row.detail).join()).toContain("orders_to_check");
+  });
 });

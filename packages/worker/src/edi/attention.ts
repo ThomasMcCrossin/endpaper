@@ -16,9 +16,9 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
   const names = new Map(listPartners(ctx).map((partner) => [partner.id, partner.name]));
   const items: AttentionItem[] = [];
   let truncated = false;
-  const take = <R>(rows: R[], map: (row: R) => AttentionItem | null) => {
+  const take = <R>(rows: R[], map: (row: R) => AttentionItem) => {
     if (rows.length > EACH) truncated = true;
-    for (const row of rows.slice(0, EACH)) { const item = map(row); if (item) items.push(item); }
+    items.push(...rows.slice(0, EACH).map(map));
   };
   type Sent = { id: string; partner_id: string; filename: string; refs: string; last_error: string | null; ack_status: string; created_at: string; sent_at: string | null; acknowledged_at: string | null };
   const partner = (id: string | null) => (id ? names.get(id) ?? null : null);
@@ -43,13 +43,12 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
     kind: "ack_rejected", title: `The supplier's system rejected ${row.po_number}`, detail: "Nothing was ordered. Reopen the order, fix it and send it again.",
     ref_id: row.outbound_id ?? row.id, partner_name: partner(row.partner_id), since: row.updated_at,
   }));
-  const since = new Date(ctx.now().getTime() - RECENT_MS).toISOString();
   take(sql.all<Sent>(
-    `SELECT ${columns} FROM outbound WHERE ack_status IN ('errors', 'partial', 'rejected', 'unreported') ORDER BY id DESC LIMIT ?`, EACH), (row) =>
-    row.ack_status === "rejected" || row.ack_status === "partial" || (row.acknowledged_at ?? "") < since ? null : {
-      kind: "ack_rejected", title: `${refs(row)} was received with problems`, detail: "The supplier's receipt (997) reports errors. Open it to see which.",
-      ref_id: row.id, partner_name: partner(row.partner_id), since: row.acknowledged_at ?? row.created_at,
-    });
+    `SELECT ${columns} FROM outbound WHERE ack_status IN ('errors', 'unreported') AND acknowledged_at >= ? ORDER BY acknowledged_at DESC LIMIT ?`,
+    new Date(ctx.now().getTime() - RECENT_MS).toISOString(), EACH + 1), (row) => ({
+    kind: "ack_rejected", title: `${refs(row)} was received with problems`, detail: "The supplier's receipt (997) reports errors. Open it to see which.",
+    ref_id: row.id, partner_name: partner(row.partner_id), since: row.acknowledged_at ?? row.created_at,
+  }));
   take(sql.all<Sent>(
     `SELECT ${columns} FROM outbound WHERE kind = '850' AND status = 'sent' AND ack_status = 'none' AND sent_at < ? ORDER BY sent_at LIMIT ?`,
     new Date(ctx.now().getTime() - ACK_OVERDUE_MS).toISOString(), EACH + 1), (row) => ({
@@ -70,12 +69,11 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
     kind: "ack_due", title: `Receipt (997) owed for ${row.group_code} ${row.group_control}`, detail: "The supplier is waiting to hear that this file arrived.",
     ref_id: row.id, partner_name: partner(row.partner_id), since: row.created_at,
   }));
-  take(sql.all<{ id: string; partner_id: string; po_number: string; status: string; exception_count: number; updated_at: string }>(
-    "SELECT id, partner_id, po_number, status, exception_count, updated_at FROM orders WHERE exception_count > 0 ORDER BY id DESC LIMIT ?", EACH + 1), (row) =>
-    row.status === "complete" || row.status === "rejected" ? null : {
-      kind: "order_exceptions", title: `${row.po_number} has ${row.exception_count} ${row.exception_count === 1 ? "difference" : "differences"} to check`,
-      detail: "What the supplier confirmed, shipped or billed does not match the order.", ref_id: row.id, partner_name: partner(row.partner_id), since: row.updated_at,
-    });
+  take(sql.all<{ id: string; partner_id: string; po_number: string; exception_count: number; updated_at: string }>(
+    "SELECT id, partner_id, po_number, exception_count, updated_at FROM orders WHERE exception_count > 0 AND status NOT IN ('complete', 'rejected') ORDER BY id DESC LIMIT ?", EACH + 1), (row) => ({
+    kind: "order_exceptions", title: `${row.po_number} has ${row.exception_count} ${row.exception_count === 1 ? "difference" : "differences"} to check`,
+    detail: "What the supplier confirmed, shipped or billed does not match the order.", ref_id: row.id, partner_name: partner(row.partner_id), since: row.updated_at,
+  }));
   return { items, truncated };
 }
 

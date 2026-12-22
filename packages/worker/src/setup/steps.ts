@@ -10,9 +10,9 @@ import { isValidSan } from "@endpaper/edi";
 import { z } from "zod";
 import { type TenantContext, nowIso } from "../context.ts";
 import { deleteSetting, readSetting, writeSetting } from "../db/store.ts";
-import { createPartner, directory, listPartners, parseInput } from "../edi/partners.ts";
+import { directory, findPartnerByMailbox, listPartners, parseInput, type PreparedPartner, preparePartner } from "../edi/partners.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
-import { deleteCredential, hasCredential, readCredential, saveCredential } from "../vault.ts";
+import { deleteCredential, hasCredential, readCredential, sealCredential } from "../vault.ts";
 import {
   NUMBER_FIELDS, PROVIDER_AREAS, PROVIDER_OPTIONS, PROVIDER_SCHEMAS, providerOption, type ProviderArea,
 } from "./providers.ts";
@@ -247,11 +247,10 @@ async function saveProviders(ctx: TenantContext, input: unknown): Promise<void> 
   // Check all three before storing any of them.
   const prepared: Prepared[] = [];
   for (const area of PROVIDER_AREAS) prepared.push(await prepareProvider(ctx, area, data[area]));
-  for (const { area, seal } of prepared) {
-    if (seal !== null) await saveCredential(ctx, credentialName(area), seal);
-  }
+  const store = await Promise.all(prepared.map(({ area, seal }) =>
+    seal === null ? () => deleteCredential(ctx, credentialName(area)) : sealCredential(ctx, credentialName(area), seal)));
   ctx.sql.tx(() => {
-    for (const { area, seal } of prepared) if (seal === null) deleteCredential(ctx, credentialName(area));
+    for (const write of store) write();
     writeSetting(ctx, "setup.providers", Object.fromEntries(prepared.map((p) => [p.area, p.stored])));
   });
 }
@@ -268,30 +267,38 @@ async function saveSuppliers(ctx: TenantContext, input: unknown): Promise<void> 
   // Continuing past this step with nothing new ticked is fine once there is a supplier.
   if (!partners.length && !listPartners(ctx).length)
     throw new AppError(422, "invalid", "Add at least one supplier.", { partners: "Add at least one supplier." });
+  const at = <T>(index: number, run: () => T): T => { try { return run(); } catch (error) { throw supplierError(index, error); } };
+  const listing = directory(ctx);
+  const prepared: PreparedPartner[] = [];
   for (const [index, entry] of partners.entries()) {
-    const listed = directory(ctx).find((d) => d.id === entry.distributor_id);
-    const san = (typeof entry.san === "string" && entry.san.trim()) || listed?.san || "";
-    const partner = {
+    const listed = listing.find((d) => d.id === entry.distributor_id);
+    const environment = entry.environment || "sandbox";
+    prepared.push(await preparePartner(ctx, {
       ...entry,
       distributor_id: entry.distributor_id || null,
       name: entry.name || listed?.name,
-      san,
+      san: (typeof entry.san === "string" && entry.san.trim()) || listed?.san || "",
       mailbox_id: entry.mailbox_id || undefined,
-      environment: entry.environment || "sandbox",
-      transport: entry.transport || { kind: "virtual" },
-    };
-    const mailbox = partner.mailbox_id ?? `S${san}`;
-    // Sending the form again after a later entry failed must not trip over the earlier ones.
-    if (listPartners(ctx).some((p) => p.mailbox_id === mailbox && p.environment === partner.environment)) continue;
-    try {
-      await createPartner(ctx, partner);
-    } catch (error) {
-      if (!(error instanceof AppError)) throw error;
-      const at = `partners.${index}`;
-      const fields = Object.entries(error.fields).map(([name, message]) => [`${at}.${name}`, message] as const);
-      throw new AppError(error.status, error.code, `Supplier ${index + 1}: ${error.message}`, fields.length ? Object.fromEntries(fields) : { [at]: error.message });
-    }
+      environment,
+      // Practice replies are for practice only. A live supplier starts by hand until its connection is set up.
+      transport: entry.transport || { kind: environment === "sandbox" ? "virtual" : "manual" },
+    }).catch((error: unknown) => { throw supplierError(index, error); }));
   }
+  // All or none, so a corrected form still lines up with what the page lists.
+  ctx.sql.tx(() => prepared.forEach((partner, index) => {
+    const existing = findPartnerByMailbox(ctx, partner.mailbox_id, partner.environment);
+    // Sending the same form twice adds nothing.
+    if (existing && (existing.distributor_id ?? existing.name) === (partner.distributor_id ?? partner.name)) return;
+    at(index, () => partner.insert());
+  }));
+}
+
+function supplierError(index: number, error: unknown): unknown {
+  if (!(error instanceof AppError)) return error;
+  const name = `partners.${index}`;
+  const fields = Object.entries(error.fields).map(([field, message]) => [`${name}.${field}`, message] as const);
+  // A clash with another supplier is about the SAN, which is where the form can show it.
+  return new AppError(error.status, error.code, `Supplier ${index + 1}: ${error.message}`, fields.length ? Object.fromEntries(fields) : { [`${name}.san`]: error.message });
 }
 
 // --- Accounting --------------------------------------------------------------------------------

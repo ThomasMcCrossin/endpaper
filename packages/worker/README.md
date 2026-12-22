@@ -61,7 +61,7 @@ The answer holds the store's owner key, shown once. The owner signs in with it a
 | `DELETE /platform/tenants/:id/hostnames/:host` | Remove a hostname |
 | `DELETE /platform/tenants/:id` | Delete a closed store and all its data. The body must repeat its name: `{"confirm": "Northern Leaf Books"}`. |
 
-The Worker looks up the hostname, then passes the request to that store's object. The object checks that it is the store the Worker named, and has no way to address another.
+The Worker looks up the hostname, then passes the request to that store's object. The object checks that it is the store the Worker named, and has no way to address another. The Worker remembers a hostname for up to a minute, so allow that long after moving one between stores.
 
 ## EDI control plane
 
@@ -96,7 +96,7 @@ curl https://books.example.com/api/edi/hold -H "authorization: Bearer $OWNER_KEY
   -H "content-type: application/json" -d '{"reason": "restore", "note": "Restored from Tuesday"}'
 ```
 
-Ask each supplier for the last interchange control number (ISA13) they received from you. Releasing the hold asks for those numbers and continues after them. Any unsent file with a number the supplier has already seen becomes `unknown`.
+Ask each supplier for the last interchange control number (ISA13) they received from you. Releasing the hold asks for those numbers and continues after them. Any unsent file with a number the supplier has already seen becomes `unknown`. If you added a supplier after the backup was taken, add and activate it again before you release the hold, so that it is asked about too.
 
 ### What gets held
 

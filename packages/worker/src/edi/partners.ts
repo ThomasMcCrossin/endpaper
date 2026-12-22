@@ -5,7 +5,7 @@ import { z } from "zod";
 import { type TenantContext, nowIso } from "../context.ts";
 import { readSetting } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
-import { deleteCredential, hasCredential, saveCredential } from "../vault.ts";
+import { deleteCredential, hasCredential, sealCredential } from "../vault.ts";
 
 const MAX_PARTNERS = 100;
 
@@ -151,33 +151,36 @@ const columns = (input: PartnerInput, mailbox: string) => [
   input.supports_multi_st ? 1 : 0, JSON.stringify(input.documents), input.max_po_length, input.auto_997 ? 1 : 0, input.poll_minutes,
 ] as const;
 
-export async function createPartner(ctx: TenantContext, input: unknown): Promise<Partner> {
+export interface PreparedPartner { name: string; distributor_id: string | null; mailbox_id: string; environment: Environment; insert(): string }
+
+/** Check a new partner and seal its credential. `insert` belongs inside a transaction and returns the id. */
+export async function preparePartner(ctx: TenantContext, input: unknown): Promise<PreparedPartner> {
   const data = parseInput(partnerSchema, input);
   checkTransport(data);
   const mailbox = data.mailbox_id ?? `S${data.san}`;
   const id = ctx.id("tp");
-  const check = () => {
-    if (ctx.sql.all("SELECT id FROM partners").length >= MAX_PARTNERS)
-      throw conflict("too_many_partners", `A store can have at most ${MAX_PARTNERS} trading partners.`);
-    assertMailboxFree(ctx, mailbox, data.environment, null);
-  };
-  check();
-  if (data.credential !== undefined) await saveCredential(ctx, credentialName(id), data.credential);
-  try {
-    ctx.sql.tx(() => {
-      check();
+  const storeCredential = data.credential === undefined ? null : await sealCredential(ctx, credentialName(id), data.credential);
+  return {
+    name: data.name, distributor_id: data.distributor_id, mailbox_id: mailbox, environment: data.environment,
+    insert() {
+      if (ctx.sql.all("SELECT id FROM partners").length >= MAX_PARTNERS)
+        throw conflict("too_many_partners", `A store can have at most ${MAX_PARTNERS} trading partners.`);
+      assertMailboxFree(ctx, mailbox, data.environment, null);
+      storeCredential?.();
       ctx.sql.run(
         `INSERT INTO partners (name, distributor_id, san, mailbox_id, qualifier, environment, transport, supports_multi_st, documents,
           max_po_length, auto_997, poll_minutes, id, status, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'setup', ?, ?)`,
         ...columns(data, mailbox), id, nowIso(ctx), nowIso(ctx),
       );
-    });
-  } catch (error) {
-    if (data.credential !== undefined) await deleteCredential(ctx, credentialName(id));
-    throw error;
-  }
-  return getPartner(ctx, id);
+      return id;
+    },
+  };
+}
+
+export async function createPartner(ctx: TenantContext, input: unknown): Promise<Partner> {
+  const partner = await preparePartner(ctx, input);
+  return getPartner(ctx, ctx.sql.tx(() => partner.insert()));
 }
 
 /** Merge the changes over what is stored and check the result as a whole. */
@@ -207,10 +210,11 @@ function planUpdate(ctx: TenantContext, id: string, input: unknown) {
 
 export async function updatePartner(ctx: TenantContext, id: string, input: unknown): Promise<Partner> {
   const { data } = planUpdate(ctx, id, input);
-  if (data.credential !== undefined) await saveCredential(ctx, credentialName(id), data.credential);
-  else if (data.transport.kind !== "sftp") await deleteCredential(ctx, credentialName(id));
+  const storeCredential = data.credential === undefined ? null : await sealCredential(ctx, credentialName(id), data.credential);
   ctx.sql.tx(() => {
     const { row, data: next, mailbox, sanChanged } = planUpdate(ctx, id, input);
+    if (storeCredential) storeCredential();
+    else if (next.transport.kind !== "sftp") deleteCredential(ctx, credentialName(id));
     const at = nowIso(ctx);
     ctx.sql.run(
       `UPDATE partners SET name = ?, distributor_id = ?, san = ?, mailbox_id = ?, qualifier = ?, environment = ?, transport = ?,
@@ -223,7 +227,7 @@ export async function updatePartner(ctx: TenantContext, id: string, input: unkno
       ctx.sql.run("UPDATE outbound SET status = 'manual', next_attempt_at = NULL WHERE status = 'queued' AND partner_id = ?", id);
     if (row.status !== "active") return;
     // A live partner may not go on sending to a SAN nobody has confirmed.
-    if (sanChanged && next.environment === "production") pausePartner(ctx, id);
+    if (next.environment === "production" && (sanChanged || !row.san_confirmed_at)) pausePartner(ctx, id);
     else if (next.poll_minutes !== row.poll_minutes)
       ctx.sql.run("UPDATE partners SET next_poll_at = ? WHERE id = ?", next.poll_minutes === null ? null : at, id);
   });

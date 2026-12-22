@@ -23,15 +23,17 @@ export default {
     if (url.pathname === "/healthz") return secure(json({ ok: true }));
     const host = normalizeHostname(url.host);
     if (url.pathname.startsWith("/platform/")) {
-      if (env.PLATFORM_HOSTNAME && host !== normalizeHostname(env.PLATFORM_HOSTNAME)) return secure(new Response("Not found", { status: 404 }));
-      return secure(await handlePlatform(request, {
+      if (env.PLATFORM_HOSTNAME && (!host || host !== normalizeHostname(env.PLATFORM_HOSTNAME))) return secure(new Response("Not found", { status: 404 }));
+      const answer = await handlePlatform(request, {
         token: env.PLATFORM_ADMIN_TOKEN || null,
         directory,
         tenant,
         customHostnames: env.SAAS_ZONE_ID && env.SAAS_API_TOKEN
           ? cloudflareCustomHostnames({ zone_id: env.SAAS_ZONE_ID, api_token: env.SAAS_API_TOKEN, fetch: (input, init) => fetch(input, init) }) : null,
         now: () => new Date(),
-      }));
+      });
+      if (request.method !== "GET") hosts.clear(); // a hostname may have moved
+      return secure(answer);
     }
     const found = host ? await hosts.resolve(host, (name) => directory.resolveHost(name)) : null;
     if (!found) return secure(new Response("No store uses this address.", { status: 404 }));

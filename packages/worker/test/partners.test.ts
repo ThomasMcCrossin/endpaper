@@ -37,6 +37,23 @@ describe("trading partners", () => {
     expect(findPartnerByMailbox(ctx, "S2000024", "production")).toBeNull();
   });
 
+  it("keeps the stored password when an update is refused", async () => {
+    const ctx = await tenant();
+    await createPartner(ctx, { ...MAPLE, san: "1000012" });
+    const { id } = await createPartner(ctx, { ...MAPLE, transport: SFTP, credential: "first" });
+    const updating = updatePartner(ctx, id, { credential: "second" });
+    ctx.sql.run("UPDATE partners SET transport = ? WHERE id = ?", JSON.stringify({ kind: "manual" }), id); // someone else edits it meanwhile
+    await rejects(updating, { status: 422 });
+    expect(await readCredential(ctx, `partner:${id}`)).toBe("first");
+  });
+
+  it("pauses an active practice partner that is switched to live before its SAN is confirmed", async () => {
+    const ctx = await tenant();
+    const { id } = await createPartner(ctx, { ...MAPLE, transport: { kind: "manual" } });
+    activatePartner(ctx, id);
+    expect((await updatePartner(ctx, id, { environment: "production" })).status).toBe("paused");
+  });
+
   it("allows the same mailbox once per environment", async () => {
     const ctx = await tenant();
     await createPartner(ctx, MAPLE);
