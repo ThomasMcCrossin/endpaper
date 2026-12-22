@@ -1,4 +1,5 @@
 /** What the till app decides, kept apart from the screen so it can be tested. */
+import type { MoneyLocale } from "@endpaper/domain";
 import type { NeedsReviewItem } from "./catalogue.ts";
 import { clockProblem } from "./clock.ts";
 import { cartTotals, storeDate, type Cart, type CartTotals, type StoreProfile } from "./sale.ts";
@@ -28,6 +29,11 @@ export function tillTotals(
 
 function dateAndTime(instant: Date, timeZone: string | undefined): string {
   return new Intl.DateTimeFormat("en-CA", { dateStyle: "long", timeStyle: "short", timeZone }).format(instant);
+}
+
+/** Receipts follow the cashier's pick; with none, a Quebec store prints in French and any other in English. */
+export function receiptLocale(profile: StoreProfile | undefined, picked: MoneyLocale | null): MoneyLocale {
+  return picked ?? (profile?.province === "QC" ? "fr-CA" : "en-CA");
 }
 
 /** True when a catalogue just downloaded is well older than the device thinks. */

@@ -225,7 +225,7 @@ const V5 = [
 
 const V6 = [
   // Why a till sale was accepted but needs a look, or null. `own_rates`: it adds up, but not at this version's tax rates.
-  // `store_settings`: the till went by another province or registration than the store has.
+  // `store_settings`: the till went by another province or registration than the store has. `future_dated`: its clock was ahead.
   `ALTER TABLE sales ADD COLUMN flag TEXT`,
   `CREATE INDEX sales_flagged ON sales (received_at) WHERE flag IS NOT NULL`,
   // A count taken back. The receipt stays as it was recorded.
@@ -237,7 +237,21 @@ const V6 = [
   `CREATE INDEX catalogue_bare_sku ON catalogue_items (replace(replace(upper(sku), '-', ''), ' ', '')) WHERE isbn13 IS NULL AND sku IS NOT NULL`,
 ];
 
-export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6];
+const V7 = [
+  // When an import last set stock, for imports applied before that was recorded, so that cancelling an earlier count
+  // asks first. A recorded time stays. The plans do not say whether their file had stock in it, and asking when it had
+  // none does no harm. An interrupted import may have set stock at a time nobody knows, so it counts as now.
+  `INSERT INTO settings (key, value, updated_at)
+    SELECT 'stock.imported_at', json_quote(at), strftime('%Y-%m-%dT%H:%M:%fZ', 'now') FROM (
+      SELECT max(CASE
+        WHEN status = 'applied' THEN applied_at
+        WHEN EXISTS (SELECT 1 FROM import_batches WHERE plan_id = import_plans.id) THEN strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+      END) AS at FROM import_plans /* every row */
+    ) WHERE at IS NOT NULL
+    ON CONFLICT (key) DO NOTHING`,
+];
+
+export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7];
 
 export function migrate(sql: Sql): void {
   sql.run("CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");
