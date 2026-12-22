@@ -144,8 +144,8 @@ describe("daily journal", () => {
     );
     const { batch } = await buildJournal(ctx, DATE, true);
     expect(rows(batch).filter((row) => row.includes("HST"))).toEqual([
-      "pos_rebate debit 2.00 mixed HST NS NS@2025-04-01 mixed 30.01 4.50 2.00 2.50",
-      "tax_component credit 4.50 mixed HST NS NS@2025-04-01 mixed 30.01 4.50 2.00 2.50",
+      "pos_rebate debit 2.00 mixed HST NS NS@15% mixed 30.01 4.50 2.00 2.50",
+      "tax_component credit 4.50 mixed HST NS NS@15% mixed 30.01 4.50 2.00 2.50",
     ]);
     expect(batch.totals.balanced).toBe(true);
   });
@@ -163,6 +163,7 @@ describe("daily journal", () => {
 
   it("balances a day with a sale flagged for its old rates", async () => {
     const ctx = store();
+    writeSetting(ctx, "setup.profile", { store_name: "Northern Leaf Books", province: "NS", timezone: "America/Vancouver" });
     const doc = ns();
     // As a till still on 15% would have written it.
     record(ctx, bc(), {
@@ -176,9 +177,51 @@ describe("daily journal", () => {
     });
     expect(ctx.sql.get<{ flag: string }>("SELECT flag FROM sales WHERE command_id = ?", doc.sale_id)!.flag).toBe("own_rates");
     const { batch } = await buildJournal(ctx, DATE, true);
-    expect(rows(batch)).toContain("tax_component credit 4.50 mixed HST NS NS@2025-04-01 mixed 30.01 4.50 2.00 2.50");
+    expect(rows(batch)).toContain("tax_component credit 4.50 mixed HST NS NS@15% mixed 30.01 4.50 2.00 2.50");
     expect(batch.totals.balanced).toBe(true);
     expect((await verifyPostingBatch(batch)).ok).toBe(true);
+  });
+
+  /** A sale of one tote as a till on another HST rate would have written it, paid by card. */
+  const toteAt = (rate_tenths_bp: number): sale.SaleDocument => {
+    const doc = ring("NS", (c) => sale.addCashTender(c, 4000), ["standard"]);
+    const tax = Math.round((1001 * rate_tenths_bp) / 100_000);
+    return {
+      ...doc,
+      lines: doc.lines.map((line) => ({ ...line, tax_cents: tax })),
+      tenders: [{ kind: "card", amount_cents: 1001 + tax, approval_ref: "OK4", terminal: "standalone" }],
+      change_cents: 0,
+      totals: {
+        ...doc.totals, tax_cents: tax, total_cents: 1001 + tax, cash_rounding_cents: 0,
+        tax_components: [{ kind: "HST", jurisdiction: "NS", rate_tenths_bp, base_cents: 1001, gross_cents: tax, rebate_cents: 0, collected_cents: tax }],
+      },
+    };
+  };
+
+  it("keeps two old rates on one day apart, without claiming today's rule", async () => {
+    const ctx = store();
+    record(ctx, toteAt(15000), toteAt(20000), toteAt(15000));
+    const { batch } = await buildJournal(ctx, DATE, true);
+    expect(rows(batch).filter((row) => row.includes("HST"))).toEqual([
+      "tax_component credit 2.00 mixed HST NS NS@20% mixed 10.01 2.00 0.00 2.00",
+      "tax_component credit 3.00 mixed HST NS NS@15% mixed 20.02 3.00 0.00 3.00",
+    ]);
+    expect(batch.totals.balanced).toBe(true);
+    expect((await verifyPostingBatch(batch)).ok).toBe(true);
+  });
+
+  it("leaves a journal already filed under the current rule's id byte for byte", async () => {
+    const ctx = store();
+    record(ctx, toteAt(15000));
+    // As filed when such tax still carried that id.
+    const sent = JSON.stringify((await buildJournal(ctx, DATE, true)).batch).replaceAll("NS@15%", "NS@2025-04-01");
+    const { batch_id, payload_sha256 } = parse(sent);
+    ctx.sql.run(
+      "INSERT INTO journal_filings (business_date, revision, command_id, batch_id, payload_sha256, reason, filed_at, body) VALUES (?, 1, 'old', ?, ?, 'End of day', ?, ?)",
+      DATE, batch_id, payload_sha256, NOW, sent,
+    );
+    record(ctx, toteAt(20000));
+    expect(await (await request(ctx, "")).text()).toBe(sent);
   });
 
   it("counts online orders collected that day without posting them a second time", async () => {

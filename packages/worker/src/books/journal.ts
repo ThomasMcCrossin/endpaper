@@ -85,8 +85,10 @@ function saleTax(sale: SaleDocument): Component[] {
     const again = summed.get(rateKey(component));
     return again !== undefined && sameAmounts(component, again);
   });
-  // Tax rules were corrected after this sale, so state what was really collected, without the split.
-  return agrees ? split : stored.map((component) => ({ ...component, tax_class: "mixed", rule: id }));
+  // Tax rules were corrected after this sale, so state what was really collected, without the split. Each rate
+  // is named for itself: today's rule did not set it, and different rates must not be added into one line.
+  return agrees ? split : stored.map((component) => (
+    { ...component, tax_class: "mixed", rule: `${sale.store.province}@${component.rate_tenths_bp / 1000}%` }));
 }
 
 function drafts(sales: readonly SaleDocument[]): PostingDraft[] {
