@@ -126,7 +126,17 @@ describe("outbound actions by status", () => {
     expect(page).toContain("double order");
     expect(page).toContain('name="outcome" value="resend"');
     expect(page).toContain('value="delivered"');
-    expect(page).toContain('type="checkbox" required');
+    expect(page).toContain('type="checkbox" name="confirm_not_received" value="true" required');
+  });
+
+  it.each(["queued", "manual", "failed"] as const)("asks for the supplier's word before cancelling a %s file they may have", (status) => {
+    const page = outboundDetailPage(shell, outbound({ status, may_have_arrived: true }), view());
+    expect(page).toContain('name="confirm_not_received" value="true" required');
+    expect(page).toMatch(/the supplier may (already )?have/i);
+    expect(page).not.toContain("certainly did not arrive");
+    expect(posts(page)).toContain("/admin/edi/outbound/o1/cancel");
+    expect(posts(page).includes("/admin/edi/outbound/o1/delivered")).toBe(status !== "failed");
+    expect(outboundDetailPage(shell, outbound({ status }), view())).not.toContain("confirm_not_received");
   });
 });
 
@@ -175,6 +185,17 @@ describe("order, partner, file and hold actions", () => {
     expect(one.match(/name="order_ids"/g)).toHaveLength(1);
     expect(one).toContain("?partner_id=p1&amp;cursor=c2");
     expect(ordersPage(shell, { items, next_cursor: null }, {}, [partner()])).not.toContain("order_ids");
+    expect(one).not.toContain("confirm_not_received");
+  });
+
+  it("asks about a draft the supplier may already have, wherever it can be prepared", () => {
+    const draft = order({ status: "draft", may_have_been_sent: true });
+    const list = ordersPage(shell, { items: [draft, order({ id: "r2", status: "draft" })], next_cursor: null }, { partner_id: "p1" }, [partner()]);
+    expect(list.match(/May have been sent<\/span>/g)).toHaveLength(1);
+    expect(list).toContain('name="confirm_not_received" value="true"');
+    const page = orderPage(shell, draft);
+    expect(page).toContain('name="confirm_not_received" value="true" required');
+    expect(posts(page).filter((target) => target === "/admin/edi/orders/freeze")).toHaveLength(1);
   });
 });
 
@@ -515,7 +536,7 @@ describe("inspector and shipments", () => {
   });
 
   it("nests cartons and survives a looping pack graph", () => {
-    const base = { transaction_id: "t2", partner_id: "p1", partner_name: "Maple", shipment_id: "SHP-1", ship_date: null, carton_count: 1, unit_count: 3, received_at: "2026-12-18T10:00:00Z" };
+    const base = { transaction_id: "t2", partner_id: "p1", partner_name: "Maple", environment: "sandbox" as const, shipment_id: "SHP-1", ship_date: null, carton_count: 1, unit_count: 3, received_at: "2026-12-18T10:00:00Z" };
     const nested = shipmentPage(shell, { ...base, packs: [
       { hl: 1, parent_hl: null, kind: "shipment", sscc: null, items: [] },
       { hl: 2, parent_hl: 1, kind: "carton", sscc: "000000000000000018", items: [{ isbn13: "9780000000019", po_number: "NL-1042", quantity: 3, ordered: false }] },
@@ -523,6 +544,7 @@ describe("inspector and shipments", () => {
       { hl: 4, parent_hl: 3, kind: "carton", sscc: "LOOP-B", items: [] },
     ] });
     expect(nested).toContain("000000000000000018");
+    expect(nested).toContain('class="env sandbox"');
     expect(nested).toContain("Not on the order");
     expect(nested.match(/LOOP-A/g)).toHaveLength(1);
     expect(nested.match(/LOOP-B/g)).toHaveLength(1);

@@ -8,7 +8,7 @@ import { addStock, getItem, putItem } from "./catalogue/items.ts";
 import { nowIso, type TenantContext } from "./context.ts";
 import { cursorId, type PageRequest, pageLimit, toPage } from "./db/store.ts";
 import { orderLines, type OrderRow, readOrderRow } from "./edi/orders.ts";
-import { invalid, parseInput } from "./edi/partners.ts";
+import { getPartner, invalid, parseInput } from "./edi/partners.ts";
 import { lineProgress, receivedCopies, recomputeOrder, substitutesToCome } from "./edi/reconcile.ts";
 import { AppError, conflict, notFound } from "./errors.ts";
 
@@ -56,8 +56,9 @@ function summed(lines: readonly CountLine[]): (CountLine & { at: number })[] {
 }
 
 /** Refuse an order whose books cannot be on a shelf yet, or are all there already. */
-function receivable(order: OrderRow): OrderRow {
+function receivable(ctx: TenantContext, order: OrderRow): OrderRow {
   const po = `PO ${order.po_number}`;
+  if (getPartner(ctx, order.partner_id).environment === "sandbox") throw conflict("practice_order", `${po} is a practice order, so no books are coming. Record books that did come as a delivery without an order.`);
   if (order.status === "draft" || order.status === "frozen") throw conflict("order_not_sent", `${po} has not gone to the supplier. Send it, or mark its file delivered, first.`);
   if (order.status === "complete") throw conflict("order_complete", `${po} is complete. Record extra copies as a delivery without an order.`);
   if (order.status === "rejected") throw conflict("order_rejected", `The supplier rejected ${po}, so nothing can be counted against it. Record books that came anyway as a delivery without an order.`);
@@ -84,7 +85,7 @@ export function receiveCount(ctx: TenantContext, input: unknown): ReceivingResul
       if (stored.body !== body) throw conflict("idempotency_conflict", "This form was already used for a different count, so nothing was added. Start a new count.");
       return { status: "already_recorded", receipt: receiptOf(stored) };
     }
-    const order = data.order_id === undefined ? null : receivable(readOrderRow(ctx, data.order_id));
+    const order = data.order_id === undefined ? null : receivable(ctx, readOrderRow(ctx, data.order_id));
     const ordered = new Map((order ? orderLines(ctx, order.id) : []).map((line) => [line.isbn13, line]));
 
     // Every new book is checked before anything is written, so all the problems are reported together.
@@ -174,11 +175,11 @@ function openOrder(ctx: TenantContext, row: NamedOrderRow): OpenOrder {
   };
 }
 
-/** Orders with copies still to count, newest first. */
+/** Orders with copies still to count, newest first. No books come from a practice supplier. */
 export function listOpenOrders(ctx: TenantContext, request: PageRequest = {}): Page<OpenOrder> {
   const limit = pageLimit({ limit: request.limit ?? 20 });
   const rows = ctx.sql.all<NamedOrderRow>(
-    `${NAMED} INDEXED BY orders_receivable WHERE ${RECEIVABLE_SQL} AND id < ? ORDER BY id DESC LIMIT ?`,
+    `${NAMED} INDEXED BY orders_receivable WHERE ${RECEIVABLE_SQL} AND id < ? AND partner_id NOT IN (SELECT id FROM partners WHERE environment = 'sandbox') ORDER BY id DESC LIMIT ?`,
     cursorId(request), limit + 1,
   );
   return toPage(rows, limit, (row) => openOrder(ctx, row));
@@ -187,7 +188,7 @@ export function listOpenOrders(ctx: TenantContext, request: PageRequest = {}): P
 export function getOpenOrder(ctx: TenantContext, id: string): OpenOrder {
   const row = ctx.sql.get<NamedOrderRow>(`${NAMED} WHERE id = ?`, id);
   if (!row) throw notFound("The purchase order");
-  receivable(row);
+  receivable(ctx, row);
   return openOrder(ctx, row);
 }
 

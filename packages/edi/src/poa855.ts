@@ -577,12 +577,13 @@ export function summarize855(poa: Edi855, transactionFindings: X12Finding[] = []
  */
 export function check855Envelope(
   ic: X12Interchange,
-  expect: { mailbox_id: string; environment: "sandbox" | "production"; multi_st?: boolean },
+  expect: { mailbox_id: string; environment: "sandbox" | "production"; multi_st?: boolean; qualifier?: string },
 ): string[] {
   const out: string[] = [];
   if (ic.isa11 !== "U") out.push(`ISA11 is ${ic.isa11 || "-"}, not U`);
   if (ic.isa12 !== "00401") out.push(`ISA12 is ${ic.isa12 || "-"}, not 00401`);
-  if (ic.sender_qualifier !== "ZZ" || ic.receiver_qualifier !== "ZZ") out.push(`ISA05/ISA07 are ${ic.sender_qualifier || "-"}/${ic.receiver_qualifier || "-"}, not ZZ/ZZ mailbox ids`);
+  const qualifier = expect.qualifier ?? "ZZ"; // the sender's; ours is always sent as ZZ
+  if (ic.sender_qualifier !== qualifier || ic.receiver_qualifier !== "ZZ") out.push(`ISA05/ISA07 are ${ic.sender_qualifier || "-"}/${ic.receiver_qualifier || "-"}, not ${qualifier}/ZZ mailbox ids`);
   if (ic.receiver_id !== expect.mailbox_id) out.push(`addressed to ${ic.receiver_id}, not our mailbox ${expect.mailbox_id}`);
   if (!/^[A-Z0-9]{2,15}$/.test(ic.sender_id)) out.push(`ISA06 '${ic.sender_id}' is not a mailbox id`);
   if (ic.sender_id === expect.mailbox_id) out.push("sent from our own mailbox");

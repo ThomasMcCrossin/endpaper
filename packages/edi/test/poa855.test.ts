@@ -580,6 +580,19 @@ describe("check855Envelope", () => {
   });
 });
 
+describe("check855Envelope qualifiers", () => {
+  const expected = { mailbox_id: BUYER_MAILBOX, environment: "sandbox" as const };
+
+  it("takes the sender's own qualifier, ZZ unless told otherwise", () => {
+    const ic = { ...envelope(), sender_qualifier: "01" };
+    expect(check855Envelope(ic, { ...expected, qualifier: "01" })).toEqual([]);
+    expect(check855Envelope(ic, expected)).toEqual([expect.stringContaining("01/ZZ, not ZZ/ZZ")]);
+    expect(check855Envelope(envelope(), { ...expected, qualifier: "01" })).toEqual([expect.stringContaining("not 01/ZZ")]);
+    // Ours stays ZZ: that is how the store sends.
+    expect(check855Envelope({ ...ic, receiver_qualifier: "01" }, { ...expected, qualifier: "01" })).toHaveLength(1);
+  });
+});
+
 describe("check855Parties", () => {
   it("accepts BT and ST as our SAN and VN as a different valid vendor SAN", () => {
     const poa = poaFromRows(oneLineRows());

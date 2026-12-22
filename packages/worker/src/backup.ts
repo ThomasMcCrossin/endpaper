@@ -374,7 +374,7 @@ export async function restoreBackup(ctx: TenantContext, chunks: Uint8Array[], in
     const settings = sql.all(`SELECT * FROM settings WHERE ${EXCLUDED_SETTINGS}`);
     const credentials = sql.all("SELECT * FROM credentials");
     const usesBefore = credentialUses(sql);
-    const numbering = sql.all(`SELECT * FROM settings WHERE key = 'orders.last_po_number' OR key LIKE 'orders.retired_po:%' OR key LIKE 'orders.prepared_before:%'`);
+    const numbering = sql.all(`SELECT * FROM settings WHERE key = 'orders.last_po_number' OR key LIKE 'orders.retired_po:%' OR key LIKE 'orders.prepared_before:%' OR key LIKE 'edi.restore_missing:%'`);
     const orders = sql.all<{ id: string; po_number: string; partner_id: string; status: string }>("SELECT id, po_number, partner_id, status FROM orders /* every row */");
     const suppliers = new Map(sql.all<{ id: string; name: string }>("SELECT id, name FROM partners").map((row) => [row.id, row.name]));
     const prepared = preparedSince(sql, chunks, end);

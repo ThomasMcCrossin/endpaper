@@ -5,7 +5,7 @@ import { type TenantContext, nowIso } from "../context.ts";
 
 export interface ReconcileOrder { status: OrderStatus; currency: string; ack_result: string | null }
 export interface ReconcileLine { line_no: number; isbn13: string; qty: number; price_basis: "SR" | "NT"; unit_price_cents: number }
-/** One `order_facts` row. `residual_cents` comes from the invoice row of an 810 fact. */
+/** One `order_facts` row, with when its document arrived. `residual_cents` comes from the invoice row of an 810 fact. */
 export interface OrderFact {
   transaction_id: string;
   ordinal: number;
@@ -23,6 +23,7 @@ export interface OrderFact {
   list_denominator: string | null;
   currency: string | null;
   residual_cents?: number | null;
+  received_at?: string | null;
 }
 export interface LineProgress {
   acknowledged: number | null;
@@ -51,18 +52,19 @@ const byText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 function progressOf(facts: readonly OrderFact[]): Map<string, LineProgress> {
   const out = new Map<string, LineProgress>();
-  const answered = new Map<string, string>(); // ISBN -> the 855 whose answer stands
+  const standing = new Map<string, OrderFact>(); // ISBN -> a line of the 855 whose answer stands
   for (const fact of facts) {
     if (fact.st01 !== "855" || !fact.isbn13) continue;
-    const latest = answered.get(fact.isbn13);
-    if (latest === undefined || fact.transaction_id > latest) answered.set(fact.isbn13, fact.transaction_id);
+    const latest = standing.get(fact.isbn13);
+    // By arrival: one filed late, after a stay in the wrong mailbox, does not undo a newer answer.
+    if (!latest || (byText(fact.received_at ?? "", latest.received_at ?? "") || byText(fact.transaction_id, latest.transaction_id)) > 0) standing.set(fact.isbn13, fact);
   }
   for (const fact of facts) {
     if (!fact.isbn13) continue;
     const line = out.get(fact.isbn13) ?? none();
     out.set(fact.isbn13, line);
     if (fact.st01 === "855") {
-      if (answered.get(fact.isbn13) !== fact.transaction_id) continue;
+      if (standing.get(fact.isbn13)?.transaction_id !== fact.transaction_id) continue;
       line.acknowledged = (line.acknowledged ?? 0) + fact.shipping;
       line.backordered += fact.backordered;
       line.cancelled += fact.cancelled;
@@ -167,7 +169,7 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
     if (fact.isbn13 && ordered.has(fact.isbn13)) continue;
     add(extras, "NOT_ORDERED", fact.isbn13
       ? `The ${fact.st01} names ${fact.isbn13}, which is not on this order. Check whether you want it before accepting or paying.`
-      : `The ${fact.st01} has a line with no readable ISBN. Open the document and match it by hand.`, fact.isbn13, fact.transaction_id);
+      : `The ${fact.st01} has a line with no readable ISBN or no PO number of an order here. Open the document and match it by hand.`, fact.isbn13, fact.transaction_id);
   }
 
   found.sort((a, b) => a.at - b.at || byText(a.isbn, b.isbn) || CODE_ORDER.indexOf(a.exception.code) - CODE_ORDER.indexOf(b.exception.code)
@@ -184,7 +186,7 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
 
 function readFacts(ctx: TenantContext, order_id: string): OrderFact[] {
   return ctx.sql.all<OrderFact>(
-    "SELECT f.*, i.residual_cents FROM order_facts f LEFT JOIN invoices i ON i.transaction_id = f.transaction_id WHERE f.order_id = ?",
+    "SELECT f.*, i.residual_cents, t.received_at FROM order_facts f LEFT JOIN transactions t ON t.id = f.transaction_id LEFT JOIN invoices i ON i.transaction_id = f.transaction_id WHERE f.order_id = ?",
     order_id,
   );
 }

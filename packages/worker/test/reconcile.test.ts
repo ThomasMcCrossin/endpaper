@@ -101,6 +101,13 @@ describe("reconcile", () => {
     expect(codes(forward)).toEqual(["INVOICED_OVER_SHIPPED", "NOT_ACKNOWLEDGED", "NOT_ORDERED"]);
   });
 
+  it("keeps an invoice line with no order or ISBN as a difference that adds nothing to the lines", () => {
+    const lines = [line(1, A, 1)];
+    const result = reconcile({ order, lines, facts: [fact("t1", "856", A, { shipped: 1 }), fact("t2", "810", null)], received: counted([A, 1]) });
+    expect(result.exceptions).toMatchObject([{ code: "NOT_ORDERED", isbn13: null, transaction_id: "t2", message: expect.stringContaining("no PO number") }]);
+    expect(result.status).toBe("invoiced");
+  });
+
   it("takes the latest acknowledgement that names a book", () => {
     const result = reconcile({ order, lines: [line(1, A, 2), line(2, B, 2)], facts: [
       fact("t2", "855", A, { cancelled: 2 }), fact("t1", "855", A, { shipping: 2 }), fact("t1", "855", B, { ordinal: 1, shipping: 2 }),

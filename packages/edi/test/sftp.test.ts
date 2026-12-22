@@ -9,7 +9,7 @@ import {
   type SftpEntry,
   type SftpFolders,
 } from "../src/transports/sftp.ts";
-import type { EdiTransportCapabilities } from "../src/transports/types.ts";
+import { type EdiTransportCapabilities, NotSentError } from "../src/transports/types.ts";
 
 const KNOWN = `SHA256:${"A".repeat(43)}`;
 const WRONG = `SHA256:${"B".repeat(43)}`;
@@ -315,7 +315,7 @@ describe("SftpEdiTransport put and get", () => {
     const got = await transport.get("in:invoice.edi");
     expect(Array.from(got)).toEqual(Array.from(raw));
     expect(got).not.toBe(raw);
-    expect(fake.log).toEqual(["read /inbound/invoice.edi", "close"]);
+    expect(fake.log).toEqual(["list /inbound", "read /inbound/invoice.edi", "close"]);
     expect(fake.closed).toBe(1);
 
     const big = new FakeSftpClient();
@@ -424,7 +424,7 @@ describe("SftpEdiTransport host verification and session closing", () => {
     failing.failOn = "read";
     const failingTransport = makeTransport(verifyingConnector(failing));
     await expect(failingTransport.get("in:doc.edi")).rejects.toThrow(/read \/inbound\/doc.edi failed/);
-    expect(failing.log).toEqual(["read /inbound/doc.edi", "close"]);
+    expect(failing.log).toEqual(["list /inbound", "read /inbound/doc.edi", "close"]);
     expect(failing.closed).toBe(1);
 
     const successful = new FakeSftpClient();
@@ -502,5 +502,97 @@ describe("SftpEdiTransport settle", () => {
     await expect(fullTransport.settle("in:doc.edi", { outcome: "accepted" })).rejects.toThrow(/No free/);
     expect(full.nodes.has("/inbound/doc.edi")).toBe(true);
     expect(full.closed).toBe(1);
+  });
+});
+
+const thrown = (promise: Promise<unknown>): Promise<Error> =>
+  promise.then(() => { throw new Error("expected a failure"); }, (error: Error) => error);
+
+describe("SftpEdiTransport put says whether the partner can have the file", () => {
+  const send = (connect: SftpConnect, mayGo?: () => boolean) =>
+    thrown(makeTransport(connect).put({ filename: "order.edi", payload: payload(), ...(mayGo ? { mayGo } : {}) }));
+
+  it("is NotSentError, with the original message, for every failure before the rename", async () => {
+    const refused = await send(async () => { throw new Error("connection refused"); });
+    expect(refused).toBeInstanceOf(NotSentError);
+    expect(refused.message).toBe("connection refused");
+
+    for (const connect of [verifyingConnector(new FakeSftpClient(), WRONG), unverifiedConnector(new FakeSftpClient())]) {
+      expect(await send(connect)).toBeInstanceOf(NotSentError);
+    }
+    for (const failOn of ["exists", "write"]) {
+      const fake = new FakeSftpClient();
+      fake.failOn = failOn;
+      fake.failClose = true;
+      const error = await send(verifyingConnector(fake));
+      expect(error).toBeInstanceOf(NotSentError);
+      expect(error.message).toMatch(new RegExp(`fake ${failOn} .* failed`));
+    }
+    const taken = new FakeSftpClient();
+    taken.addFile("/outbound/order.edi", "existing");
+    const exists = await send(verifyingConnector(taken));
+    expect(exists).toBeInstanceOf(NotSentError);
+    expect(exists.message).toBe("Outbound file 'order.edi' already exists.");
+  });
+
+  it("stays an ordinary error when the rename fails, since it may have happened", async () => {
+    const fake = new FakeSftpClient();
+    fake.failOn = "rename";
+    const error = await send(verifyingConnector(fake), () => true);
+    expect(error).not.toBeInstanceOf(NotSentError);
+    expect(error.message).toMatch(/fake rename .* failed/);
+  });
+
+  it("stops before any file operation when mayGo says no", async () => {
+    const fake = new FakeSftpClient();
+    const error = await send(verifyingConnector(fake), () => false);
+    expect(error).toBeInstanceOf(NotSentError);
+    expect(error.message).toBe("The send was stopped before the partner could see the file.");
+    expect(fake.log).toEqual(["close"]);
+  });
+
+  it("asks mayGo again before the rename, and leaves the file unseen when it says no", async () => {
+    const fake = new FakeSftpClient();
+    const seen: string[][] = [];
+    const error = await send(verifyingConnector(fake), () => seen.push([...fake.log]) === 1);
+    expect(error).toBeInstanceOf(NotSentError);
+    expect(seen.map((log) => log.map((op) => op.split(" ")[0]))).toEqual([[], ["exists", "write"]]);
+    expect(fake.log.some((op) => op.startsWith("rename"))).toBe(false);
+    expect(fake.nodes.has("/outbound/order.edi")).toBe(false);
+  });
+});
+
+describe("SftpEdiTransport files it cannot collect", () => {
+  const file = (filename: string, type: SftpEntry["type"] = "file"): SftpEntry =>
+    ({ filename, byte_length: 1, modified_at: "2026-10-15T10:00:00Z", type });
+
+  it("reports unusable names with a reason, and stays silent about hidden or unfinished files", async () => {
+    const fake = new FakeSftpClient();
+    const unusable = ["facture_décembre.edi", "bad\\name.edi", "bad/name.edi", "tab\there.edi", `${"x".repeat(201)}.edi`];
+    fake.listings.set("/inbound", [
+      ...unusable.map((name) => file(name)),
+      ...["good.edi", ".hidden", ".caché", "half.partial", "décembre.partial"].map((name) => file(name)),
+      file("dossié", "directory"),
+      file("pipé", "other"),
+    ]);
+    const skipped: [string, string][] = [];
+    const objects = await makeTransport(verifyingConnector(fake)).list((name, reason) => skipped.push([name, reason]));
+    expect(objects.map((object) => object.filename)).toEqual(["good.edi"]);
+    expect(skipped.map(([name]) => name)).toEqual(unusable);
+    for (const [, reason] of skipped) expect(reason).toMatch(/^Its name .* Ask the partner/);
+    expect(skipped.at(-1)![1]).toMatch(/longer than 200/);
+  });
+
+  it("refuses an oversized file without reading it, and still checks what it did read", async () => {
+    const big = new FakeSftpClient();
+    big.addFile("/inbound/big.edi", new Uint8Array(MAX_X12_BYTES + 1));
+    await expect(makeTransport(verifyingConnector(big)).get("in:big.edi")).rejects.toThrow(/exceeds/);
+    expect(big.log).toEqual(["list /inbound", "close"]);
+
+    const lying = new FakeSftpClient();
+    lying.addFile("/inbound/big.edi", new Uint8Array(MAX_X12_BYTES + 1));
+    lying.listings.set("/inbound", [file("big.edi")]);
+    await expect(makeTransport(verifyingConnector(lying)).get("in:big.edi")).rejects.toThrow(/exceeds/);
+    expect(lying.log).toEqual(["list /inbound", "read /inbound/big.edi", "close"]);
   });
 });
