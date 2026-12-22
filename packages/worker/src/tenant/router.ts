@@ -1,13 +1,15 @@
 // One store's HTTP surface: sign-in, the JSON API and the admin pages. Runs inside the store's own
 // Durable Object, so nothing here can name another store.
 import {
-  ADMIN_CSS, ADMIN_JS, brandCss, closedStorePage, countPage, errorPage, filePage, type FormState, inboundPage, invoicesPage, loginPage,
+  ADMIN_CSS, ADMIN_JS, booksPage, type BooksView, brandCss, closedStorePage, countPage, errorPage, filePage, type FormState, inboundPage, invoicesPage, loginPage,
   openOrdersPage, orderFormPage, orderPage, ordersPage, outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, receiptPage,
   SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrdersPage,
 } from "@endpaper/admin";
 import { assertSameOrigin, authenticate, clearedCookie, sessionCookie, sessionToken, signIn, signOut } from "../auth.ts";
 import { MAX_X12_BYTES, normalizeIsbn } from "@endpaper/edi";
 import { createStorefront } from "@endpaper/storefront";
+import { journalDay, journalResponse, revisionsResponse } from "../books/filing.ts";
+import { webhookUrl } from "../books/notice.ts";
 import { previewImport } from "../catalogue/import.ts";
 import { listNeedsReview } from "../catalogue/items.ts";
 import type { TenantContext } from "../context.ts";
@@ -28,6 +30,7 @@ import { posCatalogue } from "../pos/catalogue.ts";
 import { getOpenOrder, getReceipt, listOpenOrders } from "../receiving.ts";
 import { recordSale } from "../pos/sales.ts";
 import { getSetup } from "../setup/steps.ts";
+import { localDate } from "../setup/tax-preview.ts";
 import { listShopOrders, orderPort } from "../shop/orders.ts";
 import { storefrontSource } from "../shop/source.ts";
 import { ACTIONS, type Action } from "./actions.ts";
@@ -52,6 +55,21 @@ function rawFile(ctx: TenantContext, fileId: string): Response {
   const { filename, bytes } = fileBytes(ctx, fileId);
   const name = filename.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "interchange.edi";
   return new Response(bytes as Uint8Array<ArrayBuffer>, { headers: { "content-type": "application/octet-stream", "content-disposition": `attachment; filename="${name}"` } });
+}
+
+/** The day and version asked for. A form sent back for correction brings its own date, and a filing form its draft. */
+async function books(ctx: TenantContext, url: URL, typed?: string): Promise<BooksView> {
+  const timezone = readSetting<{ timezone: string }>(ctx.sql, "setup.profile")?.timezone ?? "UTC";
+  const date = typed || url.searchParams.get("date") || localDate(ctx.now(), timezone);
+  const revision = url.searchParams.get("revision");
+  const view = { date, webhook_url: webhookUrl(ctx) };
+  try {
+    const shown = { draft: url.searchParams.has("draft") || url.pathname.endsWith("/journal/file"), revision: revision && /^[1-9]\d{0,5}$/.test(revision) ? Number(revision) : null };
+    return { ...view, day: await journalDay(ctx, date, shown), problem: null };
+  } catch (error) {
+    if (!(error instanceof AppError) || error.status === 404) throw error;
+    return { ...view, day: null, problem: error.message };
+  }
 }
 
 const READS: readonly [string, Reader][] = [
@@ -85,11 +103,15 @@ const READS: readonly [string, Reader][] = [
     return listNeedsReview(ctx, /^\d{1,15}$/.test(cursor ?? "") ? Number(cursor) : 0, pageLimit(limit === undefined ? {} : { limit }));
   }],
   ["/shop/orders", (ctx, _params, url) => listShopOrders(ctx, shopFilter(url))],
+  ["/books/journal", (ctx, _params, url) => journalResponse(ctx, url)],
+  ["/books/journal/revisions", (ctx, _params, url) => revisionsResponse(ctx, url)],
   ["/setup", (ctx) => getSetup(ctx)],
 ];
 
 const NO_FORM: FormState = { values: {}, errors: {} };
-type Screen = (ctx: TenantContext, shell: Shell, params: Params, url: URL, form: FormState) => string | Response;
+type Screen = (ctx: TenantContext, shell: Shell, params: Params, url: URL, form: FormState) => string | Response | Promise<string | Response>;
+const booksScreen: Screen = async (ctx, shell, _params, url, form) =>
+  booksPage(shell, await books(ctx, url, form.values.date), { command_id: form.values.command_id || ctx.id("file") }, form);
 const SCREENS: readonly [string, Screen][] = [
   ["/edi", (ctx, shell) => overviewPage(shell, overview(ctx))],
   ["/edi/partners", (ctx, shell) => partnersPage(shell, listPartners(ctx), directory(ctx))],
@@ -124,6 +146,11 @@ const SCREENS: readonly [string, Screen][] = [
   ["/receiving/:id", (ctx, shell, { id }, _url, form) => countPage(shell, { order: getOpenOrder(ctx, id!), command_id: ctx.id("count"), form })],
   ["/receiving/receipts/:id", (ctx, shell, { id }) => receiptPage(shell, getReceipt(ctx, id!))],
   ["/shop/orders", (ctx, shell, _params, url) => shopOrdersPage(shell, listShopOrders(ctx, shopFilter(url)), { all: url.searchParams.has("all") })],
+  ["/books", booksScreen],
+  // These forms post to their own addresses, so a refused one is shown again from what was typed.
+  ["/books/journal/file", booksScreen],
+  ["/books/journal/notify", booksScreen],
+  ["/books/webhook", booksScreen],
   ["/setup/:step", (ctx, shell, { step }, _url, form) => {
     if (!SETUP_STEPS.includes(step as SetupStep)) throw notFound("That setup step");
     return setupPage(shell, getSetup(ctx), step as SetupStep, form);
@@ -249,7 +276,7 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
 /** Where a failed button came from: `/edi/outbound/x/release` -> its detail page. */
 function backTo(path: string): string {
   const parent = path.split("/").slice(0, -1).join("/");
-  return find(SCREENS, parent) ? `/admin${parent}` : parent.startsWith("/shop/orders") ? "/admin/shop/orders" : parent.startsWith("/edi/orders") ? "/admin/edi/orders" : parent.startsWith("/edi/transactions") ? "/admin/edi/inbound" : "/admin/edi";
+  return find(SCREENS, parent) ? `/admin${parent}` : parent.startsWith("/shop/orders") ? "/admin/shop/orders" : parent.startsWith("/books") ? "/admin/books" : parent.startsWith("/edi/orders") ? "/admin/edi/orders" : parent.startsWith("/edi/transactions") ? "/admin/edi/inbound" : "/admin/edi";
 }
 
 async function admin(ctx: TenantContext, request: Request, url: URL): Promise<Response> {

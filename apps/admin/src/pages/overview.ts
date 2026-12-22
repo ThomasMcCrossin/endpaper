@@ -14,15 +14,19 @@ const ATTENTION: Record<AttentionKind, [Tone, string]> = {
   document_held: ["warn", "Document held"],
   ack_due: ["wait", "Receipt to send"],
   order_exceptions: ["warn", "Order differs"],
+  reply_overdue: ["warn", "No reply yet"],
+  tax_review: ["warn", "Tax class needed"],
+  digest_failed: ["bad", "Daily email"],
 };
 
-function attentionAction(item: AttentionItem): SafeHtml {
+function attentionAction(item: AttentionItem): SafeHtml | null {
   switch (item.kind) {
     case "send_failed":
     case "send_unknown":
     case "manual_delivery":
     case "ack_overdue":
     case "ack_rejected":
+    case "reply_overdue":
       return linkButton(url`/admin/edi/outbound/${item.ref_id}`, "Open the sent file");
     case "file_held":
       return linkButton(url`/admin/edi/files/${item.ref_id}`, "Open the held file");
@@ -32,6 +36,10 @@ function attentionAction(item: AttentionItem): SafeHtml {
       return action(url`/admin/edi/acks/${item.ref_id}/send`, "Send receipt (997)");
     case "order_exceptions":
       return linkButton(url`/admin/edi/orders/${item.ref_id}`, "Open the order");
+    case "digest_failed":
+      return linkButton("/admin/setup/providers", "Check email settings");
+    case "tax_review":
+      return null;
   }
 }
 

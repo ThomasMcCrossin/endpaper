@@ -1,5 +1,7 @@
 // Every change to the control plane, once. The JSON API and the admin forms both call these.
 import { x12ToCents } from "@endpaper/edi";
+import { fileJournal } from "../books/filing.ts";
+import { saveWebhook, sendNotice, webhookUrl } from "../books/notice.ts";
 import { applyImport } from "../catalogue/import.ts";
 import { setTaxClass } from "../catalogue/items.ts";
 import type { TenantContext } from "../context.ts";
@@ -235,6 +237,36 @@ export const ACTIONS: readonly Action[] = [
   { path: "/import/apply", run: async (ctx, _params, input) => done(await applyImport(ctx, input), "/admin/setup/catalogue", "The import is applied.") },
   { path: "/catalogue/tax-class", run: (ctx, _params, input) => done(setTaxClass(ctx, input), "/admin/setup/catalogue", "The tax class is saved.") },
   { path: "/shop/orders/:id/close", run: (ctx, { id }, input) => { const order = closeShopOrder(ctx, id!, input.outcome); return done(order, "/admin/shop/orders", `${order.reference} is ${order.status}.`); } },
+
+  {
+    path: "/books/journal/file",
+    form: ({ date, reason, command_id, confirm_provisional }) => ({ date, reason, command_id, ...(confirm_provisional ? { confirm_provisional: isOn(confirm_provisional) } : {}) }),
+    run: async (ctx, _params, input) => {
+      const { status, filing } = await fileJournal(ctx, input);
+      const { business_date, revision } = filing;
+      // A repeat of a request that was cut short still tells BorealBooks, if nothing has yet.
+      const notice = filing.notice ?? await sendNotice(ctx, business_date, revision);
+      const told = notice?.status === "failed" ? " BorealBooks could not be told, so send the notice again below." : "";
+      return { ...done({ ...filing, notice }, `/admin/books?date=${business_date}`, `${business_date} is filed as revision ${revision}.${told}`), status };
+    },
+  },
+  {
+    path: "/books/journal/notify", form: ({ date, revision }) => ({ date, revision: number(revision) }),
+    run: async (ctx, _params, { date, revision }) => {
+      if (typeof date !== "string" || typeof revision !== "number") throw new AppError(422, "invalid", "Choose a filed day and revision.");
+      const notice = await sendNotice(ctx, date, revision);
+      if (!notice) throw new AppError(409, "no_webhook", "Save the BorealBooks notice address first.");
+      return done(notice, `/admin/books?date=${date}`, notice.status === "sent" ? "BorealBooks has been told." : `BorealBooks could not be told: ${notice.error}`);
+    },
+  },
+  {
+    path: "/books/webhook", run: async (ctx, _params, input) => {
+      await saveWebhook(ctx, input);
+      const url = webhookUrl(ctx);
+      const date = typeof input.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(input.date) ? `?date=${input.date}` : "";
+      return done({ url }, `/admin/books${date}`, url ? "BorealBooks will be told each time a day is filed." : "BorealBooks will not be told about filings.");
+    },
+  },
 
   { path: "/setup/publish", run: async (ctx) => done(await publish(ctx), "/admin/setup/publish", "Your store is published.") },
   { path: "/setup/unpublish", run: async (ctx) => done(await unpublish(ctx), "/admin/setup/publish", "Your store is closed to the public.") },
