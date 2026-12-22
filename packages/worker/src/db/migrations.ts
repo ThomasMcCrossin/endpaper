@@ -34,6 +34,7 @@ const V1 = [
   // id is time-ordered, so it is also the page key.
   `CREATE INDEX orders_status ON orders (status, id)`,
   `CREATE INDEX orders_partner ON orders (partner_id, id)`,
+  `CREATE INDEX orders_partner_status ON orders (partner_id, status, id)`,
   `CREATE INDEX orders_outbound ON orders (outbound_id) WHERE outbound_id IS NOT NULL`,
   `CREATE INDEX orders_exceptions ON orders (id) WHERE exception_count > 0`,
   `CREATE TABLE order_lines (

@@ -47,6 +47,7 @@ small { display: block; font-size: 0.82rem; color: var(--muted); }
 .rail ul { list-style: none; padding: 0; }
 .rail a { display: flex; justify-content: space-between; gap: 0.5rem; padding: 0.45rem 0.6rem; color: var(--ink); text-decoration: none; border-inline-start: 3px solid transparent; }
 .rail a[aria-current] { border-inline-start-color: var(--brand); background: var(--shade); font-weight: 600; }
+.signout { margin-block-start: 1.25rem; padding-inline: 0.6rem; }
 .count { border: 1px solid var(--warn); color: var(--warn); font-weight: 700; padding-inline: 0.35rem; font-variant-numeric: tabular-nums; }
 main { padding: 1.5rem clamp(0.9rem, 3vw, 2.5rem) 4rem; max-inline-size: 82rem; width: 100%; }
 main > * + * { margin-block-start: 1.6rem; }
@@ -229,6 +230,7 @@ pre.raw { overflow: auto; max-block-size: 24rem; background: var(--sheet); borde
   .rail a { padding: 0.5rem 0.55rem; border-inline-start: 0; border-block-end: 3px solid transparent; }
   .rail a[aria-current] { border-block-end-color: var(--brand); }
   .store { margin-block-end: 0.35rem; }
+  .signout { margin-block-start: 0.35rem; }
 }
 @media (max-width: 44rem) {
   table.reflow, table.reflow tbody, table.reflow tr, table.reflow td { display: block; width: 100%; }

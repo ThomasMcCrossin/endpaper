@@ -93,6 +93,11 @@ describe("purchase orders", () => {
     expect(listOrders(ctx, { status: "sent" }).items).toHaveLength(0);
     ctx.sql.run("UPDATE orders SET exception_count = 1 WHERE id = ?", ids[0]!);
     expect(listOrders(ctx, { exceptions: true }).items.map((item) => item.id)).toEqual([ids[0]]);
-    throws(() => listOrders(ctx, { partner_id: partner.id, status: "draft" }), { status: 400 });
+    expect(listOrders(ctx, { partner_id: partner.id, status: "draft" }).items).toHaveLength(3);
+    expect(listOrders(ctx, { partner_id: "tp_other", status: "draft" }).items).toHaveLength(0);
+    expect(listOrders(ctx, { partner_id: partner.id, status: "draft", exceptions: true }).items.map((item) => item.id)).toEqual([ids[0]]);
+    const plan = (where: string) => ctx.sql.all<{ detail: string }>(`EXPLAIN QUERY PLAN SELECT id FROM orders WHERE ${where} AND id < 'z' ORDER BY id DESC LIMIT 5`).map((row) => row.detail).join();
+    expect(plan("partner_id = 'a' AND status = 'draft'")).toContain("orders_partner_status");
+    expect(plan("exception_count > 0 AND +partner_id = 'a' AND +status = 'draft'")).toContain("orders_exceptions");
   });
 });

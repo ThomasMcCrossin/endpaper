@@ -196,14 +196,16 @@ export function getOrder(ctx: TenantContext, id: string): OrderDetail {
 export interface OrderFilter extends PageRequest { partner_id?: string; status?: OrderStatus; exceptions?: boolean }
 
 export function listOrders(ctx: TenantContext, filter: OrderFilter): Page<OrderSummary> {
-  if ([filter.partner_id, filter.status, filter.exceptions || undefined].filter(Boolean).length > 1)
-    throw new AppError(400, "bad_filter", "Filter by partner, status or exceptions, one at a time.");
   const limit = pageLimit(filter);
-  // Each branch is one index, so a page reads only its own rows.
-  const [where, bindings]: [string, string[]] = filter.partner_id ? ["partner_id = ? AND", [filter.partner_id]]
-    : filter.status ? ["status = ? AND", [filter.status]]
-    : filter.exceptions ? ["exception_count > 0 AND", []]
-    : ["", []];
-  const rows = ctx.sql.all<NamedOrderRow>(`${NAMED} WHERE ${where} id < ? ORDER BY id DESC LIMIT ?`, ...bindings, cursorId(filter), limit + 1);
+  // Every combination of supplier and status has its own index, so a page reads only its own rows.
+  // With differences, the small index of such orders is read instead: `+` keeps the others out of it.
+  const own = filter.exceptions ? "+" : "";
+  const where: string[] = [], bindings: string[] = [];
+  if (filter.exceptions) where.push("exception_count > 0");
+  if (filter.partner_id) { where.push(`${own}partner_id = ?`); bindings.push(filter.partner_id); }
+  if (filter.status) { where.push(`${own}status = ?`); bindings.push(filter.status); }
+  const rows = ctx.sql.all<NamedOrderRow>(
+    `${NAMED} WHERE ${[...where, "id < ?"].join(" AND ")} ORDER BY id DESC LIMIT ?`, ...bindings, cursorId(filter), limit + 1,
+  );
   return toPage(rows, limit, summary);
 }

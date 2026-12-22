@@ -23,17 +23,18 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
   type Sent = { id: string; partner_id: string; filename: string; refs: string; last_error: string | null; ack_status: string; created_at: string; sent_at: string | null; acknowledged_at: string | null };
   const partner = (id: string | null) => (id ? names.get(id) ?? null : null);
   const refs = (row: Sent) => (JSON.parse(row.refs) as string[]).join(", ");
+  // Those three statuses share a partial index, which SQLite uses only when its whole condition is repeated.
   const columns = "id, partner_id, filename, refs, last_error, ack_status, created_at, sent_at, acknowledged_at";
 
-  take(sql.all<Sent>(`SELECT ${columns} FROM outbound WHERE status = 'unknown' ORDER BY id LIMIT ?`, EACH + 1), (row) => ({
+  take(sql.all<Sent>(`SELECT ${columns} FROM outbound WHERE status IN ('frozen', 'sending', 'manual', 'failed', 'unknown') AND status = 'unknown' ORDER BY id LIMIT ?`, EACH + 1), (row) => ({
     kind: "send_unknown", title: `${refs(row)} may or may not have arrived`, detail: row.last_error ?? "The connection was lost while sending.",
     ref_id: row.id, partner_name: partner(row.partner_id), since: row.created_at,
   }));
-  take(sql.all<Sent>(`SELECT ${columns} FROM outbound WHERE status = 'failed' ORDER BY id LIMIT ?`, EACH + 1), (row) => ({
+  take(sql.all<Sent>(`SELECT ${columns} FROM outbound WHERE status IN ('frozen', 'sending', 'manual', 'failed', 'unknown') AND status = 'failed' ORDER BY id LIMIT ?`, EACH + 1), (row) => ({
     kind: "send_failed", title: `${refs(row)} was not sent`, detail: row.last_error ?? "Every attempt failed.",
     ref_id: row.id, partner_name: partner(row.partner_id), since: row.created_at,
   }));
-  take(sql.all<Sent>(`SELECT ${columns} FROM outbound WHERE status = 'manual' ORDER BY id LIMIT ?`, EACH + 1), (row) => ({
+  take(sql.all<Sent>(`SELECT ${columns} FROM outbound WHERE status IN ('frozen', 'sending', 'manual', 'failed', 'unknown') AND status = 'manual' ORDER BY id LIMIT ?`, EACH + 1), (row) => ({
     kind: "manual_delivery", title: `Upload ${row.filename} to the supplier`, detail: refs(row),
     ref_id: row.id, partner_name: partner(row.partner_id), since: row.created_at,
   }));
@@ -64,10 +65,10 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
     kind: "document_held", title: `${row.st01} ${row.reference} needs a decision`.replace("  ", " "), detail: row.hold_reason ?? "",
     ref_id: row.file_id, partner_name: partner(row.partner_id), since: row.received_at,
   }));
-  take(sql.all<{ id: string; file_id: string; partner_id: string; group_code: string; group_control: string; created_at: string }>(
-    "SELECT id, file_id, partner_id, group_code, group_control, created_at FROM ack_obligations WHERE status = 'due' ORDER BY id LIMIT ?", EACH + 1), (row) => ({
+  take(sql.all<{ id: string; partner_id: string; group_code: string; group_control: string; created_at: string }>(
+    "SELECT id, partner_id, group_code, group_control, created_at FROM ack_obligations WHERE status = 'due' ORDER BY id LIMIT ?", EACH + 1), (row) => ({
     kind: "ack_due", title: `Receipt (997) owed for ${row.group_code} ${row.group_control}`, detail: "The supplier is waiting to hear that this file arrived.",
-    ref_id: row.file_id, partner_name: partner(row.partner_id), since: row.created_at,
+    ref_id: row.id, partner_name: partner(row.partner_id), since: row.created_at,
   }));
   take(sql.all<{ id: string; partner_id: string; po_number: string; status: string; exception_count: number; updated_at: string }>(
     "SELECT id, partner_id, po_number, status, exception_count, updated_at FROM orders WHERE exception_count > 0 ORDER BY id DESC LIMIT ?", EACH + 1), (row) =>

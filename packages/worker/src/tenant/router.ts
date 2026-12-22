@@ -20,7 +20,7 @@ import { getSendHold } from "../edi/holds.ts";
 import { AppError, notFound } from "../errors.ts";
 import { errorJson, formTree, formValues, json, matchPath, MAX_UPLOAD_BYTES, page, type Params, readBody, readForm, readJson, seeOther } from "../http.ts";
 import { getSetup } from "../setup/steps.ts";
-import { ACTIONS, type Action, setupInput } from "./actions.ts";
+import { ACTIONS, type Action } from "./actions.ts";
 
 type Reader = (ctx: TenantContext, params: Params, url: URL) => unknown;
 
@@ -96,12 +96,12 @@ const SCREENS: readonly [string, Screen][] = [
   }],
 ];
 
-function find<T>(table: readonly (readonly [string, T])[], path: string): { value: T; params: Params; pattern: string } | null {
+function find<T>(table: readonly (readonly [string, T])[], path: string): { value: T; params: Params } | null {
   // Literal paths win over `:id`, so `/orders/new` is never read as an order.
-  let match: { value: T; params: Params; pattern: string } | null = null;
+  let match: { value: T; params: Params } | null = null;
   for (const [pattern, value] of table) {
     const params = matchPath(pattern, path);
-    if (params && (!match || Object.keys(params).length < Object.keys(match.params).length)) match = { value, params, pattern };
+    if (params && (!match || Object.keys(params).length < Object.keys(match.params).length)) match = { value, params };
   }
   return match;
 }
@@ -176,18 +176,18 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
   const form = await readForm(request);
   const tree = formTree(form);
   try {
-    const step = found.pattern === "/setup/:step" ? found.params.step as SetupStep : null;
-    const input = step ? setupInput(step, tree) : found.value.form ? found.value.form(tree, ctx) : tree;
+    const input = found.value.form ? found.value.form(tree, found.params) : tree;
     const outcome = await found.value.run(ctx, found.params, input as Record<string, unknown>);
     return redirect(outcome.next, "ok", outcome.notice);
   } catch (error) {
     if (!(error instanceof AppError)) throw error;
-    // A path that is also a screen is a form: show it again with what was typed. Others are buttons.
-    const screen = find(SCREENS, path);
+    // An action with a screen at its own route is a form: show it again with what was typed. Others are buttons.
+    const own = SCREENS.find(([pattern]) => pattern === found.value.path);
+    const screen = own && find([own], path);
     if (!screen || error.status === 404) return redirect(path.startsWith("/setup") ? "/admin/setup/publish" : backTo(path), "error", error.message);
     const values = formValues(form);
-    delete values.credential;
-    const body = await screen.value(ctx, shell(ctx, request, url.pathname), screen.params, url, { values, errors: error.fields, message: error.message });
+    const errors = found.value.formErrors?.(tree, error.fields, found.params) ?? error.fields;
+    const body = await screen.value(ctx, shell(ctx, request, url.pathname), screen.params, url, { values, errors, message: error.message });
     return body instanceof Response ? body : page(body, error.status);
   }
 }

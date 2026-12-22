@@ -302,7 +302,7 @@ describe("sending", () => {
     throws(() => markDelivered(ctx, queued.id), { status: 409 });
   });
 
-  it("accepts a partner's document as proof of delivery, but not for a file never released", async () => {
+  it("accepts a partner's document as proof of delivery, whatever we thought had happened", async () => {
     const { ctx, queue, freeze } = await setup();
     const queued = await queue("PO-1");
     const [frozen] = await freeze("PO-2");
@@ -310,7 +310,8 @@ describe("sending", () => {
     markOutboundDelivered(ctx, frozen!.id);
     markOutboundDelivered(ctx, queued.id);
     expect(getOutbound(ctx, queued.id).status).toBe("sent");
-    expect(getOutbound(ctx, frozen!.id).status).toBe("frozen");
+    // They answered it, so they have it: a restore or a hand upload can leave our record behind.
+    expect(getOutbound(ctx, frozen!.id).status).toBe("sent");
   });
 });
 

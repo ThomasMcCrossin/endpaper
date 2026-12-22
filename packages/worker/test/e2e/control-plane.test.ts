@@ -34,7 +34,39 @@ describe("EDI control plane in the Workers runtime", () => {
     outbound = items[0].id;
     const wire = (await store.get(`/edi/files/${items[0].file_id}/raw`)).text;
     // The envelope carries the moment it was frozen; everything else is golden.
-    expect(wire.replace(/\*\d{6}\*\d{4}\*U/, "*YYMMDD*HHMM*U").replace(/\*\d{8}\*\d{4}\*1\*X/, "*CCYYMMDD*HHMM*1*X")).toMatchInlineSnapshot();
+    expect(wire.replace(/\*\d{6}\*\d{4}\*U/, "*YYMMDD*HHMM*U").replace(/\*\d{8}\*\d{4}\*1\*X/, "*CCYYMMDD*HHMM*1*X")).toMatchInlineSnapshot(`
+      "ISA*00*          *00*          *ZZ*S1000012       *ZZ*S2000024       *YYMMDD*HHMM*U*00401*000000001*0*T*>
+      GS*PO*S1000012*S2000024*CCYYMMDD*HHMM*1*X*004010
+      ST*850*0001
+      BEG*00*SA*NL-1001**20261221**AC
+      CUR*SE*CAD
+      CSH*O
+      N1*BT**15*1000012
+      N1*ST**15*1000012
+      N1*VN**15*2000024
+      PO1*1*5*UN*24.95*SR*EN*9780000000019
+      PID*F****TIDES OF FUNDY
+      PO1*2*2*UN*19.99*SR*EN*9780000000026
+      PID*F****SNOWBOUND
+      CTT*2*7
+      SE*13*0001
+      ST*850*0002
+      BEG*00*SA*NL-1002**20261221**AC
+      CUR*SE*CAD
+      CSH*O
+      N1*BT**15*1000012
+      N1*ST**15*1000012
+      N1*VN**15*2000024
+      PO1*1*5*UN*24.95*SR*EN*9780000000019
+      PID*F****TIDES OF FUNDY
+      PO1*2*2*UN*19.99*SR*EN*9780000000026
+      PID*F****SNOWBOUND
+      CTT*2*7
+      SE*13*0002
+      GE*2*1
+      IEA*1*000000001
+      "
+    `);
     const again = await store.post("/edi/orders/freeze", { partner_id: partner, order_ids: orders });
     expect(again.status).toBe(409);
   });
@@ -50,7 +82,7 @@ describe("EDI control plane in the Workers runtime", () => {
       const order = ok(await store.get(`/edi/orders/${id}`));
       expect(order).toMatchObject({ status: "complete", exceptions: [] });
       expect(order.lines[0]).toMatchObject({ ordered: 5, acknowledged: 5, shipped: 5, invoiced: 5 });
-      expect(order.documents.map((d: any) => d.st01).sort()).toEqual(["810", "855", "856"]);
+      expect(order.documents.map((d: any) => d.st01).sort()).toEqual(["810", "855", "856", "997"]);
     }
     const invoices = ok(await store.get("/edi/invoices")).items;
     expect(invoices).toHaveLength(2);
@@ -97,15 +129,21 @@ describe("EDI control plane in the Workers runtime", () => {
   });
 
   it("sends nothing under a hold, and needs last-seen control numbers after a restore", async () => {
-    ok(await store.post("/edi/hold", { reason: "restore", note: "Restored from yesterday" }));
     const order = ok(await store.post("/edi/orders/new", { partner_id: partner, po_number: "NL-1003", lines: LINES })).id;
     const row = ok(await store.post("/edi/orders/freeze", { partner_id: partner, order_ids: [order] })).items[0];
+    const draft = ok(await store.post("/edi/orders/new", { partner_id: partner, po_number: "NL-1005", lines: LINES })).id;
+    ok(await store.post("/edi/hold", { reason: "restore", note: "Restored from yesterday" }));
+    expect((await store.post("/edi/orders/freeze", { partner_id: partner, order_ids: [draft] })).body.error.code).toBe("restore_hold");
     ok(await store.post(`/edi/outbound/${row.id}/release`));
     expect(ok(await store.get(`/edi/outbound/${row.id}`)).status).toBe("queued");
     await app.sql(store, "ALARM");
     expect(ok(await store.get(`/edi/outbound/${row.id}`)).status).toBe("queued");
     expect((await store.post("/edi/hold/release")).status).toBe(422);
     ok(await store.post("/edi/hold/release", { last_control_numbers: { [partner]: 500 } }));
+    // The supplier has seen this number, so it may already have the order: a person decides.
+    expect(ok(await store.get(`/edi/outbound/${row.id}`)).status).toBe("unknown");
+    expect(ok(await store.get("/edi/overview")).attention).toEqual([expect.objectContaining({ kind: "send_unknown", ref_id: row.id })]);
+    ok(await store.post(`/edi/outbound/${row.id}/resolve`, { outcome: "resend" }));
     expect(ok(await store.get(`/edi/outbound/${row.id}`)).status).toBe("sent");
     const next = ok(await store.post("/edi/orders/new", { partner_id: partner, po_number: "NL-1004", lines: LINES })).id;
     expect(ok(await store.post("/edi/orders/freeze", { partner_id: partner, order_ids: [next] })).items[0].isa13).toBeGreaterThan(500);

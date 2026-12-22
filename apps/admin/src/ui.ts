@@ -70,6 +70,7 @@ export function layout(shell: Shell, title: string, body: Child): string {
           : ""
       }</a></li>`,
     )}</ul></nav>
+<form method="post" action="/admin/logout" class="signout"><button>Sign out</button></form>
 </header>
 <main id="main">
 ${shell.published ? "" : html`<p class="banner">Your online store is not published yet. <a href="/admin/setup/publish">Finish store setup</a></p>`}

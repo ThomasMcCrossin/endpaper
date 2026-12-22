@@ -59,10 +59,10 @@ export async function readForm(request: Request, limit = MAX_FORM_BYTES): Promis
 
 export type FormTree = { [key: string]: FormTree | string | string[] };
 
-/** Text fields as they were typed, for showing a rejected form again. Later duplicates win. */
+/** Text fields as they were typed, for showing a rejected form again. Ticked groups are joined with commas. */
 export function formValues(form: FormData): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const [name, value] of form.entries()) if (typeof value === "string") out[name] = value;
+  for (const [name, value] of form.entries()) if (typeof value === "string") out[name] = out[name] ? `${out[name]},${value}` : value;
   return out;
 }
 

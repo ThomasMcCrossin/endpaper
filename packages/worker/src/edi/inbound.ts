@@ -32,6 +32,9 @@ function route(ctx: TenantContext, staged: StagedFile, partner_id: string | unde
   const interchanges = staged.groups.map((g) => g.interchange);
   if (!staged.transactions.length)
     return held("This file cannot be read as X12 EDI. Check that it is the right file, or ask the supplier to send it again.");
+  // A 997 can report damage inside a group. Damage outside every group may mean part of the file is missing.
+  const outside = staged.findings.find((f) => f.severity === "error" && !staged.groups.some(({ group }) => f.offset !== null && f.offset >= group.start && f.offset < group.end));
+  if (outside) return held(`This file is damaged or cut short: ${outside.message} Ask the supplier to send it again.`);
   const mailbox = storeIdentity(ctx).mailbox_id;
   const wrong = interchanges.find((ic) => ic.receiver_id !== mailbox);
   if (wrong) return held(`This file is addressed to ${wrong.receiver_id}, not to the store's mailbox ${mailbox}. Check the store SAN, or tell the sender.`);

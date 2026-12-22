@@ -231,6 +231,16 @@ describe("files and documents that are held", () => {
     expect(() => applyHeld(ctx, detail.transactions[1]!.id)).toThrow(/damaged/);
   });
 
+  it("holds a whole file whose envelope does not add up", async () => {
+    const ctx = tenant();
+    const p = await partner(ctx);
+    const { ids, bytes } = await order(ctx, p, { "PO-1": [[A, 2]] });
+    const docs = await answers(bytes);
+    const file = await upload(ctx, edit(docs["855"], (t) => t.replace(/IEA\*1\*\d+/, "IEA*1*000000999")));
+    expect(getFile(ctx, file.file_id)).toMatchObject({ status: "held", hold_reason: expect.stringMatching(/damaged|cut short/), transactions: [], obligations: [] });
+    expect(getOrder(ctx, ids[0]!).status).not.toBe("acknowledged");
+  });
+
   it("holds an unknown sender, then files it once the partner exists", async () => {
     const ctx = tenant();
     const docs = await answers(plain850("PO-1"));

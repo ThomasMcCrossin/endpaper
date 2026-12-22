@@ -36,6 +36,23 @@ export function placeSendHold(ctx: TenantContext, input: unknown): SendHold {
   });
 }
 
+/**
+ * The backup says these files were never sent, but the partner has already seen their numbers. Ask
+ * a person about each instead of risking a second copy of an order.
+ */
+function questionUnsent(ctx: TenantContext, partnerId: string, last: number): void {
+  const reason = "The supplier has already received this control number, so this file may have been sent before the restore. Ask them, then mark it delivered or send it again.";
+  ctx.sql.run(
+    "UPDATE outbound SET status = 'unknown', next_attempt_at = NULL, last_error = ? WHERE status = 'queued' AND partner_id = ? AND isa13 <= ?",
+    reason, partnerId, last,
+  );
+  ctx.sql.run(
+    `UPDATE outbound SET status = 'unknown', next_attempt_at = NULL, last_error = ?
+     WHERE status IN ('frozen', 'sending', 'manual', 'failed', 'unknown') AND status IN ('frozen', 'sending', 'manual', 'failed') AND partner_id = ? AND isa13 <= ?`,
+    reason, partnerId, last,
+  );
+}
+
 export function releaseSendHold(ctx: TenantContext, input: unknown = {}): void {
   const { last_control_numbers: numbers } = parseInput(releaseSchema, input);
   ctx.sql.tx(() => {
@@ -57,6 +74,7 @@ export function releaseSendHold(ctx: TenantContext, input: unknown = {}): void {
       for (const [id, last] of Object.entries(numbers)) {
         raiseCounter(ctx.sql, isaCounter(id), last);
         raiseCounter(ctx.sql, groupCounter(id), last);
+        questionUnsent(ctx, id, last);
       }
     }
     deleteSetting(ctx.sql, KEY);

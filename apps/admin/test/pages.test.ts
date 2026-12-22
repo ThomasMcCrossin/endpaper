@@ -8,7 +8,7 @@ import { directory, file, order, outbound, overview, partner, setup, shell, view
 
 const EVIL = `"'><script>alert(1)</script><img src=x onerror=alert(2)>`;
 const noForm = { values: {}, errors: {} };
-const posts = (page: string) => [...page.matchAll(/<form method="post" action="([^"]*)"/g)].map((m) => m[1]!);
+const posts = (page: string) => [...page.matchAll(/<form method="post" action="([^"]*)"/g)].map((m) => m[1]!).filter((target) => target !== "/admin/logout");
 
 /** No tag or attribute may come from data. */
 function expectInert(page: string): void {

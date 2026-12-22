@@ -23,7 +23,9 @@ export interface Action {
   path: string;
   run(ctx: TenantContext, params: Params, input: Input): Promise<Outcome> | Outcome;
   /** Turn form fields into the JSON the API takes. Without one the form's fields are the input. */
-  form?: (tree: FormTree, ctx: TenantContext) => Input;
+  form?: (tree: FormTree, params: Params) => Input;
+  /** Put errors about the input back on the form fields they came from. */
+  formErrors?: (tree: FormTree, fields: Record<string, string>, params: Params) => Record<string, string>;
 }
 
 const done = (result: unknown, next: string, notice: string): Outcome => ({ result: result ?? { ok: true }, next, notice });
@@ -61,22 +63,38 @@ export function partnerInput(tree: FormTree): Input {
   };
 }
 
+/** The service numbers only the rows that were filled in. Turn its row numbers back into the form's. */
+function onFormRows(group: string, rows: { index: string }[], fields: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(fields).map(([name, message]) => {
+    const [head, at, ...rest] = name.split(".");
+    const row = head === group && at !== undefined ? rows[Number(at)] : undefined;
+    return [row ? [group, row.index, ...rest].join(".") : name, message];
+  }));
+}
+
+// A row with nothing but its preset price basis was left empty.
+const filledLines = (tree: FormTree) => formRows(tree.lines).filter(({ row }) => row.isbn13 || row.qty || row.unit_price || row.description);
+
+const orderErrors = (tree: FormTree, fields: Record<string, string>): Record<string, string> =>
+  Object.fromEntries(Object.entries(onFormRows("lines", filledLines(tree), fields)).map(([name, message]) => [name.replace(/\.unit_price_cents$/, ".unit_price"), message]));
+
 export function orderInput(tree: FormTree): Input {
-  const { lines, ...header } = tree;
+  const { lines: _lines, ...header } = tree;
   return {
     ...header,
-    // A row with nothing but its preset price basis was left empty.
-    lines: formRows(lines).filter(({ row }) => row.isbn13 || row.qty || row.unit_price || row.description).map(({ row }) => ({
+    lines: filledLines(tree).map(({ row }) => ({
       isbn13: text(row.isbn13), description: text(row.description), qty: number(row.qty), price_basis: row.price_basis,
-      unit_price_cents: x12ToCents(text(row.unit_price).replace(/^\$/, "")),
+      unit_price_cents: x12ToCents(text(row.unit_price).replace(/[$,]/g, "")),
     })),
   };
 }
 
+const chosenSuppliers = (tree: FormTree) => formRows(tree.partners).filter(({ row }) => isOn(row.selected) || (!row.distributor_id && row.name));
+
 export function setupInput(step: SetupStep, tree: FormTree): Input {
   if (step === "tax") return { ...tree, confirmed: isOn(tree.confirmed) };
   if (step === "suppliers") {
-    return { partners: formRows(tree.partners).filter(({ row }) => isOn(row.selected) || (!row.distributor_id && row.name)).map(({ row }) => {
+    return { partners: chosenSuppliers(tree).map(({ row }) => {
       const { selected: _selected, ...partner } = row;
       return { ...partner, san: text(partner.san).replaceAll("-", "").toUpperCase() };
     }) };
@@ -125,7 +143,7 @@ export const ACTIONS: readonly Action[] = [
     },
   },
 
-  { path: "/edi/orders/new", form: orderInput, run: (ctx, _params, input) => { const order = createOrder(ctx, input); return done(order, `/admin/edi/orders/${order.id}`, `${order.po_number} is saved as a draft.`); } },
+  { path: "/edi/orders/new", form: orderInput, formErrors: orderErrors, run: (ctx, _params, input) => { const order = createOrder(ctx, input); return done(order, `/admin/edi/orders/${order.id}`, `${order.po_number} is saved as a draft.`); } },
   {
     path: "/edi/orders/freeze", form: (tree) => ({ partner_id: tree.partner_id, order_ids: list(tree.order_ids) }),
     run: async (ctx, _params, input) => {
@@ -133,7 +151,7 @@ export const ACTIONS: readonly Action[] = [
       return done({ items: made }, made.length === 1 ? `/admin/edi/outbound/${made[0]!.id}` : "/admin/edi/outbound", "Ready to send. Check it, then release it.");
     },
   },
-  { path: "/edi/orders/:id/edit", form: orderInput, run: (ctx, { id }, input) => done(updateOrder(ctx, id!, input), `/admin/edi/orders/${id}`, "Saved.") },
+  { path: "/edi/orders/:id/edit", form: orderInput, formErrors: orderErrors, run: (ctx, { id }, input) => done(updateOrder(ctx, id!, input), `/admin/edi/orders/${id}`, "Saved.") },
   { path: "/edi/orders/:id/delete", run: (ctx, { id }) => { deleteOrder(ctx, id!); return done(null, "/admin/edi/orders", "The draft is deleted."); } },
   { path: "/edi/orders/:id/reopen", run: (ctx, { id }) => done(reopenRejected(ctx, id!), `/admin/edi/orders/${id}`, "The order is a draft again.") },
 
@@ -165,7 +183,10 @@ export const ACTIONS: readonly Action[] = [
   { path: "/setup/publish", run: async (ctx) => done(await publish(ctx), "/admin/setup/publish", "Your store is published.") },
   { path: "/setup/unpublish", run: async (ctx) => done(await unpublish(ctx), "/admin/setup/publish", "Your store is closed to the public.") },
   {
-    path: "/setup/:step", run: async (ctx, params, input) => {
+    path: "/setup/:step",
+    form: (tree, params) => setupInput(setupStep(params), tree),
+    formErrors: (tree, fields, params) => (params.step === "suppliers" ? onFormRows("partners", chosenSuppliers(tree), fields) : fields),
+    run: async (ctx, params, input) => {
       const step = setupStep(params);
       const state = await saveStep(ctx, step, input);
       return done(state, `/admin/setup/${SETUP_STEPS[SETUP_STEPS.indexOf(step) + 1] ?? "publish"}`, "Saved.");

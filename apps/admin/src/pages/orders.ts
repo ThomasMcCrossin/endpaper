@@ -108,7 +108,7 @@ export function orderFormPage(shell: Shell, data: { order: OrderDetail | null; p
       textField(form, "order_date", "Order date", { value: order?.order_date ?? "", type: "date" }),
       selectField(form, "currency", "Currency", [["CAD", "Canadian dollars"], ["USD", "US dollars"]], { value: order?.currency ?? "CAD" }),
       html`</div><div class="row">`,
-      selectField(form, "backorder", "If a title is out of stock", [["O", "Standard backorder (O)"], ["Y", "Backorder it (Y)"], ["B", "Backorder, no substitutes (B)"], ["N", "Do not backorder (N)"]], { value: order?.backorder ?? "O" }),
+      selectField(form, "backorder", "If a title is out of stock", [["O", "Backorder it, including titles not yet published (O)"], ["Y", "Backorder it if out of stock (Y)"], ["B", "Backorder new titles only (B)"], ["N", "Do not backorder (N)"]], { value: order?.backorder ?? "O" }),
       textField(form, "promo_code", "Promotion code (optional)", { value: order?.promo_code ?? "" }),
       textField(form, "cancel_after", "Cancel if not shipped by (optional)", { value: order?.cancel_after ?? "", type: "date" }),
       html`</div>`,

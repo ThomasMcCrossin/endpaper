@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { writeSetting } from "../src/db/store.ts";
 import { getSendHold, placeSendHold, releaseSendHold } from "../src/edi/holds.ts";
 import { createOrder } from "../src/edi/orders.ts";
-import { freezeOrders } from "../src/edi/outbound.ts";
+import { freezeOrders, getOutbound } from "../src/edi/outbound.ts";
 import { createPartner } from "../src/edi/partners.ts";
 import { testTenant } from "./support/tenant.ts";
 
@@ -58,6 +58,16 @@ describe("send hold", () => {
     placeSendHold(ctx, { reason: "restore", note: "Restored" });
     releaseSendHold(ctx, { last_control_numbers: { [partner.id]: 0 } });
     expect((await freeze()).isa13).toBe(3);
+  });
+
+  it("asks about files the partner may already have, and leaves later ones alone", async () => {
+    const { ctx, partner, freeze } = await setup();
+    const [first, second, third] = [await freeze(), await freeze(), await freeze()];
+    placeSendHold(ctx, { reason: "restore", note: "Restored" });
+    await expect(freeze()).rejects.toMatchObject({ code: "restore_hold" });
+    releaseSendHold(ctx, { last_control_numbers: { [partner.id]: 2 } });
+    expect([first, second, third].map((row) => getOutbound(ctx, row!.id).status)).toEqual(["unknown", "unknown", "frozen"]);
+    expect(getOutbound(ctx, first!.id).last_error).toContain("before the restore");
   });
 
   it("asks nothing of a partner that has been sent nothing", async () => {

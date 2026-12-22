@@ -297,7 +297,7 @@ export interface AttentionItem {
   kind: AttentionKind;
   title: string;
   detail: string;
-  /** The outbound, file, transaction, obligation or order id, matching `kind`. */
+  /** What to open: the order for `order_exceptions`, the obligation for `ack_due`, the file for `file_held` and `document_held`, else the outbound file. */
   ref_id: string;
   partner_name: string | null;
   since: string;

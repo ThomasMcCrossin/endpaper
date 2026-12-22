@@ -58,6 +58,12 @@ export function listOutbound(ctx: TenantContext, page: PageRequest): Page<Outbou
 
 interface Numbers { isa13: number; gs06: number }
 
+/** After a restore the counters are behind what partners have seen, so no new file may be numbered. */
+function requireTrustedNumbers(ctx: TenantContext): void {
+  if (getSendHold(ctx)?.reason === "restore")
+    throw conflict("restore_hold", "Data was restored, so control numbers cannot be trusted yet. Release the hold first; it asks for each supplier's last number.");
+}
+
 /** Taken in their own transaction before rendering. A number lost to a failure is never reused. */
 function reserveNumbers(ctx: TenantContext, partnerId: string, count: number): Numbers[] {
   return ctx.sql.tx(() => {
@@ -141,6 +147,7 @@ function draftsOf(ctx: TenantContext, partnerId: string, ids: string[]) {
 
 export async function freezeOrders(ctx: TenantContext, input: unknown): Promise<OutboundInterchange[]> {
   const { partner_id, order_ids } = parseInput(freezeSchema, input);
+  requireTrustedNumbers(ctx);
   draftsOf(ctx, partner_id, order_ids);
   storeIdentity(ctx);
   const multi = getPartner(ctx, partner_id).supports_multi_st;
@@ -206,12 +213,13 @@ function dueObligation(ctx: TenantContext, id: string): { obligation: Obligation
 
 export async function queueAck(ctx: TenantContext, obligationId: string): Promise<OutboundInterchange> {
   const { obligation, partner } = dueObligation(ctx, obligationId);
+  requireTrustedNumbers(ctx);
   const store = storeIdentity(ctx);
   const [numbers] = reserveNumbers(ctx, partner.id, 1);
   const item: Rendered = {
     ...numbers!,
     kind: "997",
-    text: checked(() => render997({ ...envelope(store, partner, numbers!, ctx.now()), st02: "0001" }, JSON.parse(obligation.body) as FunctionalAckBody)),
+    text: checked(() => render997({ ...envelope(store, partner, numbers!, ctx.now()), qualifier: partner.qualifier, st02: "0001" }, JSON.parse(obligation.body) as FunctionalAckBody)),
     refs: [`${obligation.group_code} ${obligation.group_control}`],
     orders: [],
   };
@@ -308,7 +316,7 @@ function markSent(ctx: TenantContext, id: string): void {
 export function markOutboundDelivered(ctx: TenantContext, id: string): void {
   ctx.sql.tx(() => {
     const row = ctx.sql.get<{ status: OutboundStatus }>("SELECT status FROM outbound WHERE id = ?", id);
-    if (row && ["sending", "unknown", "manual", "failed", "queued"].includes(row.status)) markSent(ctx, id);
+    if (row && row.status !== "sent" && row.status !== "cancelled") markSent(ctx, id);
   });
 }
 

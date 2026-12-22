@@ -27,8 +27,7 @@ function attentionAction(item: AttentionItem): SafeHtml {
     case "file_held":
       return linkButton(url`/admin/edi/files/${item.ref_id}`, "Open the held file");
     case "document_held":
-      // The item names the transaction, not its file.
-      return linkButton("/admin/edi/inbound", "Open received files");
+      return linkButton(url`/admin/edi/files/${item.ref_id}`, "Open its file");
     case "ack_due":
       return action(url`/admin/edi/acks/${item.ref_id}/send`, "Send receipt (997)");
     case "order_exceptions":

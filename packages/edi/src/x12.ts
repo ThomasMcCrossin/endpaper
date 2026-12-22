@@ -147,6 +147,7 @@ export function parseX12(input: string | Uint8Array): X12ParseResult {
 
     let group: X12Group | null = null;
     let tx: X12Transaction | null = null;
+    const seenSt02 = new Set<string>(); // in the open group
     let closed = false;
     while (pos < text.length && !closed) {
       const term = text.indexOf(segment, pos);
@@ -175,6 +176,7 @@ export function parseX12(input: string | Uint8Array): X12ParseResult {
       switch (seg.id) {
         case "GS":
           if (group) { err("UNCLOSED_GS", "GS inside an open group.", seg.start); return done(); }
+          seenSt02.clear();
           group = { gs01: e(1), gs02: e(2), gs03: e(3), gs04: e(4), gs05: e(5), gs06: e(6), gs07: e(7), gs08: e(8), ge01: "", transactions: [], start: seg.start, end: seg.end };
           if (!/^\d{1,9}$/.test(group.gs06)) err("GS06", "GS06 must be 1–9 digits.", seg.start);
           if (ic.groups.some((g) => g.gs06 === group!.gs06)) err("DUPLICATE_GS06", `Group control ${group.gs06} repeats in one interchange.`, seg.start);
@@ -183,7 +185,8 @@ export function parseX12(input: string | Uint8Array): X12ParseResult {
           if (!group) { err("ST_OUTSIDE_GS", "ST outside a functional group.", seg.start); return done(); }
           tx = { st01: e(1), st02: e(2), segments: [seg], start: seg.start, end: seg.end };
           if (!/^\d{4,9}$/.test(tx.st02)) err("ST02", "ST02 must be 4–9 digits.", seg.start);
-          if (group.transactions.some((t) => t.st02 === tx!.st02)) err("DUPLICATE_ST02", `Transaction control ${tx.st02} repeats in one group.`, seg.start);
+          if (seenSt02.has(tx.st02)) err("DUPLICATE_ST02", `Transaction control ${tx.st02} repeats in one group.`, seg.start);
+          seenSt02.add(tx.st02);
           group.transactions.push(tx);
           break;
         case "GE":
