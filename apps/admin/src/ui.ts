@@ -18,6 +18,8 @@ export interface FormState {
   notes?: string[];
 }
 
+export const emptyForm = (): FormState => ({ values: {}, errors: {} });
+
 // --- Page frame --------------------------------------------------------------------------------
 
 const NAV: [string, string][] = [
