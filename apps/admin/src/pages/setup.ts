@@ -181,15 +181,16 @@ ${listed
 }
 
 function publishStep(state: SetupState, form: FormState): SafeHtml {
-  // The till and online store cannot work without the number, though an older save may lack it.
-  const steps = state.steps.filter((s) => s.step !== "publish")
-    .map((s) => (s.step === "tax" && state.tax && !state.tax.gst_hst_number ? { ...s, complete: false } : s));
+  const steps = state.steps.filter((s) => s.step !== "publish");
   const missing = steps.filter((s) => s.required && !s.complete);
   // Saved details for a service with no adapter do not make it work.
   const unconnected = Object.values(state.providers ?? {}).some((p) => !CONNECTED_PROVIDERS.has(p.kind));
+  // An older save may lack the number. The server still counts that step as complete.
+  const unnumbered = state.tax !== null && !state.tax.gst_hst_number;
   return html`<ul class="checklist">${steps.map(
-    (s) => html`<li>${s.step === "providers" && unconnected ? mark("warn", "Not connected yet") : s.complete ? mark("ok", "Done") : s.required ? mark("warn", "Still needed") : mark("off", "Skipped")}<a href="${url`/admin/setup/${s.step}`}">${s.title}</a>${s.required ? "" : html`<span class="muted">optional</span>`}</li>`,
+    (s) => html`<li>${s.step === "providers" && unconnected ? mark("warn", "Not connected yet") : s.step === "tax" && unnumbered ? mark("warn", "No GST/HST number") : s.complete ? mark("ok", "Done") : s.required ? mark("warn", "Still needed") : mark("off", "Skipped")}<a href="${url`/admin/setup/${s.step}`}">${s.title}</a>${s.required ? "" : html`<span class="muted">optional</span>`}</li>`,
   )}</ul>
+${unnumbered ? html`<p class="banner">Without a GST/HST number the till will not open, and your online store still charges the tax.</p>` : ""}
 ${state.published_at
     ? html`<p>${mark("ok", "Published")} Your online store is open.</p>`
     : missing.length

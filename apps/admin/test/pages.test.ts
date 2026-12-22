@@ -391,10 +391,10 @@ describe("setup wizard for a brand-new store", () => {
       for (const s of state.steps) s.complete = s.step !== "publish";
       return setupPage(shell, state, "publish", noForm);
     };
-    expect(list(null)).toMatch(/Still needed<\/span><a href="\/admin\/setup\/tax"/);
-    expect(list(null)).not.toContain('action="/admin/setup/publish"');
+    expect(list(null)).toMatch(/No GST\/HST number<\/span><a href="\/admin\/setup\/tax"/);
+    expect(list(null)).toContain("your online store still charges the tax");
     expect(list("123456782RT0001")).toMatch(/Done<\/span><a href="\/admin\/setup\/tax"/);
-    expect(list("123456782RT0001")).toContain('action="/admin/setup/publish"');
+    expect(list("123456782RT0001")).not.toContain("still charges the tax");
   });
 
   it("lists directory suppliers plus one blank row", () => {
