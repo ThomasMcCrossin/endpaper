@@ -94,6 +94,12 @@ async function openSftp(ctx: TenantContext, partner: Partner): Promise<EdiTransp
 const plain = (name: string): string | undefined =>
   name.normalize("NFKD").replace(/[^\x20-\x7e]/g, "").replace(/[*>~^|]/g, " ").trim().slice(0, 60) || undefined;
 
+/** A name the practice partner can write, or none, so it uses its own. */
+function named<K extends "partnerName" | "bookstoreName">(key: K, name: string): Partial<Record<K, string>> {
+  const value = plain(name);
+  return value === undefined ? {} : { [key]: value } as Record<K, string>;
+}
+
 function openVirtual(ctx: TenantContext, partner: Partner): EdiTransport {
   const store = storeIdentity(ctx);
   const capabilities = capabilitiesOf(partner);
@@ -103,8 +109,8 @@ function openVirtual(ctx: TenantContext, partner: Partner): EdiTransport {
   /** Let a fresh practice partner answer the file, numbering on from where the last one stopped. */
   async function answer(input: EdiPutInput, last: number) {
     const practice = new VirtualPartnerTransport({
-      partnerName: plain(partner.name), partnerMailbox: partner.mailbox_id, partnerSan: partner.san,
-      bookstoreName: plain(store.store_name), bookstoreMailbox: store.mailbox_id, bookstoreSan: store.san,
+      ...named("partnerName", partner.name), partnerMailbox: partner.mailbox_id, partnerSan: partner.san,
+      ...named("bookstoreName", store.store_name), bookstoreMailbox: store.mailbox_id, bookstoreSan: store.san,
       lastSequence: last, now: () => ctx.now(),
     });
     const sent = await practice.put(input);
@@ -152,7 +158,7 @@ function openVirtual(ctx: TenantContext, partner: Partner): EdiTransport {
     list: async () => ctx.sql.all<{ id: string; filename: string; document_type: string | null; byte_length: number; received_at: string }>(
       "SELECT id, filename, document_type, byte_length, received_at FROM sandbox_inbox WHERE partner_id = ? AND settled_at IS NULL ORDER BY id LIMIT 100",
       partner.id,
-    ).map((row) => ({ ...row, document_type: row.document_type ?? undefined, direction: "inbound" as const })),
+    ).map(({ document_type, ...row }) => ({ ...row, ...(document_type === null ? {} : { document_type }), direction: "inbound" as const })),
     get: async (id) => {
       if (!ctx.sql.get("SELECT 1 FROM sandbox_inbox WHERE id = ? AND partner_id = ?", id, partner.id)) throw new Error(`Unknown practice file '${id}'.`);
       return readBytes(ctx.sql, id);

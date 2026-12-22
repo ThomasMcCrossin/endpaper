@@ -92,7 +92,7 @@ async function download(ctx: TenantContext): Promise<Response> {
 }
 
 // The last item is the least role that may read it. Left out, only the owner may.
-type Row<T> = readonly [path: string, value: T, access?: Role];
+type Row<T> = readonly [path: string, value: T, access?: Role | undefined];
 const READS: readonly Row<Reader>[] = [
   ["/edi/overview", (ctx) => overview(ctx), "associate"],
   ["/edi/partners", (ctx) => ({ items: listPartners(ctx) }), "associate"],
@@ -155,7 +155,11 @@ const SCREENS: readonly Row<Screen>[] = [
     const filter = orderFilter(url);
     return ordersPage(shell, listOrders(ctx, { ...filter, ...paging(url) } as Parameters<typeof listOrders>[1]), filter, listPartners(ctx));
   }, "associate"],
-  ["/edi/orders/new", (ctx, shell, _params, _url, form) => orderFormPage(shell, { order: null, partners: listPartners(ctx), form, next_po: suggestedPoNumber(ctx, form.values.partner_id) }), "associate"],
+  ["/edi/orders/new", (ctx, shell, _params, _url, form) => orderFormPage(shell, {
+    order: null, partners: listPartners(ctx), form, next_po: suggestedPoNumber(ctx, form.values.partner_id),
+    // An error on the id means it is spent: keeping it would refuse every later save of what is typed.
+    command_id: (!form.errors.command_id && form.values.command_id) || ctx.id("order"),
+  }), "associate"],
   ["/edi/orders/:id", (ctx, shell, { id }) => orderPage(shell, getOrder(ctx, id!)), "associate"],
   ["/edi/orders/:id/edit", (ctx, shell, { id }, _url, form) => orderFormPage(shell, { order: getOrder(ctx, id!), partners: listPartners(ctx), form }), "associate"],
   ["/edi/outbound", (ctx, shell, _params, url) => outboundPage(shell, listOutbound(ctx, paging(url))), "associate"],

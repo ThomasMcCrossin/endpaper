@@ -67,7 +67,7 @@ export function updateStaff(ctx: TenantContext, id: string, input: unknown): Sta
   const changes = parseInput(staffSchema.partial(), input);
   ctx.sql.tx(() => {
     const current = readStaff(ctx, id);
-    const next = { ...current, ...changes };
+    const next = { name: changes.name ?? current.name, email: changes.email ?? current.email, role: changes.role ?? current.role };
     if (next.role !== current.role) assertNotSelf(ctx, id);
     assertEmailFree(ctx, next.email, id);
     ctx.sql.run("UPDATE staff SET name = ?, email = ?, role = ?, updated_at = ? WHERE id = ?", next.name, next.email, next.role, nowIso(ctx), id);

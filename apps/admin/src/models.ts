@@ -409,13 +409,13 @@ export interface ReceivingResult {
 // --- Failure and retry queue -------------------------------------------------------------------
 
 export type AttentionKind = "send_failed" | "send_unknown" | "manual_delivery" | "ack_overdue" | "ack_rejected" | "file_held" | "document_held" | "ack_due" | "order_exceptions"
-  | "reply_overdue" | "tax_review" | "digest_failed";
+  | "reply_overdue" | "tax_review" | "digest_failed" | "tax_not_set" | "sale_flagged";
 
 export interface AttentionItem {
   kind: AttentionKind;
   title: string;
   detail: string;
-  /** What to open: the order for `order_exceptions`, the obligation for `ack_due`, the file for `file_held` and `document_held`, empty for `tax_review` and `digest_failed`, else the outbound file. */
+  /** What to open: the order for `order_exceptions`, the obligation for `ack_due`, the file for `file_held` and `document_held`, the sale for `sale_flagged`, empty for `tax_review`, `digest_failed` and `tax_not_set`, else the outbound file. */
   ref_id: string;
   partner_name: string | null;
   since: string;

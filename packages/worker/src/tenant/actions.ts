@@ -12,7 +12,7 @@ import { formRows, type FormTree, type Params } from "../http.ts";
 import { getSendHold, placeSendHold, releaseRestoreHold, releaseSendHold } from "../edi/holds.ts";
 import { applyHeld, dismissFile, dismissTransaction, pollPartner, reprocessFile, waiveObligation } from "../edi/inbound.ts";
 import { type PreparedForm, prepareOrderForm, previewOrder } from "../edi/order-entry.ts";
-import { createOrder, deleteOrder, reopenRejected, updateOrder } from "../edi/orders.ts";
+import { createOrderOnce, deleteOrder, reopenRejected, updateOrder } from "../edi/orders.ts";
 import { cancelOutbound, flushOutbound, freezeOrders, markDelivered, queueAck, releaseOutbound, resolveUnknown, retryOutbound } from "../edi/outbound.ts";
 import { activatePartner, confirmSan, createPartner, pausePartner, updatePartner } from "../edi/partners.ts";
 import { receiveCount, voidReceipt } from "../receiving.ts";
@@ -216,7 +216,11 @@ export const ACTIONS: readonly Action[] = [
     },
   },
 
-  { path: "/edi/orders/new", access: "associate", prepare: prepareOrderForm, form: orderInput, formErrors: orderErrors, run: (ctx, _params, input) => { const order = createOrder(ctx, input); return done(order, `/admin/edi/orders/${order.id}`, `${order.po_number} is saved as a draft.`); } },
+  { path: "/edi/orders/new", access: "associate", prepare: prepareOrderForm, form: orderInput, formErrors: orderErrors, run: (ctx, _params, input) => {
+    const { order, replayed } = createOrderOnce(ctx, input);
+    const notice = replayed ? `${order.po_number} was already saved, so no second order was made.` : `${order.po_number} is saved as a draft.`;
+    return { ...done(order, `/admin/edi/orders/${order.id}`, notice), status: replayed ? 200 : 201 };
+  } },
   { path: "/edi/orders/preview", access: "associate", run: (ctx, _params, input) => done(previewOrder(ctx, input), "/admin/edi/orders/new", "Nothing was saved.") },
   {
     path: "/edi/orders/freeze", access: "manager", form: (tree) => ({ partner_id: tree.partner_id, order_ids: list(tree.order_ids), ...notReceived(tree) }),

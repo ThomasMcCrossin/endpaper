@@ -486,6 +486,26 @@ describe("setup wizard for a brand-new store", () => {
     }
   });
 
+  it("sends the owner to answer the sales tax question, and tells others who can", () => {
+    const item = { title: "Check", detail: "", partner_name: null, since: "2026-12-21T15:00:00.000Z" };
+    const queue = overview({ attention: [{ ...item, kind: "tax_not_set", ref_id: "" }, { ...item, kind: "sale_flagged", ref_id: "sale-1" }] });
+    for (const role of ["owner", "manager", "associate"] as const) {
+      const page = overviewPage({ ...shell, actor: { name: "Sam Example", role } }, queue);
+      expect(page.includes('href="/admin/setup/tax"'), role).toBe(role === "owner");
+      expect(page.includes("The owner can answer it."), role).toBe(role !== "owner");
+      expect(page).toContain("Shop closed");
+      expect(page).toContain("Check sales tax");
+      expect(page).not.toContain("sale-1");
+    }
+  });
+
+  it("sends a command id only from a new order's form, escaped", () => {
+    const data = { partners: [partner()], form: noForm };
+    expect(orderFormPage(shell, { ...data, order: null, command_id: EVIL })).not.toContain(EVIL);
+    expect(orderFormPage(shell, { ...data, order: null, command_id: "order_1" })).toContain('<input type="hidden" name="command_id" value="order_1">');
+    expect(orderFormPage(shell, { ...data, order: order({ status: "draft" }) })).not.toContain('name="command_id"');
+  });
+
   it("lists directory suppliers plus one blank row", () => {
     const page = setupPage(shell, setup(), "suppliers", noForm);
     for (const name of ["partners.0.selected", "partners.1.san", "partners.2.name", "partners.2.selected"]) expect(page).toContain(`name="${name}"`);

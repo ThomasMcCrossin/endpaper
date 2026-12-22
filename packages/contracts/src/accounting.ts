@@ -301,7 +301,7 @@ const postingTaxCentsFields = {
 };
 
 function checkPostingTaxCents(
-  tax: { tax_kind?: TaxKind; jurisdiction: TaxJurisdiction; gross_cents: number; rebate_cents: number; collected_cents: number },
+  tax: { tax_kind?: TaxKind | undefined; jurisdiction: TaxJurisdiction; gross_cents: number; rebate_cents: number; collected_cents: number },
   ctx: z.RefinementCtx,
 ): void {
   if (BigInt(tax.gross_cents) - BigInt(tax.rebate_cents) !== BigInt(tax.collected_cents)) {

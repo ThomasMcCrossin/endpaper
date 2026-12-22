@@ -407,7 +407,7 @@ const PARSERS: { [K in ImportKind]: (row: RowContext) => RecordOf[K] | null } = 
 };
 
 export function parseFile<K extends ImportKind>(kind: K, input: FileInput, options: ParseOptions = {}): ParsedFile<K> {
-  const table = readCsv(input.data, { delimiter: input.delimiter, limits: input.limits });
+  const table = readCsv(input.data, { ...(input.delimiter === undefined ? {} : { delimiter: input.delimiter }), ...(input.limits === undefined ? {} : { limits: input.limits }) });
   const totals: SourceTotals = { units_on_hand: 0, stock_value_cents: 0, rows_without_cost: 0, store_credit_cents: 0, rows_not_counted: 0 };
   const file: ParsedFile<K> = {
     kind,

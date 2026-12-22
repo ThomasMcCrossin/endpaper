@@ -14,6 +14,7 @@ const HOUR = 8;
 const SENDING_TIMEOUT_MS = 5 * 60_000;
 
 const HEADINGS: Record<Exclude<AttentionKind, "digest_failed">, string> = {
+  tax_not_set: "Shop and till closed",
   send_failed: "Not sent",
   send_unknown: "May not have arrived",
   manual_delivery: "To upload by hand",
@@ -25,6 +26,7 @@ const HEADINGS: Record<Exclude<AttentionKind, "digest_failed">, string> = {
   ack_due: "Receipts to send",
   order_exceptions: "Orders that differ",
   tax_review: "Tax classes",
+  sale_flagged: "Sales tax to check",
 };
 
 interface Setup { profile: StoreProfile; kind: string; settings: Record<string, string> }

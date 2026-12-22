@@ -149,7 +149,7 @@ The admin pages and the JSON API under `/api` run the same actions. The API take
 | Shipments and invoices | `/api/edi/shipments`, `/api/edi/sscc/:sscc`, `/api/edi/invoices` |
 | Stop and restart sending | `POST /api/edi/hold`, `POST /api/edi/hold/release`; after a restore, `POST /api/edi/restore-hold/release` |
 
-A new order may leave `po_number` out or blank: the last number used is counted on by one (`NL-2001`, then `NL-2002`). The order screens also take a pasted list, one ISBN per line with the number of copies, and fill in titles and Canadian list prices from the catalogue.
+A new order may leave `po_number` out or blank: the last number used is counted on by one (`NL-2001`, then `NL-2002`). It answers 201. Give it a `command_id` (the same rule as a count's) and sending the same order again answers 200 with the order already made, as it is now; a different order under the same id is refused (409 `idempotency_conflict`), and so is one whose order was since deleted (409 `order_deleted`). The order screens also take a pasted list, one ISBN per line with the number of copies, and fill in titles and Canadian list prices from the catalogue.
 
 ### Sending never guesses
 
