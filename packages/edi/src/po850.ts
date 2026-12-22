@@ -185,11 +185,16 @@ export function parse850(tx: X12Transaction): Edi850Parsed {
     findings,
   };
   if (tx.st01 !== "850") err("NOT_850", `Transaction is ${tx.st01}, not 850.`, tx.start);
-  let haveBeg = false, haveCur = false, haveCtt = false;
+  let haveBeg = false, haveCur = false, haveCtt = false, haveCancel = false;
   let current: Edi850ParsedLine | null = null;
 
+  const parties = new Set<string>();
   for (const seg of tx.segments) {
     const e = (n: number) => seg.elements[n - 1] ?? "";
+    if (haveCtt && seg.id !== "SE") {
+      err("AFTER_CTT", `${seg.id} comes after the CTT totals and is not read.`, seg.start);
+      continue;
+    }
     switch (seg.id) {
       case "BEG":
         if (haveBeg) {
@@ -225,10 +230,22 @@ export function parse850(tx: X12Transaction): Edi850Parsed {
         if (!["O", "B", "Y", "N"].includes(e(1))) err("CSH", `Backorder rule '${e(1)}' is not O, B, Y or N.`, seg.start);
         break;
       case "DTM":
-        if (e(1) === "001") out.cancel_after = e(2) || null;
+        if (e(1) === "001") {
+          if (haveCancel) {
+            err("DTM_REPEATED", "The 850 gives a cancel date more than once; only the first one is read.", seg.start);
+            break;
+          }
+          haveCancel = true;
+          out.cancel_after = e(2) || null;
+        }
         if ((e(1) === "001" || e(2)) && !isX12Date(e(2))) err("DTM", `DTM date '${e(2).slice(0, 20)}' is not a real date written CCYYMMDD.`, seg.start);
         break;
       case "N1": {
+        if (parties.has(e(1))) {
+          err("N1_REPEATED", `The 850 names N1 ${e(1)} more than once; only the first one is read.`, seg.start);
+          break;
+        }
+        parties.add(e(1));
         const qualifier = e(3);
         const san = e(4);
         if (!isValidSan(san)) err("N1_SAN", `N1 ${e(1)} SAN '${san}' is not a valid SAN.`, seg.start);

@@ -57,9 +57,22 @@ describe("parse850 refuses to read a damaged or cancelling order as a clean one"
   });
 
   it("keeps the first BEG and the first CUR", () => {
-    const parsed = parse([...valid, beg("01", "PO-2", "20260301"), ["CUR", "SE", "USD"]]);
+    const parsed = parse([...valid.slice(0, 2), beg("01", "PO-2", "20260301"), ["CUR", "SE", "USD"], ...valid.slice(2)]);
     expect(codes(parsed)).toEqual(["BEG_REPEATED", "CUR_REPEATED"]);
     expect(parsed).toMatchObject({ purpose: "00", po_number: "PO-1", order_date: "20260115", currency: "CAD" });
+  });
+
+  it("keeps the first cancel date and the first of each party", () => {
+    const at = valid.findIndex((r) => r[0] === "PO1");
+    const parsed = parse([...valid.slice(0, at), ["DTM", "001", "20270601"], ["N1", "ST", "", "15", "1000012"], ...valid.slice(at)]);
+    expect(codes(parsed)).toEqual(["DTM_REPEATED", "N1_REPEATED"]);
+    expect(parsed).toMatchObject({ cancel_after: "20260215", ship_to_san: "2000024" });
+  });
+
+  it("reports anything after the totals", () => {
+    const parsed = parse([...valid, ["PO1", "2", "50", "UN", "9.00", "NT", "EN", "9791000000008"], ["CTT", "2", "52"]]);
+    expect(codes(parsed)).toEqual(["AFTER_CTT", "AFTER_CTT"]);
+    expect(parsed.lines.map((l) => l.qty)).toEqual([2]);
   });
 
   it("requires CUR and CTT", () => {
@@ -119,4 +132,14 @@ describe("normalizeIsbn takes only a label, spaces and dashes out", () => {
     "ISBN9780306406157", "978\u20100\u2011306\u201240615\u20137", "978\u20140\u2015306\u221240615\u00ad7", "ISBN 9780306406157 51700",
     "\u200e978-0306406157", "\u200bISBN 0306406152\u200f",
   ])("reads %s", (text) => { expect(normalizeIsbn(text)).toBe(ISBN); });
+
+  it.each([
+    ["ISBN13 9783001821379", "9783001821379"], ["ISBN 13: 9783001821379", "9783001821379"],
+    ["ISBN10 3001979755", "9783001979759"], ["ISBN 10 3001979755", "9783001979759"],
+    ["ISBN139783001821379", null], ["ISBN-139783001821379", null], ["ISBN103001979755", null], ["ISBN 0306406152 51700", null],
+  ])("never reads the digits of the label in %s as part of the number", (text, isbn) => { expect(normalizeIsbn(text)).toBe(isbn); });
+
+  it("still takes a scanned add-on off an unlabelled ISBN-10", () => {
+    expect(normalizeIsbn("0306406152 51700")).toBe(ISBN);
+  });
 });

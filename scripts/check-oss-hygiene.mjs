@@ -20,7 +20,9 @@ const BINARY_PROBE_BYTES = 8192;
 // single character classes, so a very long line is still scanned quickly.
 
 // Rules marked `lockfile` also apply to the package lock file.
-const secret = (id, body) => ({ id, pattern: new RegExp(`(?<![A-Za-z0-9_])(?:${body})`, "g"), lockfile: true });
+// A key may follow an escaped newline or tab, or a URL-encoded character.
+const KEY_START = "(?:(?<![A-Za-z0-9_])|(?<=\\\\[nrt])|(?<=%[0-9A-Fa-f]{2}))";
+const secret = (id, body) => ({ id, pattern: new RegExp(`${KEY_START}(?:${body})`, "g"), lockfile: true });
 
 const OCTET = "(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)";
 const PRIVATE_IPV4 = [
@@ -34,7 +36,9 @@ const EXAMPLE_DOMAIN = /(?:^|\.)(?:example\.(?:com|org|net|ca)|test|example|inva
 
 function isReportableEmail(match) {
   const [address, local = "", rawDomain = ""] = match;
-  const domain = rawDomain.replace(/[.-]+$/, "").toLowerCase();
+  let end = rawDomain.length;
+  while (end > 0 && ".-".includes(rawDomain.charAt(end - 1))) end -= 1;
+  const domain = rawDomain.slice(0, end).toLowerCase();
   const labels = domain.split(".");
   const last = labels.at(-1) ?? "";
   if (labels.length < 2 || !/^(?:[a-z]{2,}|xn--[a-z0-9-]+)$/.test(last)) return false;
@@ -58,7 +62,7 @@ export const RULES = [
   secret("github-token", "gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}"),
   secret("aws-access-key", "(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Za-z])"),
   secret("anthropic-key", "sk-ant-[A-Za-z0-9_-]{20,}"),
-  secret("openai-key", "sk-proj-[A-Za-z0-9_-]{20,}"),
+  secret("openai-key", "sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}"),
   secret("slack-token", "(?:xox[bpars]|xapp)-\\d[A-Za-z0-9-]{14,}"),
   secret("google-api-key", "AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])"),
   secret("resend-key", "re_(?:[A-Za-z0-9]{1,16}_)?[A-Za-z0-9]{20,}"),

@@ -56,7 +56,10 @@ const CASES = {
     misses: [j("sk-", "ant-", "key"), j("task-", "ant-", run(30))],
   },
   "openai-key": {
-    hits: [j("sk-", "proj-", run(30))],
+    hits: [
+      j("sk-", "proj-", run(30)), j("sk-", "svcacct-", run(30)), j("sk-", "admin-", run(30)),
+      j("sk-", run(20), "T3Blbk", "FJ", run(20)),
+    ],
     misses: [j("sk-", "proj-", "xxxx"), j("desk-", "proj-", run(30))],
   },
   "slack-token": {
@@ -212,6 +215,22 @@ describe("built-in rules", () => {
     const started = performance.now();
     scanText(line, { denylist: ["zanzibar"] });
     expect(performance.now() - started).toBeLessThan(5000);
+  });
+});
+
+describe("key boundaries and slow lines", () => {
+  const key = j("sk_", "live_", run(24));
+
+  it("finds a key after an escaped newline or a URL-encoded character", () => {
+    expect(ids(`"FOO=1\\n${key}"`)).toEqual(["stripe-live-key"]);
+    expect(ids(`?key%3D${key}`)).toEqual(["stripe-live-key"]);
+    expect(ids(`man${key}`)).toEqual([]);
+  });
+
+  it("reads a very long run of dashes after an @ quickly", () => {
+    const started = performance.now();
+    expect(ids(`x@${run(1_000_000, "-")}a`)).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(2_000);
   });
 });
 
