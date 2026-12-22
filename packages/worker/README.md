@@ -37,7 +37,7 @@ npm run deploy
 
 Set the optional ones the same way, as secrets.
 
-To roll back, deploy the previous version. Database changes only add to the schema, and each store applies them the next time it wakes.
+To roll back, deploy the previous version, unless the newer one added a database migration (`src/db/migrations.ts`). Each store applies migrations the next time it wakes, and older code refuses to open a store that already has a newer schema. In that case deploy a fix instead.
 
 ## Stores
 
