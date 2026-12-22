@@ -1,4 +1,4 @@
-import { PROVINCES, type Province } from "@endpaper/domain";
+import { PROVINCES, type Province, type TaxClass } from "@endpaper/domain";
 import type { CatalogueRecord } from "@endpaper/migration";
 import { parseCatalogue, type CatalogueSnapshot } from "@endpaper/pos/catalogue";
 import * as sale from "@endpaper/pos/sale";
@@ -387,6 +387,100 @@ describe("a sale rung up at rates from before a correction", () => {
     unregistered.store.gst_hst_number = null;
     expect(failure(() => post(ctx, unregistered))).toMatchObject({ status: 422, code: "totals_mismatch" });
     expect(salesCount(ctx)).toBe(0);
+  });
+});
+
+describe("GST/HST on a sale that adds up only at its own rates", () => {
+  const goods = (tax_class: TaxClass, unit_cents = 10000): sale.Cart => sale.addItem(sale.emptyCart(), {
+    sku: null, isbn: null, barcode: null, title: "Typed by a cashier", unit_cents, tax_class,
+  });
+  const refused = { status: 422, code: "totals_mismatch" };
+
+  it.each(["standard", "book"] as const)("cannot be left off or shrunk on a %s line", (tax_class) => {
+    const ctx = stocked("NS");
+    const now = ring(ctx, (c) => sale.addCashTender(c, 20000), goods(tax_class));
+    const hst = { kind: "HST", jurisdiction: "NS" };
+    const bad = [
+      [], [{ ...hst, rate: 1 }], [{ ...hst, rate: 4999 }],
+      // A rebate that hands back all, or nearly all, of it.
+      ...(tax_class === "book" ? [[{ ...hst, rate: 14000, rebate: 14000 }], [{ ...hst, rate: 14000, rebate: 10000 }]] : []),
+    ];
+    for (const [i, rates] of bad.entries()) {
+      expect(failure(() => post(ctx, atRates(now, rates))), `rates ${i}`).toMatchObject(refused);
+    }
+    expect(salesCount(ctx)).toBe(0);
+  });
+
+  it("must cover every such line, not only some", () => {
+    const ctx = stocked("BC");
+    const cart = sale.addItem(goods("standard"), { sku: null, isbn: null, barcode: null, title: "Old map", unit_cents: 5000, tax_class: "book" });
+    const now = ring(ctx, (c) => sale.addCashTender(c, 20000), cart);
+    const doc = atRates(now, [{ kind: "PST", jurisdiction: "BC", rate: 7000, books: false }]);
+    expect(failure(() => post(ctx, doc))).toMatchObject(refused);
+  });
+
+  it("is not asked of zero-rated, exempt or fully discounted lines", () => {
+    const ctx = stocked("NS");
+    const free = sale.setDiscount(goods("standard"), "L1", { kind: "percent", percent: 100 });
+    const rest = (["zero", "exempt", "book"] as const).reduce((c, tax_class) => sale.addItem(c, {
+      sku: null, isbn: null, barcode: null, title: tax_class, unit_cents: 1000, tax_class,
+    }), free);
+    const doc = atRates(ring(ctx, undefined, rest), [{ kind: "HST", jurisdiction: "NS", rate: 15000, rebate: 10000 }]);
+    expect(post(ctx, doc).status).toBe(201);
+    expect(listSales(ctx).items[0]!.flag).toBe("own_rates");
+  });
+});
+
+describe("a sale rung up under settings the store no longer has", () => {
+  const register = (ctx: TestTenant, gst_hst_registered: boolean, gst_hst_number: string | null = gst_hst_registered ? "123456782RT0001" : null) =>
+    writeSetting(ctx, "setup.tax", { gst_hst_registered, gst_hst_number, provincial_tax_number: null, confirmed_at: "2026-12-01T00:00:00.000Z" });
+  const move = (ctx: TestTenant, province: Province) => writeSetting(ctx, "setup.profile", {
+    store_name: "Northern Leaf Books", province, timezone: "America/Toronto", street: null, city: null, postal_code: "A1A 1A1",
+  });
+  const flags = (ctx: TestTenant) => listSales(ctx).items.map((item) => item.flag);
+
+  it("is recorded and flagged when it has no number in a registered store, so no tax was charged", () => {
+    const ctx = stocked("NS");
+    register(ctx, false);
+    const doc = ring(ctx);
+    expect(doc.totals.tax_cents).toBe(0);
+    register(ctx, true);
+    expect(post(ctx, doc).status).toBe(201);
+    expect(flags(ctx)).toEqual(["store_settings"]);
+  });
+
+  it("is flagged for another province, and the flag outlasts the settings and a replay", () => {
+    const ctx = stocked("AB");
+    const doc = ring(ctx);
+    move(ctx, "NS");
+    expect(post(ctx, doc).status).toBe(201);
+    move(ctx, "AB");
+    expect(post(ctx, doc).status).toBe(200);
+    expect(flags(ctx)).toEqual(["store_settings"]);
+  });
+
+  it("is flagged for a number while the store is unregistered", () => {
+    const ctx = stocked("NS");
+    const doc = ring(ctx);
+    register(ctx, false);
+    expect(post(ctx, doc).status).toBe(201);
+    expect(flags(ctx)).toEqual(["store_settings"]);
+  });
+
+  it("outranks own_rates", () => {
+    const ctx = stocked("NS");
+    const doc = atRates(ring(ctx), [{ kind: "HST", jurisdiction: "NS", rate: 15000, rebate: 10000 }]);
+    move(ctx, "ON");
+    expect(post(ctx, doc).status).toBe(201);
+    expect(flags(ctx)).toEqual(["store_settings"]);
+  });
+
+  it("is not flagged for a changed number alone", () => {
+    const ctx = stocked("NS");
+    const doc = ring(ctx);
+    register(ctx, true, "987654324RT0001");
+    expect(post(ctx, doc).status).toBe(201);
+    expect(flags(ctx)).toEqual([null]);
   });
 });
 

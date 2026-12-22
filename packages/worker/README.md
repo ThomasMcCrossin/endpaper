@@ -236,7 +236,8 @@ Some items cannot be given a tax class from the file, such as audiobooks. Neithe
 `GET /api/pos/catalogue` and `POST /api/pos/sales` follow the contract in [`@endpaper/pos`](../pos/README.md). Anyone on the staff can sign in to it. The catalogue needs the store's profile and the answer to whether it is registered for GST/HST. A registered store's number is printed on receipts; a store that is not registered charges no GST or HST. Items waiting for a tax class are listed apart, so the till can say why it will not sell them.
 
 - A sale is stored once for its `Idempotency-Key`, with the exact bytes the till sent, and its copies leave the shelf in the same transaction.
-- The server works out the tax and the 5-cent cash rounding again. A sale that matches only the rates it states itself, as from a till still on the rates from before a correction, is recorded with `flag: "own_rates"`. A sale that does not add up is refused, and the till keeps it for a person.
+- The server works out the tax and the 5-cent cash rounding again. A sale that matches only the rates it states itself, as from a till still on the rates from before a correction, is recorded with `flag: "own_rates"`. If it carries a GST/HST number, its books and standard goods must still bear at least the lowest GST or HST that any rule puts on them. A sale that does not add up is refused, and the till keeps it for a person.
+- A sale that adds up is recorded with `flag: "store_settings"` if it names another province than the store's, has no number while the store is not recorded as unregistered, or has one while it is, as from a till that has not refreshed its catalogue. This takes the place of `own_rates`.
 - A sale is never refused because a price has changed, a title is unknown or stock has run out. The customer already has the book, so stock may go below zero. An item whose stock was never counted stays uncounted.
 
 The Worker serves the till app at `/pos/`; there is nothing else to host. The page opens without a sign-in, because it holds no store data and must load after a session has expired. When the server asks for one, the till links to `/admin/login?next=till`, which comes back to `/pos/`. The catalogue and the sales waiting to be sent stay on the device.
@@ -295,6 +296,7 @@ With the BorealBooks export turned on in the setup wizard, each day's till sales
 - A filed day cannot be filed again under a different store identifier or legal entity, because BorealBooks would count it twice.
 - Repeating a filing with the same `command_id` returns the first answer. Filing before the day is over needs `"confirm_provisional": true`.
 - Lines name what the money is, such as `till_cash` or `tax_component`. BorealBooks decides which accounts they go to.
+- Tax that the current rules do not reproduce is not split by class. It is listed as `mixed`, on a separate line for each rate, with a rule such as `NS@15%`.
 - Online orders are paid at the till, so their money is in the till sales. They are not posted a second time.
 - A notice is sent once when a day is filed. If it fails, the filing stands, and the page offers to send the notice again.
 
