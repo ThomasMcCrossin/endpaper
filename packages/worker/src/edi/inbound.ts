@@ -68,8 +68,8 @@ function whoseReceipt(ctx: TenantContext, staged: StagedFile, found: readonly Pa
   const live = found.find((p) => p.environment === "production");
   const practice = found.find((p) => p.environment === "sandbox" && p.transport.kind !== "virtual"); // the built-in one never needs an upload
   if (!live || !practice) return null;
-  const sent = (partner: Partner, gs06: number) => ctx.sql.get<{ status: string; ack_status: string }>(
-    "SELECT status, ack_status FROM outbound WHERE partner_id = ? AND kind = '850' AND gs06 = ?", partner.id, gs06,
+  const sent = (partner: Partner, gs06: number) => ctx.sql.get<{ ack_status: string }>(
+    "SELECT ack_status FROM outbound WHERE partner_id = ? AND kind = '850' AND gs06 = ?", partner.id, gs06,
   );
   const fits: number[] = [];
   let either = false;
@@ -77,7 +77,8 @@ function whoseReceipt(ctx: TenantContext, staged: StagedFile, found: readonly Pa
     if (document.type !== "997" || !/^\d{1,9}$/.test(document.value.group_control)) continue;
     const number = Number(document.value.group_control);
     const waiting = sent(practice, number);
-    if (waiting && waiting.status !== "cancelled" && waiting.ack_status === "none") fits.push(number);
+    // A file cancelled here may have reached them all the same, so its receipt can still come.
+    if (waiting && waiting.ack_status === "none") fits.push(number);
     if (sent(live, number)) either = true;
   }
   if (!fits.length) return null;
@@ -178,12 +179,13 @@ function strayed(ctx: TenantContext, first: { id: string; partner_id: string | n
   const found = sendersOf(ctx, interchange.sender_id, interchange.usage), senders = found.map((p) => p.id);
   if (partner_id ? !senders.includes(partner_id) : !senders.length) return false;
   if (first.hold_reason !== null) return !(was && senders.includes(was));
-  // Read under the supplier's other side, live or practice, which knew none of its orders. An upload names
-  // no side, so it only ever moves a file to the live one.
+  // Read under the supplier's other side, live or practice, which knew none of its orders, not even as
+  // drafts. An upload names no side, so it only ever moves a file to the live one.
   const toLive = found.some((p) => p.environment === "production" && p.status !== "setup" && p.id !== was);
   return (!!partner_id || toLive) && !ctx.sql.get(
     `SELECT t.id FROM transactions t WHERE t.file_id = ? AND (t.status NOT IN ('held', 'dismissed')
-       OR EXISTS (SELECT 1 FROM transaction_orders o WHERE o.transaction_id = t.id)) LIMIT 1`, first.id,
+       OR EXISTS (SELECT 1 FROM transaction_orders o WHERE o.transaction_id = t.id)
+       OR EXISTS (SELECT 1 FROM json_each(t.po_numbers) CROSS JOIN orders ON orders.po_number = json_each.value WHERE orders.partner_id = ?)) LIMIT 1`, first.id, was,
   );
 }
 

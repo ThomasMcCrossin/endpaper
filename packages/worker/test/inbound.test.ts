@@ -6,7 +6,7 @@ import {
   applyHeld, dismissFile, dismissTransaction, duePolls, fileBytes, getFile, getTransaction, ingestFile, listFiles, pollPartner, reprocessFile, waiveObligation,
 } from "../src/edi/inbound.ts";
 import { createOrder, getOrder } from "../src/edi/orders.ts";
-import { flushOutbound, freezeOrders, getOutbound, queueAck, releaseOutbound } from "../src/edi/outbound.ts";
+import { cancelOutbound, flushOutbound, freezeOrders, getOutbound, queueAck, releaseOutbound } from "../src/edi/outbound.ts";
 import { activatePartner, confirmSan, createPartner, updatePartner } from "../src/edi/partners.ts";
 import { listInvoices, listShipments } from "../src/edi/receiving.ts";
 import { recomputeOrder } from "../src/edi/reconcile.ts";
@@ -702,5 +702,43 @@ describe("a stray that reaches the right place later", () => {
     expect(only(ctx, first.file_id).status).toBe("held");
     expect(await upload(ctx, doubtful)).toMatchObject({ duplicate: true });
     expect(getFile(ctx, first.file_id)).toMatchObject({ partner_id: practice.id, transactions: [{ status: "held" }] });
+  });
+});
+
+describe("replies to a practice file that was cancelled here", () => {
+  const live = (doc: Uint8Array) => edit(doc, (t) => t.replace(/^(ISA(?:\*[^*]*){14}\*)T/, "$1P"));
+  async function cancelled() {
+    const ctx = tenant();
+    const practice = await partner(ctx);
+    const tried = await order(ctx, practice, { "TEST-1": [[A, 1]] });
+    const replies = await answers(tried.bytes);
+    cancelOutbound(ctx, tried.out.id);
+    const goLive = async () => {
+      const made = await createPartner(ctx, { name: "Maple Live", san: "2000024", environment: "production", transport: { kind: "manual" } });
+      confirmSan(ctx, made.id);
+      return order(ctx, activatePartner(ctx, made.id), { "LIVE-1": [[A, 1]] });
+    };
+    return { ctx, practice, replies, goLive };
+  }
+
+  it.each(["before", "after"])("never mark a live order as sent, when the receipt first comes %s going live", async (when) => {
+    const { ctx, replies, goLive } = await cancelled();
+    const receipt = live(replies["997"]);
+    if (when === "before") expect(only(ctx, (await upload(ctx, receipt)).file_id).hold_reason).toContain("you cancelled");
+    const real = await goLive();
+    const file = await upload(ctx, receipt);
+    expect(getFile(ctx, file.file_id)).toMatchObject({ status: "held", hold_reason: expect.stringContaining("may be for Maple Live (live) or for") });
+    expect(getOutbound(ctx, real.out.id)).toMatchObject({ status: "manual", ack_status: "none" });
+    expect(getOrder(ctx, real.ids[0]!).status).toBe("frozen");
+  });
+
+  it("stay with the practice side while its order is a draft again", async () => {
+    const { ctx, practice, replies, goLive } = await cancelled();
+    const reply = live(replies["855"]);
+    const first = await upload(ctx, reply);
+    expect(only(ctx, first.file_id).hold_reason).toContain("PO TEST-1 is still a draft here");
+    await goLive();
+    expect((await upload(ctx, reply)).duplicate).toBe(true);
+    expect(getFile(ctx, first.file_id)).toMatchObject({ partner_id: practice.id, obligations: [{ partner_id: practice.id }], transactions: [{ hold_reason: expect.stringContaining("still a draft") }] });
   });
 });
