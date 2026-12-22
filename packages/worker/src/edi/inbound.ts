@@ -5,7 +5,7 @@ import type {
 } from "@endpaper/admin";
 import { acknowledgeGroup, inboundUsageAccepted, MAX_X12_BYTES, stageInterchanges, type StagedFile, type StagedGroup, type StagedTransaction } from "@endpaper/edi";
 import { type TenantContext, nowIso } from "../context.ts";
-import { cursorId, pageLimit, type PageRequest, putBytes, readBytes, sha256, toPage } from "../db/store.ts";
+import { cursorId, deleteSetting, pageLimit, type PageRequest, putBytes, readBytes, readSetting, sha256, toPage, writeSetting } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { applyDocument, type DocumentInput, recordTransaction } from "./documents.ts";
 import { queueAck } from "./outbound.ts";
@@ -22,9 +22,42 @@ export interface IngestInput {
 export interface IngestResult { file_id: string; duplicate: boolean; status: FileStatus }
 
 const MAX_POLL_FILES = 25;
+const CALL_MS = 30_000;
+const POLL_MS = 120_000;
+const UNREADABLE_TRIES = 3;
+const MAX_FAILED = 1_000;
+const MAX_SKIPPED_SHOWN = 5;
+const MAX_DUE_POLLS = 5;
+/** A SQLite row holds 2 MB, and a damaged file must still be stored. */
+const MAX_FINDINGS_BYTES = 1_000_000;
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 500);
 
 interface Route { partner: Partner | null; reason: string | null }
+
+/** The partners a sender's file could belong to. Practice partners may mark replies P, so sandbox takes P too; production never takes T. */
+function sendersOf(ctx: TenantContext, sender_id: string, usage: string): Partner[] {
+  return (["production", "sandbox"] as const)
+    .filter((environment) => inboundUsageAccepted(environment, usage))
+    .map((environment) => findPartnerByMailbox(ctx, sender_id, environment))
+    .filter((p) => !!p);
+}
+
+/** The findings as stored: the first ones that fit, and a note when the rest did not. */
+function findingsJson(findings: readonly Finding[]): string {
+  const encoder = new TextEncoder();
+  let bytes = 0, kept = 0;
+  for (const finding of findings) {
+    bytes += encoder.encode(JSON.stringify(finding)).length + 1;
+    if (bytes > MAX_FINDINGS_BYTES) break;
+    kept += 1;
+  }
+  if (kept === findings.length) return JSON.stringify(findings);
+  const cut: Finding = {
+    severity: "warning", code: "FINDINGS_CUT", offset: null,
+    message: `Only the first ${kept} of ${findings.length} problems are stored. Ask the sender for a corrected file.`,
+  };
+  return JSON.stringify([...findings.slice(0, kept), cut]);
+}
 
 /** Who sent a file, or why nobody can be trusted to have. */
 function route(ctx: TenantContext, staged: StagedFile, partner_id: string | undefined): Route {
@@ -33,7 +66,8 @@ function route(ctx: TenantContext, staged: StagedFile, partner_id: string | unde
   if (!staged.transactions.length)
     return held("This file cannot be read as X12 EDI. Check that it is the right file, or ask the supplier to send it again.");
   // A 997 can report damage inside a group. Damage outside every group may mean part of the file is missing.
-  const outside = staged.findings.find((f) => f.severity === "error" && !staged.groups.some(({ group }) => f.offset !== null && f.offset >= group.start && f.offset < group.end));
+  // A wrong ISA12 is no damage: its groups already carry syntax code 2, so each document is held and a rejecting 997 is owed.
+  const outside = staged.findings.find((f) => f.severity === "error" && f.code !== "ISA12" && !staged.groups.some(({ group }) => f.offset !== null && f.offset >= group.start && f.offset < group.end));
   if (outside) return held(`This file is damaged or cut short: ${outside.message} Ask the supplier to send it again.`);
   const mailbox = storeIdentity(ctx).mailbox_id;
   const wrong = interchanges.find((ic) => ic.receiver_id !== mailbox);
@@ -42,20 +76,16 @@ function route(ctx: TenantContext, staged: StagedFile, partner_id: string | unde
     return held("This file mixes more than one sender or both test and live data. Ask the supplier to send them separately.");
   const { sender_id, usage } = interchanges[0]!;
   if (usage !== "P" && usage !== "T") return held("This file does not say whether it is test or live data. Ask the supplier to correct it.");
-  // Practice partners may mark their replies P, so sandbox takes P too. Production never takes T.
   // The partner a file was collected for wins; otherwise production comes first,
   // unless it is still being set up and has sent nothing to be answered.
-  const found = (["production", "sandbox"] as const)
-    .filter((environment) => inboundUsageAccepted(environment, usage))
-    .map((environment) => findPartnerByMailbox(ctx, sender_id, environment))
-    .filter((p) => !!p);
+  const found = sendersOf(ctx, sender_id, usage);
   const partner = found.find((p) => p.id === partner_id) ?? found.find((p) => p.status !== "setup") ?? found[0];
   if (!partner) {
     const kind = usage === "P" ? "live" : "test";
     return held(`No trading partner is set up for ${kind} files from ${sender_id}. Add or update the partner, then process the file again.`);
   }
   if (partner_id && partner_id !== partner.id)
-    return held(`This file is from ${partner.name}, not the partner it was received for. Upload it under ${partner.name}.`);
+    return held(`This file is from ${partner.name}, not the partner it was collected for. Have it put in ${partner.name}'s own mailbox and check that mailbox, or dismiss it and ask ${partner.name} to send it again.`);
   return { partner, reason: null };
 }
 
@@ -112,20 +142,32 @@ export async function ingestFile(ctx: TenantContext, input: IngestInput): Promis
   if (!bytes.length) throw new AppError(400, "empty_file", "The file is empty.");
   if (bytes.length > MAX_X12_BYTES) throw new AppError(413, "too_large", "The file is larger than 8 MB. Ask the supplier to split it.");
   const digest = await sha256(bytes);
-  const existing = ctx.sql.get<{ id: string; status: FileStatus }>("SELECT id, status FROM files WHERE direction = 'inbound' AND sha256 = ?", digest);
-  if (existing) return { file_id: existing.id, duplicate: true, status: existing.status };
-
+  const existing = ctx.sql.get<{ id: string; status: FileStatus; partner_id: string | null }>(
+    "SELECT id, status, partner_id FROM files WHERE direction = 'inbound' AND sha256 = ?", digest,
+  );
   const staged = stageInterchanges(bytes);
+  if (existing) {
+    // Held because it turned up in the wrong partner's mailbox, and now it is in the sender's own.
+    const { id, status, partner_id: was } = existing;
+    const interchange = staged.groups[0]?.interchange;
+    if (status === "held" && was && input.partner_id && was !== input.partner_id && interchange) {
+      const senders = sendersOf(ctx, interchange.sender_id, interchange.usage).map((p) => p.id);
+      if (senders.includes(input.partner_id) && !senders.includes(was)) return reprocess(ctx, id, input.partner_id);
+    }
+    return { file_id: id, duplicate: true, status };
+  }
+
   const first = staged.groups[0]?.interchange;
   const file_id = ctx.id("file");
   const received_at = nowIso(ctx);
-  const store = (partner_id: string | null, status: FileStatus, reason: string | null) => {
+  // The partner a file was collected for stays on it, held or not.
+  const store = (status: FileStatus, reason: string | null, sender: Partner | null = null, findings = findingsJson(staged.findings)) => {
     ctx.sql.run(
       `INSERT INTO files (id, direction, partner_id, filename, byte_length, sha256, source, transport_object_id, status, hold_reason,
          sender_id, receiver_id, isa13, findings, received_at)
        VALUES (?, 'inbound', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      file_id, partner_id, input.filename.slice(0, 255), bytes.length, digest, input.source, input.transport_object_id ?? null, status, reason,
-      first?.sender_id ?? "", first?.receiver_id ?? "", first?.isa13 ?? "", JSON.stringify(staged.findings), received_at,
+      file_id, input.partner_id ?? sender?.id ?? null, input.filename.slice(0, 255), bytes.length, digest, input.source, input.transport_object_id ?? null, status, reason,
+      first?.sender_id ?? "", first?.receiver_id ?? "", first?.isa13 ?? "", findings, received_at,
     );
     putBytes(ctx.sql, file_id, bytes);
   };
@@ -135,11 +177,11 @@ export async function ingestFile(ctx: TenantContext, input: IngestInput): Promis
     done = ctx.sql.tx(() => {
       const { partner, reason } = route(ctx, staged, input.partner_id);
       const status: FileStatus = reason ? "held" : "processed";
-      store(partner?.id ?? null, status, reason);
+      store(status, reason, partner);
       return { status, partner, owed: reason ? [] : fileDocuments(ctx, file_id, partner!, staged, received_at) };
     });
   } catch (error) {
-    ctx.sql.tx(() => store(null, "held", `This file could not be processed: ${message(error)} Try processing it again.`));
+    ctx.sql.tx(() => store("held", `This file could not be processed: ${message(error)} Try processing it again.`, null, "[]"));
     return { file_id, duplicate: false, status: "held" };
   }
   await sendAcks(ctx, done.partner, done.owed);
@@ -162,13 +204,17 @@ function heldFile(ctx: TenantContext, id: string): FileRow {
   return row;
 }
 
-export async function reprocessFile(ctx: TenantContext, file_id: string): Promise<IngestResult> {
+export const reprocessFile = (ctx: TenantContext, file_id: string): Promise<IngestResult> => reprocess(ctx, file_id);
+
+/** Read a held file again, under the partner it was collected for, or `moved_to` when it has turned up there. */
+async function reprocess(ctx: TenantContext, file_id: string, moved_to?: string): Promise<IngestResult> {
   const done = ctx.sql.tx(() => {
     const row = heldFile(ctx, file_id);
     const staged = stageInterchanges(readBytes(ctx.sql, file_id));
-    const { partner, reason } = route(ctx, staged, undefined);
+    const collected = moved_to ?? row.partner_id ?? undefined;
+    const { partner, reason } = route(ctx, staged, collected);
     const status: FileStatus = reason ? "held" : "processed";
-    ctx.sql.run("UPDATE files SET partner_id = ?, status = ?, hold_reason = ? WHERE id = ?", partner?.id ?? null, status, reason, file_id);
+    ctx.sql.run("UPDATE files SET partner_id = ?, status = ?, hold_reason = ? WHERE id = ?", collected ?? partner?.id ?? null, status, reason, file_id);
     return { status, partner, owed: reason ? [] : fileDocuments(ctx, file_id, partner!, staged, row.received_at) };
   });
   await sendAcks(ctx, done.partner, done.owed);
@@ -248,44 +294,118 @@ export function waiveObligation(ctx: TenantContext, obligation_id: string): void
   });
 }
 
+/** A file that failed at an earlier check. `tries` counts the checks that found it unreadable. */
+interface Failed { id: string; byte_length: number; received_at: string; tries: number }
+const failedKey = (partner_id: string): string => `edi.poll_failed:${partner_id}`;
+
+class TimedOut extends Error {}
+
+/** No transport call may hang the store. A result that comes after its deadline is never looked at. */
+function deadline(ends: number): <T>(call: () => Promise<T>) => Promise<T> {
+  return async <T>(call: () => Promise<T>) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => {
+      timer = setTimeout(
+        () => reject(new TimedOut("The mailbox did not answer in time. It will be tried again at the next check.")),
+        Math.max(0, Math.min(CALL_MS, ends - Date.now())),
+      );
+    });
+    try {
+      return await Promise.race([call(), late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
 export async function pollPartner(ctx: TenantContext, partner_id: string): Promise<{ fetched: number; duplicates: number; held: number; errors: string[] }> {
   const partner = getPartner(ctx, partner_id);
   if (partner.status !== "active") throw conflict("not_active", "Activate the trading partner before checking its mailbox.");
-  if (partner.transport.kind === "manual") throw conflict("manual_partner", "This partner has no mailbox to check. Upload its files instead.");
+  const key = failedKey(partner_id);
+  if (partner.transport.kind === "manual") {
+    ctx.sql.run("UPDATE partners SET next_poll_at = NULL WHERE id = ?", partner_id);
+    deleteSetting(ctx.sql, key);
+    throw conflict("manual_partner", "This partner has no mailbox to check. Upload its files instead.");
+  }
+  // Scheduled before connecting, so a check that crashes or hangs does not put this partner first again.
+  const next = partner.poll_minutes ? new Date(ctx.now().getTime() + partner.poll_minutes * 60_000).toISOString() : null;
+  ctx.sql.run("UPDATE partners SET next_poll_at = ? WHERE id = ?", next, partner_id);
 
   const out = { fetched: 0, duplicates: 0, held: 0, errors: [] as string[] };
+  const ends = Date.now() + POLL_MS;
+  const call = deadline(ends);
+  // Oldest attempt first, so that failed files take turns. Saved after each file, in case the check dies.
+  let failed = readSetting<Failed[]>(ctx.sql, key) ?? [];
+  const save = () => (failed.length ? writeSetting(ctx, key, failed.slice(-MAX_FAILED)) : deleteSetting(ctx.sql, key));
   try {
-    const transport = await openTransport(ctx, partner);
-    const waiting = (await transport.list()).filter((o) => o.direction === "inbound").slice(0, MAX_POLL_FILES);
+    const transport = await call(() => openTransport(ctx, partner));
+    const skipped: string[] = [];
+    let unshown = 0;
+    const listed = (await call(() => transport.list((filename, reason) => {
+      if (skipped.length < MAX_SKIPPED_SHOWN) skipped.push(`${filename.slice(0, 100)}: ${reason.slice(0, 200)}`);
+      else unshown += 1;
+    }))).filter((o) => o.direction === "inbound");
+    out.errors.push(...skipped);
+    if (unshown) out.errors.push(`${unshown} more files could not be collected. Check the partner's folder.`);
+
+    // Forget files that have gone or changed; a changed file starts again.
+    const byId = new Map(listed.map((o) => [o.id, o]));
+    failed = failed.filter((f) => byId.get(f.id)?.byte_length === f.byte_length && byId.get(f.id)?.received_at === f.received_at);
+    save();
+    const turn = new Map(failed.map((f, i) => [f.id, i]));
+    const waiting = [...listed].sort((a, b) => (turn.get(a.id) ?? -1) - (turn.get(b.id) ?? -1)).slice(0, MAX_POLL_FILES);
     for (const object of waiting) {
+      if (Date.now() >= ends) {
+        out.errors.push("Checking the mailbox took too long. The other files will be collected at the next check.");
+        break;
+      }
+      let tries = failed.find((f) => f.id === object.id)?.tries ?? 0;
+      const forget = () => { failed = failed.filter((f) => f.id !== object.id); };
       try {
-        const bytes = await transport.get(object.id);
-        const result = await ingestFile(ctx, { bytes, filename: object.filename, source: "transport", transport_object_id: object.id, partner_id });
-        out.fetched += 1;
-        if (result.duplicate) out.duplicates += 1;
-        else if (result.status === "held") out.held += 1;
-        // Settled only once stored: a crash before this fetches the file again, which is harmless.
-        await transport.settle(object.id, { outcome: result.status === "held" ? "archived" : "accepted" });
+        const bytes = object.byte_length > MAX_X12_BYTES ? null : await call(() => transport.get(object.id));
+        if (!bytes?.length || bytes.length > MAX_X12_BYTES) {
+          const why = bytes && !bytes.length ? "The file is empty." : "The file is larger than 8 MB.";
+          // Never at once: an empty file may still be uploading.
+          if (++tries < UNREADABLE_TRIES) throw new Error(`${why} It will be looked at again at the next check.`);
+          await call(() => transport.settle(object.id, { outcome: "rejected", note: why }));
+          out.errors.push(`${object.filename}: ${why} It was set aside as rejected after ${tries} checks. Ask the supplier to send it again.`);
+        } else {
+          const result = await ingestFile(ctx, { bytes, filename: object.filename, source: "transport", transport_object_id: object.id, partner_id });
+          out.fetched += 1;
+          if (result.duplicate) out.duplicates += 1;
+          else if (result.status === "held") out.held += 1;
+          // Settled only once stored: a crash before this fetches the file again, which is harmless.
+          await call(() => transport.settle(object.id, { outcome: result.status === "held" ? "archived" : "accepted" }));
+        }
+        forget();
+        save();
       } catch (error) {
+        forget();
+        failed.push({ id: object.id, byte_length: object.byte_length, received_at: object.received_at, tries });
+        save();
         out.errors.push(`${object.filename}: ${message(error)}`);
+        if (error instanceof TimedOut) break;
       }
     }
   } catch (error) {
     out.errors.push(message(error));
   }
 
-  const current = getPartner(ctx, partner_id);
-  const next = current.status === "active" && current.poll_minutes
-    ? new Date(ctx.now().getTime() + current.poll_minutes * 60_000).toISOString() : null;
+  // next_poll_at is left alone, so a pause or schedule change made during the check stands.
   ctx.sql.run(
-    "UPDATE partners SET last_polled_at = ?, last_error = ?, next_poll_at = ? WHERE id = ?",
-    nowIso(ctx), out.errors.join(" ").slice(0, 1000) || null, next, partner_id,
+    "UPDATE partners SET last_polled_at = ?, last_error = ? WHERE id = ?",
+    nowIso(ctx), out.errors.join(" ").slice(0, 1000) || null, partner_id,
   );
   return out;
 }
 
+/** A few at a time, longest overdue first, so one alarm always gets on to sending. The rest stay due. */
 export const duePolls = (ctx: TenantContext): string[] =>
-  ctx.sql.all<{ id: string }>("SELECT id FROM partners WHERE next_poll_at IS NOT NULL AND next_poll_at <= ?", nowIso(ctx)).map((r) => r.id);
+  ctx.sql.all<{ id: string }>(
+    `SELECT id FROM partners WHERE next_poll_at IS NOT NULL AND next_poll_at <= ? AND json_extract(transport, '$.kind') <> 'manual'
+     ORDER BY next_poll_at, id LIMIT ?`,
+    nowIso(ctx), MAX_DUE_POLLS,
+  ).map((r) => r.id);
 
 const fileSummary = ({ findings: _findings, ...row }: FileRow): EdiFileSummary => row;
 

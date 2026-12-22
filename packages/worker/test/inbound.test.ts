@@ -10,7 +10,7 @@ import { flushOutbound, freezeOrders, getOutbound, queueAck, releaseOutbound } f
 import { activatePartner, confirmSan, createPartner } from "../src/edi/partners.ts";
 import { listInvoices, listShipments } from "../src/edi/receiving.ts";
 import { recomputeOrder } from "../src/edi/reconcile.ts";
-import { testTenant, type TestTenant } from "./support/tenant.ts";
+import { NodeSqlDriver, testTenant, type TestTenant } from "./support/tenant.ts";
 
 vi.mock("../src/edi/outbound.ts", async (original) => {
   const real = await original<typeof import("../src/edi/outbound.ts")>();
@@ -421,5 +421,106 @@ describe("which partner a file belongs to", () => {
     expect(await reply("PO-2", "P", sandbox.id)).toMatchObject({ status: "processed", partner_id: sandbox.id });
     expect(await reply("PO-3", "T")).toMatchObject({ status: "processed", partner_id: sandbox.id });
     expect(await reply("PO-4", "T", production.id)).toMatchObject({ status: "held", hold_reason: expect.stringContaining("not the partner") });
+  });
+});
+
+describe("a file stays with the partner it was collected for", () => {
+  async function two(ctx: TestTenant) {
+    const maple = await partner(ctx);
+    const birch = await partner(ctx, { name: "Birch Wholesale", san: "3000036" });
+    return { maple, birch };
+  }
+  const collect = (ctx: TestTenant, bytes: Uint8Array, partner_id: string) =>
+    ingestFile(ctx, { bytes, filename: "in.edi", source: "transport", transport_object_id: "in:in.edi", partner_id });
+
+  it("when held, and through processing it again", async () => {
+    const ctx = tenant();
+    const { birch } = await two(ctx);
+    const file = await collect(ctx, (await answers(plain850("PO-1")))["855"], birch.id);
+    expect(getFile(ctx, file.file_id)).toMatchObject({ status: "held", partner_id: birch.id, hold_reason: expect.stringContaining("own mailbox") });
+    expect((await reprocessFile(ctx, file.file_id)).status).toBe("held");
+    expect(getFile(ctx, file.file_id)).toMatchObject({ partner_id: birch.id, transactions: [] });
+  });
+
+  it("never reaches the live partner from the practice mailbox", async () => {
+    const ctx = tenant();
+    // No store profile yet, so the file is held by the fallback after the transaction fails.
+    const bare = testTenant({ now: NOW });
+    const made = await createPartner(bare, { name: "Maple Book Distribution", san: "2000024", environment: "sandbox", transport: { kind: "manual" } });
+    const reply = edit((await answers(plain850("PO-1")))["855"], (t) => t.replace(/^(ISA(?:\*[^*]*){14}\*)T/, "$1P"));
+    const file = await collect(bare, reply, made.id);
+    expect(getFile(bare, file.file_id)).toMatchObject({ status: "held", partner_id: made.id });
+    const live = await createPartner(bare, { name: "Maple Live", san: "2000024", environment: "production", transport: { kind: "manual" } });
+    confirmSan(bare, live.id);
+    writeSetting(bare, "setup.profile", JSON.parse(ctx.sql.get<{ value: string }>("SELECT value FROM settings WHERE key = 'setup.profile'")!.value));
+    activatePartner(bare, live.id);
+    expect((await reprocessFile(bare, file.file_id)).status).toBe("processed");
+    expect(getFile(bare, file.file_id).partner_id).toBe(made.id);
+  });
+
+  it("moves a held file when the same bytes arrive in the sender's own mailbox", async () => {
+    const ctx = tenant();
+    const { maple, birch } = await two(ctx);
+    const { ids, bytes } = await order(ctx, maple, { "PO-1": [[A, 2]] });
+    const reply = (await answers(bytes))["855"];
+    const first = await collect(ctx, reply, birch.id);
+    expect(await collect(ctx, reply, birch.id)).toEqual({ file_id: first.file_id, duplicate: true, status: "held" });
+    expect(await collect(ctx, reply, maple.id)).toEqual({ file_id: first.file_id, duplicate: false, status: "processed" });
+    expect(getFile(ctx, first.file_id)).toMatchObject({ partner_id: maple.id, hold_reason: null });
+    expect(getOrder(ctx, ids[0]!).status).toBe("acknowledged");
+    expect(await collect(ctx, reply, birch.id)).toEqual({ file_id: first.file_id, duplicate: true, status: "processed" });
+  });
+
+  it("does not move a held file to another wrong mailbox", async () => {
+    const ctx = tenant();
+    const { birch } = await two(ctx);
+    const cedar = await partner(ctx, { name: "Cedar Supply", san: "1000012", mailbox_id: "CEDAR" });
+    const reply = (await answers(plain850("PO-1")))["855"];
+    const first = await collect(ctx, reply, birch.id);
+    expect(await collect(ctx, reply, cedar.id)).toMatchObject({ duplicate: true, status: "held" });
+    expect(getFile(ctx, first.file_id).partner_id).toBe(birch.id);
+  });
+});
+
+describe("files that are badly damaged", () => {
+  /** A Durable Object refuses a value over 2 MB. */
+  function limited() {
+    const real = NodeSqlDriver.prototype.exec;
+    return vi.spyOn(NodeSqlDriver.prototype, "exec").mockImplementation(function (this: NodeSqlDriver, query, ...bindings) {
+      if (bindings.some((v) => typeof v === "string" && new TextEncoder().encode(v).length > 2_000_000)) throw new Error("string or blob too big");
+      return real.call(this, query, ...bindings);
+    });
+  }
+
+  it("is stored with only the findings that fit", async () => {
+    const ctx = tenant();
+    const limit = limited();
+    // Control characters grow sixfold as JSON, so a thousand findings quoting them come near 2 MB.
+    const bad = edit(plain850("PO-1"), (t) => t.replace(/ST\*850[\s\S]*SE\*\d+\*0001\n/,
+      Array.from({ length: 1_200 }, (_, i) => `ST*850*${String(i + 1).padStart(4, "0")}\nSE*2*${"\x01".repeat(300)}\n`).join("")));
+    const file = await upload(ctx, bad);
+    limit.mockRestore();
+    expect(file.status).toBe("held");
+    const stored = ctx.sql.get<{ findings: string }>("SELECT findings FROM files WHERE id = ?", file.file_id)!.findings;
+    expect(new TextEncoder().encode(stored).length).toBeLessThan(1_001_000);
+    const { findings } = getFile(ctx, file.file_id);
+    expect(findings[0]!.code).not.toBe("FINDINGS_CUT");
+    expect(findings.at(-1)).toMatchObject({ severity: "warning", code: "FINDINGS_CUT" });
+    expect(fileBytes(ctx, file.file_id).bytes).toEqual(bad);
+  });
+
+  it("is stored with no findings when processing fails", async () => {
+    const ctx = testTenant(); // no store profile
+    const file = await upload(ctx, edit((await answers(plain850("PO-1")))["855"], (t) => t.replace(/SE\*\d+\*/, "SE*99*")));
+    expect(getFile(ctx, file.file_id)).toMatchObject({ status: "held", findings: [] });
+  });
+
+  it("answers a wrong interchange version with a rejecting 997", async () => {
+    const ctx = tenant();
+    const p = await partner(ctx);
+    const { bytes } = await order(ctx, p, { "PO-1": [[A, 2]] });
+    const file = await upload(ctx, edit((await answers(bytes))["855"], (t) => t.replace("*00401*", "*00501*")));
+    const detail = getFile(ctx, file.file_id);
+    expect(detail).toMatchObject({ status: "processed", transactions: [{ status: "held" }], obligations: [{ result: "R", accepted: 0 }] });
   });
 });
