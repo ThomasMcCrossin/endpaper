@@ -69,9 +69,9 @@ The owner adds people under **Staff** in the admin. Each gets a personal sign-in
 
 | Role | May |
 |---|---|
-| `associate` | Read orders, files and deliveries; write draft orders; count deliveries; use the till; close online orders; stop all sending |
+| `associate` | Read orders, files, deliveries and supplier settings, never passwords; write draft orders; count deliveries; use the till; close online orders; stop all sending |
 | `manager` | Also prepare, release, retry and cancel files, start sending again, deal with held files and receipts owed, settle tax classes, list till sales |
-| `owner` | Also staff, suppliers, setup, imports, bookkeeping, backups, and releasing the hold after a restore |
+| `owner` | Also staff, adding and changing suppliers, setup, imports, bookkeeping, backups, and releasing the hold after a restore |
 
 A request beyond someone's role answers 403. A route that names no role is the owner's alone. The key from the operator API always works as an owner, and issuing a new one signs everyone out.
 
@@ -100,7 +100,7 @@ curl "https://books.example.com/api/admin/backup/restore?confirm=Northern%20Leaf
 - Restoring replaces everything in the store, so `confirm` must be the store's name. The admin page takes files up to 20 MB.
 - The file is checked before anything changes, and it is all restored or none of it is. A backup from an older version is brought up to date; one from a newer version is refused.
 - All sending stops in the same step. See [After restoring a backup](#after-restoring-a-backup).
-- Current sign-in keys, control numbers and [filed journals](#books) are kept. So are stored passwords and API keys, except where the backup changes the server or service they are for; enter those again. People found only in the backup come back deactivated, so an old backup never restores access that was taken away.
+- Current sign-in keys, control numbers, used PO numbers and [filed journals](#books) are kept. So are stored passwords and API keys, except where the backup changes the server or service they are for; enter those again. People found only in the backup come back deactivated, so an old backup never restores access that was taken away.
 - In a new store, enter supplier passwords and API keys again and issue new staff keys.
 
 To keep copies automatically, subclass the store object and say where they go. A store in use is copied about once a day, and an idle one not at all. Without this, no copies are kept.
@@ -113,7 +113,7 @@ export class BusinessDO extends Base {
 }
 ```
 
-A copy that fails is tried again an hour later, and the Backups page shows why.
+A copy that fails is tried again an hour later, and the Backups page shows why. A store too large for one file is tried again only after it changes, at most once a day.
 
 ## EDI control plane
 
@@ -151,7 +151,7 @@ curl https://books.example.com/api/edi/hold -H "authorization: Bearer $OWNER_KEY
   -H "content-type: application/json" -d '{"reason": "restore", "note": "Restored from Tuesday"}'
 ```
 
-Ask each supplier for the last interchange control number (ISA13) they received from you. `POST /api/edi/restore-hold/release` asks for those numbers, as `{"last_control_numbers": {"<supplier id>": 1042}}`, and continues after them. The overview page has the same form. Any unsent file with a number the supplier has already seen becomes `unknown`. If you added a supplier after the backup was taken, add and activate it again before you release the hold, so that it is asked about too.
+Ask each supplier for the last interchange control number (ISA13) they received from you. `POST /api/edi/restore-hold/release` asks for those numbers, as `{"last_control_numbers": {"<supplier id>": 1042}}`, for every supplier, with 0 for one that has received nothing, and continues after them. The overview page has the same form. Until then nobody can download a file for a supplier either. Any unsent file with a number the supplier has already seen becomes `unknown`. If you added a supplier after the backup was taken, add and activate it again before you release the hold, so that it is asked about too.
 
 ### What gets held
 

@@ -50,6 +50,7 @@ export async function createStaff(ctx: TenantContext, input: unknown): Promise<S
   const id = ctx.id("staff"), sign_in_key = newStaffKey();
   const hash = await hashKey(sign_in_key);
   ctx.sql.tx(() => {
+    requireRole(ctx, "owner");
     if (ctx.sql.all("SELECT id FROM staff").length >= MAX_STAFF) throw conflict("too_many_staff", `A store can have at most ${MAX_STAFF} people.`);
     assertEmailFree(ctx, data.email, null);
     const at = nowIso(ctx);
@@ -94,6 +95,7 @@ export async function resetStaffKey(ctx: TenantContext, id: string): Promise<Sta
   const sign_in_key = newStaffKey();
   const hash = await hashKey(sign_in_key);
   ctx.sql.tx(() => {
+    requireRole(ctx, "owner");
     if (!readStaff(ctx, id).active) throw conflict("staff_inactive", "Reactivate this person before giving them a new key.");
     ctx.sql.run("UPDATE staff SET key_hash = ?, updated_at = ? WHERE id = ?", hash, nowIso(ctx), id);
     ctx.sql.run("DELETE FROM sessions WHERE staff_id = ?", id);

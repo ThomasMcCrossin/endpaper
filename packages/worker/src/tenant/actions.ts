@@ -1,5 +1,6 @@
 // Every change to the control plane, once. The JSON API and the admin forms both call these.
 import { x12ToCents } from "@endpaper/edi";
+import { requireRole } from "../auth.ts";
 import { fileJournal } from "../books/filing.ts";
 import { saveWebhook, sendNotice, webhookUrl } from "../books/notice.ts";
 import { applyImport } from "../catalogue/import.ts";
@@ -172,6 +173,8 @@ export const ACTIONS: readonly Action[] = [
   { path: "/edi/flush", access: "manager", run: async (ctx) => { const notice = await sendNow(ctx); return done({ message: notice }, "/admin/edi", notice); } },
   {
     path: "/edi/hold", access: "associate", run: (ctx, _params, input) => {
+      // Only the owner can release this one, so only the owner places it.
+      if (input.reason === "restore") requireRole(ctx, "owner");
       placeSendHold(ctx, { reason: input.reason === "restore" ? "restore" : "operator", note: text(input.note) });
       return done(getSendHold(ctx), "/admin/edi", "Sending is on hold.");
     },

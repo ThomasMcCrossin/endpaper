@@ -11,6 +11,7 @@ import { getSendHold, releaseSendHold } from "../src/edi/holds.ts";
 import { createOrder, getOrder } from "../src/edi/orders.ts";
 import { flushOutbound, freezeOrders, getOutbound, releaseOutbound } from "../src/edi/outbound.ts";
 import { activatePartner, createPartner } from "../src/edi/partners.ts";
+import { AppError } from "../src/errors.ts";
 import { receiveCount } from "../src/receiving.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
 
@@ -256,6 +257,31 @@ describe("restore", () => {
     await expect(restoreBackup(ctx, backup.chunks, input)).resolves.toMatchObject({ sha256: backup.sha256 });
   });
 
+  it("waits for a send that is still running, however long it has taken", async () => {
+    const { ctx, out } = await store();
+    const { chunks } = await buildBackup(ctx);
+    const sending = flushOutbound(ctx);
+    ctx.at("2026-12-21T15:06:00.000Z");
+    await expect(restoreBackup(ctx, chunks, { confirm: "Northern Leaf Books" })).rejects.toMatchObject({ code: "restore_busy" });
+    await sending;
+    expect(getOutbound(ctx, out.id).status).toBe("sent");
+    await restoreBackup(ctx, chunks, { confirm: "Northern Leaf Books" });
+    expect(getOutbound(ctx, out.id).status).toBe("queued");
+  });
+
+  it("never offers a PO number used since the backup", async () => {
+    const { ctx, partner } = await store();
+    const { chunks } = await buildBackup(ctx);
+    const lines = [{ isbn13: ISBN, qty: 1, unit_price_cents: 2000 }];
+    const next = () => createOrder(ctx, { partner_id: partner.id, lines }).po_number;
+    expect([next(), next()]).toEqual(["PO-2", "PO-3"]);
+    createOrder(ctx, { partner_id: partner.id, po_number: "PO-5", lines });
+    createOrder(ctx, { partner_id: partner.id, po_number: "PO-3A4", lines });
+    createOrder(ctx, { partner_id: partner.id, po_number: "PO-4", lines });
+    await restoreBackup(ctx, chunks, { confirm: "Northern Leaf Books" });
+    expect(next()).toBe("PO-6");
+  });
+
   it("rolls everything back when it fails part way", async () => {
     const { ctx } = await store();
     const backup = await exportBackup(ctx);
@@ -304,6 +330,20 @@ describe("scheduled copies", () => {
     ctx.at("2026-12-21T16:00:00.000Z");
     await runScheduledBackup(ctx, async () => undefined);
     expect(backupStatus(ctx, true)).toMatchObject({ last_at: "2026-12-21T16:00:00.000Z", last_error: null, next_at: null });
+  });
+
+  it("does not keep reading a store that is too large", async () => {
+    const ctx = testTenant();
+    noteChange(ctx);
+    const tooLarge = async () => { throw new AppError(413, "backup_too_large", "Too large."); };
+    await runScheduledBackup(ctx, tooLarge);
+    expect(backupStatus(ctx, true)).toMatchObject({ last_error: "Too large.", next_at: null });
+    noteChange(ctx);
+    expect(nextBackup(ctx)).toBe("2026-12-22T15:00:00.000Z");
+    ctx.at("2026-12-22T15:00:00.000Z");
+    await runScheduledBackup(ctx, async () => undefined);
+    noteChange(ctx);
+    expect(backupStatus(ctx, true)).toMatchObject({ last_error: null, last_at: "2026-12-22T15:00:00.000Z", next_at: "2026-12-23T15:00:00.000Z" });
   });
 
   it("does not lose a change made while the copy is being stored", async () => {

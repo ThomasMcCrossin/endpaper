@@ -177,6 +177,49 @@ describe("staff and backups in the Workers runtime", () => {
     expect((await as("Alex").post("/edi/restore-hold/release", numbers)).status).toBe(409);
   });
 
+  it("keeps a file moved by hand in the store after a restore", async () => {
+    const byHand = ok(await store.post("/edi/partners/new", { name: "Birch Book Distribution", san: "3000001", environment: "sandbox", transport: { kind: "manual" } })).id;
+    ok(await store.post(`/edi/partners/${byHand}/activate`));
+    const freeze = async () => {
+      const id = ok(await store.post("/edi/orders/new", { partner_id: byHand, lines: LINES })).id;
+      return ok(await store.post("/edi/orders/freeze", { partner_id: byHand, order_ids: [id] })).items[0];
+    };
+    const [frozen, released] = [await freeze(), await freeze()];
+    ok(await store.post(`/edi/outbound/${released.id}/release`));
+    const { text } = await store.get("/admin/backup/export");
+    ok(await as("Alex").post("/admin/backup/restore?confirm=Northern%20Leaf%20Books", text));
+    for (const reply of [
+      await as("Kim").post(`/edi/outbound/${frozen.id}/release`), await as("Kim").post(`/edi/outbound/${released.id}/delivered`),
+      await as("Robin").get(`/edi/files/${released.file_id}/raw`), await store.get(`/edi/files/${frozen.file_id}/raw`),
+    ]) expect([reply.status, reply.body.error.code]).toEqual([409, "restore_hold"]);
+    ok(await store.post("/edi/restore-hold/release", { last_control_numbers: { [partner]: 0, [byHand]: 2 } }));
+    for (const { id } of [frozen, released]) expect(ok(await store.get(`/edi/outbound/${id}`)).status).toBe("unknown");
+    // A hold only the owner can release is the owner's to place.
+    for (const who of ["Robin", "Kim"]) expect((await as(who).post("/edi/hold", { reason: "restore", note: "" })).status).toBe(403);
+    ok(await as("Robin").post("/edi/hold", { reason: "operator", note: "Something looks wrong" }));
+    ok(await as("Kim").post("/edi/hold/release"));
+  });
+
+  it("refuses a request that was still arriving when access was taken away", async () => {
+    const made = ok(await store.post("/staff", { name: "Lee Example", email: "lee@example.com", role: "owner" }));
+    let finish!: () => void;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const send = (text: string) => controller.enqueue(new TextEncoder().encode(text));
+        send('{"name":"Pat Example",');
+        finish = () => { send('"email":"pat@example.com","role":"owner"}'); controller.close(); };
+      },
+    });
+    const adding = app.fetch(`${store.origin}/api/staff`, {
+      method: "POST", headers: { authorization: `Bearer ${made.sign_in_key}`, "content-type": "application/json" }, body, duplex: "half",
+    } as RequestInit);
+    await new Promise((resolve) => setTimeout(resolve, 200)); // let it get past sign-in
+    ok(await store.post(`/staff/${made.staff.id}/deactivate`));
+    finish();
+    expect((await adding).status).toBe(401);
+    expect(JSON.stringify(ok(await store.get("/staff")))).not.toContain("pat@example.com");
+  });
+
   it("restores into a new store through the admin page", async () => {
     const text = (await store.get("/admin/backup/export")).text;
     const fresh = await app.store("Northern Leaf Books", "fresh.test");

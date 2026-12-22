@@ -67,11 +67,11 @@ export function releaseSendHold(ctx: TenantContext, input: unknown = {}): void {
     // Only the owner can say that a restored store may trade again.
     requireRole(ctx, hold.reason === "restore" ? "owner" : "manager");
     if (hold.reason === "restore") {
-      const partners = ctx.sql.all<{ id: string; name: string; status: string }>("SELECT id, name, status FROM partners ORDER BY id");
+      const partners = ctx.sql.all<{ id: string; name: string }>("SELECT id, name FROM partners ORDER BY id");
       const fields: Record<string, string> = {};
-      for (const { id, name, status } of partners) {
+      for (const { id, name } of partners) {
         // The backup may be older than a partner's first file, so having none here proves nothing.
-        if (numbers[id] === undefined && (status !== "setup" || ctx.sql.get("SELECT 1 FROM outbound WHERE partner_id = ? LIMIT 1", id)))
+        if (numbers[id] === undefined)
           fields[`last_control_numbers.${id}`] = `Ask ${name} for the last interchange control number (ISA13) they received from you.`;
       }
       for (const id of Object.keys(numbers)) {

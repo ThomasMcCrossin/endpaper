@@ -535,7 +535,7 @@ describe("inspector and shipments", () => {
 
 describe("roles", () => {
   const links = (role: Role) => [...overviewPage(as(role), overview()).split("</nav>")[0]!.matchAll(/<li><a href="([^"]*)"/g)].map((m) => m[1]);
-  const ownerOnly = ["/admin/edi/partners", "/admin/staff", "/admin/backups", "/admin/setup/profile"];
+  const ownerOnly = ["/admin/edi/partners", "/admin/books", "/admin/staff", "/admin/backups", "/admin/setup/profile"];
 
   it("ranks roles", () => {
     expect([canSee(as("owner"), "associate"), canSee(as("manager"), "manager"), canSee(as("manager"), "owner"), canSee(as("associate"), "manager")]).toEqual([true, true, false, false]);
@@ -543,7 +543,7 @@ describe("roles", () => {
 
   it("shows owner pages to the owner only, and who is signed in", () => {
     expect(links("owner")).toEqual(expect.arrayContaining(ownerOnly));
-    expect(links("owner").slice(-4)).toEqual(["/admin/shop/orders", "/admin/staff", "/admin/backups", "/admin/setup/profile"]);
+    expect(links("owner").slice(-5)).toEqual(["/admin/shop/orders", "/admin/books", "/admin/staff", "/admin/backups", "/admin/setup/profile"]);
     for (const role of ["manager", "associate"] as const) for (const href of ownerOnly) expect(links(role)).not.toContain(href);
     expect(overviewPage(as("associate"), overview())).toContain('<p class="muted">Robin Example</p><button>Sign out');
     expect(staffPage({ ...shell, path: "/admin/staff/st1" }, [], noForm)).toMatch(/href="\/admin\/staff" aria-current="page"/);

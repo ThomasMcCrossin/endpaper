@@ -22,8 +22,8 @@ describe("staff sign-in", () => {
     const actor = { id: staff.id, name: "Robin Example", role: "manager" };
     const session = await signIn(ctx, sign_in_key);
     expect(session.actor).toEqual(actor);
-    expect(await authenticate(ctx, withCookie(session.token))).toEqual({ via: "session", actor });
-    expect(await authenticate(ctx, withKey(sign_in_key))).toEqual({ via: "key", actor });
+    expect(await authenticate(ctx, withCookie(session.token))).toMatchObject({ via: "session", actor });
+    expect(await authenticate(ctx, withKey(sign_in_key))).toMatchObject({ via: "key", actor });
     expect(listStaff(ctx)[0]!.last_sign_in_at).toBe("2026-12-21T15:00:00.000Z");
   });
   it("refuses a wrong, reset or deactivated key, and ends their sessions", async () => {
@@ -58,7 +58,7 @@ describe("staff sign-in", () => {
     setOwnerKeyHash(ctx, await hashKey(ownerKey));
     const { sign_in_key } = await createStaff(ctx, robin);
     const owner = await signIn(ctx, ownerKey), staff = await signIn(ctx, sign_in_key);
-    expect(await authenticate(ctx, withCookie(owner.token))).toEqual({ via: "session", actor: OWNER });
+    expect(await authenticate(ctx, withCookie(owner.token))).toMatchObject({ via: "session", actor: OWNER });
     setOwnerKeyHash(ctx, await hashKey(ownerKey));
     expect(await authenticate(ctx, withCookie(staff.token))).toBeNull();
   });
@@ -112,5 +112,16 @@ describe("staff accounts", () => {
     expect(() => updateStaff(self, staff.id, { role: "manager" })).toThrow("your own role");
     expect(updateStaff(self, staff.id, { name: "Robin E.", role: "owner" }).name).toBe("Robin E.");
     expect(listStaff(self)[0]).toMatchObject({ active: true, role: "owner" });
+  });
+
+  it("stops a change already under way when access is taken away", async () => {
+    const ctx = testTenant();
+    const { staff, sign_in_key } = await createStaff(ctx, { name: "Alex Example", email: "alex@example.com", role: "owner" });
+    const found = (await authenticate(ctx, new Request("https://books.example.com/api/staff", { headers: { authorization: `Bearer ${sign_in_key}` } })))!;
+    const adding = createStaff({ ...ctx, actor: found.actor, current: found.current }, { name: "Jo Example", email: "jo@example.com", role: "owner" });
+    const refused = expect(adding).rejects.toMatchObject({ status: 401 });
+    await setStaffActive(ctx, staff.id, false);
+    await refused;
+    expect(listStaff(ctx)).toHaveLength(1);
   });
 });

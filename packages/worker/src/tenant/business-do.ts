@@ -85,7 +85,8 @@ export class BusinessDO extends DurableObject<Env> {
     const context = await this.context(tenant.tenant_id);
     const response = secure(await handleTenant(context, request));
     if (request.method === "POST") {
-      if (this.snapshots && response.status < 400) noteChange(context);
+      // An import that stops part way answers 409 and keeps what it had written.
+      if (this.snapshots && (response.status < 400 || response.status === 409)) noteChange(context);
       await this.schedule(context);
     }
     response.headers.set("x-endpaper-rows-read", String(context.sql.rowsRead));
@@ -112,7 +113,8 @@ export class BusinessDO extends DurableObject<Env> {
       // A partner that cannot be reached records its own error and next check; the rest still run.
       try { if ((await pollPartner(context, partner)).fetched && this.snapshots) noteChange(context); } catch (error) { console.error("mailbox check failed", partner, error); }
     }
-    await flushOutbound(context);
+    const sent = await flushOutbound(context);
+    if (this.snapshots && Object.values(sent).some(Boolean)) noteChange(context);
     try { await sendDigest(context); } catch (error) { console.error("daily email failed", error); }
     if (this.snapshots && this.record()?.status === "active") await runScheduledBackup(context, this.snapshots);
     await this.schedule(context);

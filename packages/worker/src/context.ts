@@ -21,6 +21,8 @@ export interface TenantContext {
   readonly tenant_id: string;
   /** Null when nobody is signed in: the alarm, the public shop and the operator API. */
   readonly actor: Actor | null;
+  /** Looks the actor up again: access may have been taken away while a request was still arriving. */
+  readonly current?: () => Actor | null;
   readonly sql: Sql;
   now(): Date;
   /** A unique id that sorts by creation time, e.g. `po_0mbx...`. */

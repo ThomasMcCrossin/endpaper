@@ -47,7 +47,7 @@ type OrderInput = z.output<typeof orderSchema>;
 const newOrderSchema = orderSchema.extend({ po_number: z.string({ error: "Enter a PO number." }).trim().default("") });
 const LAST_PO = "orders.last_po_number";
 /** Marks a number whose order was deleted or renumbered. The supplier may have seen it, so it is not handed out again. */
-const retiredPo = (number: string): string => `orders.retired_po:${number}`;
+export const retiredPo = (number: string): string => `orders.retired_po:${number}`;
 
 /** The last number used, counted on by one with its prefix and zero padding kept. Takes nothing. */
 export function nextPoNumber(ctx: TenantContext, maxLength = 22): string {

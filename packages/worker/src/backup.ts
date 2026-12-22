@@ -7,6 +7,7 @@ import { MIGRATIONS, migrate } from "./db/migrations.ts";
 import type { Sql, SqlRow, SqlValue } from "./db/sql.ts";
 import { deleteSetting, raiseCounter, readSetting, sha256, writeSetting } from "./db/store.ts";
 import { placeSendHold } from "./edi/holds.ts";
+import { retiredPo } from "./edi/orders.ts";
 import { credentialName } from "./edi/partners.ts";
 import { AppError, conflict } from "./errors.ts";
 
@@ -305,11 +306,14 @@ export async function restoreBackup(ctx: TenantContext, chunks: Uint8Array[], in
   const { version, hash, end } = await verify(chunks);
 
   return ctx.sql.tx(() => {
+    requireRole(ctx, "owner");
     requireIdle(ctx);
     const { sql } = ctx;
     const settings = sql.all(`SELECT * FROM settings WHERE ${EXCLUDED_SETTINGS}`);
     const credentials = sql.all("SELECT * FROM credentials");
     const usesBefore = credentialUses(sql);
+    const numbering = sql.all(`SELECT * FROM settings WHERE key = 'orders.last_po_number' OR key LIKE 'orders.retired_po:%'`);
+    const poNumbers = sql.all<{ po_number: string }>("SELECT po_number FROM orders /* every row */");
     const sessions = sql.all("SELECT * FROM sessions /* every row */");
     const filings = sql.all("SELECT * FROM journal_filings /* every row */");
     const notices = sql.all("SELECT * FROM journal_notices /* every row */");
@@ -333,6 +337,11 @@ export async function restoreBackup(ctx: TenantContext, chunks: Uint8Array[], in
     for (const row of staff) put(sql, "staff", row);
     for (const row of restored) put(sql, "staff", { ...row, active: 0, key_hash: null }, "ON CONFLICT DO NOTHING");
     for (const { name: counter, value } of counters) raiseCounter(sql, counter, value);
+
+    // Suppliers may have seen every PO number used since the backup, so none is offered again.
+    for (const row of numbering) put(sql, "settings", row, "ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at");
+    for (const { po_number } of poNumbers)
+      if (!sql.get("SELECT 1 FROM orders WHERE po_number = ?", po_number)) writeSetting(ctx, retiredPo(po_number), true);
 
     // A day filed since the backup is already in the accounting system, and its revision number is taken.
     for (const [table, rows] of [["journal_filings", filings], ["journal_notices", notices]] as const) {
@@ -359,13 +368,15 @@ interface Schedule {
   last_at: string | null; last_sha256: string | null; last_error: string | null; next_at: string | null;
   /** Something changed since the last copy was taken. */
   changed: boolean;
+  /** When the store was last found too large to copy. */
+  too_large_at?: string | null;
 }
 const schedule = (ctx: TenantContext): Schedule =>
   readSetting<Schedule>(ctx.sql, SCHEDULE) ?? { last_at: null, last_sha256: null, last_error: null, next_at: null, changed: false };
 const later = (iso: string, ms: number): string => new Date(Date.parse(iso) + ms).toISOString();
 
 export function backupStatus(ctx: TenantContext, scheduled: boolean): BackupStatus {
-  const { changed: _changed, ...state } = schedule(ctx);
+  const { changed: _changed, too_large_at: _tooLargeAt, ...state } = schedule(ctx);
   return { scheduled, ...state };
 }
 
@@ -374,7 +385,8 @@ export function noteChange(ctx: TenantContext): void {
   const state = schedule(ctx);
   if (state.changed && state.next_at !== null) return;
   const now = nowIso(ctx);
-  const due = state.last_at ? later(state.last_at, DAY_MS) : now;
+  const tried = state.too_large_at ?? state.last_at;
+  const due = tried ? later(tried, DAY_MS) : now;
   writeSetting(ctx, SCHEDULE, { ...state, changed: true, next_at: state.next_at ?? (due > now ? due : now) });
 }
 
@@ -394,6 +406,11 @@ export async function runScheduledBackup(ctx: TenantContext, store: SnapshotStor
     writeSetting(ctx, SCHEDULE, { last_at: created_at, last_sha256: hash, last_error: null, next_at: changed ? later(created_at, DAY_MS) : null, changed });
   } catch (error) {
     const reason = (error instanceof Error ? error.message : String(error)).slice(0, 400);
-    writeSetting(ctx, SCHEDULE, { ...schedule(ctx), last_error: reason, next_at: later(nowIso(ctx), HOUR_MS) });
+    // Trying again reads the whole store, so one that is too large waits for a change and a day.
+    const tooLarge = error instanceof AppError && error.code === "backup_too_large";
+    const at = nowIso(ctx), now = schedule(ctx);
+    writeSetting(ctx, SCHEDULE, {
+      ...now, last_error: reason, too_large_at: tooLarge ? at : null, next_at: !tooLarge ? later(at, HOUR_MS) : now.changed ? later(at, DAY_MS) : null,
+    });
   }
 }

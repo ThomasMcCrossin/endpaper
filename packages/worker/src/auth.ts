@@ -74,28 +74,35 @@ export function sessionToken(request: Request): string | null {
   return null;
 }
 
-export async function authenticate(ctx: TenantContext, request: Request): Promise<{ via: "session" | "key"; actor: Actor } | null> {
+export async function authenticate(ctx: TenantContext, request: Request): Promise<{ via: "session" | "key"; actor: Actor; current: () => Actor | null } | null> {
   const bearer = /^Bearer (ep[ks]_\S+)$/.exec(request.headers.get("authorization") ?? "")?.[1];
   if (bearer) {
     const hash = await hashKey(bearer);
-    const actor = keyActor(ctx, bearer, hash);
-    return actor && { via: "key", actor };
+    const current = () => keyActor(ctx, bearer, hash);
+    const actor = current();
+    return actor && { via: "key", actor, current };
   }
   const token = sessionToken(request);
   if (!token) return null;
   const hash = await hashKey(token);
-  const row = ctx.sql.get<{ expires_at: string; staff_id: string | null }>("SELECT expires_at, staff_id FROM sessions WHERE token_hash = ?", hash);
-  if (!row || row.expires_at <= nowIso(ctx)) return null;
-  const actor = row.staff_id === null ? OWNER : activeStaff(ctx, "id", row.staff_id);
-  return actor && { via: "session", actor };
+  const current = () => {
+    const row = ctx.sql.get<{ expires_at: string; staff_id: string | null }>("SELECT expires_at, staff_id FROM sessions WHERE token_hash = ?", hash);
+    if (!row || row.expires_at <= nowIso(ctx)) return null;
+    return row.staff_id === null ? OWNER : activeStaff(ctx, "id", row.staff_id);
+  };
+  const actor = current();
+  return actor && { via: "session", actor, current };
 }
 
 export const hasRole = (actor: Actor | null, role: Role): boolean => actor !== null && ROLES.indexOf(actor.role) <= ROLES.indexOf(role);
 
+/** Reads who it is now, so call it again after anything that waits: a slow body, or before a transaction writes. */
 export function requireRole(ctx: TenantContext, role: Role): Actor {
-  if (!hasRole(ctx.actor, role))
+  const actor = ctx.current ? ctx.current() : ctx.actor;
+  if (!actor && ctx.actor) throw new AppError(401, "unauthorized", "You have been signed out. Sign in again.");
+  if (!hasRole(actor, role))
     throw new AppError(403, "forbidden", role === "owner" ? "Only the owner can do this." : "Only a manager or the owner can do this.");
-  return ctx.actor!;
+  return actor!;
 }
 
 const cookie = (value: string, lifetime: string): string => `${COOKIE}=${value}; Path=/; HttpOnly; Secure; SameSite=Strict; ${lifetime}`;

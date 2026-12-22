@@ -24,7 +24,7 @@ import { flushOutbound, getOutbound, listOutbound } from "../edi/outbound.ts";
 import { directory, getPartner, invalid, listPartners } from "../edi/partners.ts";
 import { findBySscc, getShipment, listInvoices, listShipments } from "../edi/receiving.ts";
 import { getSendHold } from "../edi/holds.ts";
-import { AppError, notFound } from "../errors.ts";
+import { AppError, conflict, notFound } from "../errors.ts";
 import { errorJson, formTree, formValues, json, matchPath, MAX_FORM_BYTES, MAX_RESTORE_FORM_BYTES, MAX_UPLOAD_BYTES, page, type Params, readBody, readChunks, readForm, readJson, seeOther } from "../http.ts";
 import { posApp } from "../pos-app.ts";
 import { posCatalogue } from "../pos/catalogue.ts";
@@ -54,6 +54,9 @@ function inspect(ctx: TenantContext, fileId: string, url: URL) {
   return inspectX12(fileBytes(ctx, fileId).bytes, { offset: read("offset", 0), limit: Math.min(500, Math.max(1, read("limit", 200))) });
 }
 function rawFile(ctx: TenantContext, fileId: string): Response {
+  // A file moved by hand leaves here, and after a restore the supplier may already have it.
+  if (getSendHold(ctx)?.reason === "restore" && getFile(ctx, fileId).direction === "outbound")
+    throw conflict("restore_hold", "Data was restored, so files for suppliers cannot be downloaded until the owner releases the hold.");
   const { filename, bytes } = fileBytes(ctx, fileId);
   const name = filename.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "interchange.edi";
   return new Response(bytes as Uint8Array<ArrayBuffer>, { headers: { "content-type": "application/octet-stream", "content-disposition": `attachment; filename="${name}"` } });
@@ -220,6 +223,14 @@ function shell(ctx: TenantContext, request: Request, path: string): Shell {
   };
 }
 
+/** Read a body for someone who may send it, and who still may once it has all arrived. */
+async function allowed<T>(ctx: TenantContext, role: Role, read: () => Promise<T>): Promise<T> {
+  requireRole(ctx, role);
+  const body = await read();
+  requireRole(ctx, role);
+  return body;
+}
+
 async function api(ctx: TenantContext, request: Request, url: URL): Promise<Response> {
   const path = url.pathname.slice("/api".length);
   if (request.method === "GET") {
@@ -231,26 +242,20 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
   }
   if (request.method !== "POST") throw new AppError(400, "method", "Use GET or POST.");
   if (path === "/edi/inbound") {
-    requireRole(ctx, "manager");
-    const result = await receive(ctx, await readBody(request, MAX_X12_BYTES), url.searchParams.get("filename"));
+    const result = await receive(ctx, await allowed(ctx, "manager", () => readBody(request, MAX_X12_BYTES)), url.searchParams.get("filename"));
     return json(result, result.duplicate ? 200 : 201);
   }
   if (path === "/pos/sales") {
-    const { status, body } = await recordSale(ctx, request.headers.get("idempotency-key"), await readBody(request, MAX_FORM_BYTES));
+    const { status, body } = await recordSale(ctx, request.headers.get("idempotency-key"), await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES)));
     return json(body, status);
   }
   if (path === "/admin/backup/restore") {
-    requireRole(ctx, "owner");
-    return json(await restoreBackup(ctx, await readChunks(request, MAX_BACKUP_BYTES), { confirm: url.searchParams.get("confirm") }));
+    return json(await restoreBackup(ctx, await allowed(ctx, "owner", () => readChunks(request, MAX_BACKUP_BYTES)), { confirm: url.searchParams.get("confirm") }));
   }
-  if (path === "/import/preview") {
-    requireRole(ctx, "owner");
-    return json(await previewImport(ctx, await readForm(request, MAX_UPLOAD_BYTES)));
-  }
+  if (path === "/import/preview") return json(await previewImport(ctx, await allowed(ctx, "owner", () => readForm(request, MAX_UPLOAD_BYTES))));
   const found = find(ACTION_TABLE, path);
   if (!found) throw notFound("That address");
-  requireRole(ctx, found.access);
-  const input = await readJson(request);
+  const input = await allowed(ctx, found.access, () => readJson(request));
   if (typeof input !== "object" || input === null || Array.isArray(input)) throw new AppError(400, "bad_json", "Send a JSON object.");
   const { result, status } = await found.value.run(ctx, found.params, input as Record<string, unknown>);
   return json(result, status);
@@ -264,16 +269,14 @@ async function receive(ctx: TenantContext, bytes: Uint8Array, filename: string |
 
 async function submit(ctx: TenantContext, request: Request, url: URL, path: string): Promise<Response> {
   if (path === "/edi/inbound") {
-    requireRole(ctx, "manager");
-    const file = (await readForm(request, MAX_UPLOAD_BYTES)).get("file");
+    const file = (await allowed(ctx, "manager", () => readForm(request, MAX_UPLOAD_BYTES))).get("file");
     if (file === null || typeof file === "string" || !file.size) return redirect("/admin/edi/inbound", "error", "Choose a file to upload.");
     const result = await receive(ctx, new Uint8Array(await file.arrayBuffer()), file.name);
     return redirect(`/admin/edi/files/${result.file_id}`, result.status === "held" ? "error" : "ok",
       result.duplicate ? "This exact file was already here, so nothing changed." : result.status === "held" ? "The file is stored but was not processed. See why below." : "The file is processed.");
   }
   if (path === "/backups/restore") {
-    requireRole(ctx, "owner");
-    const form = await readForm(request, MAX_RESTORE_FORM_BYTES), file = form.get("file"), confirm = form.get("confirm");
+    const form = await allowed(ctx, "owner", () => readForm(request, MAX_RESTORE_FORM_BYTES)), file = form.get("file"), confirm = form.get("confirm");
     try {
       if (file === null || typeof file === "string" || !file.size) throw invalid("file", "Choose a backup file.");
       await restoreBackup(ctx, [new Uint8Array(await file.arrayBuffer())], { confirm });
@@ -286,8 +289,7 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
   }
   const found = find(ACTION_TABLE, path);
   if (!found) throw notFound("That page");
-  requireRole(ctx, found.access);
-  const form = await readForm(request);
+  const form = await allowed(ctx, found.access, () => readForm(request));
   let values = formValues(form), tree = formTree(form);
   // An action with a screen at its own route is a form: it can be shown again with what was typed.
   const own = SCREENS.find(([pattern]) => pattern === found.value.path);
@@ -376,7 +378,7 @@ export async function handleTenant(ctx: TenantContext, request: Request): Promis
       response.headers.append("set-cookie", clearedCookie());
       return response;
     }
-    const acting: TenantContext = { ...ctx, actor: who.actor };
+    const acting: TenantContext = { ...ctx, actor: who.actor, current: who.current };
     return await (isApi ? api(acting, request, url) : admin(acting, request, url));
   } catch (error) {
     if (!(error instanceof AppError)) throw error;

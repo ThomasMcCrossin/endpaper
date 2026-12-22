@@ -77,10 +77,11 @@ describe("send hold", () => {
     throws(() => releaseSendHold(ctx), { status: 422 });
   });
 
-  it("asks nothing of a partner that has been sent nothing", async () => {
-    const { ctx } = await setup();
+  it("asks about a partner still in setup too, because it may have been switched on after the backup", async () => {
+    const { ctx, partner } = await setup();
     placeSendHold(ctx, { reason: "restore", note: "Restored" });
-    releaseSendHold(ctx, {});
+    throws(() => releaseSendHold(ctx, {}), { status: 422 });
+    releaseSendHold(ctx, { last_control_numbers: { [partner.id]: 0 } });
     expect(getSendHold(ctx)).toBeNull();
   });
 });
