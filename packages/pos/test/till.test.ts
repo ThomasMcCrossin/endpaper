@@ -9,6 +9,22 @@ const HOUR = 60 * 60 * 1000;
 const AT = "2026-01-15T12:00:00.000Z";
 const cart = sale.addItem(sale.emptyCart(), item(1000));
 
+describe("receipt language", () => {
+  const profile = syntheticCatalogue().store;
+
+  it("starts in French for a Quebec store and in English elsewhere", () => {
+    expect(till.receiptLocale({ ...profile, province: "QC" }, null)).toBe("fr-CA");
+    expect(till.receiptLocale({ ...profile, province: "ON" }, null)).toBe("en-CA");
+    expect(till.receiptLocale(undefined, null)).toBe("en-CA");
+  });
+
+  it("keeps the cashier's pick in any province", () => {
+    expect(till.receiptLocale({ ...profile, province: "QC" }, "en-CA")).toBe("en-CA");
+    expect(till.receiptLocale({ ...profile, province: "ON" }, "fr-CA")).toBe("fr-CA");
+    expect(till.receiptLocale(undefined, "fr-CA")).toBe("fr-CA");
+  });
+});
+
 describe("sales that need attention", () => {
   it("copies the stored bytes exactly, one or all, and removes nothing", async () => {
     const { store } = await newTill();

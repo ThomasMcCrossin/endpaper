@@ -30,6 +30,8 @@ The server must implement two endpoints. [`@endpaper/worker`](../worker/README.m
 
 A Quebec store may add `"qst_number"` to `store`. Receipts print it under the GST/HST number, only when `province` is `QC`. Leave it out, or send `null` or `""`, when there is none; the till then omits it from the sale's `store`.
 
+Receipts start in French when `province` is `QC` and in English otherwise. The cashier can pick the other language; the pick lasts until the page is reloaded.
+
 A store not registered for GST/HST sends `"gst_hst_number": null`. The till then charges no GST or HST and leaves the registration line off receipts. A missing or empty number is refused.
 
 `tax_class` is `book`, `standard`, `zero` or `exempt`. SKUs must be unique. A SKU made only of digits must not be 10, 12, 13, 15 or 18 long, or 11, 14, 16, 17 or more than 18, because those read as barcodes or partial barcodes.
