@@ -18,7 +18,8 @@ export const MAX_UNIT_CENTS = 100_000_000;
 export interface StoreProfile {
   name: string;
   address: string[];
-  gst_hst_number: string;
+  /** Null when the store is not registered for GST/HST. */
+  gst_hst_number: string | null;
   /** Quebec stores only: printed on receipts beside the GST/HST number. */
   qst_number?: string;
   province: Province;
@@ -150,10 +151,6 @@ export function setLineNote(cart: Cart, id: string, note: string): Cart {
   return mapLine(cart, id, (line) => ({ ...line, note: note.slice(0, 200) }));
 }
 
-export function setCartNote(cart: Cart, note: string): Cart {
-  return { ...cart, note: note.slice(0, 500) };
-}
-
 export interface LineAmounts {
   id: string;
   gross_cents: number;
@@ -193,11 +190,18 @@ export interface CartTotals {
   total_cents: number;
 }
 
-export function cartTotals(cart: Cart, province: Province, date: string): CartTotals {
+/** `gst_hst_number` is the store's: null means it does not collect GST/HST. */
+export function cartTotals(
+  cart: Cart,
+  province: Province,
+  date: string,
+  gst_hst_number?: string | null,
+): CartTotals {
   const lines = cart.lines.map(lineAmounts);
   const tax = computeCartTax({
     destination: { province },
     date,
+    ...(gst_hst_number === null && { not_collected: ["GST", "HST"] as const }),
     lines: cart.lines.map((line, i) => ({
       id: line.id,
       amount_cents: lines[i]!.net_cents,
@@ -385,7 +389,7 @@ export function buildSale(
   if (cart.lines.length === 0) return { ok: false, error: { kind: "empty" } };
   if (cart.card !== null) return { ok: false, error: { kind: "card_unresolved" } };
   const date = storeDate(context.sold_at, context.store.time_zone);
-  const totals = cartTotals(cart, context.store.province, date);
+  const totals = cartTotals(cart, context.store.province, date, context.store.gst_hst_number);
   const paid = settle(totals.total_cents, cart.tenders);
   if (paid.card_cents > totals.total_cents) {
     return {

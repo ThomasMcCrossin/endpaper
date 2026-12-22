@@ -61,7 +61,8 @@ function parseProfile(value: unknown): StoreProfile {
   return {
     name: text(store.name, "store.name"),
     address: store.address.map((line) => text(line, "store.address")),
-    gst_hst_number: text(store.gst_hst_number, "store.gst_hst_number"),
+    // Only an explicit null means not registered; a missing number must not stop tax being charged.
+    gst_hst_number: store.gst_hst_number === null ? null : text(store.gst_hst_number, "store.gst_hst_number"),
     ...(qst != null && qst !== "" && { qst_number: text(qst, "store.qst_number") }),
     province,
     time_zone,
@@ -113,7 +114,10 @@ export function parseCatalogue(value: unknown): CatalogueSnapshot {
   if (raw.schema !== CATALOGUE_SCHEMA) fail("unknown schema");
   if (!Array.isArray(raw.items)) fail("items");
   const items: CatalogueItem[] = [];
-  const held: NeedsReviewItem[] = [];
+  // Already set aside when this snapshot has been parsed once, as it is again before storing.
+  const held: NeedsReviewItem[] = Array.isArray(raw.needs_review)
+    ? raw.needs_review.map((value: unknown, index) => parseHeld(record(value, `held item ${index}`)))
+    : [];
   raw.items.forEach((value: unknown, index) => {
     const entry = record(value, `item ${index}`);
     if (entry.tax_class === "needs_review") held.push(parseHeld(entry));

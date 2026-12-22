@@ -17,7 +17,7 @@ function validEan13(code: string): boolean {
 }
 
 /**
- * Numeric codes of 10, 12, 13, 15 or 18 digits are barcodes and must carry a valid check digit,
+ * Numeric codes of 10, 12, 13, 14, 15, 17 or 18 digits are barcodes and must carry a valid check digit,
  * so store SKUs cannot be all digits of those lengths.
  */
 export function parseScan(raw: string): ScanResult {
@@ -47,10 +47,15 @@ export function parseScan(raw: string): ScanResult {
       return /^\d+$/.test(compact) ? ean(`0${compact}`) : (isbn(compact.slice(0, 10)) ?? unreadable("bad_check_digit"));
     case 13:
       return /^\d+$/.test(compact) ? ean(compact) : unreadable("bad_check_digit");
+    // Two- or five-digit add-on after UPC-A.
+    case 14:
+    case 17:
+      return ean(`0${compact.slice(0, 12)}`);
     // Two-digit add-on after EAN-13, or five digits after ISBN-10.
     case 15: {
       const asEan13 = /^\d+$/.test(compact) ? ean(compact.slice(0, 13)) : null;
-      if (asEan13 !== null && asEan13.kind !== "unreadable") return asEan13;
+      // A damaged 978/979 barcode must not become the ISBN-10 its first ten digits happen to spell.
+      if (asEan13 !== null && (asEan13.kind !== "unreadable" || /^97[89]/.test(compact))) return asEan13;
       return isbn(compact.slice(0, 10)) ?? unreadable("bad_check_digit");
     }
     case 18:

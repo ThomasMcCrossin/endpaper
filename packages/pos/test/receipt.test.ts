@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { parseCatalogue } from "../src/catalogue.ts";
 import { receiptHtml, receiptModel } from "../src/receipt.ts";
 import * as sale from "../src/sale.ts";
 import { statusLine } from "../src/status.ts";
@@ -79,4 +80,26 @@ it("words the status line plainly", () => {
     "Sign in to send sales. 1 sale waiting to send. 2 sales need attention.",
   );
   expect(statusLine({ online: true, blocked: null, pending: 0, parked: 0 })).toBe("Online. No sales waiting to send.");
+});
+
+it("charges no GST/HST and prints no registration line for an unregistered store", () => {
+  const store = parseCatalogue(syntheticCatalogue({ gst_hst_number: null })).store;
+  const built = sale.buildSale(sale.addCashTender(sale.addItem(sale.emptyCart(), item(1000)), 2000), {
+    sale_id: "s",
+    register_id: "R",
+    receipt_number: "R-000001",
+    sold_at: new Date("2026-01-15T17:00:00Z"),
+    store,
+  });
+  if (!built.ok) throw new Error(built.error.kind);
+  expect(built.sale.totals).toMatchObject({ tax_cents: 0, total_cents: 1000, tax_components: [] });
+  expect(sale.cartTotals(sale.addItem(sale.emptyCart(), item(1000)), "ON", "2026-01-15", null).total_cents).toBe(1000);
+  const receipt = receiptModel(built.sale, true);
+  expect(receipt.header).toEqual([store.name, ...store.address]);
+});
+
+it.each([undefined, ""])("refuses a catalogue whose registration number is %j", (gst_hst_number) => {
+  const download = syntheticCatalogue();
+  const bad = { ...download, store: { ...download.store, gst_hst_number } };
+  expect(() => parseCatalogue(bad)).toThrow(/gst_hst_number/);
 });

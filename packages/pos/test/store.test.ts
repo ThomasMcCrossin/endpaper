@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { IDBFactory } from "fake-indexeddb";
 import { parseCatalogue } from "../src/catalogue.ts";
+import { clockProblem } from "../src/clock.ts";
 import * as sale from "../src/sale.ts";
 import { parseScan } from "../src/scan.ts";
 import { MIGRATIONS, openStore, requestPersistence } from "../src/store.ts";
@@ -34,12 +36,13 @@ describe("open cart and completion", () => {
   it.each([
     ["quota", () => { throw new DOMException("full", "QuotaExceededError"); }, /out of storage/],
     ["abort", (tx: IDBTransaction) => tx.abort(), /could not write/],
-  ])("reports %s as not saved and changes nothing", async (_name, fail, reason) => {
+  ])("reports %s as not saved and changes nothing", async (name, fail, reason) => {
     let broken = true;
     const { store } = await newTill({ beforeSaleCommit: (tx) => { if (broken) fail(tx); } });
     const { rev } = await store.updateCart(paid);
     const result = await store.completeSale({ rev, ...complete });
     expect(result).toMatchObject({ ok: false, error: { kind: "not_saved", reason: expect.stringMatching(reason) } });
+    expect(result).toMatchObject({ error: { advice: name === "quota" ? "free_storage" : "retry" } });
     expect(await store.outbox("pending")).toEqual([]);
     expect(await store.getSale(complete.sale_id)).toBeUndefined();
     expect((await store.loadCart()).cart.lines).toHaveLength(1);
@@ -139,4 +142,90 @@ it("prunes only old acknowledged sales", async () => {
 it("asks for persistent storage and copes without it", async () => {
   expect(await requestPersistence({ persist: async () => true } as StorageManager)).toBe(true);
   expect(await requestPersistence(undefined)).toBe(false);
+});
+
+/** A factory that keeps each connection, so a test can close one the way a browser does. */
+function watched() {
+  const real = new IDBFactory();
+  const opened: IDBOpenDBRequest[] = [];
+  const factory = {
+    open: (name: string, version?: number) => {
+      const req = real.open(name, version);
+      opened.push(req);
+      return req;
+    },
+  } as IDBFactory;
+  return { factory, opened };
+}
+
+describe("a closed database", () => {
+  it("is reopened, and the sale is recorded once", async () => {
+    const { factory, opened } = watched();
+    const { store } = await newTill({ factory });
+    const { rev } = await store.updateCart(paid);
+    opened.at(-1)!.result.close();
+    expect((await store.completeSale({ rev, ...complete })).ok).toBe(true);
+    expect(opened).toHaveLength(2);
+    expect(await store.completeSale({ rev, ...complete })).toEqual({ ok: false, error: { kind: "cart_changed" } });
+    expect(await store.outbox("pending")).toHaveLength(1);
+  });
+
+  it("asks for a reload once a newer till has upgraded it", async () => {
+    const { factory, store } = await newTill();
+    const { rev } = await store.updateCart(paid);
+    const newer = await openStore({ factory, migrations: [...MIGRATIONS, (db) => db.createObjectStore("added")] });
+    for (let tries = 0; tries < 2; tries++) {
+      expect(await store.completeSale({ rev, ...complete })).toMatchObject({
+        ok: false,
+        error: { kind: "not_saved", advice: "reload" },
+      });
+    }
+    expect(await newer.outbox("pending")).toEqual([]);
+  });
+
+  it("stays closed after close()", async () => {
+    const { store } = await newTill();
+    store.close();
+    await expect(store.loadCart()).rejects.toMatchObject({ name: "InvalidStateError" });
+  });
+});
+
+describe("device clock", () => {
+  it("is behind only when more than an hour earlier than the catalogue", () => {
+    const at = "2026-01-15T12:00:00.000Z";
+    expect(clockProblem(new Date("2026-01-15T11:00:00Z"), at)).toBeNull();
+    expect(clockProblem(new Date("2026-01-15T10:59:59Z"), at)).toBe("behind");
+    expect(clockProblem(new Date("2027-01-15T12:00:00Z"), at)).toBeNull();
+    expect(clockProblem(new Date(0), undefined)).toBeNull();
+  });
+
+  it("stops a sale while behind", async () => {
+    const { store } = await newTill();
+    expect(await store.catalogueAt()).toBe("2026-01-15T12:00:00.000Z");
+    const { rev } = await store.updateCart(paid);
+    const result = await store.completeSale({ rev, ...complete, sold_at: new Date("2025-01-15T12:00:00Z") });
+    expect(result).toEqual({ ok: false, error: { kind: "clock_behind" } });
+    expect(await store.outbox("pending")).toEqual([]);
+    expect((await store.loadCart()).cart.lines).toHaveLength(1);
+  });
+});
+
+it("finds items held for a tax decision without offering them for sale", async () => {
+  const { store } = await newTill();
+  const download = syntheticCatalogue();
+  const held = [
+    { sku: "NL-9001", title: "Undecided almanac", isbn: fakeIsbn(90), tax_class: "needs_review" },
+    { sku: "NL-9002", title: "Undecided candle", barcode: "5012345678900", tax_class: "needs_review" },
+  ];
+  // Parsed once by the app and again before storing.
+  await store.replaceCatalogue(parseCatalogue({ ...download, items: [...download.items, ...held] }));
+  expect(await store.findHeld(parseScan(fakeIsbn(90)))).toMatchObject({ sku: "NL-9001" });
+  expect(await store.findHeld(parseScan("5012345678900"))).toMatchObject({ sku: "NL-9002" });
+  expect(await store.findHeld(parseScan("NL-9002"))).toMatchObject({ title: "Undecided candle" });
+  expect(await store.findHeld(parseScan("NL-1001"))).toBeUndefined();
+  expect(await store.findByCode(parseScan(fakeIsbn(90)))).toEqual([]);
+  expect(await store.findByCode(parseScan("NL-9001"))).toEqual([]);
+  expect(await store.search("undecided")).toEqual([]);
+  await store.replaceCatalogue(download);
+  expect(await store.findHeld(parseScan("NL-9001"))).toBeUndefined();
 });

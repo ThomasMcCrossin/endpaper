@@ -30,7 +30,11 @@ The server must implement two endpoints. [`@endpaper/worker`](../worker/README.m
 
 A Quebec store may add `"qst_number"` to `store`. Receipts print it under the GST/HST number, only when `province` is `QC`. Leave it out, or send `null` or `""`, when there is none; the till then omits it from the sale's `store`.
 
+A store not registered for GST/HST sends `"gst_hst_number": null`. The till then charges no GST or HST and leaves the registration line off receipts. A missing or empty number is refused.
+
 `tax_class` is `book`, `standard`, `zero` or `exempt`. SKUs must be unique. A SKU made only of digits must not be 10, 12, 13, 15 or 18 long, or 11, 14, 16, 17 or more than 18, because those read as barcodes or partial barcodes.
+
+An item with `"tax_class": "needs_review"` is not for sale. The till keeps its SKU, title and codes so a scan can be told apart from an unknown one.
 
 ### `POST /api/pos/sales`
 
@@ -51,6 +55,9 @@ Headers: `Content-Type: application/json`, `Idempotency-Key: <sale_id>`. The bod
 ## How sales are kept
 
 - A sale, its outbox entry, its receipt number and the cleared cart are written in one IndexedDB transaction. The screen says saved only after it commits.
+- If the browser closes the database, the till reopens it once. A sale that cannot be saved says whether to free storage, reload or retry.
+- A retry wait never exceeds 24 hours, and ends early if the device clock is moved back to before it was set.
+- No sale completes while the device clock is more than an hour earlier than the catalogue's `generated_at`, so an old tax rate cannot be used.
 - Nothing is deleted before the server acknowledges it. Acknowledged sales are removed after 30 days.
 - A Web Lock stops two tabs sending at once. Without `navigator.locks` they may both send a sale; the server's idempotency key is what keeps it to one.
 - The till asks for persistent storage. A browser can refuse, and clearing site data deletes unsent sales.
