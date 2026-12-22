@@ -13,10 +13,14 @@ interface Control { name: string; value: string; on: boolean; type: string }
 
 function controls(form: string): Control[] {
   const out: Control[] = [];
-  for (const [whole, tag] of form.matchAll(/<(input|select)\b[^>]*>(?:(?<=<select\b[^>]*>)[\s\S]*?<\/select>)?/g)) {
+  for (const [whole, tag] of form.matchAll(/<(input|select|textarea)\b[^>]*>(?:(?<=<select\b[^>]*>)[\s\S]*?<\/select>|(?<=<textarea\b[^>]*>)[\s\S]*?<\/textarea>)?/g)) {
     const open = whole.slice(0, whole.indexOf(">") + 1), name = attribute(open, "name");
     if (!name || attribute(open, "disabled") !== null) continue;
-    if (tag === "select") {
+    if (tag === "textarea") {
+      // As a browser does: the first newline is not part of the text, and lines are sent with CRLF.
+      const text = whole.slice(open.length, -"</textarea>".length).replace(/^\n/, "");
+      out.push({ name, type: "textarea", on: true, value: decode(text).replace(/\r?\n/g, "\r\n") });
+    } else if (tag === "select") {
       const options = [...whole.matchAll(/<option\b[^>]*>/g)].map(([option]) => ({ value: attribute(option, "value") ?? "", selected: attribute(option, "selected") !== null }));
       out.push({ name, type: "select", on: true, value: (options.find((o) => o.selected) ?? options[0])?.value ?? "" });
     } else {
@@ -47,8 +51,8 @@ export class Browser {
   }
   visit(path: string): Promise<Reply> { return this.request(path); }
 
-  /** Submit the form on this page that posts to `target`. A list ticks exactly those checkboxes. */
-  submit(target: string, values: Record<string, string | string[] | boolean> = {}): Promise<Reply> {
+  /** Submit the form on this page that posts to `target`. A list ticks exactly those checkboxes. `press` names a button by its label. */
+  submit(target: string, values: Record<string, string | string[] | boolean> = {}, press?: string): Promise<Reply> {
     const form = [...this.html.matchAll(/<form\b[^>]*>[\s\S]*?<\/form>/g)].map(([markup]) => markup)
       .find((markup) => attribute(markup.slice(0, markup.indexOf(">") + 1), "action") === target);
     if (!form) throw new Error(`No form posts to ${target} on ${this.path}`);
@@ -64,6 +68,12 @@ export class Browser {
       if (mine[0]!.type === "radio" && !mine.some((control) => control.on)) throw new Error(`${name} has no choice ${String(value)}`);
     }
     for (const control of all) if (control.on) body.append(control.name, control.value);
+    if (press !== undefined) {
+      const button = [...form.matchAll(/(<button\b[^>]*>)([^<]*)<\/button>/g)].find(([, , label]) => decode(label!) === press)?.[1];
+      if (!button) throw new Error(`${target} has no ${press} button on ${this.path}`);
+      const name = attribute(button, "name");
+      if (name) body.append(name, attribute(button, "value") ?? "");
+    }
     return this.request(target, { method: "POST", body: body.toString(), headers: { origin: this.origin, "content-type": "application/x-www-form-urlencoded" } });
   }
 

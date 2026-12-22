@@ -3,7 +3,7 @@ import type { OrderDetail, OrderDocument, OrderException, OrderStatus, OrderSumm
 import { type BackorderRule, build850Body, type Edi850Order, MAX_850_LINES, normalizeIsbn, X12RenderError } from "@endpaper/edi";
 import { z } from "zod";
 import { type TenantContext, nowIso } from "../context.ts";
-import { cursorId, type PageRequest, pageLimit, toPage } from "../db/store.ts";
+import { cursorId, type PageRequest, pageLimit, readSetting, toPage, writeSetting } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { invalid, parseInput, storeIdentity } from "./partners.ts";
 import { lineProgress } from "./reconcile.ts";
@@ -43,6 +43,23 @@ const orderSchema = z.object({
   lines: z.array(lineSchema, { error: "Add at least one line." }).min(1, "Add at least one line.").max(MAX_850_LINES, `An order can have at most ${MAX_850_LINES} lines.`),
 });
 type OrderInput = z.output<typeof orderSchema>;
+// Only a new order may leave its number out: one is chosen when it is saved.
+const newOrderSchema = orderSchema.extend({ po_number: z.string({ error: "Enter a PO number." }).trim().default("") });
+/** Kept apart from the orders, so a deleted draft's number is not handed out again. */
+const LAST_PO = "orders.last_po_number";
+
+/** The last number used, counted on by one with its prefix and zero padding kept. Takes nothing. */
+export function nextPoNumber(ctx: TenantContext, maxLength = 22): string {
+  const last = readSetting<string>(ctx.sql, LAST_PO) ?? ctx.sql.get<{ po_number: string }>("SELECT po_number FROM orders WHERE id < ? ORDER BY id DESC LIMIT 1", cursorId({}))?.po_number;
+  let [, prefix, digits] = /^(.*?)(\d+)$/.exec(last ?? "") ?? ["", "PO-", "1000"];
+  for (let tries = 0; tries < 1_000; tries += 1) {
+    digits = String(BigInt(digits!) + 1n).padStart(digits!.length, "0");
+    const number = [prefix + digits, digits].find((candidate) => candidate.length <= maxLength);
+    if (!number) break;
+    if (!ctx.sql.get("SELECT 1 FROM orders WHERE po_number = ?", number)) return number;
+  }
+  throw invalid("po_number", "A PO number could not be chosen for this supplier. Enter one.");
+}
 
 export const readOrderRow = (ctx: TenantContext, id: string): OrderRow => {
   const row = ctx.sql.get<OrderRow>("SELECT * FROM orders WHERE id = ?", id);
@@ -117,9 +134,14 @@ function draft(ctx: TenantContext, id: string): OrderRow {
 }
 
 export function createOrder(ctx: TenantContext, input: unknown): OrderDetail {
-  const data = parseInput(orderSchema, input);
+  const data = parseInput(newOrderSchema, input);
   const id = ctx.id("po");
-  ctx.sql.tx(() => save(ctx, id, data, false));
+  ctx.sql.tx(() => {
+    const po_number = data.po_number
+      || nextPoNumber(ctx, ctx.sql.get<{ max_po_length: number }>("SELECT max_po_length FROM partners WHERE id = ?", data.partner_id)?.max_po_length);
+    save(ctx, id, { ...data, po_number }, false);
+    if (/\d$/.test(po_number)) writeSetting(ctx, LAST_PO, po_number);
+  });
   return getOrder(ctx, id);
 }
 

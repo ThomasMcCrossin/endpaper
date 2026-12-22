@@ -7,6 +7,7 @@ import { AppError } from "../errors.ts";
 import { formRows, type FormTree, type Params } from "../http.ts";
 import { getSendHold, placeSendHold, releaseSendHold } from "../edi/holds.ts";
 import { applyHeld, dismissFile, dismissTransaction, pollPartner, reprocessFile, waiveObligation } from "../edi/inbound.ts";
+import { type PreparedForm, prepareOrderForm, previewOrder } from "../edi/order-entry.ts";
 import { createOrder, deleteOrder, reopenRejected, updateOrder } from "../edi/orders.ts";
 import { cancelOutbound, flushOutbound, freezeOrders, markDelivered, queueAck, releaseOutbound, resolveUnknown, retryOutbound } from "../edi/outbound.ts";
 import { activatePartner, confirmSan, createPartner, pausePartner, updatePartner } from "../edi/partners.ts";
@@ -25,6 +26,8 @@ type Input = Record<string, unknown>;
 export interface Action {
   path: string;
   run(ctx: TenantContext, params: Params, input: Input): Promise<Outcome> | Outcome;
+  /** Work on an admin form before it is read, saving nothing. */
+  prepare?: (ctx: TenantContext, values: Record<string, string>) => PreparedForm;
   /** Turn form fields into the JSON the API takes. Without one the form's fields are the input. */
   form?: (tree: FormTree, params: Params) => Input;
   /** Put errors about the input back on the form fields they came from. */
@@ -88,7 +91,7 @@ const plainPrice = (typed: string): string => {
 };
 
 export function orderInput(tree: FormTree): Input {
-  const { lines: _lines, ...header } = tree;
+  const { lines: _lines, paste: _paste, step: _step, ...header } = tree;
   return {
     ...header,
     // Left blank, these are cleared. Without a value here an edit would keep the old one.
@@ -154,7 +157,8 @@ export const ACTIONS: readonly Action[] = [
     },
   },
 
-  { path: "/edi/orders/new", form: orderInput, formErrors: orderErrors, run: (ctx, _params, input) => { const order = createOrder(ctx, input); return done(order, `/admin/edi/orders/${order.id}`, `${order.po_number} is saved as a draft.`); } },
+  { path: "/edi/orders/new", prepare: prepareOrderForm, form: orderInput, formErrors: orderErrors, run: (ctx, _params, input) => { const order = createOrder(ctx, input); return done(order, `/admin/edi/orders/${order.id}`, `${order.po_number} is saved as a draft.`); } },
+  { path: "/edi/orders/preview", run: (ctx, _params, input) => done(previewOrder(ctx, input), "/admin/edi/orders/new", "Nothing was saved.") },
   {
     path: "/edi/orders/freeze", form: (tree) => ({ partner_id: tree.partner_id, order_ids: list(tree.order_ids) }),
     run: async (ctx, _params, input) => {
@@ -162,7 +166,7 @@ export const ACTIONS: readonly Action[] = [
       return done({ items: made }, made.length === 1 ? `/admin/edi/outbound/${made[0]!.id}` : "/admin/edi/outbound", "Ready to send. Check it, then release it.");
     },
   },
-  { path: "/edi/orders/:id/edit", form: orderInput, formErrors: orderErrors, run: (ctx, { id }, input) => done(updateOrder(ctx, id!, input), `/admin/edi/orders/${id}`, "Saved.") },
+  { path: "/edi/orders/:id/edit", prepare: prepareOrderForm, form: orderInput, formErrors: orderErrors, run: (ctx, { id }, input) => done(updateOrder(ctx, id!, input), `/admin/edi/orders/${id}`, "Saved.") },
   { path: "/edi/orders/:id/delete", run: (ctx, { id }) => { deleteOrder(ctx, id!); return done(null, "/admin/edi/orders", "The draft is deleted."); } },
   { path: "/edi/orders/:id/reopen", run: (ctx, { id }) => done(reopenRejected(ctx, id!), `/admin/edi/orders/${id}`, "The order is a draft again.") },
 

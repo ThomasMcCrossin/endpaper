@@ -44,6 +44,7 @@ export const ADMIN_JS = `"use strict";
 
   let dirty = false;
   for (const form of document.querySelectorAll("form[data-guard]")) {
+    if (form.hasAttribute("data-unsaved")) dirty = true;
     form.addEventListener("input", () => { dirty = true; });
     form.addEventListener("submit", () => { dirty = false; });
   }

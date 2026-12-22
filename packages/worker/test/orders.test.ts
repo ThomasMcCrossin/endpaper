@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { writeSetting } from "../src/db/store.ts";
-import { createOrder, deleteOrder, getOrder, listOrders, reopenRejected, updateOrder } from "../src/edi/orders.ts";
+import { createOrder, deleteOrder, getOrder, listOrders, nextPoNumber, reopenRejected, updateOrder } from "../src/edi/orders.ts";
 import { createPartner } from "../src/edi/partners.ts";
 import { testTenant } from "./support/tenant.ts";
 
@@ -99,5 +99,57 @@ describe("purchase orders", () => {
     const plan = (where: string) => ctx.sql.all<{ detail: string }>(`EXPLAIN QUERY PLAN SELECT id FROM orders WHERE ${where} AND id < 'z' ORDER BY id DESC LIMIT 5`).map((row) => row.detail).join();
     expect(plan("partner_id = 'a' AND status = 'draft'")).toContain("orders_partner_status");
     expect(plan("exception_count > 0 AND +partner_id = 'a' AND +status = 'draft'")).toContain("orders_exceptions");
+  });
+});
+
+describe("automatic PO numbers", () => {
+  it("starts at PO-1001 and counts on from the last one, keeping prefix and padding", async () => {
+    const { ctx, order } = await setup();
+    expect(nextPoNumber(ctx)).toBe("PO-1001");
+    expect(order("").po_number).toBe("PO-1001");
+    expect(order("  ").po_number).toBe("PO-1002");
+    expect(order("NL-2001").po_number).toBe("NL-2001");
+    expect(order("").po_number).toBe("NL-2002");
+    order("PO-0099");
+    expect(order("").po_number).toBe("PO-0100");
+    order("RUSH");
+    expect(order("").po_number).toBe("PO-0101");
+    order("9007199254");
+    expect(order("").po_number).toBe("9007199255");
+  });
+
+  it("does not hand out a deleted order's number, or one already in use", async () => {
+    const { ctx, order } = await setup();
+    deleteOrder(ctx, order("").id);
+    expect(order("").po_number).toBe("PO-1002");
+    order("PO-1004");
+    order("PO-1003");
+    expect(nextPoNumber(ctx)).toBe("PO-1005");
+  });
+
+  it("goes on from the newest order when none has been remembered", async () => {
+    const { ctx, order } = await setup();
+    order("NL-7");
+    ctx.sql.run("DELETE FROM settings WHERE key = 'orders.last_po_number'");
+    expect(nextPoNumber(ctx)).toBe("NL-8");
+  });
+
+  it("drops the prefix for a supplier that takes fewer characters, and otherwise asks", async () => {
+    const { ctx, order } = await setup();
+    order("LONG-99999");
+    expect(order("").po_number).toBe("100000");
+    order("9999999999");
+    throws(() => order(""), { status: 422, fields: { po_number: expect.stringContaining("Enter one") } });
+  });
+
+  it("uses up nothing when the save fails, and leaves an update as it was", async () => {
+    const { ctx, order } = await setup();
+    const made = order("");
+    throws(() => order("", { lines: [] }), { status: 422 });
+    throws(() => order("", { lines: [LINE, LINE] }), { status: 422 });
+    expect(nextPoNumber(ctx)).toBe("PO-1002");
+    throws(() => updateOrder(ctx, made.id, { po_number: "" }), { status: 422, fields: { po_number: "Enter a PO number." } });
+    updateOrder(ctx, made.id, { po_number: "ZZ-50" });
+    expect(nextPoNumber(ctx)).toBe("PO-1002");
   });
 });
