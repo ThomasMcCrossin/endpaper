@@ -1,3 +1,4 @@
+import { classifyBookTax } from "@endpaper/domain";
 import { canonical, compare, sha256Hex } from "./canonical.ts";
 import { IMPORT_KINDS, type Finding, type ImportKind } from "./finding.ts";
 import {
@@ -102,6 +103,16 @@ function mergeProvided<T extends object>(before: T | undefined, incoming: T): T 
   return merged as T;
 }
 
+// The classifier ignores case and separators, so a change in only those is no change.
+const term = (value: string | null) => (value ?? "").toLowerCase().replace(/[ _-]+/g, "-");
+
+/** An export carries no tax class, so the one staff chose stands while the facts behind it do. */
+function keptTaxClass(before: CatalogueRecord, after: CatalogueRecord): CatalogueRecord["tax_class"] {
+  const same = term(before.format) === term(after.format) && term(before.product_type) === term(after.product_type);
+  if (same && before.tax_class !== "needs_review") return before.tax_class;
+  return classifyBookTax({ isbn: after.isbn13, format: after.format, product_type: after.product_type }).tax_class;
+}
+
 export async function planImport({ files, existing = emptySnapshot(), options = {} }: PlanInput): Promise<Plan> {
   const batch_size = options.batch_size ?? 500;
   if (!Number.isInteger(batch_size) || batch_size < 1 || batch_size > MAX_BATCH_SIZE) {
@@ -167,7 +178,9 @@ export async function planImport({ files, existing = emptySnapshot(), options = 
   const byIsbn = new Map<string, string>();
   const bySku = new Map<string, string>();
   const sharedSkus = new Set<string>();
+  const isbnOf = new Map<string, string | null>();
   const remember = (key: string, ref: ItemRef) => {
+    isbnOf.set(key, ref.isbn13);
     if (ref.isbn13) byIsbn.set(ref.isbn13, key);
     if (ref.sku) {
       if ((bySku.get(ref.sku) ?? key) !== key) sharedSkus.add(ref.sku);
@@ -183,6 +196,8 @@ export async function planImport({ files, existing = emptySnapshot(), options = 
     if (ref.sku && sharedSkus.has(ref.sku) && isbnHit === undefined) return false;
     const skuHit = ref.sku && !sharedSkus.has(ref.sku) ? bySku.get(ref.sku) : undefined;
     if (isbnHit !== undefined && skuHit !== undefined && isbnHit !== skuHit) return false;
+    // A SKU match must not move an unknown ISBN onto another book.
+    if (ref.isbn13 && skuHit !== undefined && (isbnOf.get(skuHit) ?? ref.isbn13) !== ref.isbn13) return false;
     return isbnHit ?? skuHit ?? null;
   };
 
@@ -210,7 +225,7 @@ export async function planImport({ files, existing = emptySnapshot(), options = 
         continue;
       }
       const after = mergeProvided<CatalogueRecord>(before, record);
-      if (before && record.tax_class === "needs_review") after.tax_class = before.tax_class;
+      if (before) after.tax_class = keptTaxClass(before, after);
       commit("catalogue", before ? catalogueKey(before) : catalogueKey(record), row.line, before, after);
     }
     // Index again after planning, so one file row never matches another and replaced SKUs are forgotten.
@@ -219,6 +234,7 @@ export async function planImport({ files, existing = emptySnapshot(), options = 
     byIsbn.clear();
     bySku.clear();
     sharedSkus.clear();
+    isbnOf.clear();
     for (const [key, item] of planned) remember(key, item);
   }
 

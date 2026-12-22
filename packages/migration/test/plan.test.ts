@@ -41,6 +41,54 @@ describe("planImport", () => {
     expect(p.updates[0]!.before).toMatchObject({ price_cents: 1000 });
   });
 
+  describe("tax class on a later import", () => {
+    const row = (format: string, type = "") => ({ catalogue: `ISBN,Title,Price,Format,Product Type\n${isbn(1)},A,10.00,${format},${type}\n` });
+    const chosen = async (format: string, tax_class: "book" | "standard" | "zero" | "needs_review") => {
+      const sink = new MemorySink();
+      await apply(await plan(row(format)), sink);
+      sink.snapshot.catalogue[0]!.tax_class = tax_class;
+      return sink.snapshot;
+    };
+
+    it("keeps the class staff chose while format and product type are unchanged", async () => {
+      for (const format of ["Paperback", "paperback", ""]) {
+        const p = await plan(row(format), undefined, await chosen("Paperback", "standard"));
+        expect([...p.updates, ...p.unchanged]).toHaveLength(1);
+        for (const u of p.updates) expect(u.after).toMatchObject({ tax_class: "standard" });
+      }
+    });
+
+    it("works the class out again when either changes, including needs_review", async () => {
+      const format = await plan(row("Audiobook CD"), undefined, await chosen("Paperback", "book"));
+      expect(format.updates[0]!.after).toMatchObject({ tax_class: "needs_review" });
+      const type = await plan(row("Paperback", "Calendar"), undefined, await chosen("Paperback", "book"));
+      expect(type.updates[0]!.after).toMatchObject({ tax_class: "standard" });
+    });
+
+    it("gives an item still at needs_review a newly settled class", async () => {
+      const p = await plan(row("Paperback"), undefined, await chosen("Paperback", "needs_review"));
+      expect(p.updates[0]!.after).toMatchObject({ tax_class: "book" });
+    });
+  });
+
+  it("does not put stock on a book with a different ISBN that shares the SKU", async () => {
+    const sink = new MemorySink();
+    await apply(await plan({ catalogue: `ISBN,SKU,Title,Price\n${isbn(1)},S-1,A,1.00\n,S-2,B,1.00\n` }), sink);
+    const wrong = await plan({ inventory: `ISBN,SKU,Qty\n${isbn(9)},S-1,4\n` }, undefined, sink.snapshot);
+    expect(codes(wrong)).toEqual(["identifier_conflict"]);
+    expect(wrong.operations).toEqual([]);
+    // An item with no ISBN is still matched by its SKU.
+    const gained = await plan({ inventory: `ISBN,SKU,Qty\n${isbn(9)},S-2,4\n` }, undefined, sink.snapshot);
+    expect(codes(gained)).toEqual([]);
+    expect(gained.creates.map((c) => c.after)).toMatchObject([{ item: "sku:S-2", on_hand: 4 }]);
+  });
+
+  it("applies nothing from a file with an unclosed quote, even when skipping bad rows", async () => {
+    const p = await plan({ catalogue: `${CATALOGUE}"${isbn(2)},B,1.00,\n${isbn(3)},C,1.00,\n` });
+    expect(p.operations).toEqual([]);
+    await expect(apply(p, new MemorySink(), true)).rejects.toMatchObject({ code: "file_errors" });
+  });
+
   it("withdraws consent on a blank cell, but not when the column is absent", async () => {
     const sink = new MemorySink();
     await apply(await plan({ customers: "ID,Name,Email,Newsletter\nC-1,A B,a@example.com,yes\n" }), sink);
