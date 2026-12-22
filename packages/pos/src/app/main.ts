@@ -47,7 +47,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   // Kept across re-renders so a scan does not wipe what the cashier is typing.
   let editor: { id: string; form: HTMLElement } | null = null;
   let lineCount = 0;
-  let locale: MoneyLocale = "en-CA";
+  let pickedLocale: MoneyLocale | null = null;
   let saving = false;
   let tendering = false;
   let waiting: ServiceWorker | null = null;
@@ -534,7 +534,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   async function printReceipt(sale_id: string): Promise<void> {
     const stored = await store.getSale(sale_id);
     if (!stored) return alertUser("That sale is no longer on this device.");
-    byId("print").innerHTML = receiptHtml(receiptModel(JSON.parse(stored.body), stored.state === "synced", locale));
+    byId("print").innerHTML = receiptHtml(receiptModel(JSON.parse(stored.body), stored.state === "synced", till.receiptLocale(profile, pickedLocale)));
     window.print();
   }
 
@@ -542,8 +542,8 @@ export async function start(options: AppOptions = {}): Promise<void> {
     const language = h("select", { aria: { label: "Receipt language" } },
       h("option", { value: "en-CA" }, "English"),
       h("option", { value: "fr-CA" }, "Français"));
-    language.value = locale;
-    language.onchange = () => (locale = language.value as MoneyLocale);
+    language.value = till.receiptLocale(profile, pickedLocale);
+    language.onchange = () => (pickedLocale = language.value as MoneyLocale);
     return h("div", { className: "actions" },
       h("button", { type: "button", onclick: () => void printReceipt(sale_id) }, "Print receipt"),
       h("div", {}, language));

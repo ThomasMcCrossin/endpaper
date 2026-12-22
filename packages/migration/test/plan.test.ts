@@ -55,6 +55,7 @@ describe("planImport", () => {
         const p = await plan(row(format), undefined, await chosen("Paperback", "standard"));
         expect([...p.updates, ...p.unchanged]).toHaveLength(1);
         for (const u of p.updates) expect(u.after).toMatchObject({ tax_class: "standard" });
+        expect(p.findings.filter((f) => f.code.startsWith("tax_class_"))).toEqual([]);
       }
     });
 
@@ -77,6 +78,65 @@ describe("planImport", () => {
         const [warning] = p.findings.filter((f) => f.code === "tax_class_kept");
         expect(warning).toMatchObject({ severity: "warning", file: "catalogue", line: 2 });
         expect(warning!.message).toMatch(/Line 2.*"(book|needs_review)".*"standard"/);
+      }
+    });
+
+    const reimport = async (from: string, to: string, stored: "book" | "standard" | "zero") => {
+      const p = await plan(row(to), undefined, await chosen(from, stored));
+      expect(p.updates).toHaveLength(1);
+      return {
+        tax_class: (p.updates[0]!.after as { tax_class: string }).tax_class,
+        warnings: p.findings.filter((f) => f.code === "tax_class_kept" || f.code === "tax_class_changed"),
+      };
+    };
+
+    it("keeps the class through a rewording that gives the same class", async () => {
+      for (const stored of ["standard", "book"] as const) {
+        expect(await reimport("Paperback", "PB", stored)).toEqual({ tax_class: stored, warnings: [] });
+      }
+      expect(await reimport("Audio CD", "MP3 CD", "standard")).toEqual({ tax_class: "standard", warnings: [] });
+    });
+
+    it("keeps a class someone chose when the details now give another, and warns unless they give that one", async () => {
+      const kept = await reimport("Paperback", "Calendar", "zero");
+      expect(kept.tax_class).toBe("zero");
+      expect(kept.warnings).toEqual([
+        {
+          severity: "warning",
+          code: "tax_class_kept",
+          message: 'Line 2: these details suggest "standard", but the stored class "zero" was kept.',
+          fix: "Decide which class is right and set it on the item.",
+          file: "catalogue",
+          line: 2,
+        },
+      ]);
+      expect(await reimport("Paperback", "Calendar", "standard")).toEqual({ tax_class: "standard", warnings: [] });
+    });
+
+    it("says so when it replaces the class the old details gave", async () => {
+      expect(await reimport("Paperback", "Audiobook CD", "book")).toEqual({
+        tax_class: "needs_review",
+        warnings: [
+          {
+            severity: "warning",
+            code: "tax_class_changed",
+            message: 'Line 2: the format or product type changed, so the tax class changed from "book" to "needs_review".',
+            fix: "Check the item's tax class.",
+            file: "catalogue",
+            line: 2,
+          },
+        ],
+      });
+    });
+
+    it("warns when the reason for review changes under a chosen class", async () => {
+      // "Audiobook CD" is not a format the classifier knows, so naming it as "MP3 CD" gives a new reason.
+      for (const [from, to, stored] of [["Comic", "Ebook", "book"], ["Audiobook CD", "MP3 CD", "standard"]] as const) {
+        const { tax_class, warnings } = await reimport(from, to, stored);
+        expect(tax_class).toBe(stored);
+        expect(warnings.map((w) => [w.code, w.message])).toEqual([
+          ["tax_class_kept", `Line 2: these details suggest "needs_review", but the stored class "${stored}" was kept.`],
+        ]);
       }
     });
 

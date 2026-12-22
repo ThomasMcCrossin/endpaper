@@ -1,9 +1,14 @@
 import { render850, VirtualPartnerTransport } from "@endpaper/edi";
 import { describe, expect, it } from "vitest";
-import { writeSetting } from "../src/db/store.ts";
+import { applyImport, previewImport } from "../src/catalogue/import.ts";
+import { getItem, putItem, putStock } from "../src/catalogue/items.ts";
+import { migrate } from "../src/db/migrations.ts";
+import { deleteSetting, writeSetting } from "../src/db/store.ts";
 import { ingestFile } from "../src/edi/inbound.ts";
 import { createPartner } from "../src/edi/partners.ts";
 import { findBySscc, getShipment, listInvoices, listShipments } from "../src/edi/receiving.ts";
+import { AppError } from "../src/errors.ts";
+import { receiveCount, voidReceipt } from "../src/receiving.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
 
 const A = "9780000000019";
@@ -74,5 +79,37 @@ describe("receiving expectations", () => {
     const ctx = testTenant();
     expect(() => getShipment(ctx, "tx_none")).toThrow(/not found/);
     expect(() => listShipments(ctx, { limit: 0 })).toThrow(/limit/);
+  });
+});
+
+describe("cancelling a count made before the upgrade", () => {
+  it("asks first when an import has set stock since, so copies do not come off twice", async () => {
+    const ctx = testTenant({ now: NOW });
+    ctx.sql.tx(() => {
+      putItem(ctx.sql, A, {
+        isbn13: A, sku: null, title: "A Quiet Harbour", contributors: null, publisher: null, format: null, product_type: null,
+        price_cents: 1800, tax_class: "book", publication_date: null,
+      });
+      putStock(ctx.sql, { item: A, location: "floor", on_hand: 0, unit_cost_cents: 900 });
+    });
+    const { receipt } = receiveCount(ctx, { command_id: "count-1", lines: [{ isbn13: A, quantity: 200 }] });
+    ctx.at("2026-12-21T16:00:00.000Z");
+    const form = new FormData();
+    form.set("inventory", new File([`isbn,on hand,location\n${A},20,floor\n`], "inventory.csv"));
+    form.set("allow_existing_balances", "true");
+    await applyImport(ctx, { plan_id: (await previewImport(ctx, form)).plan_id });
+    // As a store on schema 6 has it when the import ran before its time was recorded.
+    deleteSetting(ctx.sql, "stock.imported_at");
+    ctx.sql.run("UPDATE schema_version SET version = 6 WHERE id = 1");
+
+    migrate(ctx.sql);
+
+    let refused: unknown;
+    try { voidReceipt(ctx, receipt.id); } catch (error) { refused = error; }
+    expect(refused).toBeInstanceOf(AppError);
+    expect(refused).toMatchObject({ status: 409, code: "stock_imported" });
+    expect(getItem(ctx.sql, A)?.on_hand).toBe(20);
+    expect(voidReceipt(ctx, receipt.id, "keep").status).toBe("voided");
+    expect(getItem(ctx.sql, A)?.on_hand).toBe(20);
   });
 });

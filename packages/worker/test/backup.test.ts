@@ -170,7 +170,7 @@ describe("restore", () => {
       return JSON.stringify([name, columns.filter((_, i) => keep[i]), rows.map((row) => row.filter((_, i) => keep[i]))]);
     });
     const other = testTenant();
-    await restoreBackup(other, resign(`{"format":"endpaper-backup/1","schema_version":3,"tables":[\n${parsed.join(",\n")}\n],"sha256":""}\n`), confirm);
+    await restoreBackup(other, resign(`{"format":"endpaper-backup/1","schema_version":3,"tables":[\n${parsed.join(",\n")}\n],"sha256":""}\n`), { confirm: "Endpaper from this store" });
     expect(getOrder(other, order.id)).toMatchObject({ po_number: "PO-1", actor_id: null });
     expect(other.sql.get("SELECT version FROM schema_version WHERE id = 1")).toEqual({ version: MIGRATIONS.length });
   });
@@ -481,6 +481,129 @@ describe("restore", () => {
     other.sql.run = run;
     expect((await exportBackup(other)).sha256).toBe(before);
     expect(other.sql.all("SELECT token_hash FROM sessions /* every row */")).toHaveLength(1);
+  });
+});
+
+describe("whose backup it is", () => {
+  const NAME = "Endpaper";
+  const plain = { confirm: NAME }, mine = { confirm: `${NAME} from this store` }, another = { confirm: `${NAME} from another store` };
+  const tenant = (tenant_id: string): TestTenant => ({ ...testTenant(), tenant_id });
+  const file = (ctx: TestTenant, business_date: string) => {
+    ctx.sql.run(
+      "INSERT INTO journal_filings (business_date, revision, command_id, batch_id, payload_sha256, reason, filed_at, body) VALUES (?, 1, ?, 'b', 'p', 'Day done', 'x', ?)",
+      business_date, `file-${ctx.tenant_id}-${business_date}`, ctx.tenant_id,
+    );
+    ctx.sql.run("INSERT INTO journal_notices (business_date, revision, status, at) VALUES (?, 1, 'sent', 'x')", business_date);
+  };
+  const filed = (ctx: TestTenant) => ctx.sql.all<{ business_date: string; body: string }>("SELECT business_date, body FROM journal_filings /* every row */")
+    .map((row) => `${row.body} ${row.business_date}`).sort();
+  const noticed = (ctx: TestTenant) => ctx.sql.all<{ business_date: string }>("SELECT business_date FROM journal_notices /* every row */")
+    .map((row) => row.business_date).sort();
+  const hashOf = async (ctx: TestTenant) => (await exportBackup(ctx)).sha256;
+  const headerOf = async (ctx: TestTenant) => textOf((await exportBackup(ctx)).chunks).split("\n")[0];
+  const header = (id: string) => `{"format":"endpaper-backup/1","store_id":"${id}","schema_version":${MIGRATIONS.length},"tables":[`;
+  /** The same file as one made before stores had an id. */
+  const unmarked = (chunks: Uint8Array[]) => resign(textOf(chunks).replace(/"store_id":"[^"]*",/, ""));
+
+  async function two() {
+    const a = tenant("tenant_a"), b = tenant("tenant_b");
+    file(a, "2026-12-01");
+    const ofA = (await exportBackup(a)).chunks;
+    file(b, "2026-12-02");
+    return { a, b, ofA, ofB: (await exportBackup(b)).chunks };
+  }
+
+  it("says in its first line which store made it", async () => {
+    expect(await headerOf(tenant("tenant_a"))).toBe(header("tenant_a"));
+    const longest = `t_${"a".repeat(78)}`;
+    const from = tenant(longest), into = tenant("tenant_b");
+    await restoreBackup(into, (await exportBackup(from)).chunks, another);
+    expect(await headerOf(into)).toBe(header(longest));
+  });
+
+  it("takes another store's file only when told so, and keeps no journal filed here", async () => {
+    const { a, ofA, ofB } = await two();
+    const before = await hashOf(a);
+    for (const input of [plain, mine])
+      await expect(restoreBackup(a, ofB, input)).rejects.toMatchObject({
+        status: 409, code: "other_store",
+        message: `Nothing was restored, because this backup was made by another store. Restoring it replaces everything here, and the journals filed here are not kept. To go ahead, choose the file again and type exactly: ${NAME} from another store`,
+        fields: { confirm: expect.stringContaining(`${NAME} from another store`) },
+      });
+    expect(await hashOf(a)).toBe(before);
+    expect(getSendHold(a)).toBeNull();
+
+    await restoreBackup(a, ofB, another);
+    expect(filed(a)).toEqual(["tenant_b 2026-12-02"]);
+    expect(noticed(a)).toEqual(["2026-12-02"]);
+    expect(await headerOf(a)).toBe(header("tenant_b"));
+
+    // What is here now is B's, so A's own file is the one from elsewhere.
+    await expect(restoreBackup(a, ofA, plain)).rejects.toMatchObject({ status: 409, code: "other_store" });
+    await restoreBackup(a, ofA, another);
+    expect(filed(a)).toEqual(["tenant_a 2026-12-01"]);
+    expect(noticed(a)).toEqual(["2026-12-01"]);
+    expect(await headerOf(a)).toBe(header("tenant_a"));
+  });
+
+  it("asks only for the name for this store's own file", async () => {
+    const { a, ofA } = await two();
+    for (const input of [another, mine]) await expect(restoreBackup(a, ofA, input)).rejects.toMatchObject({
+      status: 422, code: "invalid", fields: { confirm: `Type the store's name, ${NAME}, to confirm.` },
+    });
+    await restoreBackup(a, ofA, plain);
+    expect(filed(a)).toEqual(["tenant_a 2026-12-01"]);
+  });
+
+  it("goes on as the same records after a move to a new store", async () => {
+    const old = tenant("tenant_o"), moved = tenant("tenant_n");
+    file(old, "2026-12-01");
+    const { chunks } = await buildBackup(old);
+    await restoreBackup(moved, chunks, another);
+    file(moved, "2026-12-03");
+    await restoreBackup(moved, chunks, plain);
+    expect(filed(moved)).toEqual(["tenant_n 2026-12-03", "tenant_o 2026-12-01"]);
+    expect(noticed(moved)).toEqual(["2026-12-01", "2026-12-03"]);
+  });
+
+  it("asks where a file with no store id is from", async () => {
+    const { a, ofB } = await two();
+    const old = unmarked(ofB);
+    const before = await hashOf(a);
+    await expect(restoreBackup(a, old, plain)).rejects.toMatchObject({
+      status: 409, code: "store_unknown",
+      message: `Nothing was restored, because this backup does not say which store it is from. Choose the file again. If it is this store's own backup, the journals filed here are kept: type exactly: ${NAME} from this store. If it is from another store, restoring it replaces everything here and the journals filed here are not kept: type exactly: ${NAME} from another store`,
+    });
+    expect(await hashOf(a)).toBe(before);
+  });
+
+  it("keeps the journals and the id for a file with no id said to be this store's", async () => {
+    const { a, ofA } = await two();
+    file(a, "2026-12-04");
+    await restoreBackup(a, unmarked(ofA), mine);
+    expect(filed(a)).toEqual(["tenant_a 2026-12-01", "tenant_a 2026-12-04"]);
+    expect(await headerOf(a)).toBe(header("tenant_a"));
+  });
+
+  it("drops the journals for a file with no id said to be another store's, and marks what came in", async () => {
+    const { a, ofA, ofB } = await two();
+    const old = unmarked(ofB);
+    const { sha256 } = await restoreBackup(a, old, another);
+    expect(filed(a)).toEqual(["tenant_b 2026-12-02"]);
+    expect(noticed(a)).toEqual(["2026-12-02"]);
+    expect(await headerOf(a)).toBe(header(`file.${sha256}`));
+    await expect(restoreBackup(a, ofA, plain)).rejects.toMatchObject({ code: "other_store" });
+    // Its own copy from now on is known as such.
+    await restoreBackup(a, (await exportBackup(a)).chunks, plain);
+    expect(filed(a)).toEqual(["tenant_b 2026-12-02"]);
+  });
+
+  it("refuses a store id that no file of ours has", async () => {
+    const { a, ofA } = await two();
+    const text = textOf(ofA);
+    for (const id of ["", "a b", "a\\\"b", "x".repeat(81)])
+      await expect(restoreBackup(a, resign(text.replace("\"store_id\":\"tenant_a\"", () => `"store_id":"${id}"`)), another))
+        .rejects.toMatchObject({ status: 422, code: "bad_backup" });
   });
 });
 

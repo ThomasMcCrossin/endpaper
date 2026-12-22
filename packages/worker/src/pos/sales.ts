@@ -103,6 +103,8 @@ function addsUp(sale: SaleDocument): boolean {
   }
 }
 
+/** How far ahead of the server's clock a sale may be dated before it is flagged. */
+const HOUR_MS = 60 * 60 * 1000;
 /** Above any Canadian sales tax: 20%, in tenths of a basis point. */
 const MAX_RATE = 20_000;
 const total = <T>(list: readonly T[], of: (entry: T) => number): number => list.reduce((sum, entry) => sum + of(entry), 0);
@@ -224,8 +226,10 @@ export function recordSale(
   return ctx.sql.tx(() => {
     const raced = replay();
     if (raced) return raced;
-    // The customer has paid, so the sale is kept and marked. This outranks `own_rates`.
+    // The customer has paid, so the sale is kept and marked. `store_settings` outranks `own_rates`.
     if (offSettings(ctx, sale)) flag = "store_settings";
+    // `future_dated` outranks both: the date decides the day the sale is booked to and which tax rules it was checked against.
+    if (Date.parse(sale.sold_at) - ctx.now().getTime() > HOUR_MS) flag = "future_dated";
     ctx.sql.run(
       "INSERT INTO sales (command_id, register_id, receipt_number, sold_at, business_date, tax_cents, total_cents, body, received_at, actor_id, actor_name, flag) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       sale.sale_id, sale.register_id, sale.receipt_number, sale.sold_at, sale.business_date, sale.totals.tax_cents, sale.totals.total_cents, body, nowIso(ctx), ctx.actor?.id ?? null, ctx.actor?.name ?? null, flag,
@@ -240,8 +244,11 @@ export function recordSale(
 
 export interface SaleSummary extends Stamp {
   id: string; register_id: string; receipt_number: string; sold_at: string; total_cents: number; received_at: string;
-  /** `own_rates`: it adds up only at rates the till had before a correction. `store_settings`: another province or registration. */
-  flag: "own_rates" | "store_settings" | null;
+  /**
+   * `own_rates`: it adds up only at rates the till had before a correction. `store_settings`: another province or registration.
+   * `future_dated`: it says it was sold more than an hour after it arrived, so the till's clock is ahead.
+   */
+  flag: "own_rates" | "store_settings" | "future_dated" | null;
 }
 
 /** Newest received first. The cursor is the last rowid of the page before. */

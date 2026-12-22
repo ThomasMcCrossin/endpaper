@@ -20,6 +20,8 @@ const SENDING_TIMEOUT_MS = 5 * 60_000;
 const SCHEDULE = "backup.schedule";
 const DAY_MS = 24 * 60 * 60_000;
 const HOUR_MS = 60 * 60_000;
+/** Says whose records are in the store, once a restore has brought in records that were made elsewhere. */
+const DATA_ID = "backup.store_id";
 
 const EXCLUDED_TABLES = new Set(["sessions", "credentials", "schema_version"]);
 const FTS_SHADOWS = ["data", "idx", "content", "docsize", "config"];
@@ -30,7 +32,10 @@ const isExcludedSetting = (key: string): boolean => key === "owner_key_hash" || 
 /** Numbers partners have seen, so a restore never moves them back. */
 const isKeptCounter = (name: string): boolean => name === "restores_settled" || name.startsWith("isa13:") || name.startsWith("gs06:");
 
-const HEADER = /^\{"format":"endpaper-backup\/1","schema_version":(\d{1,6}),"tables":\[$/;
+/** Files made before stores had a data id have no `store_id`. */
+const HEADER = /^\{"format":"endpaper-backup\/1",(?:"store_id":"([A-Za-z0-9_.-]{1,80})",)?"schema_version":(\d{1,6}),"tables":\[$/;
+/** Longer than any first line HEADER accepts. */
+const HEADER_BYTES = 256;
 const TAIL = /^\n\],"sha256":"([0-9a-f]{64})"\}\n$/;
 /** The newline before the last line, then the last line. */
 const TAIL_BYTES = 80;
@@ -84,8 +89,10 @@ function* pages(sql: Sql, table: Table, columns: Column[]): Generator<SqlRow[]> 
   }
 }
 
+const dataId = (ctx: TenantContext): string => readSetting<string>(ctx.sql, DATA_ID) ?? ctx.tenant_id;
+
 /** The whole store as the lines of a file. Synchronous, so it is one consistent copy. */
-function encode(sql: Sql): { chunks: Uint8Array[]; length: number } {
+function encode(sql: Sql, storeId: string): { chunks: Uint8Array[]; length: number } {
   const encoder = new TextEncoder();
   const chunks: Uint8Array[] = [];
   let length = 0;
@@ -97,7 +104,7 @@ function encode(sql: Sql): { chunks: Uint8Array[]; length: number } {
       throw new AppError(413, "backup_too_large", "This store is too large to back up into one file, so nothing was exported. Ask whoever hosts it for a copy.");
     chunks.push(bytes);
   };
-  add(`{"format":"endpaper-backup/1","schema_version":${MIGRATIONS.length},"tables":[\n`);
+  add(`{"format":"endpaper-backup/1","store_id":${JSON.stringify(storeId)},"schema_version":${MIGRATIONS.length},"tables":[\n`);
   let comma = "";
   for (const table of tables(sql)) {
     if (EXCLUDED_TABLES.has(table.name)) continue;
@@ -142,7 +149,7 @@ function join(parts: Uint8Array[]): Uint8Array {
 /** No role check: for the scheduled copy, which nobody is signed in for. */
 export async function buildBackup(ctx: TenantContext): Promise<Backup> {
   const date = nowIso(ctx).slice(0, 10);
-  const { chunks, length } = encode(ctx.sql);
+  const { chunks, length } = encode(ctx.sql, dataId(ctx));
   const newline = new TextEncoder().encode("\n");
   chunks.push(newline);
   const hash = await hashOf(chunks);
@@ -186,21 +193,21 @@ function* lines(chunks: Uint8Array[], end: number): Generator<string> {
 }
 
 /** Check the first and last lines, the checksum and the version, before anything is changed. */
-async function verify(chunks: Uint8Array[]): Promise<{ version: number; hash: string; end: number }> {
+async function verify(chunks: Uint8Array[]): Promise<{ version: number; hash: string; end: number; storeId: string | null }> {
   const length = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
   if (length > MAX_BACKUP_BYTES || length <= TAIL_BYTES) throw badBackup();
   const tail = TAIL.exec(new TextDecoder().decode(join(between(chunks, length - TAIL_BYTES, length))));
   if (!tail) throw badBackup();
   // Everything before the last line, including its newline.
   const end = length - TAIL_BYTES + 1;
-  const start = new TextDecoder().decode(join(between(chunks, 0, 100))).split("\n")[0]!;
+  const start = new TextDecoder().decode(join(between(chunks, 0, HEADER_BYTES))).split("\n")[0]!;
   const header = HEADER.exec(start);
   if (!header || await hashOf(between(chunks, 0, end)) !== tail[1]) throw badBackup();
-  const version = Number(header[1]);
+  const version = Number(header[2]);
   if (version > MIGRATIONS.length)
     throw new AppError(422, "backup_too_new", "This backup was made by a newer version of Endpaper. Update Endpaper, then restore it.");
   if (version < 1) throw badBackup();
-  return { version, hash: tail[1]!, end };
+  return { version, hash: tail[1]!, end, storeId: header[1] ?? null };
 }
 
 function requireIdle(ctx: TenantContext): void {
@@ -341,6 +348,32 @@ function storeName(ctx: TenantContext): string {
   return readSetting<StoreProfile>(ctx.sql, "setup.profile")?.store_name ?? readSetting<{ name: string }>(ctx.sql, "tenant")?.name ?? "Endpaper";
 }
 
+const phrases = (name: string) => ({ plain: name, own: `${name} from this store`, other: `${name} from another store` });
+
+const wrongConfirm = (name: string): AppError => {
+  const message = `Type the store's name, ${name}, to confirm.`;
+  return new AppError(422, "invalid", message, { confirm: message });
+};
+
+/**
+ * Whether the file holds this store's own records, so that the journals filed here stay. The name alone
+ * confirms only a file known to be this store's; any other must also be told where it is from.
+ */
+function confirmedOwn(confirm: unknown, name: string, fileId: string | null, ownId: string): boolean {
+  const { plain, own, other } = phrases(name);
+  const refuse = (code: string, message: string): never => { throw new AppError(409, code, message, { confirm: message }); };
+  if (fileId === ownId) {
+    if (confirm !== plain) throw wrongConfirm(name);
+    return true;
+  }
+  if (fileId !== null) {
+    if (confirm !== other) refuse("other_store", `Nothing was restored, because this backup was made by another store. Restoring it replaces everything here, and the journals filed here are not kept. To go ahead, choose the file again and type exactly: ${other}`);
+    return false;
+  }
+  if (confirm !== own && confirm !== other) refuse("store_unknown", `Nothing was restored, because this backup does not say which store it is from. Choose the file again. If it is this store's own backup, the journals filed here are kept: type exactly: ${own}. If it is from another store, restoring it replaces everything here and the journals filed here are not kept: type exactly: ${other}`);
+  return confirm === own;
+}
+
 /**
  * What each stored credential opens, by its name. A password or signing secret given for one server must
  * never be sent to another, so one whose use is different after a restore is not kept.
@@ -360,17 +393,17 @@ function credentialUses(sql: Sql): Map<string, string> {
 export async function restoreBackup(ctx: TenantContext, chunks: Uint8Array[], input: { confirm: unknown }): Promise<{ sha256: string; hold: SendHold }> {
   requireRole(ctx, "owner");
   const name = storeName(ctx);
-  if (input.confirm !== name) {
-    const message = `Type the store's name, ${name}, to confirm.`;
-    throw new AppError(422, "invalid", message, { confirm: message });
-  }
+  // Checked before the file is read through, which takes a while.
+  if (!Object.values(phrases(name)).some((phrase) => phrase === input.confirm)) throw wrongConfirm(name);
   requireIdle(ctx);
-  const { version, hash, end } = await verify(chunks);
+  const { version, hash, end, storeId } = await verify(chunks);
 
   return ctx.sql.tx(() => {
     requireRole(ctx, "owner");
     requireIdle(ctx);
     const { sql } = ctx;
+    // Decided here, where neither the name nor whose records these are can change before they are replaced.
+    const own = confirmedOwn(input.confirm, storeName(ctx), storeId, dataId(ctx));
     const settings = sql.all(`SELECT * FROM settings WHERE ${EXCLUDED_SETTINGS}`);
     const credentials = sql.all("SELECT * FROM credentials");
     const usesBefore = credentialUses(sql);
@@ -392,6 +425,10 @@ export async function restoreBackup(ctx: TenantContext, chunks: Uint8Array[], in
 
     sql.run(`DELETE FROM settings WHERE ${EXCLUDED_SETTINGS}`);
     for (const row of settings) put(sql, "settings", row);
+    // The records are now the file's. A file from elsewhere that does not say whose gets an id no store has:
+    // none is made with a dot in it.
+    const nowId = storeId ?? (own ? null : `file.${hash}`);
+    if (nowId !== null) writeSetting(ctx, DATA_ID, nowId);
     const uses = credentialUses(sql);
     for (const row of credentials) if (uses.get(row.name as string) === usesBefore.get(row.name as string)) put(sql, "credentials", row);
     for (const row of sessions) put(sql, "sessions", row);
@@ -416,7 +453,8 @@ export async function restoreBackup(ctx: TenantContext, chunks: Uint8Array[], in
       if (!sql.get("SELECT 1 FROM orders WHERE po_number = ?", po_number)) writeSetting(ctx, retiredPo(po_number), true);
 
     // A day filed since the backup is already in the accounting system, and its revision number is taken.
-    for (const [table, rows] of [["journal_filings", filings], ["journal_notices", notices]] as const) {
+    // Days filed for another store's records are not part of these.
+    for (const [table, rows] of own ? [["journal_filings", filings], ["journal_notices", notices]] as const : []) {
       for (const row of rows) {
         sql.run(`DELETE FROM ${table} WHERE business_date = ? AND revision = ?`, row.business_date!, row.revision!);
         put(sql, table, row);

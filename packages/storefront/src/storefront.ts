@@ -1,5 +1,5 @@
 import { BASE_CSS, contentHash, themeCss } from "./assets.ts";
-import { cartCookie, isCartKey, MAX_ENTRIES, parseCart, type Cart } from "./cart.ts";
+import { cartCookie, cartOrderKey, isCartKey, MAX_ENTRIES, ORDER_KEY, parseCart, type Cart } from "./cart.ts";
 import { fulfilmentOr, provinceOr, readCheckout, type CheckoutValues, type Errors } from "./form.ts";
 import { escapeHtml, safeUrl } from "./html.ts";
 import { toIsbn13 } from "./isbn.ts";
@@ -200,22 +200,22 @@ export function createStorefront(options: StorefrontOptions): Storefront {
     const cart: Cart = parseCart(request.headers.get("cookie"));
     const action = form.get("action");
     const item = form.get("item") ?? "";
-    const done = (notice?: string) => {
+    // The order key lasts until the shopper changes the cart; what the store takes out or caps does not count.
+    const done = (notice?: string, changed = false) => {
       const query = new URLSearchParams(notice ? { notice } : {});
       if (fulfilmentOr(form.get("fulfilment"), page.store) === "shipping") {
         query.set("fulfilment", "shipping");
         query.set("province", provinceOr(form.get("province"), page.store));
       }
       return redirect(303, page.href(`/cart${query.size > 0 ? `?${query}` : ""}`), {
-        "set-cookie": cartCookie(cart, page.url),
+        "set-cookie": cartCookie(cart, page.url, changed ? crypto.randomUUID() : cartOrderKey(request.headers.get("cookie"))),
       });
     };
     if (!isCartKey(item) || (action !== "add" && action !== "update" && action !== "remove")) return done();
     const typed = (form.get("quantity") ?? "1").trim();
     const quantity = typed === "" ? Number.NaN : Math.trunc(Number(typed));
     if (action === "remove" || (action === "update" && quantity === 0)) {
-      cart.delete(item);
-      return done("removed");
+      return done("removed", cart.delete(item));
     }
     if (!Number.isFinite(quantity) || quantity < 1) return done();
     if (!cart.has(item) && cart.size >= MAX_ENTRIES) return done("full");
@@ -233,8 +233,10 @@ export function createStorefront(options: StorefrontOptions): Storefront {
       }
     }
     const wanted = action === "add" ? (cart.get(item) ?? 0) + quantity : quantity;
+    // Compared with what the store would still sell of the old quantity, so a cap alone is not a change.
+    const changed = Math.min(wanted, max) !== Math.min(cart.get(item) ?? 0, max);
     cart.set(item, Math.min(wanted, max));
-    return done(wanted > max ? "capped" : action === "add" ? "added" : undefined);
+    return done(wanted > max ? "capped" : action === "add" ? "added" : undefined, changed);
   }
 
   function cartNotices(page: Page, priced: PricedCart): string[] {
@@ -265,7 +267,9 @@ export function createStorefront(options: StorefrontOptions): Storefront {
         ? computeTotals({ lines: priced.lines, store: page.store, fulfilment, province, now: page.now })
         : null;
       const extra: Record<string, string> =
-        priced.capped || priced.dropped ? { "set-cookie": cartCookie(priced.cart, page.url) } : {};
+        priced.capped || priced.dropped
+          ? { "set-cookie": cartCookie(priced.cart, page.url, cartOrderKey(request.headers.get("cookie"))) }
+          : {};
       return privateHtml(
         page,
         shop.cartPage(page, { lines: priced.lines, totals, notices: cartNotices(page, priced), fulfilment, province }),
@@ -278,8 +282,14 @@ export function createStorefront(options: StorefrontOptions): Storefront {
   async function checkout(page: Page, request: Request, form: URLSearchParams | null): Promise<Response> {
     const { store, t } = page;
     const priced = await priceCart(source, store, parseCart(request.headers.get("cookie")));
+    // The key in the cookie outlives a reload, so a retry after a lost response cannot place a second order.
+    const kept = cartOrderKey(request.headers.get("cookie"));
+    const submitted = form?.get("key") ?? "";
+    let key = ORDER_KEY.test(submitted) ? submitted : (kept ?? crypto.randomUUID());
     const setCart: Record<string, string> =
-      priced.capped || priced.dropped ? { "set-cookie": cartCookie(priced.cart, page.url) } : {};
+      priced.capped || priced.dropped || (kept === null && priced.lines.length > 0)
+        ? { "set-cookie": cartCookie(priced.cart, page.url, kept ?? key) }
+        : {};
     if (priced.lines.length === 0) {
       return redirect(303, page.href(priced.dropped ? "/cart?notice=unavailable" : "/cart"), setCart);
     }
@@ -306,8 +316,6 @@ export function createStorefront(options: StorefrontOptions): Storefront {
       province: values.province,
       now: page.now,
     });
-    const submitted = form?.get("key") ?? "";
-    const key = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(submitted) ? submitted : crypto.randomUUID();
     const view = (status: number, notices: string[], shown: Errors = {}) =>
       privateHtml(
         page,
@@ -321,6 +329,8 @@ export function createStorefront(options: StorefrontOptions): Storefront {
     const newTotal = form.get("total") !== String(totals.tax.total_cents);
     const newLines = form.get("cart") !== cartSnapshot(priced.lines);
     const changed = newTotal || newLines;
+    // This page is from before the cart changed, and an order may exist under its key. The cart has its own.
+    if (newLines && kept) key = kept;
     const changedNotices = [
       ...stockNotices,
       ...(newLines ? [t.orderChanged] : []),
@@ -357,7 +367,7 @@ export function createStorefront(options: StorefrontOptions): Storefront {
       case "already_placed": {
         const earlier = result.status === "already_placed" ? "&earlier=1" : "";
         return redirect(303, page.href(`/order-received?ref=${encodeURIComponent(result.reference)}${earlier}`), {
-          "set-cookie": cartCookie(new Map(), page.url),
+          "set-cookie": cartCookie(new Map(), page.url, null),
         });
       }
       case "redirect": {

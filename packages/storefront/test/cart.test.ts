@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { isbn, titles } from "./fixtures.ts";
+import { maxQuantity } from "../src/pricing.ts";
 import { cookieOf, ORIGIN, setup } from "./helpers.ts";
 
 const add = (item: string, quantity = "1") => ({ action: "add", item, quantity });
+const UUID = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
+const keyed = (entries: string) => new RegExp(`^ep_cart=k${UUID}\\.${entries}$`);
+const keyOf = (response: Response) => /^ep_cart=k([^.]+)\./.exec(cookieOf(response))?.[1];
+const KEY = "01234567-89ab-4cde-8f01-23456789abcd";
 
 describe("cart", () => {
   it("adds, updates and removes with 303 and a locked-down cookie", async () => {
@@ -11,10 +16,10 @@ describe("cart", () => {
     expect(added.status).toBe(303);
     expect(added.headers.get("location")).toBe("/cart?notice=added");
     expect(added.headers.get("set-cookie")).toMatch(
-      new RegExp(`^ep_cart=${isbn(1)}:2; Path=/; Max-Age=\\d+; HttpOnly; SameSite=Lax; Secure$`),
+      new RegExp(`^ep_cart=k${UUID}\\.${isbn(1)}:2; Path=/; Max-Age=\\d+; HttpOnly; SameSite=Lax; Secure$`),
     );
     const updated = await post("/cart", { action: "update", item: isbn(1), quantity: "3" }, { cookie: cookieOf(added) });
-    expect(cookieOf(updated)).toBe(`ep_cart=${isbn(1)}:3`);
+    expect(cookieOf(updated)).toMatch(keyed(`${isbn(1)}:3`));
     expect(await (await get("/cart", { cookie: cookieOf(updated) })).text()).toContain("$60.00");
     const removed = await post("/cart", { action: "remove", item: isbn(1) }, { cookie: cookieOf(updated) });
     expect(removed.headers.get("set-cookie")).toContain("ep_cart=; Path=/; Max-Age=0");
@@ -24,7 +29,7 @@ describe("cart", () => {
     const { get, post } = setup();
     const added = await post("/fr/cart", add(isbn(2), "50"));
     expect(added.headers.get("location")).toBe("/fr/cart?notice=capped");
-    expect(cookieOf(added)).toBe(`ep_cart=${isbn(2)}:2`);
+    expect(cookieOf(added)).toMatch(keyed(`${isbn(2)}:2`));
     const stale = await get("/cart", { cookie: `ep_cart=${isbn(2)}:9` });
     expect(await stale.text()).toContain("We lowered a quantity");
     expect(cookieOf(stale)).toBe(`ep_cart=${isbn(2)}:2`);
@@ -164,5 +169,80 @@ describe("cart controls", () => {
     expect(page).not.toContain("data-autosubmit");
     expect(page).toContain(">Update</button>");
     expect(page).toContain(">Update total</button>");
+  });
+});
+
+describe("the order key kept with the cart", () => {
+  const cookie = `ep_cart=k${KEY}.${isbn(1)}:2`;
+
+  it("is replaced when the shopper changes the items or quantities", async () => {
+    const { post } = setup();
+    for (const fields of [
+      add(isbn(3)),
+      add(isbn(1)),
+      add("g2500"),
+      { action: "update", item: isbn(1), quantity: "1" },
+    ]) {
+      const response = await post("/cart", fields, { cookie });
+      expect(keyOf(response), JSON.stringify(fields)).toMatch(new RegExp(`^${UUID}$`));
+      expect(keyOf(response), JSON.stringify(fields)).not.toBe(KEY);
+    }
+    const two = `${cookie}.g2500:1`;
+    const removed = await post("/cart", { action: "remove", item: "g2500" }, { cookie: two });
+    expect(keyOf(removed)).toMatch(new RegExp(`^${UUID}$`));
+    expect(keyOf(removed)).not.toBe(KEY);
+  });
+
+  it("is kept when the post leaves the items and quantities as they were", async () => {
+    const { post } = setup();
+    for (const fields of [
+      { action: "update", item: isbn(1), quantity: "" },
+      { action: "update", item: isbn(1), quantity: "2" },
+      { action: "remove", item: isbn(3) },
+      add(isbn(8)),
+      add("g123"),
+      add("junk"),
+    ]) {
+      expect(cookieOf(await post("/cart", fields, { cookie })), JSON.stringify(fields)).toBe(cookie);
+    }
+  });
+
+  it("is kept when the store caps a quantity or drops a title", async () => {
+    const { get, post } = setup();
+    const high = `ep_cart=k${KEY}.${isbn(2)}:9`;
+    const capped = `ep_cart=k${KEY}.${isbn(2)}:2`;
+    expect(cookieOf(await get("/cart", { cookie: high }))).toBe(capped);
+    for (const fields of [add(isbn(2)), { action: "update", item: isbn(2), quantity: "9" }]) {
+      expect(cookieOf(await post("/cart", fields, { cookie: high })), fields.action).toBe(capped);
+    }
+    const gone = `${cookie}.${isbn(8)}:1`;
+    expect(cookieOf(await get("/cart", { cookie: gone }))).toBe(cookie);
+    expect(cookieOf(await post("/cart", add(isbn(8)), { cookie: gone }))).toBe(cookie);
+  });
+
+  it("is ignored when it has been tampered with", async () => {
+    const { get } = setup();
+    for (const bad of ["kjunk", `k${KEY.toUpperCase()}`, `k${KEY}0`, `k<script>`]) {
+      const tampered = { cookie: `ep_cart=${bad}.${isbn(1)}:1` };
+      const response = await get("/checkout", tampered);
+      const key = keyOf(response);
+      expect(key, bad).toMatch(new RegExp(`^${UUID}$`));
+      expect(cookieOf(response), bad).toBe(`ep_cart=k${key}.${isbn(1)}:1`);
+      expect(await response.text(), bad).toContain(`name="key" value="${key}"`);
+    }
+  });
+
+  it("fits beside the longest cart", async () => {
+    const many = Array.from({ length: 30 }, (_, i) => ({ ...titles[0]!, isbn13: isbn(100 + i) }));
+    const { get } = setup({ titles: many });
+    const entries = many.map((t) => `${t.isbn13}:99`).join(".");
+    const capped = many.map((t) => `${t.isbn13}:${maxQuantity(t)}`).join(".");
+    const first = await get("/cart", { cookie: `ep_cart=k${KEY}.${entries}` });
+    expect(cookieOf(first)).toBe(`ep_cart=k${KEY}.${capped}`);
+    const full = `ep_cart=k${KEY}.${entries}`;
+    expect(full.length - "ep_cart=".length).toBeLessThan(1024);
+    const again = await get("/checkout", { cookie: cookieOf(first) });
+    expect(again.headers.get("set-cookie")).toBeNull();
+    expect(await again.text()).toContain(`name="key" value="${KEY}"`);
   });
 });

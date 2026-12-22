@@ -52,9 +52,10 @@ export function orderPort(ctx: TenantContext): OrderPort {
       // Placing an order leaves stock alone (the till takes it at sale), so a double-submitted form sees the same shelf.
       return ctx.sql.tx((): OrderResult => {
         // A repeated key is answered first: the order exists, whatever would now be refused.
-        const before = ctx.sql.get<{ reference: string; body: string }>("SELECT reference, body FROM shop_orders WHERE command_id = ?", order.idempotency_key);
+        const before = ctx.sql.get<{ reference: string; status: ShopOrderStatus; body: string }>("SELECT reference, status, body FROM shop_orders WHERE command_id = ?", order.idempotency_key);
         if (before) {
-          return { status: asked(JSON.parse(before.body) as OrderSubmission) === asked(order) ? "accepted" : "already_placed", reference: before.reference };
+          // One already collected or cancelled is not a new order, so the shopper is told it is the earlier one.
+          return { status: before.status === "open" && asked(JSON.parse(before.body) as OrderSubmission) === asked(order) ? "accepted" : "already_placed", reference: before.reference };
         }
         if (order.fulfilment.method === "shipping") return rejected("address_not_serviceable");
         const lines = order.lines.filter((line) => line.kind === "book");
