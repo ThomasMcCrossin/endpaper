@@ -210,7 +210,7 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
     const body = await screen!.value(ctx, shell(ctx, request, url.pathname), screen!.params, url, state);
     return body instanceof Response ? body : page(body, status);
   };
-  let prepared: ReturnType<NonNullable<Action["prepare"]>> = null;
+  let prepared: ReturnType<NonNullable<Action["prepare"]>> | null = null;
   try {
     prepared = found.value.prepare?.(ctx, values) ?? null;
     if (prepared) {
