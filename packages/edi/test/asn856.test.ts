@@ -337,7 +337,13 @@ describe("parse856 repeated HL numbers", () => {
   it("resolves no PO through a repeated order number", () => {
     const asn = parse([...order("2", "PO-1"), ...order("2", "PO-2"), ...item("3", "2"), ...item("4", "2")]);
     expect(pos(asn)).toEqual([null, null]);
-    expect(asn.findings.map((f) => f.code)).toEqual(["DUPLICATE_HL", "UNRESOLVED_PO", "UNRESOLVED_PO"]);
+    expect(asn.findings.map((f) => f.code)).toEqual(["DUPLICATE_HL", "UNRESOLVED_PO"]);
+  });
+
+  it("still reports wrong totals when hundreds of items are under a repeated number", () => {
+    const rows = [["BSN", "00", "SHIP-1001", "20260115", "1030", "0001"], ["DTM", "011", "20260115"], ["HL", "1", "", "S"],
+      ...order("2", "PO-1"), ...order("2", "PO-2"), ...Array.from({ length: 250 }, (_, i) => item(String(i + 3), "2")).flat(), ["CTT", "253", "999"]];
+    expect(codes(makeTx(rows))).toEqual(["DUPLICATE_HL", "UNRESOLVED_PO", "CTT"]);
   });
 
   const cartons = (po2: string, ...ids: string[]) => parse([

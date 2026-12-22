@@ -399,9 +399,10 @@ export function summarize855(poa: Edi855, transactionFindings: X12Finding[] = []
   // A substitution ships another item: the ordered ISBN is not coming for that quantity. AN and BC
   // mean a new edition or ISBN even when no identifier is sent. A substitute id naming the ordered
   // book itself (ISBN-10, hyphens) is not a substitution; one sent as a book number but unreadable as
-  // an ISBN is, so review sees it. Item numbers (VN, SK, UP, …) name no other book.
+  // an ISBN is, so review sees it. An item number (VN, SK, UP, …) names a book only when it is an ISBN-13.
   // Cancelled copies are never substituted: another book named on them is only a suggestion.
-  const otherBooks = (l: Edi855Line, a: Edi855Ack) => a.substitutes.filter((x) => { const isbn = pickIsbn13([x]); return ISBN_QUALIFIERS.includes(x.qualifier) && (isbn === null || isbn !== l.isbn13); });
+  const bookOf = (x: Edi855Ack["substitutes"][number]) => pickIsbn13([ISBN_QUALIFIERS.includes(x.qualifier) ? x : { qualifier: "EN", id: x.id }]);
+  const otherBooks = (l: Edi855Line, a: Edi855Ack) => a.substitutes.filter((x) => { const isbn = bookOf(x); return isbn === null ? ISBN_QUALIFIERS.includes(x.qualifier) : isbn !== l.isbn13; });
   const substituted = (l: Edi855Line) => l.acks.filter((a) => a.effect !== "cancelled"
     && ((a.cbisac && SUBSTITUTION_CODES.includes(a.code)) || otherBooks(l, a).length > 0));
 
@@ -452,13 +453,13 @@ export function summarize855(poa: Edi855, transactionFindings: X12Finding[] = []
       add("warning", "SUBSTITUTION", `Line ${no} (${l.isbn13 ?? "no ISBN"}): ${a.qty ?? "?"} ${a.code ? `(${a.code}) ` : ""}will come as ${sub} instead. They are not expected under the ordered ISBN; add the substitute on review if you accept it.`, line);
     }
     for (const a of l.acks.filter((a) => !subs.includes(a))) {
-      const items = a.substitutes.filter((x) => !ISBN_QUALIFIERS.includes(x.qualifier)).map((x) => `${x.wire} ${x.id}`);
+      const items = a.substitutes.filter((x) => !ISBN_QUALIFIERS.includes(x.qualifier) && bookOf(x) === null).map((x) => `${x.wire} ${x.id}`);
       if (items.length) add("warning", "ITEM_NUMBER", `Line ${no} (${l.isbn13 ?? "no ISBN"}): ${a.qty ?? "?"}${a.code ? ` (${a.code})` : ""} also named ${items.join(", ")}. ${items.length === 1 ? "That is not an ISBN" : "Those are not ISBNs"}, so the copies are not counted as a substitution.`, line);
     }
-    const isbnList = (ids: Edi855Ack["substitutes"]) => [...new Set(ids.map((x) => pickIsbn13([x])).filter((x): x is string => x !== null))];
+    const isbnList = (ids: Edi855Ack["substitutes"]) => [...new Set(ids.map(bookOf).filter((x): x is string => x !== null))];
     const suggestions = l.acks.filter((a) => a.effect === "cancelled").map((a) => ({ a, others: otherBooks(l, a) })).filter((s) => s.others.length > 0);
     for (const { a, others } of suggestions) {
-      const named = [...new Set(others.map((x) => { const isbn = pickIsbn13([x]); return isbn ? `ISBN ${isbn}` : `${x.wire} ${x.id}`; }))].join(", ");
+      const named = [...new Set(others.map((x) => { const isbn = bookOf(x); return isbn ? `ISBN ${isbn}` : `${x.wire} ${x.id}`; }))].join(", ");
       add("warning", "SUGGESTION", `Line ${no} (${l.isbn13 ?? "no ISBN"}): ${a.qty ?? "?"}${a.code ? ` (${a.code})` : ""} cancelled, so nothing is coming. The supplier suggests ${named}; order it separately if wanted.`, line);
     }
     const substituteIsbns = isbnList(subs.flatMap((a) => a.substitutes));

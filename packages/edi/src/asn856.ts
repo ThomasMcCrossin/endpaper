@@ -180,6 +180,7 @@ export function parse856(tx: X12Transaction, profile: { ca_is_sscc?: boolean } =
   // When every order HL names the same single PO there is no doubt which one an item is on.
   const orders = out.nodes.filter(n => n.level === "O");
   const orderPos = new Set(orders.flatMap(n => n.po_references));
+  const unresolved = new Set<string>();
   const onlyPo = orders.every(n => n.po_references.length) && orderPos.size === 1 ? [...orderPos] : [];
   for (const n of out.nodes) {
     if (n.level !== "S" && !n.parent_id) issue("DISCONNECTED_HL", "Non-shipment HL has no parent.", n.start);
@@ -200,10 +201,14 @@ export function parse856(tx: X12Transaction, profile: { ca_is_sscc?: boolean } =
       const counts = nodeSegments.get(n.occurrence)!;
       if (counts.lin !== 1 || counts.sn1 !== 1) issue("ITEM_STRUCTURE", "Each item HL requires exactly one LIN and SN1.", n.start);
       for (const i of n.items) {
-        let order: AsnNode | undefined = n; let depth = 0, ambiguous = false;
-        while (order && order.level !== "O" && depth++ < ASN_LIMITS.depth) { ambiguous ||= repeated.has(order.parent_id); order = unique.get(order.parent_id); }
-        const pos = new Set(i.po_overrides.length ? i.po_overrides : ambiguous ? onlyPo : order?.po_references ?? []);
-        if (pos.size !== 1) issue("UNRESOLVED_PO", "Item PO context is ambiguous or missing; no default is guessed.", n.start);
+        let order: AsnNode | undefined = n; let depth = 0, ambiguous: string | null = null;
+        while (order && order.level !== "O" && depth++ < ASN_LIMITS.depth) { if (repeated.has(order.parent_id)) ambiguous = order.parent_id; order = unique.get(order.parent_id); }
+        const pos = new Set(i.po_overrides.length ? i.po_overrides : ambiguous !== null ? onlyPo : order?.po_references ?? []);
+        if (pos.size !== 1 && ambiguous !== null && !i.po_overrides.length) {
+          // Once for each repeated number: hundreds of items under it must not crowd out other findings.
+          if (!unresolved.has(ambiguous)) issue("UNRESOLVED_PO", `HL ${ambiguous} repeats, so the PO of the items under it is not known; no default is guessed.`, n.start);
+          unresolved.add(ambiguous);
+        } else if (pos.size !== 1) issue("UNRESOLVED_PO", "Item PO context is ambiguous or missing; no default is guessed.", n.start);
         else i.po_number = [...pos][0]!;
       }
     }
