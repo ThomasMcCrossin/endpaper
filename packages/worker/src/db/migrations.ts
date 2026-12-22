@@ -185,8 +185,10 @@ const V3 = [
   ) WITHOUT ROWID`,
   // Copies counted against an order. Kept apart from order_facts, which holds only what documents say.
   `CREATE TABLE order_received (order_id TEXT NOT NULL, isbn13 TEXT NOT NULL, received INTEGER NOT NULL, PRIMARY KEY (order_id, isbn13)) WITHOUT ROWID`,
-  // Orders that may still have books to count. The open-order list repeats this condition exactly.
-  `CREATE INDEX orders_receivable ON orders (id) WHERE status IN ('sent', 'acknowledged', 'shipping', 'invoiced')`,
+  // 1 once nothing is left to count, which a billing difference can keep from being complete.
+  `ALTER TABLE orders ADD COLUMN counted INTEGER NOT NULL DEFAULT 0`,
+  // Orders with books still to count. The open-order list repeats this condition exactly.
+  `CREATE INDEX orders_receivable ON orders (id) WHERE counted = 0 AND status IN ('sent', 'acknowledged', 'shipping', 'invoiced')`,
 ];
 
 export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3];

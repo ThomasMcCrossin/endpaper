@@ -185,6 +185,28 @@ describe("receiving deliveries in the Workers runtime", () => {
     expect(browser.path).toBe(receipt);
     expect(browser.html).toContain("This count was already recorded, so nothing was added again.");
     expect((await stock())[A]).toBe(before + 2);
+
+    // The same used form with another number can never be saved, so it leads back to the list and a fresh one.
+    browser.html = filled;
+    await browser.submit("/admin/receiving", { "lines.0.quantity": "1" });
+    expect(browser.path).toBe("/admin/receiving");
+    expect(browser.html).toContain("already used for a different count");
+    expect((await stock())[A]).toBe(before + 2);
+  });
+
+  it("explains a stale form for an order that has since been finished", async () => {
+    const order = await draft(manual, "NL-3006", [line(A, "Tides of Fundy", 1)]);
+    await send(manual, order);
+    const browser = new Browser(app, store.origin);
+    await browser.visit("/admin/login");
+    await browser.submit("/admin/login", { key: store.owner_key });
+    await browser.visit(`/admin/receiving/${order}`);
+    ok(await store.post("/receiving", { command_id: "count-0006", order_id: order, lines: [{ isbn13: A, quantity: 1 }] }));
+    const before = await stock();
+    await browser.submit("/admin/receiving", { "lines.0.quantity": "1" });
+    expect(browser.path).toBe("/admin/receiving");
+    expect(browser.html).toContain("Problem: PO NL-3006 is complete.");
+    expect(await stock()).toEqual(before);
   });
 
   it("counts a delivery without an order, and does not ignore a book typed without a quantity", async () => {

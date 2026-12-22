@@ -30,6 +30,8 @@ export interface Action {
   run(ctx: TenantContext, params: Params, input: Input): Promise<Outcome> | Outcome;
   /** Turn form fields into the JSON the API takes. Without one the form's fields are the input. */
   form?: (tree: FormTree, params: Params) => Input;
+  /** Where a 409 leads, when showing the same form again could never help. */
+  onConflict?: string;
   /** Put errors about the input back on the form fields they came from. */
   formErrors?: (tree: FormTree, fields: Record<string, string>, params: Params) => Record<string, string>;
 }
@@ -216,7 +218,7 @@ export const ACTIONS: readonly Action[] = [
   { path: "/edi/acks/:id/waive", run: async (ctx, { id }) => { await waiveObligation(ctx, id!); return done(null, "/admin/edi", "No receipt will be sent."); } },
 
   {
-    path: "/receiving", form: countInput, formErrors: countErrors,
+    path: "/receiving", form: countInput, formErrors: countErrors, onConflict: "/admin/receiving",
     run: (ctx, _params, input) => {
       const result = receiveCount(ctx, input);
       const { id, unit_count } = result.receipt;

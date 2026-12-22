@@ -9,7 +9,7 @@ import { nowIso, type TenantContext } from "./context.ts";
 import { cursorId, type PageRequest, pageLimit, toPage } from "./db/store.ts";
 import { orderLines, type OrderRow, readOrderRow } from "./edi/orders.ts";
 import { invalid, parseInput } from "./edi/partners.ts";
-import { lineProgress, receivedCopies, recomputeOrder } from "./edi/reconcile.ts";
+import { lineProgress, receivedCopies, recomputeOrder, substitutesToCome } from "./edi/reconcile.ts";
 import { AppError, conflict, notFound } from "./errors.ts";
 
 const NOTHING_COUNTED = "Enter how many copies you counted for at least one book.";
@@ -131,7 +131,7 @@ type NamedOrderRow = OrderRow & { partner_name: string };
 const NAMED = "SELECT *, (SELECT name FROM partners WHERE partners.id = orders.partner_id) AS partner_name FROM orders";
 /** Written exactly as in the partial index, or SQLite will not use it. */
 const RECEIVABLE: readonly OrderStatus[] = ["sent", "acknowledged", "shipping", "invoiced"];
-const RECEIVABLE_SQL = `status IN (${RECEIVABLE.map((status) => `'${status}'`).join(", ")})`;
+const RECEIVABLE_SQL = `counted = 0 AND status IN (${RECEIVABLE.map((status) => `'${status}'`).join(", ")})`;
 
 function openOrder(ctx: TenantContext, row: NamedOrderRow): OpenOrder {
   const progress = lineProgress(ctx, row.id);
@@ -159,7 +159,7 @@ function openOrder(ctx: TenantContext, row: NamedOrderRow): OpenOrder {
   return {
     id: row.id, partner_id: row.partner_id, partner_name: row.partner_name, po_number: row.po_number, order_date: row.order_date, status: row.status,
     ordered: total((line) => line.ordered), expected: hasNotice ? total((line) => line.expected ?? 0) : null,
-    received: total((line) => line.received), outstanding: total((line) => line.outstanding),
+    received: total((line) => line.received), outstanding: total((line) => line.outstanding) + substitutesToCome(ordered, progress, received),
     shipments: ctx.sql.all<OpenOrder["shipments"][number]>(
       `SELECT s.transaction_id, s.shipment_id, s.carton_count FROM transaction_orders o CROSS JOIN transactions t ON t.id = o.transaction_id
        CROSS JOIN shipments s ON s.transaction_id = t.id WHERE o.order_id = ? AND t.status = 'applied' ORDER BY o.transaction_id`,
@@ -173,10 +173,7 @@ function openOrder(ctx: TenantContext, row: NamedOrderRow): OpenOrder {
 export function listOpenOrders(ctx: TenantContext, request: PageRequest = {}): Page<OpenOrder> {
   const limit = pageLimit({ limit: request.limit ?? 20 });
   const rows = ctx.sql.all<NamedOrderRow>(
-    `${NAMED} INDEXED BY orders_receivable WHERE ${RECEIVABLE_SQL} AND id < ? AND EXISTS (
-       SELECT 1 FROM order_lines l LEFT JOIN order_received r ON r.order_id = l.order_id AND r.isbn13 = l.isbn13
-       WHERE l.order_id = orders.id AND coalesce(r.received, 0) < l.qty
-     ) ORDER BY id DESC LIMIT ?`,
+    `${NAMED} INDEXED BY orders_receivable WHERE ${RECEIVABLE_SQL} AND id < ? ORDER BY id DESC LIMIT ?`,
     cursorId(request), limit + 1,
   );
   return toPage(rows, limit, (row) => openOrder(ctx, row));

@@ -76,7 +76,7 @@ export interface DirectoryEntry {
 
 /**
  * draft -> frozen (its 850 bytes are fixed) -> sent -> acknowledged -> shipping -> invoiced -> complete.
- * Documents move an order as far as invoiced. Only counting the books makes it complete.
+ * Documents move an order as far as invoiced. Counting the books makes it complete, unless every copy was cancelled.
  * A cancelled interchange returns its orders to draft.
  */
 export type OrderStatus = "draft" | "frozen" | "sent" | "acknowledged" | "shipping" | "invoiced" | "complete" | "rejected";
@@ -321,6 +321,7 @@ export interface OpenOrder {
   ordered: number;
   expected: number | null;
   received: number;
+  /** The lines' copies still to come, and substitutes not yet counted. */
   outstanding: number;
   shipments: { transaction_id: string; shipment_id: string; carton_count: number }[];
   lines: OpenOrderLine[];

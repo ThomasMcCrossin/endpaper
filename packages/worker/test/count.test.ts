@@ -6,6 +6,7 @@ import { ingestFile } from "../src/edi/inbound.ts";
 import { createOrder, getOrder } from "../src/edi/orders.ts";
 import { freezeOrders, releaseOutbound } from "../src/edi/outbound.ts";
 import { activatePartner, createPartner } from "../src/edi/partners.ts";
+import { recomputeOrder } from "../src/edi/reconcile.ts";
 import { AppError } from "../src/errors.ts";
 import { formTree } from "../src/http.ts";
 import { getOpenOrder, getReceipt, listOpenOrders, receiveCount } from "../src/receiving.ts";
@@ -225,11 +226,36 @@ describe("counting a delivery", () => {
     draft([[A, 1]]);
     // Counted in full but not complete: nothing left to count.
     const counted = sent([[A, 1]]);
-    ctx.sql.run("INSERT INTO order_received (order_id, isbn13, received) VALUES (?, ?, 1)", counted, A);
+    ctx.sql.run("UPDATE orders SET counted = 1 WHERE id = ?", counted);
     const first = listOpenOrders(ctx, { limit: 2 });
     expect(first.items.map((order) => order.id)).toEqual([ids[2], ids[1]]);
     const second = listOpenOrders(ctx, { limit: 2, cursor: first.next_cursor });
     expect([second.items.map((order) => order.id), second.next_cursor]).toEqual([[ids[0]], null]);
+  });
+
+  it("counts a substitute against the order whose book it replaces", async () => {
+    const { ctx, sent } = await setup();
+    add(ctx, A);
+    add(ctx, B);
+    const id = sent([[A, 1]]);
+    ctx.sql.run("INSERT INTO order_facts (order_id, transaction_id, ordinal, st01, isbn13, substituted) VALUES (?, 't1', 0, '855', ?, 1)", id, A);
+    recomputeOrder(ctx, id);
+    expect(listOpenOrders(ctx).items).toMatchObject([{ id, status: "acknowledged", outstanding: 1, lines: [{ outstanding: 0 }] }]);
+    receiveCount(ctx, { command_id: "c1", order_id: id, lines: [{ isbn13: B, quantity: 1 }] });
+    expect(getOrder(ctx, id).status).toBe("complete");
+  });
+
+  it("stops listing an order whose remaining copies were cancelled, even while its bill is disputed", async () => {
+    const { ctx, sent } = await setup();
+    add(ctx, A);
+    const id = sent([[A, 3]]);
+    ctx.sql.run("INSERT INTO order_facts (order_id, transaction_id, ordinal, st01, isbn13, shipping, cancelled) VALUES (?, 't1', 0, '855', ?, 1, 2)", id, A);
+    ctx.sql.run("INSERT INTO order_facts (order_id, transaction_id, ordinal, st01, isbn13, invoiced, currency) VALUES (?, 't2', 0, '810', ?, 1, 'USD')", id, A);
+    recomputeOrder(ctx, id);
+    expect(listOpenOrders(ctx).items).toMatchObject([{ id, outstanding: 1 }]);
+    receiveCount(ctx, { command_id: "c1", order_id: id, lines: [{ isbn13: A, quantity: 1 }] });
+    expect(getOrder(ctx, id).status).toBe("invoiced");
+    expect(listOpenOrders(ctx).items).toEqual([]);
   });
 
   it("reads the filled rows of the count form", () => {

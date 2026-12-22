@@ -214,6 +214,7 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
     return redirect(outcome.next, "ok", outcome.notice);
   } catch (error) {
     if (!(error instanceof AppError)) throw error;
+    if (error.status === 409 && found.value.onConflict) return redirect(found.value.onConflict, "error", error.message);
     // An action with a screen at its own route is a form: show it again with what was typed. Others are buttons.
     const own = SCREENS.find(([pattern]) => pattern === found.value.path);
     const screen = own && find([own], path);
