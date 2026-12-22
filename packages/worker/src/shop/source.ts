@@ -16,8 +16,8 @@ const SHELF_ORDER = "ORDER BY in_stock DESC, publication_date DESC, id DESC";
 /** Binding text is free-form in imports, so compare it without case, spaces or hyphens. */
 function format(text: string | null): BookFormat {
   const name = (text ?? "").toLowerCase().replace(/[\s-]/g, "");
-  if (/^(hardcover|hardback|cloth|librarybinding)$/.test(name)) return "hardcover";
-  if (/^(paperback|softcover|tradepaper(back)?|massmarket.*)$/.test(name)) return "paperback";
+  if (/^(hardcover|hardback|hc|hb|cloth|librarybinding)$/.test(name)) return "hardcover";
+  if (/^(paperback|softcover|pb|tp|tpb|mmb|mmpb|tradepaper(back)?|massmarket.*)$/.test(name)) return "paperback";
   if (name === "boardbook") return "board_book";
   return /audio|cd|mp3/.test(name) ? "audiobook" : "other";
 }

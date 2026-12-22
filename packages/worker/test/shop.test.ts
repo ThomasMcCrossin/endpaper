@@ -84,9 +84,9 @@ describe("storefront source", () => {
 
   it("maps binding text", async () => {
     const { ctx, source } = shop();
-    const cases = [["Library Binding", "hardcover"], ["Mass Market Paperback", "paperback"], ["Board book", "board_book"], ["MP3 CD", "audiobook"], ["Calendar", "other"]] as const;
+    const cases = [["Library Binding", "hardcover"], ["Mass Market Paperback", "paperback"], ["Board book", "board_book"], ["MP3 CD", "audiobook"], ["Calendar", "other"], ["PB", "paperback"], ["HC", "hardcover"]] as const;
     for (const [i, [text, expected]] of cases.entries()) {
-      const isbn13 = ["9780000000040", "9780000000057", "9780000000064", "9780000000071", "9780000000088"][i]!;
+      const isbn13 = ["9780000000040", "9780000000057", "9780000000064", "9780000000071", "9780000000088", "9780000000095", "9780000000101"][i]!;
       add(ctx, isbn13, { format: text });
       expect((await source.getTitle(isbn13))!.format, text).toBe(expected);
     }
