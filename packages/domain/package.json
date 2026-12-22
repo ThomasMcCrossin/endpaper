@@ -1,9 +1,21 @@
 {
   "name": "@endpaper/domain",
   "version": "0.1.0",
+  "private": true,
   "type": "module",
   "license": "AGPL-3.0-only",
   "description": "Pure TypeScript Canadian retail money primitives, 13-jurisdiction sales-tax engine, and printed-book tax classifier",
+  "author": "Endpaper contributors",
+  "homepage": "https://github.com/ThomasMcCrossin/endpaper/tree/main/packages/domain#readme",
+  "bugs": "https://github.com/ThomasMcCrossin/endpaper/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ThomasMcCrossin/endpaper.git",
+    "directory": "packages/domain"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
   "exports": {
     ".": "./src/index.ts"
   },
@@ -13,6 +25,6 @@
   },
   "devDependencies": {
     "typescript": "^5.9.0",
-    "vitest": "^3.2.0"
+    "vitest": "^5.1.2"
   }
 }

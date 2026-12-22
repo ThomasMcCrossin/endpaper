@@ -118,10 +118,10 @@ describe("parse810 and invoice810Arithmetic", () => {
     expect(invoice.invoice_number).toBe("INV-1001");
     expect(invoice.currency).toBe("CAD");
     expect(invoice.lines).toHaveLength(2);
-    expect(invoice.lines[0].isbn13).toBe(ISBN_A);
-    expect(invoice.lines[1].isbn13).toBe(ISBN_B);
-    expect(invoice.lines[0].rounded_extension_cents).toBe("4000");
-    expect(invoice.lines[1].rounded_extension_cents).toBe("1285");
+    expect(invoice.lines[0]!.isbn13).toBe(ISBN_A);
+    expect(invoice.lines[1]!.isbn13).toBe(ISBN_B);
+    expect(invoice.lines[0]!.rounded_extension_cents).toBe("4000");
+    expect(invoice.lines[1]!.rounded_extension_cents).toBe("1285");
     expect(invoice.total_cents).toBe("5549");
 
     const arithmetic = invoice810Arithmetic(invoice);
@@ -136,8 +136,8 @@ describe("parse810 and invoice810Arithmetic", () => {
     const invoice = parse810Rows(freightRows("2.25", "0.25", "4725"));
     expect(invoice.findings).toEqual([]);
     expect(invoice.sacs).toHaveLength(1);
-    expect(invoice.sacs[0].treatment).toBe("additive_freight");
-    expect(invoice.sacs[0].amount_cents).toBe("500");
+    expect(invoice.sacs[0]!.treatment).toBe("additive_freight");
+    expect(invoice.sacs[0]!.amount_cents).toBe("500");
 
     const unresolved = invoice810Arithmetic(invoice);
     expect(unresolved.ready_for_review).toBe(false);
@@ -212,7 +212,7 @@ describe("parse810 and invoice810Arithmetic", () => {
       ["CTT", "1", "3"],
     ]);
     expect(invoice.findings).toEqual([]);
-    const line = invoice.lines[0];
+    const line = invoice.lines[0]!;
     expect(line.extension).toEqual({ numerator: "173913", denominator: "5000" });
     expect(line.rounded_extension_cents).toBe("3478");
 

@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Please report security issues privately using **GitHub Security Advisories** on `ThomasMcCrossin/endpaper`. Do not open public issues, pull requests, or discussions for security bugs.
+Please report security issues privately with GitHub's [private vulnerability reporting](https://github.com/ThomasMcCrossin/endpaper/security/advisories/new). Do not open public issues, pull requests, or discussions for security bugs.
 
 Include:
 
@@ -21,7 +21,7 @@ Security-relevant areas include:
 - Input validation for SAN, SSCC-18, ISBN-13, and numeric fields
 - Checksum and validation logic correctness
 - Exact-rational arithmetic correctness for invoices and reconciliation
-- Future Worker/Durable Object tenant isolation and authentication boundaries
+- Isolation between stores in the Worker and its Durable Objects, and the sign-in and session boundary
 
 ## EDI parser hardening
 

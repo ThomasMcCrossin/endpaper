@@ -70,9 +70,9 @@ const replies = (config: VirtualPartnerConfig, orders?: Edi850Order[]) => exchan
 const faulty = (faults: VirtualPartnerFaults, orders?: Edi850Order[]) => replies({ faults }, orders);
 const ofType = (files: Reply[], type: string) => files.filter((file) => file.type === type);
 const types = (files: Reply[]) => files.map((file) => file.type);
-const transactions = (file: Reply) => parseX12(file.text).interchanges[0].groups[0].transactions;
-const usage = (file: Reply) => parseX12(file.text).interchanges[0].usage;
-const control = (file: Reply) => parseX12(file.text).interchanges[0].isa13;
+const transactions = (file: Reply) => parseX12(file.text).interchanges[0]!.groups[0]!.transactions;
+const usage = (file: Reply) => parseX12(file.text).interchanges[0]!.usage;
+const control = (file: Reply) => parseX12(file.text).interchanges[0]!.isa13;
 const invoices = (file: Reply) => transactions(file).map((tx) => parse810(tx));
 const notices = (file: Reply) => transactions(file).map((tx) => parse856(tx));
 const acknowledgements = (file: Reply) => transactions(file).map((tx) => parse855(tx));
@@ -82,7 +82,7 @@ function withoutControls(file: Reply): string {
   const positions: Record<string, number[]> = { ISA: [13], GS: [6], ST: [2], SE: [2], GE: [2], IEA: [2] };
   return file.text.split("\n").map((segment) => {
     const elements = segment.split("*");
-    for (const position of positions[elements[0]] ?? []) elements[position] = "#";
+    for (const position of positions[elements[0]!] ?? []) elements[position] = "#";
     return elements.join("*");
   }).join("\n");
 }
@@ -134,16 +134,16 @@ describe("VirtualPartnerTransport faults", () => {
       "997-PO-1.edi", "855-PO-1.edi", "856-PO-1.edi", "810-PO-1.edi", "810-PO-1-CORRECTED.edi",
     ]);
     expect(files.slice(0, 3).map((file) => file.text)).toEqual(normal.slice(0, 3).map((file) => file.text));
-    const [first, second] = ofType(files, "810");
-    const [wrong] = invoices(first);
-    const [right] = invoices(second);
+    const [first, second] = ofType(files, "810") as [Reply, Reply];
+    const wrong = invoices(first)[0]!;
+    const right = invoices(second)[0]!;
     expect(right.invoice_number).toBe(wrong.invoice_number);
     expect(Number(wrong.total_cents) - Number(right.total_cents)).toBe(525); // $5.00 and its 5% GST
-    expect([wrong.sacs[0].amount_cents, right.sacs[0].amount_cents]).toEqual(["1750", "1250"]);
+    expect([wrong.sacs[0]!.amount_cents, right.sacs[0]!.amount_cents]).toEqual(["1750", "1250"]);
     expect([wrong.purpose, right.purpose, wrong.transaction_type, right.transaction_type]).toEqual(["", "", "", ""]);
     balances(first);
     balances(second);
-    expect(withoutControls(second)).toBe(withoutControls(ofType(normal, "810")[0]));
+    expect(withoutControls(second)).toBe(withoutControls(ofType(normal, "810")[0]!));
     expect(control(second)).not.toBe(control(first));
   });
 
@@ -151,34 +151,34 @@ describe("VirtualPartnerTransport faults", () => {
     const normal = await replies({});
     const files = await faulty({ omitShipNotice: true });
     expect(types(files)).toEqual(["997", "855", "810"]);
-    for (const file of files) expect(withoutControls(file)).toBe(withoutControls(ofType(normal, file.type)[0]));
+    for (const file of files) expect(withoutControls(file)).toBe(withoutControls(ofType(normal, file.type)[0]!));
   });
 
   it("ships one copy fewer than the 855 promised", async () => {
     const normal = await replies({});
     const files = await faulty({ shortShipment: true });
-    expect(ofType(files, "855")[0].text).toBe(ofType(normal, "855")[0].text);
-    const [asn] = notices(ofType(files, "856")[0]);
+    expect(ofType(files, "855")[0]!.text).toBe(ofType(normal, "855")[0]!.text);
+    const asn = notices(ofType(files, "856")[0]!)[0]!;
     expect(asn.items.map((item) => item.announced_qty)).toEqual([3, 3]);
     expect(asn.ctt).toEqual({ hl_count: 5, quantity: 6 });
-    const [invoice] = invoices(ofType(files, "810")[0]);
+    const invoice = invoices(ofType(files, "810")[0]!)[0]!;
     expect(invoice.lines.map((entry) => entry.quantity)).toEqual(["3", "3"]);
     expect([invoice.ctt_lines, invoice.ctt_units]).toEqual(["2", "6"]);
     // 6 copies at $15.00 and $12.50 freight, plus 5% GST.
     expect(invoice.total_cents).toBe("10763");
-    balances(ofType(files, "810")[0]);
+    balances(ofType(files, "810")[0]!);
   });
 
   it("drops the first single-copy line when no line ships two", async () => {
     const transport = partner({ faults: { shortShipment: true }, backorderByIsbn: { [WINTER]: 1 } });
     // The first line is wholly backordered, so the first that ships is the second.
     const files = await exchange(transport, [order("PO-1", [line(WINTER, 1), line(CEDAR, 1), line(GUIDE, 1)])]);
-    const [asn] = notices(ofType(files, "856")[0]);
+    const asn = notices(ofType(files, "856")[0]!)[0]!;
     expect(asn.items.map((item) => item.isbn13)).toEqual([GUIDE]);
     expect(asn.ctt).toEqual({ hl_count: 4, quantity: 1 });
-    const [invoice] = invoices(ofType(files, "810")[0]);
+    const invoice = invoices(ofType(files, "810")[0]!)[0]!;
     expect([invoice.ctt_lines, invoice.ctt_units]).toEqual(["1", "1"]);
-    balances(ofType(files, "810")[0]);
+    balances(ofType(files, "810")[0]!);
     expect(transport.getRunRecord().faults.shortShipment.injections).toEqual([
       { po_number: "PO-1", detail: `ISBN ${CEDAR}: acknowledged 1, shipped 0` },
     ]);
@@ -201,7 +201,7 @@ describe("VirtualPartnerTransport faults", () => {
       "810-BATCH-000000042.edi", "810-BATCH-000000042-CORRECTED.edi",
     ]);
     expect(files.map(usage)).toEqual(["P", "P", "P", "P"]);
-    const [, poa, first, second] = files;
+    const [poa, first, second] = [files[1]!, files[2]!, files[3]!];
     expect(acknowledgements(poa).map((ack) => ack.po_number)).toEqual(["PO-1", "PO-2", "PO-3"]);
     expect(invoices(second).map((invoice) => [invoice.default_po, invoice.ctt_units])).toEqual([["PO-1", "6"], ["PO-3", "1"]]);
     expect(invoices(first).map((invoice) => invoice.invoice_number))
@@ -233,16 +233,16 @@ describe("run record", () => {
     const before = transport.getRunRecord();
     const tampered = transport.getRunRecord();
     tampered.partner.name = "Someone Else";
-    tampered.interchanges[0].po_numbers.push("PO-X");
+    tampered.interchanges[0]!.po_numbers.push("PO-X");
     tampered.interchanges.length = 0;
     tampered.faults.shortShipment.enabled = false;
-    tampered.faults.shortShipment.injections[0].detail = "nothing";
+    tampered.faults.shortShipment.injections[0]!.detail = "nothing";
     expect(transport.getRunRecord()).toEqual(before);
   });
 
   it("prints a whole run", async () => {
     const transport = partner({ faults: { omitShipNotice: true, shortShipment: true } });
-    const [ack, poa] = await exchange(transport);
+    const [ack, poa] = await exchange(transport) as [Reply & { id: string }, Reply & { id: string }];
     await transport.settle(ack.id, { outcome: "accepted" });
     await transport.settle(poa.id, { outcome: "rejected", note: "Held for review." });
     expect(formatRunRecord(transport.getRunRecord())).toBe(`Practice partner run record
@@ -288,7 +288,7 @@ Outcomes
 
   it("keeps a note or name with newlines on one line", async () => {
     const transport = partner();
-    const [ack] = await exchange(transport);
+    const [ack] = await exchange(transport) as [Reply & { id: string }];
     await transport.settle(ack.id, { outcome: "archived", note: "first\r\nsecond\tthird\u001b[31m\n" });
     const record = transport.getRunRecord();
     record.partner.name = "Maple\u2028Books"; // an envelope refuses such a name, a hand-built record need not

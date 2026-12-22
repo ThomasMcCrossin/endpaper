@@ -3,6 +3,8 @@
 // One ISA/GS envelope may carry many ST/SE sets. Each is staged under its own control numbers with
 // only its own framing errors, so one damaged transaction never holds back its siblings. A 997
 // answers for framing alone: what a document says stays on its own findings for a person to settle.
+// Only interchange version 00401 and group version 004010 are read; anything else is an error and
+// the group is rejected. Findings stay capped as parseX12 caps them; the cap never changes a code.
 import { parse856, type Edi856 } from "./asn856.ts";
 import {
   parse997, type AckSegmentError, type AckTransaction, type Edi997,
@@ -13,7 +15,7 @@ import { parse850, type Edi850Parsed } from "./po850.ts";
 import { parse855, type Edi855 } from "./poa855.ts";
 import { EDI_DOCUMENT_TYPES, type EdiDocumentType } from "./transports/types.ts";
 import {
-  parseX12, type X12Finding, type X12Group, type X12Interchange, type X12Transaction,
+  MAX_FINDING_TEXT, MAX_X12_FINDINGS, parseX12, tooManyIssues, type X12Finding, type X12Group, type X12Interchange, type X12Transaction,
 } from "./x12.ts";
 
 export const FUNCTIONAL_IDS: Readonly<Record<EdiDocumentType, string>> = {
@@ -97,11 +99,11 @@ function findingsWithin(sorted: readonly LocatedFinding[], start: number, end: n
   let low = 0, high = sorted.length;
   while (low < high) {
     const mid = (low + high) >> 1;
-    if (sorted[mid].offset < start) low = mid + 1;
+    if (sorted[mid]!.offset < start) low = mid + 1;
     else high = mid;
   }
   const found: LocatedFinding[] = [];
-  for (let i = low; i < sorted.length && sorted[i].offset < end; i++) found.push(sorted[i]);
+  for (let i = low; i < sorted.length && sorted[i]!.offset < end; i++) found.push(sorted[i]!);
   return found;
 }
 
@@ -121,19 +123,20 @@ export function stageInterchanges(bytes: Uint8Array): StagedFile {
   const parsed = parseX12(bytes);
   const findings = [...parsed.findings];
   let ok = parsed.ok;
+  let dropped = false;
+  const report = (code: string, message: string, offset: number) => {
+    ok = false;
+    if (findings.length < MAX_X12_FINDINGS) findings.push({ severity: "error", code, message: message.slice(0, MAX_FINDING_TEXT), offset });
+    else dropped = true;
+  };
   const seenIsa = new Set<string>();
   for (const interchange of parsed.interchanges) {
     const identity = `${interchange.sender_id}/${interchange.isa13}`;
-    if (seenIsa.has(identity)) {
-      findings.push({
-        severity: "error",
-        code: "DUPLICATE_ISA13",
-        message: `Interchange control ${interchange.isa13} from ${interchange.sender_id} repeats in one file.`,
-        offset: interchange.start,
-      });
-      ok = false;
-    }
+    if (seenIsa.has(identity))
+      report("DUPLICATE_ISA13", `Interchange control ${interchange.isa13} from ${interchange.sender_id} repeats in one file.`, interchange.start);
     seenIsa.add(identity);
+    if (interchange.isa12 !== "00401")
+      report("ISA12", `The interchange version (ISA12) is '${interchange.isa12}'; only 00401 can be read.`, interchange.start);
   }
 
   const groups: StagedGroup[] = [];
@@ -147,6 +150,10 @@ export function stageInterchanges(bytes: Uint8Array): StagedFile {
       const groupErrors = groupSyntaxErrors(inGroup);
       // The parser reports only the repeat, but a 997 could not say which of the two it answers.
       if (controlUses.get(group.gs06)! > 1 && !groupErrors.includes("6")) groupErrors.push("6");
+      if (group.gs08 !== "004010")
+        report("GS08", `The group version (GS08) is '${group.gs08}'; only 004010 can be read.`, group.start);
+      // A wrong ISA12 rejects its groups too, so that no 997 accepts anything from that interchange.
+      if (group.gs08 !== "004010" || interchange.isa12 !== "00401") groupErrors.push("2");
       const duplicateSt02 = new Set<string>();
       for (const tx of group.transactions) {
         if (findingsWithin(inGroup, tx.start, tx.end).some((finding) => finding.code === "DUPLICATE_ST02")) duplicateSt02.add(tx.st02);
@@ -158,14 +165,14 @@ export function stageInterchanges(bytes: Uint8Array): StagedFile {
         for (const finding of findingsWithin(inGroup, tx.start, tx.end)) {
           if (finding.code === "SE02") add("3");
           else if (finding.code === "SE01") add("4");
+          else if (finding.code === "MISSING_SE") add("2");
           else if (finding.code === "ST02") add("7");
         }
         if (duplicateSt02.has(tx.st02)) add("23");
         const supported = SUPPORTED.includes(tx.st01);
         if (!/^\d{3}$/.test(tx.st01) || (supported && FUNCTIONAL_IDS[tx.st01 as EdiDocumentType] !== group.gs01)) {
           add("6");
-          ok = false;
-          findings.push({ severity: "error", code: "ST01", message: `ST01 '${tx.st01}' does not belong in a ${group.gs01} group.`, offset: tx.start });
+          report("ST01", `ST01 '${tx.st01}' does not belong in a ${group.gs01} group.`, tx.start);
         } else if (!supported) add("1");
         const document = parseDocument(tx, interchange);
         const staged: StagedTransaction = {
@@ -185,6 +192,7 @@ export function stageInterchanges(bytes: Uint8Array): StagedFile {
       groups.push({ interchange, group, transactions: stagedTransactions, syntax_errors: groupErrors });
     }
   }
+  if (dropped && !findings.some((finding) => finding.code === "TOO_MANY_ISSUES")) findings.push(tooManyIssues());
   return { ok, findings, groups, transactions };
 }
 
@@ -301,7 +309,9 @@ const controlNumber = (value: string): string => value.replace(/^0+/, "") || "0"
 /**
  * Tie a staged 997 to the one group it answers: same GS01 and GS06, travelling the other way. A
  * transaction is "accepted" or "rejected" only when the 997 says so, by name or by a group result
- * whose count and names all agree with what was sent. Anything else is "unreported" with an issue.
+ * whose count and names all agree with what was sent. In a partial result the unnamed ones are
+ * accepted only when every sent transaction was received and the named rejections account for all
+ * that were not accepted. Anything else is "unreported".
  */
 export function correlate997(
   ack: StagedTransaction,
@@ -341,7 +351,7 @@ export function correlate997(
     };
   }
 
-  const matched = matches[0];
+  const matched = matches[0]!;
   const issues: string[] = [];
   const count = matched.transactions.length;
   const complete = value.counts !== null && value.counts.included === count && value.counts.received <= count;
@@ -364,6 +374,10 @@ export function correlate997(
   }
   const groupSpeaksForAll = complete && details.size === value.transactions.length;
   const someDetailErrs = [...details.values()].some((detail) => detail.result === "E");
+  const namedRejects = [...details.values()].filter((detail) => ["M", "R", "W", "X"].includes(detail.result)).length;
+  const restAccepted = groupSpeaksForAll && value.result === "P" && value.counts !== null &&
+    value.counts.received === count && sentByControl.size === count &&
+    namedRejects === value.counts.received - value.counts.accepted;
   const transactions = matched.transactions.map((tx) => {
     const detail = details.get(tx.st02);
     let status: SentStatus;
@@ -372,7 +386,7 @@ export function correlate997(
         : detail.result === "E" ? "errors"
         : ["M", "R", "W", "X"].includes(detail.result) ? "rejected" : "unreported";
     } else if (!groupSpeaksForAll) status = "unreported";
-    else if (value.result === "A") status = "accepted";
+    else if (value.result === "A" || restAccepted) status = "accepted";
     // E accepts every transaction; the errors belong to the ones it names, or else to all of them.
     else if (value.result === "E") status = !value.syntax_errors.length && someDetailErrs ? "accepted" : "errors";
     else if (value.status === "rejected") status = "rejected";

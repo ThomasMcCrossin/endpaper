@@ -151,7 +151,7 @@ function payload(options: {
     body: [["BEG", "00", "SA", "PO-1", "20261015"]],
   }];
   return transactions.length === 1
-    ? renderX12({ ...envelope, transaction: transactions[0] })
+    ? renderX12({ ...envelope, transaction: transactions[0]! })
     : renderX12Group({ ...envelope, transactions });
 }
 
@@ -164,10 +164,10 @@ describe("SftpEdiTransport constructor", () => {
     expect(transport.capabilities).toBe(SANDBOX);
     expect(await transport.list()).toEqual([]);
     expect(seen).toHaveLength(1);
-    expect(seen[0].host).toBe("sftp.example.com");
-    expect(seen[0].port).toBe(22);
-    expect(seen[0].username).toBe("edi");
-    expect(seen[0].verifyHost(KNOWN)).toBe(true);
+    expect(seen[0]!.host).toBe("sftp.example.com");
+    expect(seen[0]!.port).toBe(22);
+    expect(seen[0]!.username).toBe("edi");
+    expect(seen[0]!.verifyHost(KNOWN)).toBe(true);
     expect(fake.closed).toBe(1);
 
     const custom = new FakeSftpClient();
@@ -175,7 +175,7 @@ describe("SftpEdiTransport constructor", () => {
     const customTransport = makeTransport(verifyingConnector(custom, KNOWN, customSeen), { port: 2222, name: "partner-sftp" });
     expect(customTransport.name).toBe("partner-sftp");
     await customTransport.list();
-    expect(customSeen[0].port).toBe(2222);
+    expect(customSeen[0]!.port).toBe(2222);
   });
 
   it("accepts a fingerprint with or without trailing padding", async () => {

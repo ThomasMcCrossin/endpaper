@@ -17,9 +17,9 @@ function damaged(damage: Damage[], whole: GroupDamage): string {
   const sets = original(damage.length).split(/(?=^ST\*|^GE\*)/m);
   damage.forEach((kind, i) => {
     const set = sets[i + 1];
-    const control = (value: string) => set.replace(/(ST\*850)\*\d+/, `$1*${value}`).replace(/(SE\*\d+)\*\d+/, `$1*${value}`);
-    if (kind === "se01") sets[i + 1] = set.replace(/SE\*\d+/, "SE*99");
-    if (kind === "se02") sets[i + 1] = set.replace(/(SE\*\d+)\*\d+/, "$1*9999");
+    const control = (value: string) => set!.replace(/(ST\*850)\*\d+/, `$1*${value}`).replace(/(SE\*\d+)\*\d+/, `$1*${value}`);
+    if (kind === "se01") sets[i + 1] = set!.replace(/SE\*\d+/, "SE*99");
+    if (kind === "se02") sets[i + 1] = set!.replace(/(SE\*\d+)\*\d+/, "$1*9999");
     if (kind === "rename") sets[i + 1] = control("8888" + i);
     if (kind === "duplicate") sets[i + 1] = control(st02((i + 1) % damage.length));
     if (kind === "bad_st02") sets[i + 1] = control("A" + i);
@@ -33,15 +33,15 @@ function damaged(damage: Damage[], whole: GroupDamage): string {
 /** Stage, answer, send the 997 back and match it to what was sent. */
 function roundTrip(damage: Damage[], whole: GroupDamage) {
   const [received] = stageInterchanges(latin1(damaged(damage, whole))).groups;
-  const refused = new Map(received.transactions
+  const refused = new Map(received!.transactions
     .filter((_, i) => damage[i] === "refused")
     .map((t) => [t.st02, { syntax_errors: ["5"] }]));
-  const answer = acknowledgeGroup(received, refused)!;
+  const answer = acknowledgeGroup(received!, refused)!;
   const wire = render997({ sender_id: DISTRIBUTOR.mailbox, receiver_id: STORE.mailbox, isa13: 2, gs06: 2, usage: "T", date: DATE, time: TIME, st02: "0001" }, answer);
   const back = stageInterchanges(latin1(wire));
   expect(back.ok).toBe(true);
   const [ack] = back.transactions;
-  return { answer, ack, back, result: correlate997(ack, back.groups[0].group, sentGroups(latin1(original(damage.length)))) };
+  return { answer, ack, back, result: correlate997(ack!, back.groups[0]!.group, sentGroups(latin1(original(damage.length)))) };
 }
 
 const damageArb = fc.array(
@@ -54,8 +54,8 @@ describe("997 round trip", () => {
   it("gives the sender the same decision the receiver made, or says unreported", () => {
     check(fc.property(damageArb, fc.constantFrom<GroupDamage>("none", "none", "ge01", "ge02"), (damage, whole) => {
       const { answer, ack, result } = roundTrip(damage, whole);
-      expect(ack.document.type === "997" && ack.document.value.findings).toEqual([]);
-      expect(ack.document.type === "997" && ack.document.value.counts).toEqual(answer.counts);
+      expect(ack!.document.type === "997" && ack!.document.value.findings).toEqual([]);
+      expect(ack!.document.type === "997" && ack!.document.value.counts).toEqual(answer.counts);
       expect(result.matched).not.toBeNull();
       const named = new Map((answer.transactions ?? []).map((t) => [t.st02, t.result]));
       result.transactions.forEach((t, i) => {
@@ -72,7 +72,7 @@ describe("997 round trip", () => {
       if (whole === "none") {
         damage.forEach((kind, i) => {
           const collided = damage[(i + damage.length - 1) % damage.length] === "duplicate";
-          if (kind === "none" && !collided) expect(result.transactions[i].status).toBe("accepted");
+          if (kind === "none" && !collided) expect(result.transactions[i]!.status).toBe("accepted");
         });
       }
     }), 250);
@@ -86,10 +86,10 @@ describe("997 round trip", () => {
 
   it("matches nothing for an unknown group control", () => {
     const [received] = stageInterchanges(latin1(damaged(["none"], "none"))).groups;
-    const answer: FunctionalAckBody = { ...acknowledgeGroup(received)!, group_control: "10" };
+    const answer: FunctionalAckBody = { ...acknowledgeGroup(received!)!, group_control: "10" };
     const wire = render997({ sender_id: DISTRIBUTOR.mailbox, receiver_id: STORE.mailbox, isa13: 2, gs06: 2, usage: "T", date: DATE, time: TIME, st02: "0001" }, answer);
     const back = stageInterchanges(latin1(wire));
-    const result = correlate997(back.transactions[0], back.groups[0].group, sentGroups(latin1(original(1))));
+    const result = correlate997(back.transactions[0]!, back.groups[0]!.group, sentGroups(latin1(original(1))));
     expect(result).toMatchObject({ matched: null, transactions: [] });
     expect(result.issues).toHaveLength(1);
   });
@@ -97,13 +97,13 @@ describe("997 round trip", () => {
   it("gives the same answer when the 997 is delivered twice", () => {
     const first = roundTrip(["none", "se01"], "none");
     const second = roundTrip(["none", "se01"], "none");
-    expect(second.ack.key).toBe(first.ack.key);
+    expect(second.ack!.key).toBe(first.ack!.key);
     expect(second.result).toEqual(first.result);
   });
 
   it("never acknowledges a 997", () => {
     check(fc.property(damageArb, (damage) => {
-      expect(acknowledgeGroup(roundTrip(damage, "none").back.groups[0])).toBeNull();
+      expect(acknowledgeGroup(roundTrip(damage, "none").back.groups[0]!)).toBeNull();
     }), 40);
   });
 });

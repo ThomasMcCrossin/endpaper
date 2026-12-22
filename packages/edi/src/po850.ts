@@ -13,7 +13,7 @@
 // - The PO number is never truncated; a supplier's shorter limit is an error.
 import { isbn10to13, isValidIsbn10, isValidIsbn13 } from "./isbn.ts";
 import {
-  centsToX12, isValidSan, renderX12, X12RenderError, x12ToCents,
+  centsToX12, isValidSan, isX12Date, renderX12, X12RenderError, x12ToCents,
   type X12EnvelopeInput, type X12Finding, type X12Transaction,
 } from "./x12.ts";
 
@@ -47,6 +47,7 @@ export interface Edi850Order {
 }
 
 export const MAX_850_LINES = 2_000;
+const MAX_850_QTY = 999_999_999;
 
 /** The segments between ST and SE, each as [id, ...elements]. */
 export function build850Body(order: Edi850Order): string[][] {
@@ -54,8 +55,11 @@ export function build850Body(order: Edi850Order): string[][] {
   if (max < 1 || max > 22) throw new X12RenderError("A PO number limit must be 1–22.");
   if (!/^[A-Za-z0-9-]+$/.test(order.po_number) || order.po_number.length > max)
     throw new X12RenderError(`PO number '${order.po_number}' must be 1–${max} letters, digits or hyphens.`);
-  if (!/^\d{8}$/.test(order.order_date)) throw new X12RenderError("Order date is CCYYMMDD.");
-  if (order.cancel_after != null && !/^\d{8}$/.test(order.cancel_after)) throw new X12RenderError("Cancel date is CCYYMMDD.");
+  if (!isX12Date(order.order_date)) throw new X12RenderError("Order date must be a real date written CCYYMMDD.");
+  if (order.cancel_after != null) {
+    if (!isX12Date(order.cancel_after)) throw new X12RenderError("Cancel date must be a real date written CCYYMMDD.");
+    if (order.cancel_after < order.order_date) throw new X12RenderError("Cancel date cannot be before the order date.");
+  }
   for (const [what, san] of [["Bill-to", order.bill_to_san], ["Ship-to", order.ship_to_san], ["Vendor", order.vendor_san]] as const)
     if (!isValidSan(san)) throw new X12RenderError(`${what} SAN '${san}' is not a valid SAN.`);
   if (order.promo_code != null && !/^[A-Za-z0-9-]{1,30}$/.test(order.promo_code)) throw new X12RenderError("A promotion code is 1–30 letters, digits or hyphens.");
@@ -76,7 +80,7 @@ export function build850Body(order: Edi850Order): string[][] {
     if (!isValidIsbn13(l.isbn13)) throw new X12RenderError(`Line ${i + 1}: '${l.isbn13}' is not a valid ISBN-13.`);
     if (seen.has(l.isbn13)) throw new X12RenderError(`Line ${i + 1}: ISBN ${l.isbn13} is already on this order; send one line per ISBN.`);
     seen.add(l.isbn13);
-    if (!Number.isSafeInteger(l.qty) || l.qty < 1 || l.qty > 999_999_999) throw new X12RenderError(`Line ${i + 1}: quantity must be a positive whole number.`);
+    if (!Number.isSafeInteger(l.qty) || l.qty < 1 || l.qty > MAX_850_QTY) throw new X12RenderError(`Line ${i + 1}: quantity must be a positive whole number.`);
     units += l.qty;
     const explicit = "price_basis" in l || "unit_price_cents" in l;
     if (explicit && (l.price_basis !== "SR" && l.price_basis !== "NT" || "net_unit_cents" in l))
@@ -97,9 +101,16 @@ export function build850Body(order: Edi850Order): string[][] {
 
 // Titles carry accents and punctuation; PID is free text, so fold to plain ASCII and drop anything
 // that could be a delimiter. It never identifies the item (the ISBN does).
+// Letters and punctuation that decomposition leaves whole, so they would otherwise be dropped.
+const PID_FOLDS: readonly (readonly [RegExp, string])[] = [
+  [/[œŒ]/g, "oe"], [/[æÆ]/g, "ae"], [/[ßẞ]/g, "ss"], [/[øØ]/g, "o"], [/[đĐ]/g, "d"], [/[łŁ]/g, "l"],
+  [/[\u2018-\u201b]/g, "'"], [/[\u201c-\u201f]/g, '"'], [/[\u2010-\u2015\u2212]/g, "-"],
+];
+
 function pidText(text: string | null | undefined): string {
   if (!text) return "";
-  return text.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^\x20-\x7e]/g, "").replace(/[*>~^|]/g, " ")
+  const folded = PID_FOLDS.reduce((value, [from, to]) => value.replace(from, to), text);
+  return folded.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^\x20-\x7e]/g, "").replace(/[*>~^|]/g, " ")
     .replace(/\s+/g, " ").trim().toUpperCase().slice(0, 80).trim();
 }
 
@@ -134,6 +145,8 @@ export interface Edi850ParsedLine {
 
 /** The facts extracted from one framed 850 transaction. */
 export interface Edi850Parsed {
+  /** BEG01 as sent: "00" is a new order, "01" a cancellation. */
+  purpose: string;
   po_number: string;
   order_date: string;
   currency: string | null;
@@ -155,6 +168,7 @@ export function parse850(tx: X12Transaction): Edi850Parsed {
   const findings: X12Finding[] = [];
   const err = (code: string, message: string, offset: number | null = null) => findings.push({ severity: "error", code, message, offset });
   const out: Edi850Parsed = {
+    purpose: "",
     po_number: "",
     order_date: "",
     currency: null,
@@ -171,22 +185,40 @@ export function parse850(tx: X12Transaction): Edi850Parsed {
     findings,
   };
   if (tx.st01 !== "850") err("NOT_850", `Transaction is ${tx.st01}, not 850.`, tx.start);
-  let haveBeg = false;
+  let haveBeg = false, haveCur = false, haveCtt = false, haveCancel = false;
   let current: Edi850ParsedLine | null = null;
 
+  const parties = new Set<string>();
   for (const seg of tx.segments) {
     const e = (n: number) => seg.elements[n - 1] ?? "";
+    if (haveCtt && seg.id !== "SE") {
+      err("AFTER_CTT", `${seg.id} comes after the CTT totals and is not read.`, seg.start);
+      continue;
+    }
     switch (seg.id) {
       case "BEG":
+        if (haveBeg) {
+          err("BEG_REPEATED", "The 850 has more than one BEG segment; only the first one is read.", seg.start);
+          break;
+        }
         haveBeg = true;
+        out.purpose = e(1);
+        if (out.purpose !== "00") {
+          err("BEG01", `BEG01 is '${out.purpose.slice(0, 10)}', not 00 (01 is a cancellation). Do not treat this as a new order.`, seg.start);
+        }
         out.po_number = e(3);
         out.order_date = e(5);
         if (!/^[\x21-\x7e](?:[\x20-\x7e]{0,20}[\x21-\x7e])?$/.test(out.po_number)) {
           err("BEG03", `BEG03 '${out.po_number.slice(0, 40)}' is not a 1-22 character ASCII purchase order number.`, seg.start);
         }
-        if (!/^\d{8}$/.test(out.order_date)) err("BEG05", "Order date is CCYYMMDD.", seg.start);
+        if (!isX12Date(out.order_date)) err("BEG05", "Order date must be a real date written CCYYMMDD.", seg.start);
         break;
       case "CUR":
+        if (haveCur) {
+          err("CUR_REPEATED", "The 850 names a currency more than once; only the first one is read.", seg.start);
+          break;
+        }
+        haveCur = true;
         out.currency = e(2) || null;
         if (!["SE", "BY"].includes(e(1)) || !["CAD", "USD"].includes(e(2))) err("CURRENCY", "Missing or unsupported currency.", seg.start);
         break;
@@ -198,9 +230,22 @@ export function parse850(tx: X12Transaction): Edi850Parsed {
         if (!["O", "B", "Y", "N"].includes(e(1))) err("CSH", `Backorder rule '${e(1)}' is not O, B, Y or N.`, seg.start);
         break;
       case "DTM":
-        if (e(1) === "001") out.cancel_after = e(2) || null;
+        if (e(1) === "001") {
+          if (haveCancel) {
+            err("DTM_REPEATED", "The 850 gives a cancel date more than once; only the first one is read.", seg.start);
+            break;
+          }
+          haveCancel = true;
+          out.cancel_after = e(2) || null;
+        }
+        if ((e(1) === "001" || e(2)) && !isX12Date(e(2))) err("DTM", `DTM date '${e(2).slice(0, 20)}' is not a real date written CCYYMMDD.`, seg.start);
         break;
       case "N1": {
+        if (parties.has(e(1))) {
+          err("N1_REPEATED", `The 850 names N1 ${e(1)} more than once; only the first one is read.`, seg.start);
+          break;
+        }
+        parties.add(e(1));
         const qualifier = e(3);
         const san = e(4);
         if (!isValidSan(san)) err("N1_SAN", `N1 ${e(1)} SAN '${san}' is not a valid SAN.`, seg.start);
@@ -214,8 +259,9 @@ export function parse850(tx: X12Transaction): Edi850Parsed {
         const line_no = e(1);
         const line_number = /^\d+$/.test(line_no) ? Number(line_no) : null;
         if (line_number === null || line_number < 1) err("PO101", `Line number '${line_no}' is not a positive whole number.`, seg.start);
-        const qty = /^\d+$/.test(e(2)) ? Number(e(2)) : null;
-        if (qty === null || qty < 1) err("PO102", `Line ${line_no || "?"}: quantity '${e(2)}' is not a positive whole number.`, seg.start);
+        const sent = /^\d+$/.test(e(2)) ? Number(e(2)) : null;
+        const qty = sent !== null && sent <= MAX_850_QTY ? sent : null;
+        if (qty === null || qty < 1) err("PO102", `Line ${line_no || "?"}: quantity '${e(2).slice(0, 20)}' is not a whole number from 1 to 999,999,999.`, seg.start);
         const uom = e(3);
         if (!["UN", "EA"].includes(uom)) err("PO103", `Line ${line_no || "?"}: unit '${uom || "-"}' is not UN or EA.`, seg.start);
         const price_basis = e(5);
@@ -249,7 +295,7 @@ export function parse850(tx: X12Transaction): Edi850Parsed {
         if (isbn_values.size > 1) {
           err("ID_CONFLICT", `Line ${line_no || "?"}: identifiers name different books (${[...isbn_values].join(", ")}).`, seg.start);
         }
-        const isbn13 = isbn_values.size === 1 ? [...isbn_values][0] : null;
+        const isbn13 = isbn_values.size === 1 ? [...isbn_values][0]! : null;
         if (!identifiers.some((id) => ["EN", "IB", "UK"].includes(id.qualifier))) {
           err("NO_ISBN", `Line ${line_no || "?"}: no ISBN identifier.`, seg.start);
         }
@@ -274,6 +320,7 @@ export function parse850(tx: X12Transaction): Edi850Parsed {
         if (current && e(1) === "F") current.description = e(5);
         break;
       case "CTT": {
+        haveCtt = true;
         const ctt_lines = /^\d+$/.test(e(1)) ? Number(e(1)) : null;
         const ctt_units = /^\d+$/.test(e(2)) ? Number(e(2)) : null;
         if (ctt_lines === null) err("CTT01", `CTT01 '${e(1)}' is not a whole number.`, seg.start);
@@ -295,7 +342,9 @@ export function parse850(tx: X12Transaction): Edi850Parsed {
     }
   }
   if (!haveBeg) err("NO_BEG", "The 850 has no BEG segment.", tx.start);
+  if (!haveCur) err("NO_CUR", "The 850 has no CUR segment, so the currency is unknown.", tx.start);
   if (!out.lines.length) err("NO_LINES", "The 850 has no PO1 lines.", tx.start);
+  if (!haveCtt) err("NO_CTT", "The 850 has no CTT totals segment, so lines may be missing.", tx.start);
   for (const [role, key] of [["BT", "bill_to_san"], ["ST", "ship_to_san"], ["VN", "vendor_san"]] as const) {
     if (!out[key]) err("PARTY_MISSING", `Missing N1 ${role}.`, tx.start);
   }

@@ -8,8 +8,7 @@
     ],
     "types": [
       "node"
-    ],
-    "noUncheckedIndexedAccess": true
+    ]
   },
   "include": [
     "src",

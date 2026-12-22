@@ -1,324 +1,274 @@
 #!/usr/bin/env node
+// Repository hygiene check: secrets, home directory paths, private network
+// addresses and real email addresses must not be committed. Matched text is
+// never printed, only where it is and which rule found it.
+
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import crypto from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-const SALT = "endpaper-oss-hygiene-v1:";
-const M1 = 1000000007;
-const B1 = 131;
-const M2 = 1000000009;
-const B2 = 137;
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-const SCRIPT_PATH = path.resolve(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(path.dirname(SCRIPT_PATH), "..");
+export const DENYLIST_FILE = ".oss-hygiene.local";
+const DENYLIST_RULE = "local-denylist";
+const LOCKFILE = "package-lock.json";
+const SKIP_DIRS = new Set(["node_modules", "dist", "coverage", ".wrangler", ".cloudflare"]);
+const BINARY_PROBE_BYTES = 8192;
 
-const SKIP_DIRS = new Set([".git", "node_modules", "dist", "coverage"]);
-const SKIP_FILES = new Set(["package-lock.json"]);
+// Every pattern starts from a fixed prefix or a lookbehind and repeats only
+// single character classes, so a very long line is still scanned quickly.
 
-export const BUILTIN_FINGERPRINTS = [
-  { id: "tenant-01", length: 19, h1: 177307012, h2: 969494220, sha256: "ce89176b44969777216f187f203be7dc24afaba7a50eac6e9106f7a0a5f62f07" },
-  { id: "tenant-02", length: 16, h1: 852723445, h2: 314586007, sha256: "c2e12ed0e5935a0e07bc612f725faf9bed97c909262a9d90a275ef4ba6e574e8" },
-  { id: "tenant-03", length: 19, h1: 223897824, h2: 450149068, sha256: "3a1ec80f99930818edb7c76142b38861bfab5e936242fa9cd12660734aec7b0e" },
-  { id: "tenant-04", length: 11, h1: 926456889, h2: 183949402, sha256: "2cc15c0788ee15f2329c889df86899b342a48eb49a1c2a72050ca1effe0b4975" },
-  { id: "tenant-05", length: 7, h1: 592926471, h2: 476954797, sha256: "46e88cb352cdf2dd73fa873a763900fd06c85f57e26181ac0f7b807b799668f9" },
-  { id: "tenant-06", length: 7, h1: 689791657, h2: 96145670, sha256: "2ba22385b379dc42ee42816879e8ffb415b70e4911bab9135eb72533a7cb54f2" },
-  { id: "tenant-07", length: 10, h1: 898839690, h2: 722669960, sha256: "832487934ac8ce53b6c6c8776061c1cecd72b5bab89141dd6caa0d3f58c265f1" },
-  { id: "tenant-08", length: 8, h1: 766276674, h2: 103354010, sha256: "dd586cf96688125bde21c8526b1c22e7d6fa69298c96235dd6cc3be009d9eeb8" },
-  { id: "tenant-09", length: 8, h1: 911009625, h2: 765563710, sha256: "96694c6c27631b48cab3a828f74c8ba9de4f40d2fbb0439cf18cf89f44533e8a" },
-  { id: "tenant-10", length: 5, h1: 81060441, h2: 774596988, sha256: "890f3a29f6919fb0cb1086398ce4e1d1970291e94073317e8f0936f573b75a82" },
-  { id: "infra-01", length: 11, h1: 137510065, h2: 268284790, sha256: "0d3ebb77148bc669507f0fee1e37ede95be3f288b5e58eacbd6c175c4a4e90e5" },
-  { id: "infra-02", length: 12, h1: 832503614, h2: 52343808, sha256: "0509d2c2cbd7c7d5f405bb22713e00db04e20cfe382d7fc08317e7df60f79b3f" },
-  { id: "infra-03", length: 12, h1: 825999862, h2: 44892794, sha256: "91b38262b4979042233afaed0d8f590392462690e9374cbc0fd3ca2c2ca57f9a" },
-  { id: "infra-04", length: 5, h1: 359808989, h2: 694580011, sha256: "f71cde8aa2cf2e2090cd260145b76c149ffaaf573bc40f1dc7cff35578b4a719" },
-  { id: "infra-05", length: 12, h1: 875971173, h2: 920451338, sha256: "4a7ae0a8bc149f2c060f6eb21eb4e45733214edde13d96fb1442f450790cba1c" },
-  { id: "infra-06", length: 9, h1: 123797949, h2: 690390099, sha256: "c44a8501cd299b2ccd910270c49c0245da576ce87a4c3a852f29b3c8671d4f04" },
-  { id: "contact-01", length: 10, h1: 829119952, h2: 55812568, sha256: "2c2c87fe2d059acccbff8f74ca77d5f1dc3725267b0a0e083f8365e709c891bf" },
-  { id: "contact-02", length: 16, h1: 389338209, h2: 146450180, sha256: "91dbca25ea5c965592c4ab383d4a2506089e6eaccf244a800b3e91a0bbd7cd44" },
-  { id: "person-01", length: 9, h1: 78838136, h2: 389255115, sha256: "d13de2763a4c0e382c2a7afbde7d140dd4b03bf728d9abd0b3a6d24c2178f5a4" },
-  { id: "person-02", length: 6, h1: 226469787, h2: 809178465, sha256: "9320298d96dc83b0bacf166a8f5c69f20547ccbbf34402788fe7f67ed2225c81" },
+// Rules marked `lockfile` also apply to the package lock file.
+// A key may follow an escaped newline or tab, or a URL-encoded character.
+const KEY_START = "(?:(?<![A-Za-z0-9_])|(?<=\\\\[nrt])|(?<=%[0-9A-Fa-f]{2}))";
+const secret = (id, body) => ({ id, pattern: new RegExp(`${KEY_START}(?:${body})`, "g"), lockfile: true });
+
+const OCTET = "(?:25[0-5]|2[0-4]\\d|1?\\d?\\d)";
+const PRIVATE_IPV4 = [
+  `10\\.${OCTET}`,
+  "172\\.(?:1[6-9]|2\\d|3[01])",
+  "192\\.168",
+  "100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])",
+].join("|");
+
+const EXAMPLE_DOMAIN = /(?:^|\.)(?:example\.(?:com|org|net|ca)|test|example|invalid|localhost)$/;
+
+function isReportableEmail(match) {
+  const [address, local = "", rawDomain = ""] = match;
+  let end = rawDomain.length;
+  while (end > 0 && ".-".includes(rawDomain.charAt(end - 1))) end -= 1;
+  const domain = rawDomain.slice(0, end).toLowerCase();
+  const labels = domain.split(".");
+  const last = labels.at(-1) ?? "";
+  if (labels.length < 2 || !/^(?:[a-z]{2,}|xn--[a-z0-9-]+)$/.test(last)) return false;
+  // Package versions (name@1.2.3-rc.one) and scaled images (icon@2x.png).
+  if (/^v?\d+\.\d+\./.test(domain) || /^\d+x\./.test(domain)) return false;
+  // Git SSH remotes.
+  const next = match.input.charAt(match.index + address.length);
+  if (local === "git" && (next === ":" || next === "/")) return false;
+  if (EXAMPLE_DOMAIN.test(domain) || domain === "users.noreply.github.com") return false;
+  return !(local.toLowerCase() === "noreply" && domain === "anthropic.com");
+}
+
+export const RULES = [
+  {
+    id: "private-key",
+    pattern: /-----BEGIN (?:(?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED) )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----/g,
+    lockfile: true,
+  },
+  secret("stripe-live-key", "(?:sk|rk)_live_[A-Za-z0-9]{16,}"),
+  secret("stripe-webhook-secret", "whsec_[A-Za-z0-9+/=]{24,}"),
+  secret("github-token", "gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}"),
+  secret("aws-access-key", "(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Za-z])"),
+  secret("anthropic-key", "sk-ant-[A-Za-z0-9_-]{20,}"),
+  secret("openai-key", "sk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}"),
+  secret("slack-token", "(?:xox[bpars]|xapp)-\\d[A-Za-z0-9-]{14,}"),
+  secret("google-api-key", "AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])"),
+  secret("resend-key", "re_(?:[A-Za-z0-9]{1,16}_)?[A-Za-z0-9]{20,}"),
+  secret("npm-token", "npm_[A-Za-z0-9]{36}(?![A-Za-z0-9])"),
+  secret("sendgrid-key", "SG\\.[A-Za-z0-9_-]{16,}\\.[A-Za-z0-9_-]{30,}"),
+  // The lookbehind keeps URL and relative paths such as site.com/home/page out.
+  { id: "linux-home-path", pattern: /(?<![A-Za-z0-9_.~%@-])\/home\/[A-Za-z0-9_][A-Za-z0-9_.-]*/g },
+  { id: "macos-home-path", pattern: /(?<![A-Za-z0-9_.~%@-])\/Users\/[A-Za-z0-9_][A-Za-z0-9_.-]*/g },
+  { id: "windows-home-path", pattern: /(?<![A-Za-z0-9])[A-Za-z]:\\{1,2}[Uu]sers\\{1,2}[A-Za-z0-9_][A-Za-z0-9_.-]*/g },
+  {
+    id: "private-ipv4",
+    pattern: new RegExp(`(?<![\\d.])(?:${PRIVATE_IPV4})\\.${OCTET}\\.${OCTET}(?!\\d|\\.\\d)`, "g"),
+  },
+  { id: "tailscale-name", pattern: /(?<![A-Za-z0-9-])[A-Za-z0-9-]+\.ts\.net(?!\.?[A-Za-z0-9-])/gi },
+  { id: "tailscale-ipv6", pattern: /(?<![0-9a-f])fd7a:115c:a1e[0](?![0-9a-f])[0-9a-f:]*/gi },
+  {
+    id: "email-address",
+    pattern: /(?<![A-Za-z0-9._%+-])([A-Za-z0-9._%+-]+)@([A-Za-z0-9.-]+)/g,
+    accept: isReportableEmail,
+  },
 ];
 
-export const SECRET_PATTERNS = [
+// Exact text that one rule may match in one file.
+export const ALLOWED = [
   {
-    id: "secret-private-key",
-    pattern: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/,
+    file: "packages/worker/test/partners.test.ts",
+    rule: "private-ipv4",
+    value: ["10", "0", "0", "5"].join("."),
+    reason: "Tests that a partner host on a private address is refused.",
   },
   {
-    id: "secret-token-prefix",
-    pattern: /\b(?:sk_live_[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b/,
-  },
-  {
-    id: "secret-dev-home-path",
-    pattern: /(?:^|[\s"'`(])\/home\/[a-z][a-z0-9._-]{1,31}\//,
+    file: "packages/worker/test/platform.test.ts",
+    rule: "private-ipv4",
+    value: ["10", "0", "0", "1"].join("."),
+    reason: "Tests that a tenant hostname on a private address is refused.",
   },
 ];
 
-function mod(value, m) {
-  return ((value % m) + m) % m;
-}
+/** A problem that stops the check from giving an answer (exit code 2). */
+export class HygieneError extends Error {}
 
-/**
- * Polynomial rolling hash over UTF-16 code units, using exact Number arithmetic.
- * Returns { h1, h2 }.
- */
-export function hashText(text) {
-  let h1 = 0;
-  let h2 = 0;
-  for (let i = 0; i < text.length; i += 1) {
-    const c = text.charCodeAt(i);
-    h1 = (h1 * B1 + c) % M1;
-    h2 = (h2 * B2 + c) % M2;
-  }
-  return { h1, h2 };
-}
+const failure = (what, target, err) => new HygieneError(`${what} ${target} (${err?.code ?? "unknown error"})`);
 
-export function createFingerprint(id, term) {
-  const lower = String(term).toLowerCase();
-  const { h1, h2 } = hashText(lower);
-  const sha256 = crypto
-    .createHash("sha256")
-    .update(SALT + lower)
-    .digest("hex");
-  return { id, length: lower.length, h1, h2, sha256 };
-}
-
-function buildLineStarts(text) {
-  const starts = [0];
-  for (let i = 0; i < text.length; i += 1) {
-    if (text.charCodeAt(i) === 10) starts.push(i + 1);
-  }
-  return starts;
-}
-
-function locate(lineStarts, index) {
-  let lo = 0;
-  let hi = lineStarts.length - 1;
-  while (lo < hi) {
-    const mid = (lo + hi + 1) >> 1;
-    if (lineStarts[mid] <= index) lo = mid;
-    else hi = mid - 1;
-  }
-  return { line: lo + 1, column: index - lineStarts[lo] + 1 };
-}
-
-function sha256Salted(lowerSlice) {
-  return crypto.createHash("sha256").update(SALT + lowerSlice).digest("hex");
-}
-
-export function scanText(
-  content,
-  { fingerprints = BUILTIN_FINGERPRINTS, secretPatterns = SECRET_PATTERNS } = {},
-) {
-  const text = String(content);
+export function scanText(text, { file = "", denylist = [] } = {}) {
+  const lockfile = path.posix.basename(file) === LOCKFILE;
+  const rules = lockfile ? RULES.filter((rule) => rule.lockfile) : RULES;
+  const allowed = ALLOWED.filter((entry) => entry.file === file);
+  const terms = denylist.map((term) => term.toLowerCase()).filter((term) => term !== "");
   const findings = [];
-  const lower = text.toLowerCase();
-  const lineStarts = buildLineStarts(lower);
-  const originalLineStarts = lineStarts.length === buildLineStarts(text).length
-    ? lineStarts
-    : buildLineStarts(text);
 
-  // Group fingerprint rules by length and rolling hash key.
-  const byLength = new Map();
-  for (const fp of fingerprints) {
-    if (!fp || !Number.isInteger(fp.length) || fp.length <= 0) continue;
-    let table = byLength.get(fp.length);
-    if (!table) {
-      table = new Map();
-      byLength.set(fp.length, table);
-    }
-    const key = `${fp.h1}:${fp.h2}`;
-    const list = table.get(key);
-    if (list) list.push(fp);
-    else table.set(key, [fp]);
-  }
-
-  const n = lower.length;
-
-  for (const [length, table] of byLength) {
-    if (length > n) continue;
-
-    // Precompute B^(length - 1) mod M for rolling removal.
-    let pow1 = 1;
-    let pow2 = 1;
-    for (let i = 0; i < length - 1; i += 1) {
-      pow1 = (pow1 * B1) % M1;
-      pow2 = (pow2 * B2) % M2;
-    }
-
-    let h1 = 0;
-    let h2 = 0;
-    for (let i = 0; i < length; i += 1) {
-      const c = lower.charCodeAt(i);
-      h1 = (h1 * B1 + c) % M1;
-      h2 = (h2 * B2 + c) % M2;
-    }
-
-    for (let i = 0; i <= n - length; i += 1) {
-      if (i > 0) {
-        const out = lower.charCodeAt(i - 1);
-        const inc = lower.charCodeAt(i + length - 1);
-        h1 = mod(h1 - out * pow1, M1);
-        h1 = (h1 * B1 + inc) % M1;
-        h2 = mod(h2 - out * pow2, M2);
-        h2 = (h2 * B2 + inc) % M2;
-      }
-
-      const candidates = table.get(`${h1}:${h2}`);
-      if (!candidates) continue;
-      const slice = lower.slice(i, i + length);
-      const digest = sha256Salted(slice);
-      for (const rule of candidates) {
-        if (digest === rule.sha256) {
-          const { line, column } = locate(lineStarts, i);
-          findings.push({ ruleId: rule.id, line, column, kind: "fingerprint" });
-        }
+  text.split(/\r\n|\r|\n/).forEach((line, index) => {
+    const add = (column, rule) => findings.push({ file, line: index + 1, column, rule });
+    for (const { id, pattern, accept } of rules) {
+      for (const match of line.matchAll(pattern)) {
+        if (accept && !accept(match)) continue;
+        if (allowed.some((entry) => entry.rule === id && entry.value === match[0])) continue;
+        add(match.index + 1, id);
       }
     }
-  }
-
-  // Structural secret / path patterns.
-  for (const spec of secretPatterns) {
-    const pattern = spec.pattern;
-    const flags = pattern.flags.includes("g") ? pattern.flags : `${pattern.flags}g`;
-    const re = new RegExp(pattern.source, flags);
-    let match;
-    while ((match = re.exec(text)) !== null) {
-      let index = match.index;
-      if (match[0].length === 0) {
-        re.lastIndex += 1;
-        continue;
-      }
-      const slash = match[0].indexOf("/home/");
-      if (slash > 0) index += slash;
-      const { line, column } = locate(originalLineStarts, index);
-      findings.push({ ruleId: spec.id, line, column, kind: "secret" });
+    if (terms.length === 0) return;
+    const lower = line.toLowerCase();
+    const columns = new Set();
+    for (const term of terms) {
+      for (let at = lower.indexOf(term); at !== -1; at = lower.indexOf(term, at + 1)) columns.add(at + 1);
     }
-  }
+    for (const column of columns) add(column, DENYLIST_RULE);
+  });
 
-  findings.sort(
-    (a, b) =>
-      a.line - b.line ||
-      a.column - b.column ||
-      a.ruleId.localeCompare(b.ruleId) ||
-      a.kind.localeCompare(b.kind),
-  );
   return findings;
 }
 
-function isBinaryBuffer(buf) {
-  return buf.includes(0);
-}
-
+/** Paths of every file under the root, relative and `/`-separated. Symlinks are not followed. */
 export function collectFiles(rootDir) {
   const root = path.resolve(rootDir);
   const files = [];
-
-  function walk(dir) {
+  const walk = (dir) => {
     let entries;
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      return;
+    } catch (err) {
+      throw failure("Cannot read directory", dir, err);
     }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
+      if (entry.name === ".git" || entry.isSymbolicLink()) continue;
       const full = path.join(dir, entry.name);
-      if (entry.isSymbolicLink()) continue;
-      if (entry.name === ".git") continue;
       if (entry.isDirectory()) {
-        if (SKIP_DIRS.has(entry.name)) continue;
-        walk(full);
-        continue;
+        if (!SKIP_DIRS.has(entry.name)) walk(full);
+      } else if (entry.isFile()) {
+        files.push(path.relative(root, full).split(path.sep).join("/"));
       }
-      if (!entry.isFile()) continue;
-      if (SKIP_FILES.has(entry.name)) continue;
-      if (path.resolve(full) === SCRIPT_PATH) continue;
-
-      let buf;
-      try {
-        buf = fs.readFileSync(full);
-      } catch {
-        continue;
-      }
-      if (isBinaryBuffer(buf)) continue;
-
-      const rel = path.relative(root, full).split(path.sep).join("/");
-      files.push(rel);
     }
-  }
-
+  };
   walk(root);
-  files.sort();
-  return files;
+  return files.sort();
 }
 
-export function scanDirectory(rootDir, options = {}) {
-  const root = path.resolve(rootDir);
-  const files = collectFiles(root);
-  const findings = [];
-  for (const rel of files) {
-    const full = path.join(root, ...rel.split("/"));
-    let content;
-    try {
-      content = fs.readFileSync(full, "utf8");
-    } catch {
-      continue;
-    }
-    for (const finding of scanText(content, options)) {
-      findings.push({ ...finding, file: rel, relPath: rel });
-    }
+function isTrackedByGit(file) {
+  const env = { ...process.env, LC_ALL: "C" };
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  const run = spawnSync("git", ["ls-files", "--error-unmatch", "--", path.basename(file)], {
+    cwd: path.dirname(file),
+    env,
+    encoding: "utf8",
+  });
+  if (run.status === 0) return true;
+  if (run.status === 1 || /not a git repository/i.test(run.stderr ?? "")) return false;
+  throw new HygieneError(`Cannot ask git whether it tracks the denylist file ${file}.`);
+}
+
+/**
+ * Terms from the local denylist: `.oss-hygiene.local` at the root, or the named
+ * file. Only a missing default file is allowed.
+ */
+export function loadDenylist(rootDir, file) {
+  const fallback = path.join(path.resolve(rootDir), DENYLIST_FILE);
+  const target = file === undefined ? fallback : path.resolve(file);
+  let text;
+  try {
+    text = fs.readFileSync(target, "utf8");
+  } catch (err) {
+    if (file === undefined && err?.code === "ENOENT") return [];
+    throw failure("Cannot read the denylist file", target, err);
   }
-  return { scannedFiles: files.length, findings };
+  if (isTrackedByGit(target)) {
+    throw new HygieneError(`Git tracks the denylist file ${target}. Remove it from git; it must stay private.`);
+  }
+  return text
+    .split(/\r\n|\r|\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== "" && !line.startsWith("#"));
+}
+
+export function scanDirectory(rootDir, { denylistFile } = {}) {
+  const root = path.resolve(rootDir);
+  let stats;
+  try {
+    stats = fs.statSync(root);
+  } catch (err) {
+    throw failure("Cannot read the root directory", root, err);
+  }
+  if (!stats.isDirectory()) throw new HygieneError(`The root is not a directory: ${root}`);
+
+  const denylist = loadDenylist(root, denylistFile);
+  const skipped = new Set([path.join(root, DENYLIST_FILE)]);
+  if (denylistFile !== undefined) skipped.add(path.resolve(denylistFile));
+
+  const scannedFiles = [];
+  const findings = [];
+  for (const file of collectFiles(root)) {
+    const full = path.join(root, ...file.split("/"));
+    if (skipped.has(full)) continue;
+    let buffer;
+    try {
+      buffer = fs.readFileSync(full);
+    } catch (err) {
+      throw failure("Cannot read file", full, err);
+    }
+    if (buffer.subarray(0, BINARY_PROBE_BYTES).includes(0)) continue;
+    scannedFiles.push(file);
+    for (const finding of scanText(buffer.toString("utf8"), { file, denylist })) findings.push(finding);
+  }
+  if (scannedFiles.length === 0) throw new HygieneError(`No files were scanned under ${root}`);
+  return { scannedFiles, findings };
 }
 
 function parseArgs(argv) {
-  let root = REPO_ROOT;
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    if (arg === "--root") {
-      const value = argv[i + 1];
-      if (!value) {
-        throw new Error("--root requires a directory argument");
-      }
-      root = path.resolve(value);
-      i += 1;
-    } else if (arg.startsWith("--root=")) {
-      root = path.resolve(arg.slice("--root=".length));
-    }
+  const options = { root: REPO_ROOT, denylistFile: undefined };
+  const keys = { "--root": "root", "--denylist": "denylistFile" };
+  const args = [...argv];
+  while (args.length > 0) {
+    const arg = args.shift() ?? "";
+    const equals = arg.indexOf("=");
+    const name = equals === -1 ? arg : arg.slice(0, equals);
+    if (!Object.hasOwn(keys, name)) throw new HygieneError(`Unknown argument: ${name}`);
+    const value = equals === -1 ? args.shift() : arg.slice(equals + 1);
+    if (!value || (equals === -1 && value.startsWith("--"))) throw new HygieneError(`${name} needs a path.`);
+    options[keys[name]] = path.resolve(value);
   }
-  return { root };
+  return options;
 }
 
-function isMainModule() {
+function main(argv) {
+  try {
+    const { root, denylistFile } = parseArgs(argv);
+    const { scannedFiles, findings } = scanDirectory(root, { denylistFile });
+    if (findings.length === 0) {
+      process.stdout.write(`OSS hygiene check passed (${scannedFiles.length} files scanned, 0 findings).\n`);
+      return 0;
+    }
+    const lines = findings.map((f) => `${f.file}:${f.line}:${f.column} ${f.rule}`);
+    process.stderr.write(`OSS hygiene check failed (${findings.length} findings):\n${lines.join("\n")}\n`);
+    return 1;
+  } catch (err) {
+    process.stderr.write(`OSS hygiene check could not run: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 2;
+  }
+}
+
+function isEntryPoint() {
   if (!process.argv[1]) return false;
   try {
-    return pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+    return pathToFileURL(fs.realpathSync(process.argv[1])).href === import.meta.url;
   } catch {
     return false;
   }
 }
 
-if (isMainModule()) {
-  let root;
-  try {
-    ({ root } = parseArgs(process.argv.slice(2)));
-  } catch (err) {
-    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
-    process.exit(2);
-  }
-
-  const { scannedFiles, findings } = scanDirectory(root);
-  if (findings.length > 0) {
-    for (const finding of findings) {
-      process.stderr.write(
-        `${finding.relPath}:${finding.line}:${finding.column} [${finding.ruleId}]\n`,
-      );
-    }
-    process.exit(1);
-  }
-  process.stdout.write(
-    `OSS hygiene check passed (${scannedFiles} files scanned, 0 findings).\n`,
-  );
-  process.exit(0);
-}
+if (isEntryPoint()) process.exitCode = main(process.argv.slice(2));

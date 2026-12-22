@@ -1,8 +1,7 @@
 // Canadian CBISAC 004010 810 invoice evidence. Pure; never a payable or stock command.
 import { isbn10to13, isValidIsbn10, isValidIsbn13 } from "./isbn.ts";
-import type { X12Finding, X12Transaction } from "./x12.ts";
+import { isX12Date, type X12Finding, type X12Transaction } from "./x12.ts";
 
-export const EDI_810_ADAPTER = "x12-810-cbisac4010/1";
 /** JSON-safe exact rational in dollars. No binary floating point enters money arithmetic. */
 export interface Exact810 { numerator: string; denominator: string }
 const gcd = (a: bigint, b: bigint): bigint => b === 0n ? a : gcd(b, a % b);
@@ -30,7 +29,19 @@ const explicitCents = (v: string): string | null => {
   return r && (BigInt(r.numerator) * 100n) % BigInt(r.denominator) === 0n ? String(BigInt(r.numerator) * 100n / BigInt(r.denominator)) : null;
 };
 const reference = (v: string) => /^[\x21-\x7e](?:[\x20-\x7e]{0,20}[\x21-\x7e])?$/.test(v);
-const date = (v: string) => /^\d{8}$/.test(v) && new Date(`${v.slice(0,4)}-${v.slice(4,6)}-${v.slice(6)}T00:00:00Z`).toISOString().slice(0,10).replaceAll("-", "") === v;
+/** Whether IT104 is the exact product rounded half-up to IT104's own decimals, never fewer than two. */
+function agreesWithProduct(net: Exact810, netRaw: string, product: Exact810): boolean {
+  const scale = 10n ** BigInt(Math.max(2, netRaw.split(".")[1]?.length ?? 0));
+  const n = BigInt(product.numerator) * scale, d = BigInt(product.denominator);
+  return equal(net, rational((n * 2n + d) / (2n * d), scale));
+}
+
+const MAX_FINDINGS = 200;
+/** Keeps the list bounded. The closing entry is itself an error, so the invoice stays held. */
+function report(findings: X12Finding[], finding: X12Finding): void {
+  if (findings.length < MAX_FINDINGS - 1) findings.push(finding);
+  else if (findings.length < MAX_FINDINGS) findings.push({ severity: "error", code: "TOO_MANY_ISSUES", message: "There are more problems than are listed here. The invoice is held; check the original file.", offset: finding.offset });
+}
 
 export interface Edi810Line {
   ordinal: number; line_no: string; quantity_raw: string; quantity: string | null; uom: string;
@@ -64,7 +75,7 @@ const used: Record<string, number[]> = { ST: [1,2], SE: [1,2], BIG: [1,2,4,7,8],
 /** Parses one framed transaction. Ingress must validate envelope, source bytes and locator too. */
 export function parse810(tx: X12Transaction): Edi810 {
   const out: Edi810 = { invoice_number: "", invoice_date: "", default_po: "", transaction_type: "", purpose: "", currency: null, parties: {}, references: [], terms: [], dates: [], carriers: [], shipment_totals: [], lines: [], sacs: [], taxes: [], total_cents: null, ctt_lines: null, ctt_units: null, route: "invoice_review", findings: [], evidence: [] };
-  const err = (code: string, message: string, offset: number | null = null) => out.findings.push({ severity: "error", code, message, offset });
+  const err = (code: string, message: string, offset: number | null = null) => report(out.findings, { severity: "error", code, message, offset });
   let line: Edi810Line | null = null, sac: Edi810Sac | null = null;
   let big = 0, cur = 0, tds = 0, ctt = 0;
   const taxCoverage = new Set<string>(), sacCoverage = new Set<string>();
@@ -78,7 +89,8 @@ export function parse810(tx: X12Transaction): Edi810 {
     out.evidence.push({ id: seg.id, elements, start: seg.start, end: seg.end });
     // Populated fields outside the ratified map are evidence, never silently applied terms.
 
-    if (used[seg.id] && elements.some((v,i) => v !== "" && !used[seg.id].includes(i+1))) err("UNMAPPED_ELEMENT", `${seg.id} has populated fields outside the supported map.`, seg.start);
+    const mapped = used[seg.id];
+    if (mapped && elements.some((v,i) => v !== "" && !mapped.includes(i+1))) err("UNMAPPED_ELEMENT", `${seg.id} has populated fields outside the supported map.`, seg.start);
     if (seg.id === "IT1" && elements.slice(13).some(v => v !== "")) err("UNMAPPED_ELEMENT", "IT1 has unsupported extra identifiers/fields.", seg.start);
     if (seg.id === "SAC" && elements.some((v,i) => v !== "" && ![0,1,4,11].includes(i))) err("SAC_TREATMENT", "Extended SAC terms require manual handling.", seg.start);
     if (ctt && seg.id !== "SE") err("CTT_POSITION", "Only SE may follow CTT.", seg.start);
@@ -90,9 +102,10 @@ export function parse810(tx: X12Transaction): Edi810 {
         if (++big !== 1 || out.lines.length || tds) { err("BIG_REPEATED", "Repeated or misplaced BIG.", seg.start); break; }
         out.invoice_date = e(1); out.invoice_number = e(2); out.default_po = e(4); out.transaction_type = e(7); out.purpose = e(8);
         if (!reference(e(2)) || (e(4) && !reference(e(4)))) err("REFERENCE", "Invoice/PO reference is not 1–22 printable ASCII characters.", seg.start);
-        try { if (!date(e(1))) err("DATE", "Invalid invoice date.", seg.start); } catch { err("DATE", "Invalid invoice date.", seg.start); }
-        // BIG07/08 are unused in the ratified Canadian table. Never interpret a credit as a positive bill.
-        if (["CR", "DR"].includes(e(7)) || ["CR", "DR"].includes(e(8))) out.route = "paper_evidence";
+        if (!isX12Date(e(1))) err("DATE", "Invalid invoice date.", seg.start);
+        // BIG07/08 are unused in the ratified Canadian table. Only a plain product invoice (BIG07 empty
+        // or PR, BIG08 empty or 00) is billed; any other code may be a credit and is never a positive bill.
+        if (!["", "PR"].includes(e(7)) || !["", "00"].includes(e(8))) out.route = "paper_evidence";
         if (elements.slice(6).some(v => v !== "")) err("PURPOSE", "Nonstandard invoice purpose/type; retain as held evidence.", seg.start);
         break;
       case "CUR":
@@ -109,7 +122,7 @@ export function parse810(tx: X12Transaction): Edi810 {
       case "DTM":
         header(); out.dates.push(elements);
         if (e(1) !== "011") err("DATE_QUALIFIER", "Unsupported DTM qualifier; retain for review.", seg.start);
-        try { if (!date(e(2))) err("DATE", "Invalid shipped date.", seg.start); } catch { err("DATE", "Invalid shipped date.", seg.start); }
+        if (!isX12Date(e(2))) err("DATE", "Invalid shipped date.", seg.start);
         break;
       case "IT1": {
         if (tds) err("IT1_POSITION", "Invoice line follows summary.", seg.start);
@@ -128,7 +141,7 @@ export function parse810(tx: X12Transaction): Edi810 {
         }
         const pos = ids.filter(id => id.qualifier === "PO").map(id => id.id);
         if (pos.some(po => !reference(po)) || new Set(pos).size > 1) err("LINE_PO", "Invalid or conflicting line PO references.", seg.start);
-        line = { ordinal: out.lines.length + 1, line_no: e(1), quantity_raw: e(2), quantity: integer(e(2), 10), uom: e(3), ids, isbn13: books.size === 1 ? [...books][0] : null, po_references: pos.length ? pos : out.default_po ? [out.default_po] : [], net_raw: e(4), net_qualifier: e(5), net: e(5) === "NT" ? decimal810(e(4)) : null, ctp: null, extension: null, rounded_extension_cents: null, description: "" };
+        line = { ordinal: out.lines.length + 1, line_no: e(1), quantity_raw: e(2), quantity: integer(e(2), 10), uom: e(3), ids, isbn13: books.size === 1 ? [...books][0]! : null, po_references: pos.length ? pos : out.default_po ? [out.default_po] : [], net_raw: e(4), net_qualifier: e(5), net: e(5) === "NT" ? decimal810(e(4)) : null, ctp: null, extension: null, rounded_extension_cents: null, description: "" };
         if (!reference(e(1)) || e(1).length > 20) err("LINE_NUMBER", "Invalid line number.", seg.start);
         if (!line.isbn13) err("ITEM_ID", "No unambiguous supported ISBN.", seg.start);
         if (!line.quantity || BigInt(line.quantity) === 0n) err("QUANTITY", "Missing/unsupported positive whole-copy quantity.", seg.start);
@@ -183,7 +196,7 @@ export function parse810(tx: X12Transaction): Edi810 {
   for (const l of out.lines) {
     const ctpNet = l.ctp?.list && l.ctp?.multiplier ? multiply810(l.ctp.list, l.ctp.multiplier) : null;
     if (!ctpNet) err("COST_MISSING", `Line ${l.ordinal}: mandatory CTP price/discount is incomplete.`);
-    if (ctpNet && l.net && !equal(ctpNet, l.net)) err("PRICE_CONFLICT", `Line ${l.ordinal}: IT1 net disagrees with exact CTP list × multiplier.`);
+    if (ctpNet && l.net && !agreesWithProduct(l.net, l.net_raw, ctpNet)) err("PRICE_CONFLICT", `Line ${l.ordinal}: IT1 net disagrees with CTP list × multiplier.`);
     // Explicit IT1 wins as evidence, but disagreement holds. Never replace a malformed IT1 with CTP.
     const net = l.net_raw ? l.net : ctpNet;
     if (net && l.quantity !== null) { l.extension = multiply810(net, rational(BigInt(l.quantity))); l.rounded_extension_cents = roundedCents810(l.extension); }
@@ -201,7 +214,7 @@ export interface Edi810Arithmetic {
 /** Explicit source-backed coverage decisions are review inputs, never inferred from a matching sum. */
 export function invoice810Arithmetic(invoice: Edi810, decisions: Edi810TaxDecision[] = []): Edi810Arithmetic {
   const findings = [...invoice.findings];
-  const err = (code: string, message: string) => findings.push({ severity: "error", code, message, offset: null });
+  const err = (code: string, message: string) => report(findings, { severity: "error", code, message, offset: null });
   let total = 0n, exact = rational(0n), complete = true;
   for (const l of invoice.lines) {
     if (!l.extension || l.rounded_extension_cents === null) complete = false;
@@ -214,21 +227,34 @@ export function invoice810Arithmetic(invoice: Edi810, decisions: Edi810TaxDecisi
   for (const t of invoice.taxes.filter(t => t.coverage === "invoice_total")) {
     if (t.amount_cents === null) complete = false; else total += BigInt(t.amount_cents);
   }
+  // Indexed once, so a document with many charges is still checked in linear time.
+  const bySac = new Map<number | null, Edi810TaxDecision[]>();
+  for (const d of decisions) {
+    const same = bySac.get(d.sac_ordinal);
+    if (same) same.push(d); else bySac.set(d.sac_ordinal, [d]);
+  }
+  const invoiceTaxes = new Map<string, Edi810Tax>();
+  const taxSacs = new Set<number | null>();
+  for (const t of invoice.taxes) {
+    taxSacs.add(t.sac_ordinal);
+    const key = `${t.ordinal}/${t.type}`;
+    if (t.coverage === "invoice_total" && t.amount_cents !== null && !invoiceTaxes.has(key)) invoiceTaxes.set(key, t);
+  }
   const parents = new Map<number, bigint>();
   for (const t of invoice.taxes.filter(t => t.coverage === "unresolved_sac_tax")) {
-    const choices = decisions.filter(d => d.sac_ordinal === t.sac_ordinal);
+    const choices = bySac.get(t.sac_ordinal) ?? [];
     const d = choices[0];
     if (choices.length !== 1 || !d?.evidence_ref.trim() || t.amount_cents === null) { err("TAX_COVERAGE", "SAC tax coverage needs one explicit sourced decision."); complete = false; continue; }
     if (d.role === "additive") total += BigInt(t.amount_cents);
     else {
-      const p = invoice.taxes.find(p => p.ordinal === d.invoice_tax_ordinal && p.coverage === "invoice_total" && p.type === t.type && p.amount_cents !== null);
+      const p = invoiceTaxes.get(`${d.invoice_tax_ordinal}/${t.type}`);
       if (!p) { err("TAX_PARENT", "Included tax must name an additive invoice tax of the same type."); complete = false; continue; }
       const sum = (parents.get(p.ordinal) ?? 0n) + BigInt(t.amount_cents);
       parents.set(p.ordinal, sum);
       if (sum > BigInt(p.amount_cents!)) { err("TAX_OVERLAP", "Included breakdowns exceed their invoice tax coverage."); complete = false; }
     }
   }
-  if (decisions.some(d => !invoice.taxes.some(t => t.sac_ordinal === d.sac_ordinal))) err("TAX_DECISION", "Coverage decision does not name a SAC tax.");
+  if (decisions.some(d => !taxSacs.has(d.sac_ordinal))) err("TAX_DECISION", "Coverage decision does not name a SAC tax.");
   const declared = invoice.total_cents;
   const residual = complete && declared !== null ? String(BigInt(declared) - total) : null;
   if (residual !== null && residual !== "0") err("ROUNDING_RESIDUAL", "Declared total differs from independently rounded extensions; explicit review required.");

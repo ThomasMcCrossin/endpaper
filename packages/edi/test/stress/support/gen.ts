@@ -40,7 +40,7 @@ export const DELIMITER_CHARS: string[] = Array.from({ length: 256 }, (_, i) => S
 
 export const delimiters: fc.Arbitrary<X12Delimiters> = fc
   .uniqueArray(fc.oneof(fc.constantFrom(..."*~>|^\n\r\t\x1c\x1d\x1e\x1f\x85"), fc.constantFrom(...DELIMITER_CHARS)), { minLength: 3, maxLength: 3 })
-  .map(([element, component, segment]) => ({ element, component, segment }));
+  .map(([element, component, segment]) => ({ element: element!, component: component!, segment: segment! }));
 
 const PRINTABLE = Array.from({ length: 95 }, (_, i) => String.fromCharCode(32 + i));
 
@@ -58,5 +58,5 @@ export function bodyFor(d: X12Delimiters): fc.Arbitrary<string[][]> {
 /** A transaction built without the wire, for feeding a document parser directly. */
 export function looseTx(st01: string, rows: string[][]): X12Transaction {
   const all = [["ST", st01, "0001"], ...rows, ["SE", String(rows.length + 2), "0001"]];
-  return { st01, st02: "0001", start: 0, end: all.length, segments: all.map((r, i) => ({ id: r[0], elements: r.slice(1), start: i, end: i + 1 })) };
+  return { st01, st02: "0001", start: 0, end: all.length, segments: all.map((r, i) => ({ id: r[0]!, elements: r.slice(1), start: i, end: i + 1 })) };
 }

@@ -24,11 +24,11 @@ export interface VirtualPartnerHistoryEntry {
   id: string;
   filename: string;
   direction: "inbound" | "outbound";
-  document_type?: string;
+  document_type?: string | undefined;
   byte_length: number;
   received_at: string;
   status: "pending" | "settled" | "outbound";
-  metadata?: Record<string, string>;
+  metadata?: Record<string, string> | undefined;
   settlement: (EdiSettleInput & { settled_at: string }) | null;
 }
 
@@ -94,8 +94,8 @@ interface StoredRecord {
   filename: string;
   bytes: Uint8Array;
   direction: "inbound" | "outbound";
-  document_type?: string;
-  metadata?: Record<string, string>;
+  document_type?: string | undefined;
+  metadata?: Record<string, string> | undefined;
   received_at: string;
   status: "pending" | "settled" | "outbound";
   settlement: (EdiSettleInput & { settled_at: string }) | null;
@@ -248,8 +248,8 @@ function cloneObject(record: StoredRecord): EdiTransportObject {
     byte_length: record.bytes.length,
     received_at: record.received_at,
     direction: record.direction,
-    document_type: record.document_type,
-    metadata: record.metadata ? { ...record.metadata } : undefined,
+    ...(record.document_type !== undefined ? { document_type: record.document_type } : {}),
+    ...(record.metadata ? { metadata: { ...record.metadata } } : {}),
   };
 }
 
@@ -313,12 +313,12 @@ export class VirtualPartnerTransport implements EdiTransport {
   async put(input: EdiPutInput): Promise<EdiPutResult> {
     const bytes = payloadBytes(input.payload);
     const parsed = assertOutbound(bytes, this.capabilities);
-    const [interchange] = parsed.interchanges;
+    const interchange = parsed.interchanges[0]!;
     if (interchange.groups.length !== 1) {
       throw new Error(`Expected one functional group per interchange, found ${interchange.groups.length}.`);
     }
-    const [group] = interchange.groups;
-    const documentType = group.transactions[0].st01;
+    const group = interchange.groups[0]!;
+    const documentType = group.transactions[0]!.st01;
     if (group.transactions.some((transaction) => transaction.st01 !== documentType)) {
       throw new Error("A functional group cannot mix transaction types.");
     }
@@ -448,7 +448,7 @@ export class VirtualPartnerTransport implements EdiTransport {
   }
 
   private envelopeOf(bytes: Uint8Array): { isa13: string; isa15: string } {
-    const [interchange] = parseX12(bytes).interchanges;
+    const interchange = parseX12(bytes).interchanges[0]!;
     return { isa13: interchange.isa13, isa15: interchange.usage };
   }
 
@@ -552,7 +552,7 @@ export class VirtualPartnerTransport implements EdiTransport {
       };
     });
     const short = this.config.faults.shortShipment ? shortLineIndex(linePlans.map((line) => line.acknowledged)) : -1;
-    if (short >= 0) linePlans[short].shipped -= 1;
+    if (short >= 0) linePlans[short]!.shipped -= 1;
     for (const line of linePlans) {
       const extension = multiply810(line.netExact, { numerator: String(line.shipped), denominator: "1" });
       line.extensionCents = BigInt(roundedCents810(extension));

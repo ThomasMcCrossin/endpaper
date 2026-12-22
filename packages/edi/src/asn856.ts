@@ -1,12 +1,14 @@
 // Canadian CBISAC 004010 856 advance ship notice (ASN) facts. Pure; no I/O or receiving commands.
 import { isbn10to13, isValidIsbn10, isValidIsbn13 } from "./isbn.ts";
-import type { X12Finding, X12Segment, X12Transaction } from "./x12.ts";
+import { isX12Date, type X12Finding, type X12Segment, type X12Transaction } from "./x12.ts";
 
-export const EDI_856_ADAPTER = "x12-856-cbisac4010/1";
 export const ASN_LIMITS = { hl: 10000, items: 2000, depth: 32, findings: 200, evidence_bytes: 2_000_000 } as const;
 export interface AsnReference { qualifier: string; value: string; elements: string[]; offset: number }
 export interface AsnAlias {
-  qualifier: string; value: string; interpretation: "opaque" | "sscc";
+  qualifier: string;
+  value: string; // a valid SSCC in its 18-digit form; anything else as sent
+  raw: string; // as sent
+  interpretation: "opaque" | "sscc";
   sscc_valid: boolean | null; offset: number; pair: 1 | 2;
 }
 export interface AsnNode {
@@ -32,12 +34,17 @@ export interface Edi856 {
 }
 const uint = (s: string): number | null => /^\d{1,10}$/.test(s) && Number.isSafeInteger(Number(s)) ? Number(s) : null;
 const goodPo = (s: string) => /^[\x21-\x7e](?:[\x20-\x7e]{0,20}[\x21-\x7e])?$/.test(s);
-const date = (s: string) => /^\d{8}$/.test(s) && !Number.isNaN(Date.parse(`${s.slice(0,4)}-${s.slice(4,6)}-${s.slice(6,8)}T00:00:00Z`)) && new Date(`${s.slice(0,4)}-${s.slice(4,6)}-${s.slice(6,8)}T00:00:00Z`).toISOString().slice(0,10).replaceAll("-", "") === s;
-/** SSCC only, without GS1 AI(00). Barcode normalization belongs at the scanner boundary. */
+/** Exactly 18 digits with a valid check digit; no application identifier. */
 export function isValidSscc(s: string): boolean {
   if (!/^\d{18}$/.test(s)) return false;
   const sum = [...s.slice(0,17)].reduce((n,c,i) => n + Number(c) * (i % 2 === 0 ? 3 : 1), 0);
   return Number(s[17]) === (10 - sum % 10) % 10;
+}
+
+/** The 18-digit SSCC in a value sent bare, or with its application identifier (20 digits starting 00); otherwise null. */
+export function normalizeSscc(value: string): string | null {
+  const bare = value.length === 20 && value.startsWith("00") ? value.slice(2) : value;
+  return isValidSscc(bare) ? bare : null;
 }
 
 /** The X12 framer supplies byte-per-character elements; decode values without changing offsets. */
@@ -86,12 +93,12 @@ export function parse856(tx: X12Transaction, profile: { ca_is_sscc?: boolean } =
       case "HL": break;
       case "BSN":
         out.bsn.push(s.elements);
-        if (out.nodes.length || out.bsn.length !== 1 || e(1) !== "00" || !/^[\x21-\x7e]{2,30}$/.test(e(2)) || !date(e(3)) || !/^(?:[01]\d|2[0-3])[0-5]\d$/.test(e(4)) || e(5) !== "0001") issue("BSN", "Expected one original BSN, valid reference/date/time and structure 0001 before HL.", s.start);
+        if (out.nodes.length || out.bsn.length !== 1 || e(1) !== "00" || !/^[\x21-\x7e]{2,30}$/.test(e(2)) || !isX12Date(e(3)) || !/^(?:[01]\d|2[0-3])[0-5]\d$/.test(e(4)) || e(5) !== "0001") issue("BSN", "Expected one original BSN, valid reference/date/time and structure 0001 before HL.", s.start);
         break;
       case "DTM":
         out.dates.push(ref());
         if (node || !out.bsn.length) issue("DATE_CONTEXT", "Shipment DTM must follow BSN before HL.", s.start);
-        if (!date(e(2))) issue("DATE", "DTM date is not a calendar YYYYMMDD.", s.start);
+        if (!isX12Date(e(2))) issue("DATE", "DTM date is not a calendar YYYYMMDD.", s.start);
         break;
       case "REF":
         (node?.references ?? out.references).push(ref());
@@ -100,18 +107,19 @@ export function parse856(tx: X12Transaction, profile: { ca_is_sscc?: boolean } =
       case "PRF":
         if (!node || node.level !== "O") issue("PRF_CONTEXT", "PRF outside order HL.", s.start);
         node?.po_references.push(e(1));
-        if (!goodPo(e(1)) || (e(4) && !date(e(4)))) issue("PO_REFERENCE", "Invalid PO reference or PO date.", s.start);
+        if (!goodPo(e(1)) || (e(4) && !isX12Date(e(4)))) issue("PO_REFERENCE", "Invalid PO reference or PO date.", s.start);
         break;
       case "MAN": {
         if (!node) { issue("MAN_CONTEXT", "MAN without HL.", s.start); break; }
         for (const pair of [1, 2] as const) {
           const q = e(pair === 1 ? 1 : 4), v = e(pair === 1 ? 2 : 5);
           if (pair === 2 && !q && !v) continue;
-          const sscc = q === "GM" || (q === "CA" && profile.ca_is_sscc === true);
-          node.aliases.push({ qualifier: q, value: v, interpretation: sscc ? "sscc" : "opaque", sscc_valid: sscc ? isValidSscc(v) : null, offset: s.start, pair });
+          const sscc = q === "GM" || q === "AA" || (q === "CA" && profile.ca_is_sscc === true);
+          const normalized = sscc ? normalizeSscc(v) : null;
+          node.aliases.push({ qualifier: q, value: normalized ?? v, raw: v, interpretation: sscc ? "sscc" : "opaque", sscc_valid: sscc ? normalized !== null : null, offset: s.start, pair });
           if (!q.trim() || !v.trim() || v.length > 48) issue("MAN", "Incomplete or oversized MAN alias.", s.start);
-          if (sscc && !isValidSscc(v)) issue("SSCC", "SSCC requires exactly 18 digits and a valid checksum; no AI prefix is stripped.", s.start);
-          if (!["CA", "GM"].includes(q)) issue("MAN_QUALIFIER", "Unknown alias qualifier retained as opaque.", s.start);
+          if (sscc && normalized === null) issue("SSCC", "A carton code must be 18 digits with a valid check digit, or those 18 digits after 00.", s.start);
+          if (!["AA", "CA", "CP", "GM"].includes(q)) issue("MAN_QUALIFIER", "Unknown alias qualifier retained as opaque.", s.start);
         }
         if (!["P", "T", "S"].includes(node.level) || e(3) || e(6)) issue("MAN_CONTEXT", "Unsupported MAN level or range retained; no carton is inferred.", s.start);
         break;
@@ -135,7 +143,7 @@ export function parse856(tx: X12Transaction, profile: { ca_is_sscc?: boolean } =
           else if (!["VN", "MG"].includes(q)) issue("IDENTIFIER", "Unsupported or invalid book identifier retained.", s.start);
         }
         if (books.size !== 1) issue("BOOK_IDENTITY", "Item must identify exactly one checksum-valid book.", s.start);
-        else item.isbn13 = [...books][0];
+        else item.isbn13 = [...books][0]!;
         if (new Set(item.po_overrides).size > 1) issue("PO_CONFLICT", "LIN contains conflicting PO overrides.", s.start);
         break;
       }
@@ -190,7 +198,7 @@ export function parse856(tx: X12Transaction, profile: { ca_is_sscc?: boolean } =
         while (order && order.level !== "O" && depth++ < ASN_LIMITS.depth) order = seen.get(order.parent_id);
         const pos = new Set(i.po_overrides.length ? i.po_overrides : order?.po_references ?? []);
         if (pos.size !== 1) issue("UNRESOLVED_PO", "Item PO context is ambiguous or missing; no default is guessed.", n.start);
-        else i.po_number = [...pos][0];
+        else i.po_number = [...pos][0]!;
       }
     }
   }
@@ -207,10 +215,11 @@ function groupPacks(nodes: AsnNode[], byId: Map<string, AsnNode>, issue: (c: str
   const aliases = new Map<string, number>();
   for (const n of packs) for (const a of n.aliases) {
     if (!a.value.trim() || (a.interpretation === "sscc" && !a.sscc_valid)) continue;
-    const key = JSON.stringify([n.level, a.qualifier, a.value]);
+    // An SSCC names one carton whichever qualifier carried it.
+    const key = JSON.stringify([n.level, a.interpretation === "sscc" ? "SSCC" : a.qualifier, a.value]);
     const prior = aliases.get(key);
     if (prior === undefined) aliases.set(key, n.occurrence);
-    else { parent.set(root(n.occurrence), root(prior)); issue("REUSED_PACK_ALIAS", "Repeated pack alias grouped within this shipment; verify physical carton identity.", n.start); }
+    else if (prior !== n.occurrence) { parent.set(root(n.occurrence), root(prior)); issue("REUSED_PACK_ALIAS", "Repeated pack alias grouped within this shipment; verify physical carton identity.", n.start); }
   }
   const grouped = new Map<number, AsnPack>();
   for (const n of packs) {

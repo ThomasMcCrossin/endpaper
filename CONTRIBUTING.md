@@ -7,14 +7,16 @@ Thanks for helping build Endpaper. We welcome contributions from developers, boo
 Requires Node.js 22.19 or newer.
 
 ```bash
-npm install
+npm ci
 npm run typecheck
 npm test
 npm run edi:demo
 npm run check:oss
 ```
 
-`npm run check:oss` must pass before opening a pull request. It guards the public repository against leaks of secrets, credentials, private tenant data, or internal references.
+`npm run check:oss` must pass before opening a pull request. It fails on private keys and access tokens, home directory paths, private network addresses, and email addresses outside example domains. It also fails when it cannot read a file.
+
+To check for terms of your own, such as a customer or host name, list them one per line in `.oss-hygiene.local` at the repository root. Git ignores that file, and the check reports where a term appears without printing it.
 
 ## Clean-room data policy
 

@@ -21,7 +21,7 @@ interface GroupSpec { type: Type; pos: string[] }
 function interchange(isa13: number, groups: (GroupSpec & { gs06: number })[]): string {
   const parts = groups.map((g) => group(FUNCTIONAL[g.type], g.type, g.pos.map((po) => bodyOf(g.type, po)), { isa13, gs06: g.gs06 }).split("\n"));
   const body = parts.flatMap((lines) => lines.slice(1, -2));
-  return [parts[0][0], ...body, `IEA*${groups.length}*${String(isa13).padStart(9, "0")}`, ""].join("\n");
+  return [parts[0]![0], ...body, `IEA*${groups.length}*${String(isa13).padStart(9, "0")}`, ""].join("\n");
 }
 
 const specArb = fc.array(
@@ -66,7 +66,7 @@ describe("several groups and interchanges in one file", () => {
     expect(staged.ok).toBe(false);
     expect(staged.findings.map((f) => f.code)).toContain("DUPLICATE_ISA13");
     expect(staged.transactions).toHaveLength(2);
-    expect(staged.transactions[0].key).toBe(staged.transactions[1].key);
+    expect(staged.transactions[0]!.key).toBe(staged.transactions[1]!.key);
   });
 });
 
@@ -82,12 +82,12 @@ describe("one damaged transaction between healthy siblings", () => {
       const target = pick % size;
       const pos = Array.from({ length: size }, (_, i) => `PO-${i + 1}`);
       const sets = interchange(1, [{ type, pos, gs06: 1 }]).split(/(?=^ST\*)/m);
-      sets[target + 1] = damage.apply(sets[target + 1]);
+      sets[target + 1] = damage.apply(sets[target + 1]!);
       const staged = stageInterchanges(latin1(sets.join("")));
       expect(staged.ok).toBe(false);
       expect(staged.transactions.map((t) => t.po_references)).toEqual(pos.map((po) => [po]));
       expect(staged.transactions.map((t) => t.syntax_errors)).toEqual(pos.map((_, i) => (i === target ? [damage.code] : [])));
-      const answer = acknowledgeGroup(staged.groups[0])!;
+      const answer = acknowledgeGroup(staged.groups[0]!)!;
       expect(answer.counts).toEqual({ included: size, received: size, accepted: size - 1 });
       expect(answer.result).toBe("P");
     }));
@@ -96,7 +96,7 @@ describe("one damaged transaction between healthy siblings", () => {
   it("keeps a content fault on its document", () => {
     const text = interchange(1, [{ type: "855", pos: ["PO-1", "PO-2", "PO-3"], gs06: 1 }]);
     const sets = text.split(/(?=^ST\*)/m);
-    sets[2] = sets[2].replace(isbn13(1), "9780000000000");
+    sets[2] = sets[2]!.replace(isbn13(1), "9780000000000");
     const staged = stageInterchanges(latin1(sets.join("")));
     expect(staged.ok).toBe(true);
     expect(staged.transactions.map((t) => t.document.type === "855" && t.document.value.findings.some((f) => f.code === "ID_INVALID"))).toEqual([false, true, false]);
@@ -112,8 +112,8 @@ describe("wrong trailer counts", () => {
       const staged = stageInterchanges(latin1(text.replace("GE*2*1", `GE*${ge}*1`)));
       expect(staged.groups.map((g) => g.syntax_errors)).toEqual([["5"], []]);
       expect(staged.transactions.map((t) => t.syntax_errors)).toEqual([[], [], []]);
-      expect(acknowledgeGroup(staged.groups[0])!.counts.accepted).toBe(0);
-      expect(acknowledgeGroup(staged.groups[1])!.result).toBe("A");
+      expect(acknowledgeGroup(staged.groups[0]!)!.counts.accepted).toBe(0);
+      expect(acknowledgeGroup(staged.groups[1]!)!.result).toBe("A");
     }));
     check(fc.property(wrong(2), (iea) => {
       const staged = stageInterchanges(latin1(text.replace("IEA*2*", `IEA*${iea}*`)));
