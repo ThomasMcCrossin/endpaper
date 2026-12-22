@@ -91,10 +91,10 @@ describe("SAN", () => {
 describe("product identifier qualifiers on documents", () => {
   const ISBN = isbn13(1);
   const read = (qualifier: string, id: string) => ({
-    850: parse850(looseTx("850", [["PO1", "1", "1", "UN", "10.00", "NT", qualifier, id]])).lines[0].isbn13,
-    855: parse855(looseTx("855", [["PO1", "1", "1", "UN", "10.00", "NT", qualifier, id]])).lines[0].isbn13,
-    856: parse856(looseTx("856", [["HL", "1", "", "I"], ["LIN", "1", qualifier, id]])).items[0].isbn13,
-    810: parse810(looseTx("810", [["IT1", "1", "1", "EA", "10.00", "NT", qualifier, id]])).lines[0].isbn13,
+    850: parse850(looseTx("850", [["PO1", "1", "1", "UN", "10.00", "NT", qualifier, id]])).lines[0]!.isbn13,
+    855: parse855(looseTx("855", [["PO1", "1", "1", "UN", "10.00", "NT", qualifier, id]])).lines[0]!.isbn13,
+    856: parse856(looseTx("856", [["HL", "1", "", "I"], ["LIN", "1", qualifier, id]])).items[0]!.isbn13,
+    810: parse810(looseTx("810", [["IT1", "1", "1", "EA", "10.00", "NT", qualifier, id]])).lines[0]!.isbn13,
   });
   const all = (value: string | null) => ({ 850: value, 855: value, 856: value, 810: value });
 

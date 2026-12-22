@@ -32,7 +32,7 @@ describe("every CBISAC status code", () => {
     const bucket = SUBSTITUTIONS.includes(code) ? "cancelled" : family(code);
     expect(buckets(s)).toEqual({ ...NONE, [bucket]: 3 });
     expect(s.counts.substituted).toBe(SUBSTITUTIONS.includes(code) ? 3 : 0);
-    expect(s.lines[0].statuses[0]).toMatchObject({ known: true, unknown: false, draft: false });
+    expect(s.lines[0]!.statuses[0]).toMatchObject({ known: true, unknown: false, draft: false });
     expect(s.issues.map((i) => i.code)).not.toContain("ACK_CONFLICT");
     expect(s.held).toBe(false);
   });
@@ -58,13 +58,13 @@ describe("several statuses on one line", () => {
   it("reads part shipped, part backordered, part cancelled", () => {
     const s = summary({ ordered: 10, acks: [{ code: "AC", qty: 4 }, { code: "BO", qty: 5, date: "20260301" }, { code: "OP", qty: 1, status: "IR" }] });
     expect(buckets(s)).toEqual({ shipping: 4, backordered: 5, cancelled: 1, separate: 0 });
-    expect(s.lines[0].dates).toEqual([{ source: "ACK", kind: "ship", date: "2026-03-01", qty: 5, code: "BO" }]);
+    expect(s.lines[0]!.dates).toEqual([{ source: "ACK", kind: "ship", date: "2026-03-01", qty: 5, code: "BO" }]);
   });
 
   it("keeps a schedule date without counting its copies again", () => {
     const s = summary({ acks: [{ code: "BO", qty: 5 }], extra: [["SCH", "5", "UN", "", "WH1", "067", "20260315"]] });
     expect(buckets(s)).toEqual({ ...NONE, backordered: 5 });
-    expect(s.lines[0].dates).toEqual([{ source: "SCH", kind: "delivery", date: "2026-03-15", qty: 5, code: "WH1" }]);
+    expect(s.lines[0]!.dates).toEqual([{ source: "SCH", kind: "delivery", date: "2026-03-15", qty: 5, code: "WH1" }]);
   });
 });
 
@@ -73,7 +73,7 @@ describe("changes to what was ordered", () => {
     const s = summary({ acks: [{ code: "AC", qty: 2, substitute: [qualifier, id] }, { code: "AC", qty: 1 }] });
     expect(buckets(s)).toEqual({ ...NONE, shipping: 1, cancelled: 2 });
     expect(s.counts.substituted).toBe(2);
-    expect(s.lines[0].substitute_isbns).toHaveLength(1);
+    expect(s.lines[0]!.substitute_isbns).toHaveLength(1);
   });
 
   it("does not call the ordered book a substitute for itself", () => {
@@ -104,7 +104,7 @@ describe("codes the list does not have", () => {
       expect(buckets(s)).toEqual(NONE);
       expect(s.held).toBe(true);
       expect(s.hold_codes).toContain("UNKNOWN_ACK29");
-      expect(s.lines[0].statuses.every((x) => x.unknown && x.effect === null)).toBe(true);
+      expect(s.lines[0]!.statuses.every((x) => x.unknown && x.effect === null)).toBe(true);
       expect(s.issues.filter((i) => i.code === "UNKNOWN_ACK29")).toHaveLength(repeats);
     }));
   });

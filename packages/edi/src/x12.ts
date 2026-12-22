@@ -138,9 +138,9 @@ export function parseX12(input: string | Uint8Array): X12ParseResult {
     if (dropped) return done();
     if (text.slice(pos, pos + 3) !== "ISA") { err("NO_ISA", "Expected an ISA segment.", pos); return done(); }
     if (text.length < pos + ISA_LENGTH) { err("SHORT_ISA", "The ISA segment does not have 106 characters.", pos); return done(); }
-    const element = text[pos + 3];
-    const component = text[pos + 104];
-    const segment = text[pos + 105];
+    const element = text.charAt(pos + 3);
+    const component = text.charAt(pos + 104);
+    const segment = text.charAt(pos + 105);
     const isaText = text.slice(pos, pos + 105);
     const isa = isaText.split(element);
     if (isa.length !== 17 || isa.slice(1).some((v, i) => v.length !== ISA_WIDTHS[i])) {
@@ -152,11 +152,11 @@ export function parseX12(input: string | Uint8Array): X12ParseResult {
     }
     const delimiters = { element, component, segment };
     if (isa[11] !== "U") warn("ISA11", `ISA11 is '${isa[11]}', not 'U'.`, pos);
-    if (!/^\d{9}$/.test(isa[13])) err("ISA13", "ISA13 must be nine digits.", pos);
+    if (!/^\d{9}$/.test(isa[13]!)) err("ISA13", "ISA13 must be nine digits.", pos);
     const ic: X12Interchange = {
       delimiters,
-      sender_qualifier: isa[5], sender_id: isa[6].replace(/ +$/, ""), receiver_qualifier: isa[7], receiver_id: isa[8].replace(/ +$/, ""), // only ISA's space padding
-      isa09: isa[9], isa10: isa[10], isa11: isa[11], isa12: isa[12], isa13: isa[13], usage: isa[15], groups: [], start: pos, end: pos + ISA_LENGTH,
+      sender_qualifier: isa[5]!, sender_id: isa[6]!.replace(/ +$/, ""), receiver_qualifier: isa[7]!, receiver_id: isa[8]!.replace(/ +$/, ""), // only ISA's space padding
+      isa09: isa[9]!, isa10: isa[10]!, isa11: isa[11]!, isa12: isa[12]!, isa13: isa[13]!, usage: isa[15]!, groups: [], start: pos, end: pos + ISA_LENGTH,
     };
     interchanges.push(ic);
     pos = skipWhitespace(text, pos + ISA_LENGTH);
@@ -174,8 +174,8 @@ export function parseX12(input: string | Uint8Array): X12ParseResult {
       if (term - pos > MAX_X12_SEGMENT_BYTES) { err("SEGMENT_TOO_LONG", "A segment exceeds 4096 bytes.", pos); return done(); }
       if (++segmentCount > MAX_X12_SEGMENTS) { err("TOO_MANY_SEGMENTS", `More than ${MAX_X12_SEGMENTS} segments.`, pos); return done(); }
       const raw = text.slice(pos, term);
-      const parts = raw.split(element);
-      const seg: X12Segment = { id: parts[0], elements: parts.slice(1), start: pos, end: term + 1 };
+      const [id = "", ...elements] = raw.split(element);
+      const seg: X12Segment = { id, elements, start: pos, end: term + 1 };
       if (!/^[A-Z][A-Z0-9]{1,2}$/.test(seg.id)) { err("BAD_SEGMENT_ID", `Unreadable segment id '${seg.id.slice(0, 10)}'.`, pos); return done(); }
       pos = skipWhitespace(text, term + 1);
       const e = (n: number) => seg.elements[n - 1] ?? "";
@@ -342,7 +342,7 @@ export function renderX12Group(input: X12GroupInput): string {
   for (const { st01, st02 } of input.transactions) {
     if (!/^\d{4,9}$/.test(st02)) throw new X12RenderError("ST02 must be 4–9 digits.");
     if (!/^\d{3}$/.test(st01)) throw new X12RenderError("Bad GS01 or ST01.");
-    if (st01 !== input.transactions[0].st01) throw new X12RenderError("A functional group carries one type of transaction.");
+    if (st01 !== input.transactions[0]!.st01) throw new X12RenderError("A functional group carries one type of transaction.");
     if (controls.has(st02)) throw new X12RenderError(`ST02 ${st02} repeats in one group.`);
     controls.add(st02);
   }
@@ -356,13 +356,14 @@ export function renderX12Group(input: X12GroupInput): string {
     let last = elements.length;
     while (last > 1 && elements[last - 1] === "") last--; // X12: no trailing empty elements
     const kept = elements.slice(0, last);
-    if (!/^[A-Z][A-Z0-9]{1,2}$/.test(kept[0])) throw new X12RenderError(`Bad segment id in ${what}.`);
-    const text = kept.map((v, i) => check(v, `${kept[0]}${String(i).padStart(2, "0")}`)).join(d.element);
-    if (text.length > MAX_X12_SEGMENT_BYTES) throw new X12RenderError(`${kept[0]} is longer than ${MAX_X12_SEGMENT_BYTES} bytes.`);
+    const [id = ""] = kept;
+    if (!/^[A-Z][A-Z0-9]{1,2}$/.test(id)) throw new X12RenderError(`Bad segment id in ${what}.`);
+    const text = kept.map((v, i) => check(v, `${id}${String(i).padStart(2, "0")}`)).join(d.element);
+    if (text.length > MAX_X12_SEGMENT_BYTES) throw new X12RenderError(`${id} is longer than ${MAX_X12_SEGMENT_BYTES} bytes.`);
     return text + d.segment;
   };
   for (const tx of input.transactions) for (const [id] of tx.body)
-    if (ENVELOPE_SEGMENTS.has(id)) throw new X12RenderError(`${id} is an envelope segment and cannot appear in a transaction body.`);
+    if (id !== undefined && ENVELOPE_SEGMENTS.has(id)) throw new X12RenderError(`${id} is an envelope segment and cannot appear in a transaction body.`);
   const body = input.transactions.flatMap((tx) => [
     ["ST", tx.st01, tx.st02], ...tx.body, ["SE", String(tx.body.length + 2), tx.st02],
   ]);
@@ -382,7 +383,7 @@ export function renderX12Group(input: X12GroupInput): string {
 export function computeSanCheckDigit(sixDigits: string): string {
   if (!/^\d{6}$/.test(sixDigits)) throw new X12RenderError("A SAN base must be six digits.");
   let sum = 0;
-  for (let i = 0; i < 6; i++) sum += Number(sixDigits[i]) * (7 - i);
+  for (let i = 0; i < 6; i++) sum += Number(sixDigits.charAt(i)) * (7 - i);
   const check = (11 - (sum % 11)) % 11;
   return check === 10 ? "X" : String(check);
 }

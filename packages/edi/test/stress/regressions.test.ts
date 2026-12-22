@@ -1,7 +1,7 @@
 // Each test here failed against the code as it stood before the matching fix.
 import { describe, expect, it } from "vitest";
 import {
-  acknowledgeGroup, correlate997, isValidIsbn13, normalizeIsbn, parse810, parse855, parseX12,
+  acknowledgeGroup, correlate997, isValidIsbn13, MAX_X12_FINDINGS, normalizeIsbn, parse810, parse855, parseX12,
   renderX12Group, stageInterchanges, summarize855, X12RenderError, type StagedGroup, type StagedTransaction,
 } from "../../src/index.ts";
 import { ack } from "./support/documents.ts";
@@ -30,13 +30,28 @@ describe("quadratic paths", () => {
     expect(elapsed(() => expect(stageInterchanges(wire).groups).toHaveLength(40_000))).toBeLessThan(LIMIT);
   });
 
-  it("stages 40,000 transactions that each carry a framing error", () => {
+  it("stages 40,000 transactions with as many framing errors as are reported", () => {
+    let seen = 0;
+    const wire = latin1(manyTransactions(40_000).replace(/^SE\*2\*/gm, (se) => (++seen % 40 === 0 ? "SE*9*" : se)));
+    expect(elapsed(() => {
+      const { findings, transactions } = stageInterchanges(wire);
+      expect(findings).toHaveLength(MAX_X12_FINDINGS);
+      expect(transactions).toHaveLength(40_000);
+      expect(transactions.at(-1)!.syntax_errors).toEqual(["4"]);
+      expect(transactions.at(-2)!.syntax_errors).toEqual([]);
+    })).toBeLessThan(LIMIT);
+  });
+
+  it("stops at the findings limit when 40,000 transactions each carry a framing error", () => {
     const wire = latin1(manyTransactions(40_000).replace(/^SE\*2\*/gm, "SE*9*"));
-    expect(elapsed(() => expect(stageInterchanges(wire).transactions.at(-1)!.syntax_errors).toEqual(["4"]))).toBeLessThan(LIMIT);
+    expect(elapsed(() => {
+      const { ok, findings, groups } = stageInterchanges(wire);
+      expect([ok, findings.length, findings.at(-1)!.code, groups]).toEqual([false, MAX_X12_FINDINGS + 1, "TOO_MANY_ISSUES", []]);
+    })).toBeLessThan(LIMIT);
   });
 
   it("acknowledges and correlates 40,000 transactions", () => {
-    const staged: StagedGroup = stageInterchanges(latin1(manyTransactions(40_000))).groups[0];
+    const staged: StagedGroup = stageInterchanges(latin1(manyTransactions(40_000))).groups[0]!;
     expect(elapsed(() => expect(acknowledgeGroup(staged)!.result).toBe("A"))).toBeLessThan(LIMIT);
     const body = acknowledgeGroup(staged)!;
     const sent = [{ sender_id: "A1", receiver_id: "B1", gs01: "PO", gs06: "1", transactions: body.transactions! }];

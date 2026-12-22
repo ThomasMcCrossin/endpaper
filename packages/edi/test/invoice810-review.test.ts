@@ -1,9 +1,9 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { invoice810Arithmetic, parse810, type Edi810, type Edi810TaxDecision } from "../src/index.ts";
-import { check, elapsed } from "../tests/stress/support/config.ts";
-import { body810, type Bill } from "../tests/stress/support/documents.ts";
-import { isbn13, looseTx } from "../tests/stress/support/gen.ts";
+import { check, elapsed } from "./stress/support/config.ts";
+import { body810, type Bill } from "./stress/support/documents.ts";
+import { isbn13, looseTx } from "./stress/support/gen.ts";
 
 const bill = (over: Partial<Bill> = {}): Bill =>
   ({ number: "INV-1", po: "PO-1", lines: [{ isbn: isbn13(1), qty: 1, net: "10.00" }], tax: "0.00", total: "1000", ...over });

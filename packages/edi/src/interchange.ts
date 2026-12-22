@@ -99,11 +99,11 @@ function findingsWithin(sorted: readonly LocatedFinding[], start: number, end: n
   let low = 0, high = sorted.length;
   while (low < high) {
     const mid = (low + high) >> 1;
-    if (sorted[mid].offset < start) low = mid + 1;
+    if (sorted[mid]!.offset < start) low = mid + 1;
     else high = mid;
   }
   const found: LocatedFinding[] = [];
-  for (let i = low; i < sorted.length && sorted[i].offset < end; i++) found.push(sorted[i]);
+  for (let i = low; i < sorted.length && sorted[i]!.offset < end; i++) found.push(sorted[i]!);
   return found;
 }
 
@@ -351,7 +351,7 @@ export function correlate997(
     };
   }
 
-  const matched = matches[0];
+  const matched = matches[0]!;
   const issues: string[] = [];
   const count = matched.transactions.length;
   const complete = value.counts !== null && value.counts.included === count && value.counts.received <= count;

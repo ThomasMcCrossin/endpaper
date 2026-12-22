@@ -89,7 +89,8 @@ export function parse810(tx: X12Transaction): Edi810 {
     out.evidence.push({ id: seg.id, elements, start: seg.start, end: seg.end });
     // Populated fields outside the ratified map are evidence, never silently applied terms.
 
-    if (used[seg.id] && elements.some((v,i) => v !== "" && !used[seg.id].includes(i+1))) err("UNMAPPED_ELEMENT", `${seg.id} has populated fields outside the supported map.`, seg.start);
+    const mapped = used[seg.id];
+    if (mapped && elements.some((v,i) => v !== "" && !mapped.includes(i+1))) err("UNMAPPED_ELEMENT", `${seg.id} has populated fields outside the supported map.`, seg.start);
     if (seg.id === "IT1" && elements.slice(13).some(v => v !== "")) err("UNMAPPED_ELEMENT", "IT1 has unsupported extra identifiers/fields.", seg.start);
     if (seg.id === "SAC" && elements.some((v,i) => v !== "" && ![0,1,4,11].includes(i))) err("SAC_TREATMENT", "Extended SAC terms require manual handling.", seg.start);
     if (ctt && seg.id !== "SE") err("CTT_POSITION", "Only SE may follow CTT.", seg.start);
@@ -140,7 +141,7 @@ export function parse810(tx: X12Transaction): Edi810 {
         }
         const pos = ids.filter(id => id.qualifier === "PO").map(id => id.id);
         if (pos.some(po => !reference(po)) || new Set(pos).size > 1) err("LINE_PO", "Invalid or conflicting line PO references.", seg.start);
-        line = { ordinal: out.lines.length + 1, line_no: e(1), quantity_raw: e(2), quantity: integer(e(2), 10), uom: e(3), ids, isbn13: books.size === 1 ? [...books][0] : null, po_references: pos.length ? pos : out.default_po ? [out.default_po] : [], net_raw: e(4), net_qualifier: e(5), net: e(5) === "NT" ? decimal810(e(4)) : null, ctp: null, extension: null, rounded_extension_cents: null, description: "" };
+        line = { ordinal: out.lines.length + 1, line_no: e(1), quantity_raw: e(2), quantity: integer(e(2), 10), uom: e(3), ids, isbn13: books.size === 1 ? [...books][0]! : null, po_references: pos.length ? pos : out.default_po ? [out.default_po] : [], net_raw: e(4), net_qualifier: e(5), net: e(5) === "NT" ? decimal810(e(4)) : null, ctp: null, extension: null, rounded_extension_cents: null, description: "" };
         if (!reference(e(1)) || e(1).length > 20) err("LINE_NUMBER", "Invalid line number.", seg.start);
         if (!line.isbn13) err("ITEM_ID", "No unambiguous supported ISBN.", seg.start);
         if (!line.quantity || BigInt(line.quantity) === 0n) err("QUANTITY", "Missing/unsupported positive whole-copy quantity.", seg.start);

@@ -101,7 +101,7 @@ export function parse997(tx: X12Transaction, component = ">"): Edi997 {
         const raw = [e(2), e(3), e(4)];
         if (raw.some(c => !/^\d{1,6}$/.test(c))) err("AK9_COUNT", seg);
         else {
-          const [included, received, accepted] = raw.map(Number);
+          const included = Number(e(2)), received = Number(e(3)), accepted = Number(e(4));
           out.counts = { included, received, accepted };
           // AK902 repeats the sender's GE01, so a group whose GE01 is wrong may report more received.
           if (Math.max(included, received) < 1 || accepted > received || out.transactions.length > received) err("AK9_COUNT", seg);
@@ -151,7 +151,7 @@ export function build997Body(ack: FunctionalAckBody): string[][] {
     body.push(["AK5", tx.result, ...tx.syntax_errors]);
   }
   body.push(["AK9", ack.result, String(ack.counts.included), String(ack.counts.received), String(ack.counts.accepted), ...(ack.syntax_errors ?? [])]);
-  const segments = [["ST", "997", "0001"], ...body, ["SE", String(body.length + 2), "0001"]].map((row, i) => ({ id: row[0], elements: row.slice(1), start: i, end: i + 1 }));
+  const segments = [["ST", "997", "0001"], ...body, ["SE", String(body.length + 2), "0001"]].map((row, i) => ({ id: row[0]!, elements: row.slice(1), start: i, end: i + 1 }));
   const parsed = parse997({ st01: "997", st02: "0001", segments, start: 0, end: segments.length });
   if (parsed.findings.length) throw new Error(`Invalid outbound 997: ${parsed.findings.map(f => f.code).join(", ")}`);
   return body;
@@ -161,7 +161,7 @@ export function render997(envelope: Omit<X12EnvelopeInput, "functional_id" | "tr
   // The generic writer forbids component delimiters in scalar elements. Validate the composite
   // above, render its first numeric component, then restore ONLY AK401 in the finished segment.
   const positions = body.filter(s => s[0] === "AK4").map(s => s[1]);
-  const scalarBody = body.map(s => s[0] === "AK4" ? [s[0], s[1].split(">")[0], ...s.slice(2)] : s);
+  const scalarBody = body.map(s => s[0] === "AK4" ? [s[0]!, s[1]!.split(">")[0]!, ...s.slice(2)] : s);
   const wire = renderX12({ ...envelope, functional_id: "FA", transaction: { st01: "997", st02: envelope.st02, body: scalarBody } });
   let i = 0;
   return wire.replace(/^AK4\*[^*\n]+/gm, () => `AK4*${positions[i++]}`);

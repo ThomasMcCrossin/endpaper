@@ -50,7 +50,7 @@ describe("virtual partner", () => {
         for (let i = 0; i < orders; i++) await put(t, file([`PO-${i + 1}`], i + 1));
         const inbox = await t.list();
         const straight = await stageAll(t, inbox);
-        const mixed = shuffle.map((i) => inbox[i]);
+        const mixed = shuffle.map((i) => inbox[i]!);
         expect(await stageAll(t, mixed)).toEqual(straight);
         for (const [done, object] of mixed.entries()) {
           await t.settle(object.id, { outcome: "accepted" });
@@ -62,7 +62,7 @@ describe("virtual partner", () => {
   it("settles once, even when asked twice at the same time, and keeps the bytes", async () => {
     const t = partner();
     await put(t, file(["PO-1"]));
-    const [object] = await t.list();
+    const object = (await t.list())[0]!;
     const bytes = await t.get(object.id);
     const twice = await Promise.allSettled([t.settle(object.id, { outcome: "accepted" }), t.settle(object.id, { outcome: "rejected" })]);
     expect(twice.map((r) => r.status)).toEqual(["fulfilled", "rejected"]);
@@ -74,7 +74,7 @@ describe("virtual partner", () => {
   it("does not hand out its own buffer", async () => {
     const t = partner();
     await put(t, file(["PO-1"]));
-    const [object] = await t.list();
+    const object = (await t.list())[0]!;
     const bytes = await t.get(object.id);
     bytes.fill(0);
     expect((await t.get(object.id))[0]).not.toBe(0);

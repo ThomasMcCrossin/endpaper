@@ -130,9 +130,9 @@ function groupWire(input: GroupInput): string {
     time: TIME,
     functional_id: input.functional_id,
     transactions: input.transactions,
-    gs_sender: input.gs_sender,
-    gs_receiver: input.gs_receiver,
-    delimiters: input.delimiters,
+    ...(input.gs_sender === undefined ? {} : { gs_sender: input.gs_sender }),
+    ...(input.gs_receiver === undefined ? {} : { gs_receiver: input.gs_receiver }),
+    ...(input.delimiters === undefined ? {} : { delimiters: input.delimiters }),
   });
 }
 
@@ -174,11 +174,6 @@ function ackEnvelope(overrides: Partial<{ from: string; to: string; isa13: numbe
     time: TIME,
     st02: "0001",
   };
-}
-
-function stageRenderedAck(ack: FunctionalAckBody, overrides: Parameters<typeof ackEnvelope>[0] = {}) {
-  const wire = render997(ackEnvelope(overrides), ack);
-  return stageAck(wire);
 }
 
 describe("FUNCTIONAL_IDS", () => {
@@ -586,7 +581,7 @@ describe("check855Envelope", () => {
     transactions: ["0001", "0002"].map((st02) => ({ st01, st02, body: body855("PO-9101") })),
   });
   const check = (text: string, multi_st?: boolean) =>
-    check855Envelope(parseX12(text).interchanges[0]!, { mailbox_id: STORE.mailbox, environment: "sandbox", multi_st });
+    check855Envelope(parseX12(text).interchanges[0]!, { mailbox_id: STORE.mailbox, environment: "sandbox", ...(multi_st === undefined ? {} : { multi_st }) });
 
   it("accepts several 855s only when multi_st is set", () => {
     expect(check(wire("855"), true)).toEqual([]);
@@ -631,13 +626,13 @@ describe("acknowledgeGroup edge cases", () => {
 
   it("returns null for a group with no transactions", () => {
     const empty = wire.replace(/ST\*[\s\S]*SE\*\d+\*0002\n/, "").replace("GE*2*", "GE*0*");
-    const [group] = stageInterchanges(bytes(empty)).groups;
+    const group = stageInterchanges(bytes(empty)).groups[0]!;
     expect(group.transactions).toEqual([]);
     expect(acknowledgeGroup(group)).toBeNull();
   });
 
   it("counts a transaction with an unusable ST01 as received and answers for the rest", () => {
-    const [group] = stageInterchanges(bytes(wire.replace("ST*855*0002", "ST*8X5*0002"))).groups;
+    const group = stageInterchanges(bytes(wire.replace("ST*855*0002", "ST*8X5*0002"))).groups[0]!;
     const ack = acknowledgeGroup(group)!;
     expect(ack.result).toBe("P");
     expect(ack.counts).toEqual({ included: 2, received: 2, accepted: 1 });

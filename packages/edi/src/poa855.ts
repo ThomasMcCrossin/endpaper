@@ -156,7 +156,7 @@ export function parse855(tx: X12Transaction, element = "*"): Edi855 {
           err("ID_INVALID", `Line ${e(1)}: ${x.qualifier} '${cut(x.id, 40)}' is not a valid identifier for its qualifier; the acknowledgement is held.`, seg);
         const books = isbnsOf(ids);
         if (books.size > 1) err("ID_CONFLICT", `Line ${e(1)}: its identifiers name different books (${[...books].join(", ")}); the acknowledgement is held.`, seg);
-        const isbn13 = books.size === 1 ? [...books][0] : null;
+        const isbn13 = books.size === 1 ? [...books][0]! : null;
         line = {
           segment_index: index + 1, line_no: e(1), qty_ordered: num(e(2)), uom: e(3), price_raw: e(4), price_cents: e(4) ? x12ToCents(e(4)) : null, price_qualifier: e(5),
           ids, isbn13, po_override: pos.find((x) => x !== out.po_number) ?? pos[0] ?? null, list_cents: null, list_raw: "", ctp: null, discount_multiplier: null, description: "", acks: [], schedules: [],
@@ -274,15 +274,15 @@ function isbnsOf(ids: { qualifier: string; id: string }[]): Set<string> {
 /** A CTP multiplier as an exact fraction: ".7" is 7/10. Null unless it is a decimal from 0 to 1. */
 function multiplier(raw: string): { num: bigint; den: bigint } | null {
   const m = /^(\d*)\.?(\d*)$/.exec(raw);
-  if (!raw || !m || (!m[1] && !m[2]) || m[2].length > 9) return null;
-  const den = 10n ** BigInt(m[2].length), num = BigInt((m[1] || "0") + m[2]);
+  if (!raw || !m || (!m[1] && !m[2]) || m[2]!.length > 9) return null;
+  const den = 10n ** BigInt(m[2]!.length), num = BigInt((m[1] || "0") + m[2]);
   return num <= den ? { num, den } : null;
 }
 
 // A length cut that never leaves half a surrogate pair (a lone surrogate re-encodes as U+FFFD).
 function cut(s: string, n: number): string {
   const c = s.slice(0, n);
-  return c.length && c.length < s.length && /[\ud800-\udbff]/.test(c[c.length - 1]) ? c.slice(0, -1) : c;
+  return c.length && c.length < s.length && /[\ud800-\udbff]/.test(c.slice(-1)) ? c.slice(0, -1) : c;
 }
 
 // Decoded before it is cut, so the cut never splits a multi-byte character into a false encoding warning.
@@ -392,7 +392,7 @@ export function summarize855(poa: Edi855, transactionFindings: X12Finding[] = []
   const money = (c: number) => `$${(c / 100).toFixed(2)}`;
 
   // A line is named by its PO101 when that fits (1-20 characters), else by its position.
-  const lineNo = (line: number) => { const n = poa.lines[line - 1].line_no; return n.length <= 20 ? n : `#${line}`; };
+  const lineNo = (line: number) => { const n = poa.lines[line - 1]!.line_no; return n.length <= 20 ? n : `#${line}`; };
 
   // A substitution ships another item: the ordered ISBN is not coming for that quantity. AN and BC
   // mean a new edition or ISBN even when no identifier is sent. A substitute id naming the ordered
@@ -598,7 +598,7 @@ export function check855Envelope(
     if (g.gs02 !== ic.sender_id) out.push(`GS02 ${g.gs02} differs from the ISA sender ${ic.sender_id}`);
     if (expect.multi_st) {
       if (!g.transactions.length || g.transactions.some((t) => t.st01 !== "855")) out.push("the group does not carry only 855s");
-    } else if (g.transactions.length !== 1 || g.transactions[0].st01 !== "855") out.push("the group does not carry exactly one 855");
+    } else if (g.transactions.length !== 1 || g.transactions[0]!.st01 !== "855") out.push("the group does not carry exactly one 855");
   }
   return out;
 }

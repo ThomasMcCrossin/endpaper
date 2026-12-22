@@ -29,17 +29,17 @@ describe("round trip", () => {
       const wire = wrapped(group("PO", "850", bodies, { delimiters: d }), d, wrap);
       const parsed = parseX12(latin1(wire));
       expect(errorCodes(parsed)).toEqual([]);
-      const [ic] = parsed.interchanges;
+      const ic = parsed.interchanges[0]!;
       expect(ic.delimiters).toEqual(d);
       expect(wire.slice(ic.start, ic.end).startsWith("ISA")).toBe(true);
       expect(wire.slice(ic.end).replace(/[\r\n]/g, "")).toBe("");
-      const [g] = ic.groups;
+      const g = ic.groups[0]!;
       expect(wire.slice(g.start, g.start + 2)).toBe("GS");
       expect(wire.slice(g.start, g.end).endsWith(d.segment)).toBe(true);
       expect(g.transactions.map((t) => t.segments.slice(1, -1).map((s) => [s.id, ...s.elements]))).toEqual(bodies);
       for (const tx of g.transactions) {
         for (const s of tx.segments) expect(wire.slice(s.start, s.end)).toBe([s.id, ...s.elements].join(d.element) + d.segment);
-        expect(transactionText(wire, tx)).toBe(wire.slice(tx.segments[0].start, tx.segments.at(-1)!.end));
+        expect(transactionText(wire, tx)).toBe(wire.slice(tx.segments[0]!.start, tx.segments.at(-1)!.end));
       }
       expect(wellFormed(wire)).toBe(true);
     }), 300);
@@ -51,7 +51,7 @@ describe("round trip", () => {
       const wire = sample().replace("A1", () => value);
       const parsed = parseX12(latin1(wire));
       expect(errorCodes(parsed)).toEqual([]);
-      const ref = parsed.interchanges[0].groups[0].transactions[0].segments[1];
+      const ref = parsed.interchanges[0]!.groups[0]!.transactions[0]!.segments[1]!;
       expect(ref.elements[1]).toBe(value);
       expect(wire.slice(ref.start, ref.end)).toBe(`REF*PD*${value}\n`);
     }));

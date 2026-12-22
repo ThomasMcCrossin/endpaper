@@ -278,7 +278,7 @@ export function parse850(tx: X12Transaction): Edi850Parsed {
         if (isbn_values.size > 1) {
           err("ID_CONFLICT", `Line ${line_no || "?"}: identifiers name different books (${[...isbn_values].join(", ")}).`, seg.start);
         }
-        const isbn13 = isbn_values.size === 1 ? [...isbn_values][0] : null;
+        const isbn13 = isbn_values.size === 1 ? [...isbn_values][0]! : null;
         if (!identifiers.some((id) => ["EN", "IB", "UK"].includes(id.qualifier))) {
           err("NO_ISBN", `Line ${line_no || "?"}: no ISBN identifier.`, seg.start);
         }

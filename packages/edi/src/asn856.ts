@@ -143,7 +143,7 @@ export function parse856(tx: X12Transaction, profile: { ca_is_sscc?: boolean } =
           else if (!["VN", "MG"].includes(q)) issue("IDENTIFIER", "Unsupported or invalid book identifier retained.", s.start);
         }
         if (books.size !== 1) issue("BOOK_IDENTITY", "Item must identify exactly one checksum-valid book.", s.start);
-        else item.isbn13 = [...books][0];
+        else item.isbn13 = [...books][0]!;
         if (new Set(item.po_overrides).size > 1) issue("PO_CONFLICT", "LIN contains conflicting PO overrides.", s.start);
         break;
       }
@@ -198,7 +198,7 @@ export function parse856(tx: X12Transaction, profile: { ca_is_sscc?: boolean } =
         while (order && order.level !== "O" && depth++ < ASN_LIMITS.depth) order = seen.get(order.parent_id);
         const pos = new Set(i.po_overrides.length ? i.po_overrides : order?.po_references ?? []);
         if (pos.size !== 1) issue("UNRESOLVED_PO", "Item PO context is ambiguous or missing; no default is guessed.", n.start);
-        else i.po_number = [...pos][0];
+        else i.po_number = [...pos][0]!;
       }
     }
   }

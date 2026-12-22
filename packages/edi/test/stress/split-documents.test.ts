@@ -25,7 +25,7 @@ function aggregate(staged: StagedTransaction[]) {
     } else if (t.document.type === "856") {
       for (const item of t.document.value.items) add(shipped, item.po_number!, item.isbn13!, item.announced_qty!);
     } else if (t.document.type === "810") {
-      for (const line of t.document.value.lines) add(billed, line.po_references[0], line.isbn13!, Number(line.quantity));
+      for (const line of t.document.value.lines) add(billed, line.po_references[0]!, line.isbn13!, Number(line.quantity));
     }
   }
   return { shipped, billed, backordered, confirmed };
@@ -68,7 +68,7 @@ describe("one order, several acknowledgements, shipments and invoices", () => {
       });
 
       for (const part of [0, 1, 2]) {
-        const due = orders.flatMap((lines, i) => lines.map((l, j) => ({ po: po(i), isbn: isbn(j), qty: l.parts[part] }))).filter((x) => x.qty > 0);
+        const due = orders.flatMap((lines, i) => lines.map((l, j) => ({ po: po(i), isbn: isbn(j), qty: l.parts[part]! }))).filter((x) => x.qty > 0);
         if (!due.length) continue;
         // Each line is dealt out over the cartons, so one line can sit in several.
         const cartons: Carton[] = [];
@@ -83,7 +83,7 @@ describe("one order, several acknowledgements, shipments and invoices", () => {
         transactions.push(...stage("SH", "856", [body856(`SHIP-${part}`, cartons)]));
         const units = due.reduce((n, d) => n + d.qty, 0);
         transactions.push(...stage("IN", "810", [body810({
-          number: `INV-${part}`, po: due[0].po, tax: "0.00", total: String(units * 1000),
+          number: `INV-${part}`, po: due[0]!.po, tax: "0.00", total: String(units * 1000),
           lines: due.map((d) => ({ isbn: d.isbn, qty: d.qty, net: "10.00", po: d.po })),
         })]));
       }
@@ -110,7 +110,7 @@ describe("one order, several acknowledgements, shipments and invoices", () => {
   });
 
   it("holds a follow-up 855, so a restated backorder is not added without review", () => {
-    const [t] = stage("PR", "855", [body855("PO-1", [{ isbn: isbn13(1), ordered: 6, acks: [{ code: "AC", qty: 6 }] }], "04")]);
+    const t = stage("PR", "855", [body855("PO-1", [{ isbn: isbn13(1), ordered: 6, acks: [{ code: "AC", qty: 6 }] }], "04")])[0]!;
     expect(t.document.type === "855" && summarize855(t.document.value).hold_codes).toContain("CHANGE_855");
   });
 });
