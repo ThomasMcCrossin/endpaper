@@ -123,9 +123,9 @@ function openVirtual(ctx: TenantContext, partner: Partner): EdiTransport {
         for (;;) {
           const last = lastSequence();
           const { sent, replies } = await answer(input, last);
+          // Outside the transaction, which would undo what mayGo records, but with no wait before it.
+          if (input.mayGo?.() === false) throw new NotSentError(SEND_STOPPED);
           const stored = ctx.sql.tx(() => {
-            // Asked with the replies' own transaction, so a stopped send stores nothing.
-            if (input.mayGo?.() === false) throw new NotSentError(SEND_STOPPED);
             // Another send ran while this one was being answered; number again after it.
             if (lastSequence() !== last) return false;
             let highest = last;

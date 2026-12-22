@@ -201,18 +201,14 @@ function facts810(invoice: Edi810, orders: Map<string, Order>): FactRow[] {
   return out;
 }
 
-/** An 855 that says exactly what the last one said adds nothing, however it was enveloped. */
-function repeats855(ctx: TenantContext, rows: readonly FactRow[]): boolean {
-  const key = (r: { isbn13: string | null; shipping?: number; backordered?: number; cancelled?: number; substituted?: number; currency: string | null }) =>
-    [r.isbn13, r.shipping, r.backordered, r.cancelled, r.substituted, r.currency].join("|");
-  const orderIds = [...new Set(rows.map((r) => r.order_id))];
-  return orderIds.length > 0 && orderIds.every((id) => {
-    const applied = ctx.sql.all<FactRow & { transaction_id: string; st01: string }>(
-      "SELECT order_id, transaction_id, st01, isbn13, shipping, backordered, cancelled, substituted, currency FROM order_facts WHERE order_id = ?", id,
-    ).filter((r) => r.st01 === "855");
-    const latest = applied.reduce((max, r) => (r.transaction_id > max ? r.transaction_id : max), "");
-    const before = applied.filter((r) => r.transaction_id === latest).map(key).sort().join(";");
-    return before === rows.filter((r) => r.order_id === id).map(key).sort().join(";");
+/** An 855 that says exactly what the last one said, dates and prices included, adds nothing, however it was enveloped. */
+function repeats855(ctx: TenantContext, input: DocumentInput, orders: Iterable<Order>, said: string): boolean {
+  return [...orders].every((order) => {
+    const latest = ctx.sql.get<Filed>(
+      `SELECT t.id, t.file_id, t.wire_key, t.received_at FROM transaction_orders o CROSS JOIN transactions t ON t.id = o.transaction_id
+       WHERE o.order_id = ? AND t.st01 = '855' AND t.status = 'applied' ORDER BY o.transaction_id DESC LIMIT 1`, order.id,
+    );
+    return latest !== null && filedContent(ctx, input, latest) === said;
   });
 }
 
@@ -231,17 +227,27 @@ const contentOf = (staged: StagedTransaction, component: string): string => JSON
 
 interface Filed { id: string; file_id: string; wire_key: string; received_at: string }
 
-// The last earlier file read for each incoming group, so one holding many invoices is staged once.
-const earlierFiles = new WeakMap<StagedGroup, { file_id: string; contents: Map<string, string> }>();
+// The earlier files read for each incoming group, so one holding many invoices is staged once. The oldest
+// read are dropped when together they grow large.
+const earlierFiles = new WeakMap<StagedGroup, Map<string, { contents: Map<string, string>; size: number }>>();
+const MAX_EARLIER = 32_000_000;
 
 function filedContent(ctx: TenantContext, input: DocumentInput, filed: Filed): string | undefined {
-  let read = earlierFiles.get(input.group);
-  if (read?.file_id !== filed.file_id) {
+  let files = earlierFiles.get(input.group);
+  if (!files) earlierFiles.set(input.group, files = new Map());
+  let read = files.get(filed.file_id);
+  if (!read) {
     const contents = new Map<string, string>();
     for (const g of stageInterchanges(readBytes(ctx.sql, filed.file_id)).groups)
       for (const t of g.transactions) contents.set(`${input.partner.id}/${t.key}`, contentOf(t, g.interchange.delimiters.component));
-    read = { file_id: filed.file_id, contents };
-    earlierFiles.set(input.group, read);
+    read = { contents, size: [...contents.values()].reduce((sum, text) => sum + text.length, 0) };
+    let total = [...files.values()].reduce((sum, file) => sum + file.size, read.size);
+    for (const [id, file] of files) {
+      if (total <= MAX_EARLIER) break;
+      files.delete(id);
+      total -= file.size;
+    }
+    files.set(filed.file_id, read);
   }
   return read.contents.get(filed.wire_key.replace(`\n${filed.id}`, ""));
 }
@@ -497,7 +503,7 @@ export function applyDocument(ctx: TenantContext, input: DocumentInput): Documen
     : doc.type === "856" ? (cancels ? [] : facts856(doc.value, orders))
     : facts810(doc.value, orders);
   // An accepted reuse is filed even if it says the same, so that its replay is known.
-  if (doc.type === "855" && !reused && repeats855(ctx, rows))
+  if (doc.type === "855" && !reused && repeats855(ctx, input, orders.values(), said))
     return finish("superseded", "This says the same as the acknowledgement already filed. Nothing to do.");
 
   for (const order of orders.values()) proveDelivery(ctx, order.outbound_id);

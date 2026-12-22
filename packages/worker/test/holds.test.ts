@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { writeSetting } from "../src/db/store.ts";
 import { getSendHold, placeSendHold, releaseSendHold } from "../src/edi/holds.ts";
-import { createOrder, deleteOrder, getOrder, updateOrder } from "../src/edi/orders.ts";
+import { createOrder, deleteOrder, getOrder, reopenRejected, updateOrder } from "../src/edi/orders.ts";
 import { cancelOutbound, freezeOrders, getOutbound, resolveUnknown } from "../src/edi/outbound.ts";
 import { activatePartner, createPartner } from "../src/edi/partners.ts";
 import { testTenant } from "./support/tenant.ts";
@@ -123,6 +123,22 @@ describe("orders that may be in files the backup lacks", () => {
     expect(entries()).toEqual([{ missing: 3, order_ids: [b] }]);
     await send([b], { confirm_not_received: true });
     expect(entries()).toEqual([]);
+  });
+
+  it.each(["rejected", "frozen"] as const)("include an order the backup has as %s, which may have gone again since", async (status) => {
+    const { ctx, partner, draft, restore, send } = await restored();
+    activatePartner(ctx, partner.id);
+    const a = draft();
+    const [file] = await send([a]);
+    if (status === "rejected") ctx.sql.run("UPDATE orders SET status = 'rejected' WHERE id = ?", a);
+    restore(2);
+    if (status === "rejected") reopenRejected(ctx, a);
+    else {
+      resolveUnknown(ctx, file!.id, "resend");
+      cancelOutbound(ctx, file!.id, { confirm_not_received: true });
+    }
+    await expect(send([a])).rejects.toMatchObject({ code: "may_have_been_sent" });
+    expect(await send([a], { confirm_not_received: true })).toHaveLength(1);
   });
 
   it("records nothing when the backup lacks no file", async () => {

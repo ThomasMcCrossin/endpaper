@@ -294,3 +294,20 @@ describe("files collected from a mailbox", () => {
     expect(getFile(ctx, listFiles(ctx).items[0]!.id)).toMatchObject({ status: "held", partner_id: p.id });
   });
 });
+
+describe("a file that kills the check", () => {
+  it("goes behind the others at the next one", async () => {
+    const ctx = tenant();
+    const p = await partner(ctx);
+    const box = mailbox([{ name: "a-killer.edi", bytes: await reply(1), at: "2026-12-21T13:00:00.000Z" }, { name: "b-good.edi", bytes: await reply(2) }]);
+    // The object dies while reading the file, so nothing after this point runs.
+    box.transport.get.mockImplementationOnce((id: string) => { box.got.push(id); return new Promise(() => {}); });
+    void pollPartner(ctx, p.id);
+    await vi.waitFor(() => expect(box.got).toEqual(["a-killer.edi"]));
+    expect(failed(ctx, p)).toMatchObject([{ id: "a-killer.edi", tries: 0 }]);
+
+    await pollPartner(ctx, p.id);
+    expect(box.got.slice(1)).toEqual(["b-good.edi", "a-killer.edi"]);
+    expect(failed(ctx, p)).toBeNull();
+  });
+});

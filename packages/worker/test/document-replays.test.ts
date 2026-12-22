@@ -302,3 +302,89 @@ describe("tax read for the invoice total", () => {
     expect(result.findings.map((f) => f.code).filter((c) => c === "TAX_COVERAGE")).toHaveLength(1);
   });
 });
+
+describe("versions that arrive while an older one waits", () => {
+  it("does not let accepting an older invoice quietly replace the later one", async () => {
+    const { ctx, docs } = await setup();
+    // A document error holds the first; the second is filed on arrival.
+    const old = await send(ctx, edit(docs["810"], (t) => t.replace(/CTT\*\d+/, "CTT*99")));
+    expect(old.status).toBe("held");
+    ctx.at("2026-12-21T16:00:00.000Z");
+    const filed = await send(ctx, renumber(docs["810"]));
+    expect(filed.status).toBe("applied");
+
+    const refused = expect.objectContaining({ code: "newer_filed", message: expect.stringContaining("later version") });
+    expect(() => applyHeld(ctx, old.id)).toThrow(refused);
+    expect(getTransaction(ctx, old.id)).toMatchObject(held("received 2026-12-21 16:00"));
+    expect(getTransaction(ctx, filed.id).status).toBe("applied");
+    // Read and accepted again, it is what the person wants.
+    expect(applyHeld(ctx, old.id).status).toBe("applied");
+    expect(getTransaction(ctx, filed.id).status).toBe("superseded");
+  });
+
+  it("asks the same of two ship notices accepted out of order", async () => {
+    const { ctx, id, docs } = await setup();
+    await send(ctx, docs["856"]);
+    const revision = (n: number, qty: number) => renumber(edit(docs["856"], (t) => t.replace("BSN*00", "BSN*05").replace(/SN1\*\*\d+/, `SN1**${qty}`)), n);
+    const first = await send(ctx, revision(901, 5));
+    ctx.at("2026-12-21T16:00:00.000Z");
+    const second = await send(ctx, revision(902, 1));
+    applyHeld(ctx, second.id);
+    expect(() => applyHeld(ctx, first.id)).toThrow(expect.objectContaining({ code: "newer_filed" }));
+    expect(lines(ctx, id)[0]!.shipped).toBe(1);
+  });
+
+  it("reads each earlier file once for a batch sent a third time", async () => {
+    const ctx = tenant();
+    const p = await partner(ctx);
+    const ids = Array.from({ length: 12 }, (_, i) => createOrder(ctx, { partner_id: p.id, po_number: `PO-${i + 1}`, lines: [{ isbn13: A, qty: 1, unit_price_cents: 2000 }] }).id);
+    const [out] = await freezeOrders(ctx, { partner_id: p.id, order_ids: ids });
+    releaseOutbound(ctx, out!.id);
+    const practice = new VirtualPartnerTransport({ now: () => new Date(NOW) });
+    await practice.put({ filename: "850.edi", payload: readBytes(ctx.sql, out!.file_id) });
+    const batch = await practice.get((await practice.list()).find((o) => o.document_type === "810")!.id);
+    const version = (n: number) => renumber(edit(batch, (t) => t.replace(/^(BIG\*)\d{8}/gm, `$12026121${n}`)), 900 + n);
+    const file = async (n: number) => getFile(ctx, (await ingestFile(ctx, { bytes: version(n), filename: "in.edi", source: "upload" })).file_id);
+    for (const n of [1, 2]) expect((await file(n)).transactions.every((t) => t.status === "applied")).toBe(true);
+
+    const reads: unknown[] = [];
+    const all = ctx.sql.all.bind(ctx.sql);
+    ctx.sql.all = ((query: string, ...rest: never[]) => {
+      if (query.startsWith("SELECT bytes FROM blob_chunks")) reads.push(rest[0]);
+      return all(query, ...rest);
+    }) as typeof ctx.sql.all;
+    const third = await file(3);
+    expect(third.transactions).toHaveLength(12);
+    expect(third.transactions.every((t) => t.status === "applied")).toBe(true);
+    expect(reads.length).toBe(new Set(reads).size);
+    expect(reads).toHaveLength(2);
+  });
+});
+
+describe("an acknowledgement sent again", () => {
+  it("is filed when only its dates or prices changed, and dropped when nothing did", async () => {
+    const { ctx, docs } = await setup();
+    await send(ctx, docs["855"]);
+    expect(await send(ctx, renumber(docs["855"], 901))).toMatchObject({ status: "superseded" });
+    const later = edit(docs["855"], (t) => t.replace(/^(BAK\*.*\*)20261221/m, "$120261222"));
+    expect(text(later)).not.toBe(text(docs["855"]));
+    expect(await send(ctx, renumber(later, 902))).toMatchObject({ status: "applied" });
+  });
+
+  it("is filed under a reused control number once accepted, even when it matches the last one", async () => {
+    const { ctx, docs } = await setup();
+    await send(ctx, docs["855"]);
+    const other = edit(docs["855"], (t) => t.replace(/^(BAK\*.*\*)20261221/m, "$120261222"));
+    await send(ctx, renumber(other, 901)); // now the latest
+    const reused = await send(ctx, other); // the same words under the first one's number
+    expect(reused).toMatchObject(held("reused a control number"));
+    expect(applyHeld(ctx, reused.id).status).toBe("applied");
+    expect((await send(ctx, again(other))).status).toBe("superseded");
+  });
+
+  it("takes ZZ from the practice partner whatever qualifier it was set up with", async () => {
+    const { ctx, p, docs } = await setup({}, { transport: { kind: "virtual" }, qualifier: "12" });
+    const file = await ingestFile(ctx, { bytes: docs["855"], filename: "in.edi", source: "transport", partner_id: p.id });
+    expect(getFile(ctx, file.file_id).transactions[0]!.findings.map((f) => f.code)).not.toContain("ENVELOPE_855");
+  });
+});

@@ -1,6 +1,6 @@
 import { NotSentError, render997, type SftpConnect, type SftpEntry } from "@endpaper/edi";
 import { describe, expect, it } from "vitest";
-import { readBytes, writeSetting } from "../src/db/store.ts";
+import { readBytes, readSetting, writeSetting } from "../src/db/store.ts";
 import { createOrder } from "../src/edi/orders.ts";
 import { freezeOrders } from "../src/edi/outbound.ts";
 import { activatePartner, createPartner } from "../src/edi/partners.ts";
@@ -72,6 +72,9 @@ describe("partner transports", () => {
     expect(error).toBeInstanceOf(NotSentError);
     expect((error as Error).message).toBe("The send was stopped before the partner could see the file.");
     expect(await stored()).toBe(0);
+    // What mayGo records while saying no is kept, not undone with the replies.
+    await mailbox.put({ filename: "po.edi", payload: order, mayGo: () => { writeSetting(ctx, "test.stopped", true); return false; } }).catch(() => undefined);
+    expect(readSetting(ctx.sql, "test.stopped")).toBe(true);
     // The same file goes through once it may, so the refusal above was mayGo's alone.
     await mailbox.put({ filename: "po.edi", payload: order, mayGo: () => true });
     expect(await stored()).toBeGreaterThan(0);

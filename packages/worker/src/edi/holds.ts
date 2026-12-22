@@ -62,16 +62,17 @@ function questionUnsent(ctx: TenantContext, partnerId: string, last: number): vo
 }
 
 /**
- * Files the backup does not have at all. Their orders are drafts again here, and nothing says which,
- * so every draft of that moment stays in question until a person confirms it.
+ * Files the backup does not have at all. Nothing says which orders they held, so every order that could
+ * have gone in one stays in question until a person confirms it: the drafts, and those that could have
+ * become drafts again since the backup, by cancelling their file or reopening a rejected order.
  */
 interface Missing { missing: number; order_ids: string[] }
 const missingKey = (partnerId: string): string => `edi.restore_missing:${partnerId}`;
 
 function noteMissing(ctx: TenantContext, partnerId: string, missing: number): void {
   const before = readSetting<Missing>(ctx.sql, missingKey(partnerId));
-  const drafts = ctx.sql.all<{ id: string }>("SELECT id FROM orders WHERE partner_id = ? AND status = 'draft'", partnerId);
-  const ids = [...new Set([...(before?.order_ids ?? []), ...drafts.map((order) => order.id)])];
+  const open = ctx.sql.all<{ id: string }>("SELECT id FROM orders WHERE partner_id = ? AND status IN ('draft', 'frozen', 'rejected')", partnerId);
+  const ids = [...new Set([...(before?.order_ids ?? []), ...open.map((order) => order.id)])];
   // An earlier restore raised the counter, so these files are further ones.
   if (ids.length) writeSetting(ctx, missingKey(partnerId), { missing: (before?.missing ?? 0) + missing, order_ids: ids } satisfies Missing);
 }

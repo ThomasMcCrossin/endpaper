@@ -6,7 +6,7 @@ import {
   applyHeld, dismissFile, dismissTransaction, duePolls, fileBytes, getFile, ingestFile, listFiles, pollPartner, reprocessFile, waiveObligation,
 } from "../src/edi/inbound.ts";
 import { createOrder, getOrder } from "../src/edi/orders.ts";
-import { flushOutbound, freezeOrders, getOutbound, queueAck, releaseOutbound } from "../src/edi/outbound.ts";
+import { cancelOutbound, flushOutbound, freezeOrders, getOutbound, queueAck, releaseOutbound } from "../src/edi/outbound.ts";
 import { activatePartner, confirmSan, createPartner } from "../src/edi/partners.ts";
 import { listInvoices, listShipments } from "../src/edi/receiving.ts";
 import { recomputeOrder } from "../src/edi/reconcile.ts";
@@ -474,6 +474,21 @@ describe("a file stays with the partner it was collected for", () => {
     expect(await collect(ctx, reply, birch.id)).toEqual({ file_id: first.file_id, duplicate: true, status: "processed" });
   });
 
+  it("files it even after someone dismissed the misdelivered copy", async () => {
+    const ctx = tenant();
+    const { maple, birch } = await two(ctx);
+    const { ids, bytes } = await order(ctx, maple, { "PO-1": [[A, 2]] });
+    const reply = (await answers(bytes))["855"];
+    const first = await collect(ctx, reply, birch.id);
+    dismissFile(ctx, first.file_id);
+    expect(await collect(ctx, reply, birch.id)).toEqual({ file_id: first.file_id, duplicate: true, status: "processed" }); // still dismissed
+    expect(getOrder(ctx, ids[0]!).status).toBe("frozen");
+    expect(await collect(ctx, reply, maple.id)).toEqual({ file_id: first.file_id, duplicate: false, status: "processed" });
+    expect(getOrder(ctx, ids[0]!).status).toBe("acknowledged");
+    expect((await collect(ctx, reply, maple.id)).duplicate).toBe(true);
+    expect(getFile(ctx, first.file_id).transactions).toHaveLength(1);
+  });
+
   it("does not move a held file to another wrong mailbox", async () => {
     const ctx = tenant();
     const { birch } = await two(ctx);
@@ -525,5 +540,39 @@ describe("files that are badly damaged", () => {
     const file = await upload(ctx, edit((await answers(bytes))["855"], (t) => t.replace("*00401*", "*00501*")));
     const detail = getFile(ctx, file.file_id);
     expect(detail).toMatchObject({ status: "processed", transactions: [{ status: "held" }], obligations: [{ result: "R", accepted: 0 }] });
+  });
+});
+
+describe("a receipt that could answer the live or the practice side", () => {
+  async function both() {
+    const ctx = tenant();
+    const practice = await partner(ctx);
+    const made = await createPartner(ctx, { name: "Maple Live", san: "2000024", environment: "production", transport: { kind: "manual" } });
+    confirmSan(ctx, made.id);
+    const live = activatePartner(ctx, made.id);
+    const tried = await order(ctx, practice, { "TEST-1": [[A, 1]] });
+    const real = await order(ctx, live, { "LIVE-1": [[A, 1]] });
+    // Practice systems may mark their replies as live.
+    const receipt = edit((await answers(tried.bytes))["997"], (t) => t.replace(/^(ISA(?:\*[^*]*){14}\*)T/, "$1P"));
+    return { ctx, practice, live, tried, real, receipt };
+  }
+
+  it("is held, so a practice receipt never marks a live order as sent", async () => {
+    const { ctx, real, tried, receipt } = await both();
+    const file = await upload(ctx, receipt);
+    expect(getFile(ctx, file.file_id)).toMatchObject({ status: "held", partner_id: null, hold_reason: expect.stringContaining("both Maple Live (live) and Maple Book Distribution (practice)") });
+    expect(getOutbound(ctx, real.out.id)).toMatchObject({ status: "manual", ack_status: "none" });
+    expect(getOrder(ctx, real.ids[0]!).status).toBe("frozen");
+    // With the practice file out of the way only the live one fits.
+    cancelOutbound(ctx, tried.out.id);
+    expect((await reprocessFile(ctx, file.file_id)).status).toBe("processed");
+    expect(getOutbound(ctx, real.out.id)).toMatchObject({ status: "sent", ack_status: "accepted" });
+  });
+
+  it("is filed at once when it was collected for one of them", async () => {
+    const { ctx, practice, real, tried, receipt } = await both();
+    expect(await upload(ctx, receipt, practice.id)).toMatchObject({ status: "processed" });
+    expect(getOutbound(ctx, tried.out.id).ack_status).toBe("accepted");
+    expect(getOutbound(ctx, real.out.id).ack_status).toBe("none");
   });
 });

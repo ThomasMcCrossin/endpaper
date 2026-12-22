@@ -59,6 +59,27 @@ function findingsJson(findings: readonly Finding[]): string {
   return JSON.stringify([...findings.slice(0, kept), cut]);
 }
 
+/**
+ * A supplier's live and practice sides share a mailbox and each count their files from 1, so a receipt
+ * uploaded by hand can fit a file of either. Every other document names a PO, which only one of them has.
+ */
+function eitherReceipt(ctx: TenantContext, staged: StagedFile, found: readonly Partner[]): string | null {
+  const live = found.find((p) => p.environment === "production");
+  const practice = found.find((p) => p.environment === "sandbox" && p.transport.kind !== "virtual"); // the built-in one never needs an upload
+  if (!live || !practice) return null;
+  const sent = (partner: Partner, gs06: string) => ctx.sql.get<{ status: string; ack_status: string }>(
+    "SELECT status, ack_status FROM outbound WHERE partner_id = ? AND kind = '850' AND gs06 = ?", partner.id, Number(gs06),
+  );
+  for (const { document } of staged.transactions) {
+    if (document.type !== "997" || !/^\d{1,9}$/.test(document.value.group_control)) continue;
+    const { group_control } = document.value;
+    const waiting = sent(practice, group_control);
+    if (waiting && waiting.status !== "cancelled" && waiting.ack_status === "none" && sent(live, group_control))
+      return `This receipt answers order file ${Number(group_control)}, and both ${live.name} (live) and ${practice.name} (practice) have one with that number. If it is for the practice file, dismiss it. If it is for the live one, cancel the practice file and process this again, or dismiss it and ask for a receipt marked live from their own mailbox.`;
+  }
+  return null;
+}
+
 /** Who sent a file, or why nobody can be trusted to have. */
 function route(ctx: TenantContext, staged: StagedFile, partner_id: string | undefined): Route {
   const held = (reason: string, partner: Partner | null = null): Route => ({ partner, reason });
@@ -84,6 +105,8 @@ function route(ctx: TenantContext, staged: StagedFile, partner_id: string | unde
     const kind = usage === "P" ? "live" : "test";
     return held(`No trading partner is set up for ${kind} files from ${sender_id}. Add or update the partner, then process the file again.`);
   }
+  const doubt = partner_id ? null : eitherReceipt(ctx, staged, found);
+  if (doubt) return held(doubt);
   if (partner_id && partner_id !== partner.id)
     return held(`This file is from ${partner.name}, not the partner it was collected for. Have it put in ${partner.name}'s own mailbox and check that mailbox, or dismiss it and ask ${partner.name} to send it again.`);
   return { partner, reason: null };
@@ -142,17 +165,18 @@ export async function ingestFile(ctx: TenantContext, input: IngestInput): Promis
   if (!bytes.length) throw new AppError(400, "empty_file", "The file is empty.");
   if (bytes.length > MAX_X12_BYTES) throw new AppError(413, "too_large", "The file is larger than 8 MB. Ask the supplier to split it.");
   const digest = await sha256(bytes);
-  const existing = ctx.sql.get<{ id: string; status: FileStatus; partner_id: string | null }>(
-    "SELECT id, status, partner_id FROM files WHERE direction = 'inbound' AND sha256 = ?", digest,
+  const existing = ctx.sql.get<{ id: string; status: FileStatus; partner_id: string | null; hold_reason: string | null }>(
+    "SELECT id, status, partner_id, hold_reason FROM files WHERE direction = 'inbound' AND sha256 = ?", digest,
   );
   const staged = stageInterchanges(bytes);
   if (existing) {
-    // Held because it turned up in the wrong partner's mailbox, and now it is in the sender's own.
+    // Nothing was filed from it, since it came by the wrong way, and now it is in the sender's own mailbox.
+    // A dismissed file keeps its reason; one that was filed has none.
     const { id, status, partner_id: was } = existing;
     const interchange = staged.groups[0]?.interchange;
-    if (status === "held" && was && input.partner_id && was !== input.partner_id && interchange) {
+    if (existing.hold_reason !== null && input.partner_id && was !== input.partner_id && interchange) {
       const senders = sendersOf(ctx, interchange.sender_id, interchange.usage).map((p) => p.id);
-      if (senders.includes(input.partner_id) && !senders.includes(was)) return reprocess(ctx, id, input.partner_id);
+      if (senders.includes(input.partner_id) && !(was && senders.includes(was))) return reprocess(ctx, id, input.partner_id);
     }
     return { file_id: id, duplicate: true, status };
   }
@@ -206,10 +230,10 @@ function heldFile(ctx: TenantContext, id: string): FileRow {
 
 export const reprocessFile = (ctx: TenantContext, file_id: string): Promise<IngestResult> => reprocess(ctx, file_id);
 
-/** Read a held file again, under the partner it was collected for, or `moved_to` when it has turned up there. */
+/** Read a held file again, under the partner it was collected for, or `moved_to` when it has turned up there, dismissed or not. */
 async function reprocess(ctx: TenantContext, file_id: string, moved_to?: string): Promise<IngestResult> {
   const done = ctx.sql.tx(() => {
-    const row = heldFile(ctx, file_id);
+    const row = moved_to ? fileRow(ctx, file_id) : heldFile(ctx, file_id);
     const staged = stageInterchanges(readBytes(ctx.sql, file_id));
     const collected = moved_to ?? row.partner_id ?? undefined;
     const { partner, reason } = route(ctx, staged, collected);
@@ -255,8 +279,29 @@ const summary = (row: TransactionRow): EdiTransactionSummary => ({
 
 export const getTransaction = (ctx: TenantContext, id: string): EdiTransactionSummary => summary(transactionRow(ctx, id));
 
+/**
+ * A later version of the same invoice or shipment may have been filed while this one waited. Say so on
+ * the document before a person files the older one over it. Returns the reason the first time.
+ */
+function newerFiled(ctx: TenantContext, transaction_id: string): string | null {
+  return ctx.sql.tx(() => {
+    const row = heldTransaction(ctx, transaction_id);
+    const newer = ctx.sql.get<{ id: string; received_at: string }>(
+      "SELECT id, received_at FROM transactions WHERE partner_id = ? AND st01 = ? AND reference = ? AND status = 'applied' AND st01 IN ('810', '856')",
+      row.partner_id, row.st01, row.reference,
+    );
+    if (!newer || newer.id < row.id) return null;
+    const reason = `A later version of ${row.reference}, received ${newer.received_at.slice(0, 16).replace("T", " ")} UTC, is already filed. Dismiss this older one, unless the supplier says it is the right one; accepting it now replaces the later version.`;
+    if (row.hold_reason === reason) return null;
+    ctx.sql.run("UPDATE transactions SET hold_reason = ? WHERE id = ?", reason, row.id);
+    return reason;
+  });
+}
+
 /** File a held document after a person has read its findings. Refused changes leave it as it was. */
 export function applyHeld(ctx: TenantContext, transaction_id: string): EdiTransactionSummary {
+  const newer = newerFiled(ctx, transaction_id);
+  if (newer) throw conflict("newer_filed", newer);
   return ctx.sql.tx(() => {
     const row = heldTransaction(ctx, transaction_id);
     if (!["997", "855", "856", "810"].includes(row.st01))
@@ -316,7 +361,7 @@ export async function pollPartner(ctx: TenantContext, partner_id: string): Promi
   const out = { fetched: 0, duplicates: 0, held: 0, errors: [] as string[] };
   const ends = Date.now() + POLL_MS;
   const call = <T>(run: () => Promise<T>) => within(Math.min(CALL_MS, ends - Date.now()), run, LATE);
-  // Oldest attempt first, so that failed files take turns. Saved after each file, in case the check dies.
+  // Oldest attempt first, so that failed files take turns.
   let failed = readSetting<Failed[]>(ctx.sql, key) ?? [];
   const save = () => (failed.length ? writeSetting(ctx, key, failed.slice(-MAX_FAILED)) : deleteSetting(ctx.sql, key));
   try {
@@ -343,6 +388,12 @@ export async function pollPartner(ctx: TenantContext, partner_id: string): Promi
       }
       let tries = failed.find((f) => f.id === object.id)?.tries ?? 0;
       const forget = () => { failed = failed.filter((f) => f.id !== object.id); };
+      const note = () => {
+        forget();
+        failed.push({ id: object.id, byte_length: object.byte_length, received_at: object.received_at, tries });
+        save();
+      };
+      note(); // before it is read: a file that kills the check must not come first again
       try {
         const bytes = object.byte_length > MAX_X12_BYTES ? null : await call(() => transport.get(object.id));
         if (!bytes?.length || bytes.length > MAX_X12_BYTES) {
@@ -362,9 +413,7 @@ export async function pollPartner(ctx: TenantContext, partner_id: string): Promi
         forget();
         save();
       } catch (error) {
-        forget();
-        failed.push({ id: object.id, byte_length: object.byte_length, received_at: object.received_at, tries });
-        save();
+        note();
         out.errors.push(`${object.filename}: ${message(error)}`);
         if (error instanceof TimedOut) break;
       }
