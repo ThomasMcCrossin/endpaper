@@ -484,6 +484,42 @@ describe("a sale rung up under settings the store no longer has", () => {
   });
 });
 
+describe("a sale dated after the server's clock", () => {
+  const flags = (ctx: TestTenant) => listSales(ctx).items.map((item) => item.flag);
+  /** The till's clock reading `at` while the server's stays where it was. */
+  const ahead = (ctx: TestTenant, at: string | number): TestTenant => ({ ...ctx, now: () => new Date(at) });
+
+  it("is recorded and flagged, and a replay keeps the flag once the clock has caught up", () => {
+    const ctx = stocked();
+    const doc = ring(ahead(ctx, "2031-03-04T15:00:00.000Z"));
+    expect(doc.business_date).toBe("2031-03-04");
+    expect(post(ctx, doc)).toEqual({ status: 201, body: { sale_id: doc.sale_id, status: "accepted" } });
+    expect(flags(ctx)).toEqual(["future_dated"]);
+    expect(post(ahead(ctx, "2031-03-05T15:00:00.000Z"), doc)).toEqual({ status: 200, body: { sale_id: doc.sale_id, status: "already_accepted" } });
+    expect(flags(ctx)).toEqual(["future_dated"]);
+  });
+
+  it.each([[3_600_000, null], [3_600_001, "future_dated"]] as const)("by %i ms has the flag %s", (by, flag) => {
+    const ctx = stocked();
+    const doc = ring(ahead(ctx, ctx.now().getTime() + by));
+    expect(post(ctx, doc).status).toBe(201);
+    expect(flags(ctx)).toEqual([flag]);
+  });
+
+  it("outranks store_settings and own_rates", () => {
+    const ctx = stocked("NS");
+    const later = ahead(ctx, "2031-03-04T15:00:00.000Z");
+    const oldRates = atRates(ring(later), [{ kind: "HST", jurisdiction: "NS", rate: 15000, rebate: 10000 }]);
+    expect(post(ctx, oldRates).status).toBe(201);
+    const moved = ring(later);
+    writeSetting(ctx, "setup.profile", {
+      store_name: "Northern Leaf Books", province: "ON", timezone: "America/Toronto", street: null, city: null, postal_code: "A1A 1A1",
+    });
+    expect(post(ctx, moved).status).toBe(201);
+    expect(flags(ctx)).toEqual(["future_dated", "future_dated"]);
+  });
+});
+
 describe("the tax review queue", () => {
   it("refuses a bad cursor instead of starting over", () => {
     const ctx = stocked();
