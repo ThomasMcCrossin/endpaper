@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DEFAULT_CSV_LIMITS, type Delimiter } from "./csv.ts";
@@ -154,7 +154,9 @@ export async function runCli(argv: readonly string[], io: CliIo): Promise<number
       const path = at(flag);
       if (!path) return;
       try {
-        // Both outputs can hold business or personal data.
+        // Both outputs can hold business or personal data. `mode` only applies to a new file, so tighten an
+        // old one first; devices and pipes are left as they are.
+        if (statSync(path, { throwIfNoEntry: false })?.isFile()) chmodSync(path, 0o600);
         writeFileSync(path, text, { mode: 0o600 });
       } catch (cause) {
         throw new UsageError(`${flag}: cannot write ${path}: ${(cause as Error).message}`);

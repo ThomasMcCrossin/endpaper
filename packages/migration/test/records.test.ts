@@ -125,6 +125,47 @@ describe("identifiers and dates", () => {
   });
 });
 
+describe("partial dates and wrapped ISBNs", () => {
+  it.each(["2019", "2019-03", "03/2019", "March 2019", "2019-00-00", "2019-03-00", "00/00/2019"])("imports %j as no date, with a warning", (date) => {
+    const file = parse("catalogue", `ISBN,Title,Price,Pub Date\n${isbn(1)},A,1.00,${date}\n`);
+    expect(file.rows.map((r) => r.record.publication_date)).toEqual([null]);
+    expect(file.findings.filter((f) => f.code === "date_partial")).toMatchObject([{ severity: "warning", line: 2 }]);
+  });
+
+  it.each([
+    `ISBN ${isbn(1)}`,
+    `ISBN-13: ${isbn(1)}`,
+    `isbn13 ${isbn(1)}`,
+    `="${isbn(1)}"`,
+    `${isbn(1).slice(0, 3)}\u2013${isbn(1).slice(3, 12)}\u2011${isbn(1).slice(12)}`,
+    `${isbn(1).slice(0, 3)}\u2212${isbn(1).slice(3)}`,
+  ])("reads %j as an ISBN", (text) => {
+    expect(value(parseIdentifier(text))).toEqual({ isbn13: isbn(1), sku: null });
+  });
+
+  it.each([`ISBN 13 ${isbn(1)}`, `ISBN-13-978-${isbn(1).slice(3, 4)}-${isbn(1).slice(4, 12)}-${isbn(1).slice(12)}`, "ISBN 10 0000000019"])(
+    "reads %j, a 10 or 13 label before a whole ISBN",
+    (text) => {
+      expect(value(parseIdentifier(text))).toMatchObject({ sku: null, isbn13: expect.stringMatching(/^978\d{10}$/) });
+    },
+  );
+
+  it("does not take the digits a number begins with for a label", () => {
+    expect(parseIdentifier("ISBN 1012345678")).toEqual(parseIdentifier("1012345678"));
+    expect(value(parseIdentifier("ISBN 1300000000000"))).toEqual({ isbn13: null, sku: "ISBN 1300000000000" });
+  });
+
+  it("keeps a SKU's own characters", () => {
+    for (const sku of ["12\u201334", "ISBN 12345"]) {
+      expect(value(parseIdentifier(sku))).toEqual({ isbn13: null, sku });
+    }
+  });
+
+  it("leaves a SKU that only resembles a label or has its own dash", () => {
+    for (const sku of ["ISBN-X1", "AB\u20131"]) expect(value(parseIdentifier(sku))).toEqual({ isbn13: null, sku });
+  });
+});
+
 describe("records", () => {
   it("classifies tax and warns rather than guessing", () => {
     const file = parse("catalogue", `ISBN,Title,Price,Format\n${isbn(1)},A,1.00,Paperback\n${isbn(2)},B,1.00,\n`);

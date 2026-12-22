@@ -34,7 +34,7 @@ function validProposal(): Proposal {
     document: {
       proposed_kind: "supplier_invoice",
       supplier_name: "Example Books",
-      supplier_san: "1234567",
+      supplier_san: "1234560",
       document_number: "INV-1001",
       document_date: "2026-01-15",
       currency: "CAD",

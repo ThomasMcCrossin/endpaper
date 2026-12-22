@@ -1,6 +1,6 @@
+import { bootMessage } from "../till.ts";
 import { start } from "./main.ts";
 
-start().catch(() => {
-  document.getElementById("status")!.textContent =
-    "The till could not open its storage on this device. Do not take sales here.";
+start().catch((error: unknown) => {
+  document.getElementById("status")!.textContent = bootMessage(error);
 });

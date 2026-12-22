@@ -106,3 +106,23 @@ describe("found in review", () => {
     expect(parseScan("000000006X12")).toEqual({ kind: "isbn", isbn: "9780000000064" });
   });
 });
+
+describe("add-on codes", () => {
+  it.each(["03600029145212", "03600029145212345"])("reads the UPC-A in %s", (code) => {
+    expect(parseScan(code)).toEqual({ kind: "ean", ean: "0036000291452" });
+  });
+
+  it("checks the UPC-A digits before an add-on", () => {
+    expect(parseScan("03600029145312")).toMatchObject({ kind: "unreadable", reason: "bad_check_digit" });
+  });
+
+  it.each(["978", "979"])("does not read a damaged %s barcode as an ISBN-10", (prefix) => {
+    // The first ten digits are a valid ISBN-10; the first thirteen are not a valid EAN-13.
+    const nine = `${prefix}000000`;
+    const sum = [...nine].reduce((total, d, i) => total + Number(d) * (10 - i), 0);
+    const check = [...Array(10).keys()].find((d) => (sum + d) % 11 === 0)!;
+    const ean = [...`${nine}${check}00`].reduce((total, d, i) => total + Number(d) * (i % 2 ? 3 : 1), 0);
+    const code = `${nine}${check}00${(11 - (ean % 10)) % 10}12`;
+    expect(parseScan(code)).toMatchObject({ kind: "unreadable", reason: "bad_check_digit" });
+  });
+});

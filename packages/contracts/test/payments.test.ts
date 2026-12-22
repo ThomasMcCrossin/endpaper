@@ -165,31 +165,31 @@ describe("PaymentProviderConfig", () => {
     });
 
     expect(PaymentProviderConfig.safeParse({ kind: "mock", secret_key: "x" }).success).toBe(false);
-    expect(PaymentProviderConfig.safeParse({ kind: "stripe", secret_key: "sk", webhook_secret: "" }).success).toBe(
+    expect(PaymentProviderConfig.safeParse({ kind: "stripe", secret_key: "sk_x", webhook_secret: "" }).success).toBe(
       false,
     );
-    expect(PaymentProviderConfig.safeParse({ kind: "stripe", secret_key: "sk" }).success).toBe(false);
+    expect(PaymentProviderConfig.safeParse({ kind: "stripe", secret_key: "sk_x" }).success).toBe(false);
     expect(
       PaymentProviderConfig.safeParse({
         kind: "stripe_connect",
-        platform_secret_key: "sk",
-        webhook_secret: "wh",
+        platform_secret_key: "sk_x",
+        webhook_secret: "whsec_x",
         connected_account_id: "acct_",
       }).success,
     ).toBe(false);
     expect(
       PaymentProviderConfig.safeParse({
         kind: "stripe_connect",
-        platform_secret_key: "sk",
-        webhook_secret: "wh",
+        platform_secret_key: "sk_x",
+        webhook_secret: "whsec_x",
         connected_account_id: "acct-123",
       }).success,
     ).toBe(false);
     expect(
       PaymentProviderConfig.safeParse({
         kind: "stripe_connect",
-        platform_secret_key: "sk",
-        webhook_secret: "wh",
+        platform_secret_key: "sk_x",
+        webhook_secret: "whsec_x",
         connected_account_id: "acct_123",
         application_fee_bp: 10_001,
       }).success,
@@ -197,12 +197,30 @@ describe("PaymentProviderConfig", () => {
     expect(
       PaymentProviderConfig.safeParse({
         kind: "stripe_connect",
-        platform_secret_key: "sk",
-        webhook_secret: "wh",
+        platform_secret_key: "sk_x",
+        webhook_secret: "whsec_x",
         connected_account_id: "acct_123",
         application_fee_bp: 1.5,
       }).success,
     ).toBe(false);
+  });
+
+  it("checks key prefixes without repeating the value", () => {
+    const stripe = { kind: "stripe", secret_key: "rk_test_1", webhook_secret: "whsec_1", publishable_key: "pk_test_1" };
+    expect(PaymentProviderConfig.safeParse(stripe).success).toBe(true);
+    const connect = { kind: "stripe_connect", platform_secret_key: "sk_test_1", webhook_secret: "whsec_1", connected_account_id: "acct_1" };
+    const cases = [
+      { ...stripe, publishable_key: "sk_live_leaked" },
+      { ...stripe, secret_key: "pk_live_leaked" },
+      { ...stripe, webhook_secret: "sk_live_leaked" },
+      { ...connect, platform_secret_key: "pk_live_leaked" },
+      { ...connect, webhook_secret: "live_leaked" },
+    ];
+    for (const config of cases) {
+      const result = PaymentProviderConfig.safeParse(config);
+      expect(result.success).toBe(false);
+      expect(JSON.stringify(result.error?.issues)).not.toContain("leaked");
+    }
   });
 });
 
@@ -515,6 +533,9 @@ describe("payment request and result schemas", () => {
       async getStatus(payment_ref) {
         return { status: "succeeded", provider_ref: payment_ref };
       },
+      async findByIdempotencyKey(key) {
+        return key === baseInput.idempotency_key ? { status: "succeeded", provider_ref: "pay_1" } : null;
+      },
       async refund(attempt, request) {
         return {
           status: "succeeded",
@@ -546,6 +567,9 @@ describe("payment request and result schemas", () => {
     expect(session.provider_ref).toBe("cs_1");
     expect(await provider.listReaders()).toEqual([{ reader_id: "reader_1", status: "online" }]);
     expect(await provider.getStatus("pay_1")).toEqual({ status: "succeeded", provider_ref: "pay_1" });
+    // An attempt that timed out has only its key to be looked up by.
+    expect(await provider.findByIdempotencyKey(prepared.idempotency_key)).toEqual({ status: "succeeded", provider_ref: "pay_1" });
+    expect(await provider.findByIdempotencyKey("never-sent")).toBeNull();
   });
 
   it("saves the provider reference while a payment is still pending", async () => {

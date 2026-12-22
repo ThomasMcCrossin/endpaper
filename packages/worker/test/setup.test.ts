@@ -220,13 +220,13 @@ describe("providers", () => {
   it("stores nothing when one of the three is wrong, and does not echo values", async () => {
     const ctx = await withVault();
     const error = await failure(saveStep(ctx, "providers", {
-      payments: { kind: "stripe", secret_key: "sk_secret", webhook_secret: "whsec" },
+      payments: { kind: "stripe", secret_key: "sk_secret", webhook_secret: "whsec_secret" },
       email: { kind: "smtp", host: "mail.example.com", port: "lots", security: "tls" },
       shipping: { kind: "pigeon" },
     }));
     expect(error.status).toBe(422);
     const wrongPort = await failure(saveStep(ctx, "providers", {
-      ...MOCKS, payments: { kind: "stripe", secret_key: "sk_secret", webhook_secret: "whsec" },
+      ...MOCKS, payments: { kind: "stripe", secret_key: "sk_secret", webhook_secret: "whsec_secret" },
       email: { kind: "smtp", host: "mail.example.com", port: "lots-secret", security: "tls" },
     }));
     expect(wrongPort.fields).toEqual({ "email.port": "Check the port." });

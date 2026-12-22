@@ -63,17 +63,19 @@ export const EmailMailbox = z.strictObject({
 });
 export type EmailMailbox = z.infer<typeof EmailMailbox>;
 
+// A value takes any spaces before the next ";", so after one only a tab may start a separate gap.
+// Letting both take the spaces backtracks exponentially.
+const MIME_TOKEN = "[A-Za-z0-9!#$&^_.+-]+";
+const MIME_PARAMETER = `[ \\t]*${MIME_TOKEN}=[^;\\u0000-\\u001f\\u007f]+`;
+const MIME_TYPE = new RegExp(
+  `^${MIME_TOKEN}/${MIME_TOKEN}(?:[ \\t]*;${MIME_PARAMETER}(?:(?:\\t[ \\t]*)?;${MIME_PARAMETER})*)?$`,
+);
+
 const ContentType = z
   .string()
   .min(1)
   .max(255)
-  .refine(
-    (value) =>
-      /^[A-Za-z0-9!#$&^_.+-]+\/[A-Za-z0-9!#$&^_.+-]+(?:[ \t]*;[ \t]*[A-Za-z0-9!#$&^_.+-]+=[^;\u0000-\u001f\u007f]+)*$/.test(
-        value,
-      ),
-    "expected a MIME content type such as application/pdf",
-  );
+  .regex(MIME_TYPE, "expected a MIME content type such as application/pdf");
 
 export const EmailAttachment = z.strictObject({
   filename: FileName,

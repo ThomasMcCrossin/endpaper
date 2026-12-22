@@ -2,9 +2,10 @@ import { describe, expect, it } from "vitest";
 import {
   computeCartTax,
   computeLineTax,
+  computeReturnTax,
   taxRuleFor,
 } from "../src/tax.ts";
-import type { ShippingTreatment, TaxClass } from "../src/tax.ts";
+import type { Province, ShippingTreatment, TaxClass, TaxKind } from "../src/tax.ts";
 
 describe("computeCartTax", () => {
   it("rounds QC GST and QST separately per line (penny rounding)", () => {
@@ -1395,5 +1396,149 @@ describe("computeCartTax", () => {
     expect(
       cart.components.reduce((sum, item) => sum + item.collected_cents, 0),
     ).toBe(cart.tax_cents);
+  });
+});
+
+describe("shipping on orders with gift cards", () => {
+  const card = { id: "card", amount_cents: 2500, tax_class: "zero" as const, gift_card: true };
+
+  it("taxes a gift card's share of the shipping as standard", () => {
+    const cart = computeCartTax({
+      destination: { province: "ON" },
+      date: "2025-06-01",
+      lines: [{ id: "book", amount_cents: 10000, tax_class: "book" }, card],
+      shipping_cents: 1000,
+    });
+
+    expect(cart.shipping.reduce((sum, charge) => sum + charge.collected_cents, 0)).toBe(66);
+    expect(cart.lines[1]).toMatchObject({ tax_class: "zero", collected_cents: 0 });
+  });
+
+  it("taxes all shipping as standard on a gift-card-only order", () => {
+    const cart = computeCartTax({
+      destination: { province: "ON" },
+      date: "2025-06-01",
+      lines: [card],
+      shipping_cents: 1000,
+    });
+
+    expect(cart.shipping).toMatchObject([
+      { tax_class: "standard", base_cents: 1000, collected_cents: 130 },
+    ]);
+  });
+});
+
+describe("taxes the store does not collect", () => {
+  const cartFor = (province: Province, not_collected?: readonly TaxKind[]) =>
+    computeCartTax({
+      destination: { province },
+      date: "2025-06-01",
+      lines: [
+        { id: "book", amount_cents: 2000, tax_class: "book" },
+        { id: "mug", amount_cents: 1000, tax_class: "standard" },
+      ],
+      shipping_cents: 900,
+      ...(not_collected === undefined ? {} : { not_collected }),
+    });
+
+  it("charges nothing in Nova Scotia without GST/HST, rebates included", () => {
+    const cart = cartFor("NS", ["GST", "HST"]);
+
+    expect(cart).toMatchObject({ gross_cents: 0, rebate_cents: 0, tax_cents: 0, components: [] });
+    expect([...cart.lines, ...cart.shipping].flatMap((line) => line.components)).toEqual([]);
+    expect(cart.total_cents).toBe(3900);
+  });
+
+  it.each([
+    ["BC", "PST", 91],
+    ["QC", "QST", 130],
+  ] as const)("still charges %s %s", (province, kind, cents) => {
+    const cart = cartFor(province, ["GST", "HST"]);
+
+    expect(cart.components.map((component) => component.kind)).toEqual([kind]);
+    expect(cart.tax_cents).toBe(cents);
+  });
+
+  it("treats an empty list as omitted", () => {
+    expect(cartFor("QC", [])).toEqual(cartFor("QC"));
+  });
+
+  it("rejects an unknown kind", () => {
+    expect(() => cartFor("ON", ["VAT" as TaxKind])).toThrowError(RangeError);
+  });
+});
+
+describe("computeReturnTax", () => {
+  const fields = ["base_cents", "gross_cents", "rebate_cents", "collected_cents"] as const;
+
+  // Returns the tax refunded in total, after checking each component against the sale.
+  const sumReturns = (
+    province: Province,
+    tax_class: TaxClass,
+    amount_cents: number,
+    returns: readonly number[],
+  ) => {
+    const rule = taxRuleFor(province, "2025-06-01");
+    const totals: Record<string, number> = {};
+    let returned_before_cents = 0;
+    let collected = 0;
+    for (const return_cents of returns) {
+      const refund = computeReturnTax({
+        amount_cents,
+        returned_before_cents,
+        return_cents,
+        tax_class,
+        rule,
+      });
+      returned_before_cents += return_cents;
+      collected += refund.collected_cents;
+      for (const component of refund.components) {
+        for (const field of fields) {
+          const key = `${component.kind} ${field}`;
+          totals[key] = (totals[key] ?? 0) + component[field];
+        }
+      }
+    }
+    for (const component of computeLineTax({ amount_cents, tax_class, rule }).components) {
+      for (const field of fields) {
+        expect(totals[`${component.kind} ${field}`]).toBe(0 - component[field]);
+      }
+    }
+    return collected;
+  };
+
+  it("refunds exactly what was collected in Quebec, one item at a time", () => {
+    expect(sumReturns("QC", "standard", 6050, [1210, 1210, 1210, 1210, 1210])).toBe(-906);
+  });
+
+  it("adds up over returns of mixed sizes in any order", () => {
+    sumReturns("QC", "standard", 6050, [2420, 1210, 1210, 1210]);
+    sumReturns("NS", "book", 4995, [1, 3333, 667, 994]);
+    sumReturns("NS", "book", 4995, [994, 667, 3333, 1]);
+  });
+
+  it("leaves out taxes the store does not collect", () => {
+    const refund = computeReturnTax({
+      amount_cents: 1000,
+      return_cents: 1000,
+      tax_class: "standard",
+      rule: taxRuleFor("QC", "2025-06-01"),
+      not_collected: ["GST"],
+    });
+
+    expect(refund.components.map((component) => component.kind)).toEqual(["QST"]);
+    expect(refund.collected_cents).toBe(-100);
+  });
+
+  it.each([
+    { amount_cents: -1000, return_cents: 0 },
+    { amount_cents: 1000, return_cents: -1 },
+    { amount_cents: 1000, return_cents: 1, returned_before_cents: -1 },
+    { amount_cents: 1000, return_cents: 601, returned_before_cents: 400 },
+    { amount_cents: 1000, return_cents: 0.5 },
+  ])("rejects %o", (amounts) => {
+    expect(() =>
+      computeReturnTax({ ...amounts, tax_class: "standard", rule: taxRuleFor("ON", "2025-06-01") }),
+    ).toThrowError(RangeError);
   });
 });

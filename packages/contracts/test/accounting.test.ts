@@ -47,6 +47,7 @@ const goldenDrafts: PostingDraft[] = [
     category: "book",
     memo: "HST charged",
     tax: {
+      tax_kind: "HST",
       jurisdiction: "NS",
       rule: "NS@2025-04-01",
       tax_class: "book",
@@ -64,6 +65,7 @@ const goldenDrafts: PostingDraft[] = [
     category: "book",
     memo: "Point-of-sale rebate on printed books",
     tax: {
+      tax_kind: "HST",
       jurisdiction: "NS",
       rule: "NS@2025-04-01",
       tax_class: "book",
@@ -84,7 +86,7 @@ const goldenDrafts: PostingDraft[] = [
 ];
 
 const goldenMeta: PostingBatchMeta = {
-  system: "tmc-commerce",
+  system: "endpaper",
   kind: "daily_journal",
   tenant: "example-books",
   legal_entity_ref: "le_example",
@@ -93,6 +95,12 @@ const goldenMeta: PostingBatchMeta = {
   final: true,
   plan_version: 6,
 };
+
+function taxFor(role: PostingDraft["role"]): Pick<PostingDraft, "tax"> {
+  if (role !== "tax_component" && role !== "pos_rebate") return {};
+  const cents = { base_cents: 2000, gross_cents: 100, rebate_cents: 100, collected_cents: 0 };
+  return { tax: { tax_kind: "HST", jurisdiction: "ON", rule: "ON", tax_class: "book", ...cents } };
+}
 
 function reverseKeys(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(reverseKeys);
@@ -117,20 +125,20 @@ describe("posting batch golden reproduction", () => {
   it("reproduces the golden batch_id, line keys and payload hash from equivalent drafts", async () => {
     const built = await buildPostingBatch(goldenDrafts, goldenMeta);
     expect(built).toEqual(golden);
-    expect(built.batch_id).toBe("cbd60a4c-2290-5e98-9dbb-b03c483a37a2");
+    expect(built.batch_id).toBe("ed8c0fe5-77f3-56f0-aba3-6b6fd19ac92b");
     expect(built.lines.map((line) => line.key)).toEqual([
-      "d15220d0-b29e-5c4f-a100-b88e9154d266",
-      "b501eefe-8d4e-52db-957d-fb8e1cdfcf2e",
-      "562f1a27-fbe5-5231-b615-940ccceb6747",
-      "e39e92b2-b429-58e2-b24e-2ca65e01a7f3",
+      "7d3eed97-1d70-5e19-9dc8-41c26e773772",
+      "1540a4df-0f90-56f0-a621-7cd021cddc50",
+      "bc377459-7bc8-563e-a7df-b04d7bda83b4",
+      "3d0df418-6bc4-5bc5-a1c5-3eca40d14c85",
     ]);
-    expect(built.payload_sha256).toBe("cbc2eeb93e7a0c1c87dae8947c3b14b5ef975464e66b65f8ee69af0ffd367115");
+    expect(built.payload_sha256).toBe("0642c5e2d522231f8ca0d3ed4b3856d2fde3d657285c36daaf0918a10fa3d8d2");
   });
 
   it("derives the same ids through postingBatchId and postingLineKey", async () => {
     expect(
       await postingBatchId({
-        system: "tmc-commerce",
+        system: "endpaper",
         kind: "daily_journal",
         tenant: "example-books",
         legal_entity_ref: "le_example",
@@ -388,25 +396,67 @@ describe("queued drafts, roles and batch kinds", () => {
     expect(billOne).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   });
 
-  it("accepts both source systems", async () => {
-    for (const system of ["endpaper", "tmc-commerce"] as const) {
-      const batch = await buildPostingBatch(plainBalancedDrafts(), { ...goldenMeta, system });
-      expect(batch.source).toEqual({ system, tenant: "example-books" });
-      expect((await verifyPostingBatch(batch)).ok).toBe(true);
-    }
+  it("accepts only the endpaper source system", async () => {
+    const batch = await buildPostingBatch(plainBalancedDrafts(), goldenMeta);
+    expect(batch.source).toEqual({ system: "endpaper", tenant: "example-books" });
+    expect((await verifyPostingBatch(batch)).ok).toBe(true);
     expect(PostingBatch.safeParse({ ...golden, source: { system: "other", tenant: "example-books" } }).success).toBe(false);
   });
 
-  it("keeps all 21 posting roles in the documented order", async () => {
-    expect(POSTING_ROLES).toHaveLength(21);
+  it("requires tax detail on tax lines", async () => {
+    for (const role of ["tax_component", "pos_rebate"] as const) {
+      const drafts: PostingDraft[] = [
+        { id: "cash", role: "till_cash", side: "debit", cents: 100, memo: "Cash" },
+        { id: "tax", role, side: "credit", cents: 100, memo: "Tax" },
+      ];
+      await expect(buildPostingBatch(drafts, goldenMeta)).rejects.toThrow("need tax detail");
+    }
+    const { tax: _tax, ...bare } = golden.lines[1]!;
+    const { payload_sha256: _ignored, ...body } = { ...golden, lines: golden.lines.map((line, i) => (i === 1 ? bare : line)) };
+    const result = await verifyPostingBatch({ ...body, payload_sha256: await sha256Hex(canonicalJson(body)) });
+    expect(result).toMatchObject({ ok: false, reason: "invalid" });
+  });
+
+  it("has payable, inventory and cost roles for bills and cost journals", async () => {
+    const bill = await buildPostingBatch(
+      [
+        { id: "stock", role: "inventory", side: "debit", cents: 500, memo: "Stock received" },
+        { id: "owed", role: "accounts_payable", side: "credit", cents: 500, memo: "Supplier bill" },
+      ],
+      { ...goldenMeta, kind: "supplier_bill_edi810", discriminator: "bill-001" },
+    );
+    const cogs = await buildPostingBatch(
+      [
+        { id: "cost", role: "cost_of_goods_sold", side: "debit", cents: 300, memo: "Cost of sales" },
+        { id: "stock", role: "inventory", side: "credit", cents: 300, memo: "Stock sold" },
+      ],
+      { ...goldenMeta, kind: "inventory_cogs" },
+    );
+    expect([bill.totals.balanced, cogs.totals.balanced]).toEqual([true, true]);
+  });
+
+  it("keeps the base of a zero-rated export tax component", async () => {
+    const component = { tax_kind: "GST", jurisdiction: "EXPORT", rule: "EXPORT", base_cents: 200, gross_cents: 0, rebate_cents: 0, collected_cents: 0 } as const;
+    const drafts = canadianTaxDrafts({ id_prefix: "sales", side: "credit", tax_class: "book", components: [component] });
+    const batch = await buildPostingBatch([...plainBalancedDrafts(), ...drafts], goldenMeta);
+    expect(batch.lines[2]).toMatchObject({ role: "tax_component", amount: "0.00", tax: { base: "2.00" } });
+    expect((await verifyPostingBatch(batch)).ok).toBe(true);
+    // Zero is allowed for that record only.
+    expect(JournalLine.safeParse({ ...batch.lines[0]!, amount: "0.00" }).success).toBe(false);
+    const line = batch.lines[2]!;
+    expect(JournalLine.safeParse({ ...line, tax: { ...line.tax!, jurisdiction: "CA" } }).success).toBe(false);
+  });
+
+  it("keeps all 24 posting roles in the documented order", async () => {
+    expect(POSTING_ROLES).toHaveLength(24);
     // Build one balanced batch referencing every role to prove the role schema accepts each one.
     const drafts: PostingDraft[] = POSTING_ROLES.flatMap((role) => [
-      { id: `debit:${role}`, role, side: "credit", cents: 100, memo: `Debit ${role}` },
-      { id: `credit:${role}`, role, side: "debit", cents: 100, memo: `Credit ${role}` },
+      { id: `debit:${role}`, role, side: "credit", cents: 100, memo: `Debit ${role}`, ...taxFor(role) },
+      { id: `credit:${role}`, role, side: "debit", cents: 100, memo: `Credit ${role}`, ...taxFor(role) },
     ]);
     const batch = await buildPostingBatch(drafts, goldenMeta);
     expect(batch.totals.balanced).toBe(true);
-    expect(batch.totals.lines).toBe(42);
+    expect(batch.totals.lines).toBe(48);
     expect(PostingBatch.safeParse(batch).success).toBe(true);
   });
 

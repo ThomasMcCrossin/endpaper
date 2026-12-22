@@ -117,7 +117,7 @@ button:active:not(:disabled) { transform: scale(0.97); }
   color: inherit;
 }
 
-#alert {
+#alert, #clock {
   padding: 0.75rem;
   border-block-end: 3px solid var(--danger);
   color: var(--danger);
@@ -206,12 +206,14 @@ main {
 .total > output { margin-inline-start: auto; }
 .sum-actions > .primary { flex: 1; font-size: 1.375rem; min-block-size: 4rem; }
 
-#find, #panel, #scan-form { display: flex; flex-direction: column; gap: 0.75rem; }
+.side, #find, #more, #panel, #scan-form { display: flex; flex-direction: column; gap: 0.75rem; }
 #scan-form { gap: 0.25rem; }
 .field-row { display: flex; gap: 0.5rem; }
 #scan { min-block-size: 3.5rem; font-size: 1.25rem; }
-#announce:empty { display: none; }
 #announce { font-weight: 600; }
+/* Still rendered when empty or off the finder, so screen readers do not miss what is put in it. */
+#announce:empty { margin-block-start: -0.75rem; }
+#find[hidden] ~ #announce { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
 
 .rows > li, #results > li {
   display: flex;

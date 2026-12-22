@@ -1,3 +1,5 @@
+import type { BookTaxClass } from "@endpaper/domain";
+import { isValidIsbn13 } from "@endpaper/edi/isbn";
 import { canonical, compare, sha256Hex } from "./canonical.ts";
 import type { ImportKind } from "./finding.ts";
 import type { CatalogueRecord, CustomerRecord } from "./records.ts";
@@ -62,6 +64,9 @@ const KEY_FIELDS: Record<ImportKind, Record<string, "string" | "number">> = {
   store_credit: { customer: "string", balance_cents: "number" },
 };
 
+// A record, so a new tax class cannot be left out here.
+const TAX_CLASSES: Record<BookTaxClass, true> = { book: true, standard: true, zero: true, needs_review: true };
+
 /** Checks untrusted JSON far enough that planning cannot silently misread it. */
 export function parseSnapshot(value: unknown): Snapshot {
   if (value === null || typeof value !== "object" || Array.isArray(value)) throw new TypeError("a snapshot is a JSON object");
@@ -71,18 +76,28 @@ export function parseSnapshot(value: unknown): Snapshot {
     const k = kind as ImportKind;
     if (!Array.isArray(entries)) throw new TypeError(`snapshot.${kind} must be an array`);
     const seen = new Set<string>();
-    entries.forEach((entry: any, i) => {
+    entries.forEach((value: unknown, i) => {
+      const entry = (value ?? {}) as Record<string, unknown>;
       for (const [field, type] of Object.entries(KEY_FIELDS[k])) {
-        if (typeof entry?.[field] !== type || (type === "number" && !Number.isSafeInteger(entry[field]))) {
+        if (typeof entry[field] !== type || (type === "number" && !Number.isSafeInteger(entry[field]))) {
           throw new TypeError(`snapshot.${kind}[${i}].${field} must be ${type === "number" ? "an integer" : "a string"}`);
         }
       }
-      if (k === "catalogue" && !entry.isbn13 && !entry.sku) throw new TypeError(`snapshot.catalogue[${i}] needs isbn13 or sku`);
-      const key = entryKey[k](entry);
+      if (k === "catalogue") {
+        const { isbn13 = null, sku, tax_class } = entry;
+        if (isbn13 !== null && !(typeof isbn13 === "string" && isValidIsbn13(isbn13))) {
+          throw new TypeError(`snapshot.catalogue[${i}].isbn13 must be 13 digits of a valid ISBN, or null`);
+        }
+        if (!isbn13 && !sku) throw new TypeError(`snapshot.catalogue[${i}] needs isbn13 or sku`);
+        if (tax_class !== undefined && !(typeof tax_class === "string" && Object.hasOwn(TAX_CLASSES, tax_class))) {
+          throw new TypeError(`snapshot.catalogue[${i}].tax_class must be one of: ${Object.keys(TAX_CLASSES).join(", ")}`);
+        }
+      }
+      const key = entryKey[k](entry as never);
       if (seen.has(key)) throw new TypeError(`snapshot.${kind}[${i}] repeats an earlier entry`);
       seen.add(key);
     });
-    (snapshot[k] as unknown[]) = entries.map((entry: any) =>
+    (snapshot[k] as unknown[]) = (entries as Record<string, unknown>[]).map((entry) =>
       k === "catalogue"
         ? {
             isbn13: null, sku: null, contributors: null, publisher: null, format: null, product_type: null,

@@ -328,12 +328,81 @@ export function computeLineTax(input: {
   };
 }
 
+const TAX_KINDS: readonly TaxKind[] = ["GST", "HST", "PST", "RST", "QST"];
+
+// A store must not charge a tax it is not registered for, so drop those components and their rebates.
+function withoutKinds(rule: TaxRule, not_collected: readonly TaxKind[] = []): TaxRule {
+  for (const kind of not_collected) {
+    if (!TAX_KINDS.includes(kind)) {
+      throw new RangeError(`Unknown tax kind: ${String(kind)}`);
+    }
+  }
+  return {
+    ...rule,
+    components: rule.components.filter((component) => !not_collected.includes(component.kind)),
+  };
+}
+
+/**
+ * Tax to refund when part of a sold line comes back: the tax on what was still held before this
+ * return, less the tax on what is kept after it. Successive returns therefore add up to the
+ * original tax exactly. Amounts in are positive; the result is negative, like a return line.
+ */
+export function computeReturnTax(input: {
+  amount_cents: number;
+  returned_before_cents?: number;
+  return_cents: number;
+  tax_class: TaxClass;
+  rule: TaxRule;
+  not_collected?: readonly TaxKind[];
+}): LineTax {
+  const amount_cents = assertCents(input.amount_cents, "amount_cents");
+  const before_cents = assertCents(input.returned_before_cents ?? 0, "returned_before_cents");
+  const return_cents = assertCents(input.return_cents, "return_cents");
+  if (amount_cents < 0 || before_cents < 0 || return_cents < 0) {
+    throw new RangeError("return amounts must not be negative");
+  }
+  if (return_cents > amount_cents - before_cents) {
+    throw new RangeError("cannot return more than is left of the line");
+  }
+
+  const rule = withoutKinds(input.rule, input.not_collected);
+  const tax_class = input.tax_class;
+  const held = computeLineTax({ amount_cents: amount_cents - before_cents, tax_class, rule });
+  const kept = computeLineTax({
+    amount_cents: amount_cents - before_cents - return_cents,
+    tax_class,
+    rule,
+  });
+
+  return {
+    tax_class,
+    base_cents: kept.base_cents - held.base_cents,
+    gross_cents: kept.gross_cents - held.gross_cents,
+    rebate_cents: kept.rebate_cents - held.rebate_cents,
+    collected_cents: kept.collected_cents - held.collected_cents,
+    // Same rule and class, so both lists hold the same components in the same order.
+    components: held.components.map((component, index) => {
+      const left = kept.components[index]!;
+      return {
+        ...component,
+        base_cents: left.base_cents - component.base_cents,
+        gross_cents: left.gross_cents - component.gross_cents,
+        rebate_cents: left.rebate_cents - component.rebate_cents,
+        collected_cents: left.collected_cents - component.collected_cents,
+      };
+    }),
+  };
+}
+
 export type ShippingTreatment = "proportional_to_goods" | "standard_rated";
 
 export interface CartLineInput {
   id: string;
   amount_cents: number;
   tax_class: TaxClass;
+  /** Delivering a gift card is taxable even though selling one is not. */
+  gift_card?: boolean;
 }
 
 export interface CartTaxInput {
@@ -342,6 +411,8 @@ export interface CartTaxInput {
   lines: readonly CartLineInput[];
   shipping_cents?: number;
   shipping_treatment?: ShippingTreatment;
+  /** Kinds of tax the store is not registered to collect. */
+  not_collected?: readonly TaxKind[];
 }
 
 export interface CartTax {
@@ -362,7 +433,7 @@ const SHIPPING_CLASS_ORDER: readonly TaxClass[] = ["book", "standard", "zero", "
 
 export function computeCartTax(input: CartTaxInput): CartTax {
   const jurisdiction = resolveJurisdiction(input.destination);
-  const rule = taxRuleFor(jurisdiction, input.date);
+  const rule = withoutKinds(taxRuleFor(jurisdiction, input.date), input.not_collected);
 
   const shipping_input_cents =
     input.shipping_cents === undefined
@@ -403,9 +474,10 @@ export function computeCartTax(input: CartTaxInput): CartTax {
         zero: 0,
         exempt: 0,
       };
-      for (const line of lines) {
-        totals[line.tax_class] = addCents(totals[line.tax_class], line.base_cents);
-      }
+      lines.forEach((line, index) => {
+        const tax_class = input.lines[index]!.gift_card ? "standard" : line.tax_class;
+        totals[tax_class] = addCents(totals[tax_class], line.base_cents);
+      });
       for (const tax_class of SHIPPING_CLASS_ORDER) {
         if (totals[tax_class] < 0) {
           throw new RangeError(

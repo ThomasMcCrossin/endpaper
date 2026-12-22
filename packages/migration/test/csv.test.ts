@@ -21,7 +21,7 @@ describe("readCsv", () => {
     expect(t.header).toEqual(["a", "b"]);
     expect(t.rows.map((r) => r.fields)).toEqual([["x\r\ny", 'say "hi", ok'], ["last", "\n"], ["z", ""]]);
     expect(t.rows.map((r) => r.line)).toEqual([2, 4, 6]);
-    expect(t.findings).toEqual([]);
+    expect(t.findings.map((f) => [f.code, f.severity, f.line])).toEqual([["multiline_cell", "warning", 2], ["multiline_cell", "warning", 4]]);
   });
 
   it.each(["\n", "\r\n", "\r"])("reads %j line endings and a trailing delimiter at end of file", (eol) => {
@@ -87,6 +87,31 @@ describe("readCsv", () => {
     expect(t.rows.map((r) => r.bad)).toEqual([false, true]);
   });
 
+  it("refuses the whole file for an unclosed quote and names the lines inside it", () => {
+    const t = readCsv('a,b\n1,2\n"open,3\n4,5\n');
+    expect(t.findings[0]).toMatchObject({ code: "unclosed_quote", fatal: true });
+    expect(t.findings[0]!.message).toContain("lines 3 to 4");
+  });
+
+  it("warns with the lines a quoted cell covers, without marking the row bad", () => {
+    const t = readCsv('a,b\r\n1,"x\r\ny\r\nz"\r\n');
+    expect(t.findings).toMatchObject([{ code: "multiline_cell", severity: "warning", line: 2 }]);
+    expect(t.findings[0]!.message).toContain("line 2 to line 4");
+    expect(t.rows.map((r) => r.bad)).toEqual([false]);
+  });
+
+  it("refuses UTF-16 without a byte-order mark", () => {
+    for (const bigEndian of [false, true]) {
+      const t = readCsv(utf16("a,b\n1,2\n", bigEndian).subarray(2));
+      expect(t.findings).toMatchObject([{ code: "encoding_invalid", fatal: true }]);
+      expect(t.rows).toEqual([]);
+    }
+  });
+
+  it.each([";", "\t", "|"])("quotes a cell holding %j so another delimiter does not split it", (ch) => {
+    expect(writeCsv([[`x${ch}=1`, "y"]])).toBe(`"x${ch}=1",y\r\n`);
+  });
+
   it("enforces byte, row, column and field bounds", () => {
     expect(codes(readCsv("a\n1\n", { limits: { maxBytes: 3 } }))).toEqual(["file_too_large"]);
     expect(codes(readCsv("a\n1\n2\n", { limits: { maxRows: 1 } }))).toEqual(["too_many_rows"]);
@@ -108,7 +133,7 @@ describe("readCsv", () => {
       const rows = Array.from({ length: 1 + Math.floor(next() * 6) }, () => header.map(pick));
       const delimiter = ([",", "\t", ";", "|"] as const)[seed % 4]!;
       const table = readCsv(utf8(writeCsv([header, ...rows], delimiter)), { delimiter });
-      expect(table.findings, `seed ${seed}`).toEqual([]);
+      expect(table.findings.filter((f) => f.code !== "multiline_cell"), `seed ${seed}`).toEqual([]);
       expect(table.rows.map((r) => r.fields), `seed ${seed}`).toEqual(rows);
     }
   });

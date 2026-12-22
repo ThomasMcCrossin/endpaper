@@ -66,7 +66,7 @@ export function cartPage(page: Page, view: CartView): Document {
     return html`<li class="line">
 <div class="what">${item.kind === "book" ? html`<a href="${page.href(`/books/${item.key}`)}">${name}</a>` : html`<span>${name}</span>`}</div>
 <form method="post" action="${action}"><input type="hidden" name="action" value="update">${estimate}<input type="hidden" name="item" value="${item.key}">
-<label class="field">${t.quantity}<input type="number" name="quantity" value="${item.quantity}" min="0" max="${max}" aria-label="${t.quantityFor(name)}" data-autosubmit></label>
+<label class="field">${t.quantity}<input type="number" name="quantity" value="${item.quantity}" min="0" max="${max}" aria-label="${t.quantityFor(name)}"></label>
 <button class="secondary" type="submit">${t.update}</button></form>
 <form method="post" action="${action}"><input type="hidden" name="action" value="remove">${estimate}<input type="hidden" name="item" value="${item.key}">
 <button class="secondary" type="submit" aria-label="${t.removeItem(name)}">${t.remove}</button></form>
@@ -86,7 +86,7 @@ ${view.totals === null ? html`<p>${t.emptyCart}</p><p><a class="tap" href="${pag
 <div class="aside stack">
 ${store.features.shipping ? html`<form class="flow" method="get" action="${action}">
 <fieldset><legend>${t.delivery}</legend>${fulfilmentRadios(page, view.fulfilment)}
-<label class="field address">${t.province}<select name="province" data-autosubmit>${provinceOptions(page, view.province)}</select></label></fieldset>
+<label class="field address">${t.province}<select name="province">${provinceOptions(page, view.province)}</select></label></fieldset>
 <button class="secondary start" type="submit">${t.updateEstimate}</button></form>` : null}
 <section class="flow" aria-labelledby="summary"><h2 id="summary">${t.summary}</h2>${totalsList(page, view.totals)}
 <a class="button" href="${page.href(`/checkout${query}`)}">${t.goToCheckout}</a></section>
@@ -130,6 +130,7 @@ ${errorFields.length > 0 ? html`<div class="errors" role="alert" tabindex="-1" a
       (name) => html`<li><a href="#${name}">${t[errors[name]!]}</a></li>`,
     )}</ul></div>` : null}
 ${view.notices.map((notice) => html`<p class="notice" role="alert">${notice}</p>`)}
+${store.features.shipping ? null : html`<p class="prose">${t.pickupUnpaid}</p>`}
 <div class="columns summary-first">
 <form class="primary stack" method="post" action="${page.href("/checkout")}">
 <input type="hidden" name="key" value="${view.idempotency_key}">
@@ -171,15 +172,17 @@ export function paymentPage(page: Page, url: string): Document {
   };
 }
 
-export function receivedPage(page: Page, reference: string | null): Document {
+/** `earlier`: this order was already in, so what the shopper sent this time was not added. */
+export function receivedPage(page: Page, reference: string | null, earlier: boolean): Document {
   const { t, store } = page;
   return {
     title: `${t.receivedHeading} — ${store.name}`,
-    description: t.receivedText,
+    description: earlier ? t.placedEarlier : t.receivedText,
     noindex: true,
     path: "/order-received",
-    switchPath: reference ? `/order-received?ref=${encodeURIComponent(reference)}` : "/order-received",
-    body: html`<div class="flow prose"><h1>${t.receivedHeading}</h1><p>${t.receivedText}</p>
+    switchPath: reference ? `/order-received?ref=${encodeURIComponent(reference)}${earlier ? "&earlier=1" : ""}` : "/order-received",
+    body: html`<div class="flow prose"><h1>${t.receivedHeading}</h1><p>${earlier ? t.placedEarlier : t.receivedText}</p>
+${store.features.shipping ? null : html`<p>${t.pickupUnpaid}</p>`}
 ${reference ? html`<p>${t.reference}${t.colon}<strong>${reference}</strong></p>` : null}
 <p><a class="tap" href="${page.href("/")}">${t.home}</a></p></div>`,
   };

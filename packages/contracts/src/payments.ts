@@ -18,19 +18,24 @@ const ConnectedAccountId = z
   .string()
   .regex(/^acct_[A-Za-z0-9]+$/, "expected a connected account id such as acct_123");
 
+// Messages name the expected prefix and never the value, which may be a secret.
+const SecretKey = z.string().regex(/^(sk|rk)_/, "expected a secret key starting with sk_ or rk_");
+const WebhookSecret = z.string().regex(/^whsec_/, "expected a webhook signing secret starting with whsec_");
+const PublishableKey = z.string().regex(/^pk_/, "expected a publishable key starting with pk_");
+
 /** Adapter configuration; credentials live here and never in requests or results. */
 export const PaymentProviderConfig = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("mock") }),
   z.strictObject({
     kind: z.literal("stripe"),
-    secret_key: z.string().min(1),
-    webhook_secret: z.string().min(1),
-    publishable_key: z.string().min(1).optional(),
+    secret_key: SecretKey,
+    webhook_secret: WebhookSecret,
+    publishable_key: PublishableKey.optional(),
   }),
   z.strictObject({
     kind: z.literal("stripe_connect"),
-    platform_secret_key: z.string().min(1),
-    webhook_secret: z.string().min(1),
+    platform_secret_key: SecretKey,
+    webhook_secret: WebhookSecret,
     connected_account_id: ConnectedAccountId,
     application_fee_bp: z.number().int().min(0).max(10_000).optional(),
   }),
@@ -389,7 +394,8 @@ export function assertAttemptMatches(
 /**
  * Every mutating method takes a PreparedPaymentAttempt so an adapter cannot be called without
  * a persisted attempt written first; call assertAttemptMatches before contacting the provider.
- * The attempt's amount and currency are what is charged or refunded. `listReaders` and `getStatus` are read-only and do not.
+ * The attempt's amount and currency are what is charged or refunded. `listReaders`, `getStatus` and
+ * `findByIdempotencyKey` are read-only and do not.
  */
 export interface PaymentProvider {
   readonly kind: PaymentProviderKind;
@@ -410,6 +416,12 @@ export interface PaymentProvider {
   capture(attempt: PreparedPaymentAttempt, request: CapturePaymentRequest): Promise<CapturePaymentResult>;
   cancel(attempt: PreparedPaymentAttempt, request: CancelPaymentRequest): Promise<CancelPaymentResult>;
   getStatus(payment_ref: string): Promise<PaymentStatusResult>;
+  /**
+   * Reconciles a `checkout` or `terminal` attempt left `unknown` with no provider reference, as
+   * after a timeout; with a reference, use getStatus. Null means nothing was found, which does not
+   * prove nothing happened: keep the attempt `unknown` and never charge again on that alone.
+   */
+  findByIdempotencyKey(idempotencyKey: string): Promise<PaymentStatusResult | null>;
   refund(attempt: PreparedPaymentAttempt, request: RefundRequest): Promise<RefundResult>;
   /** Throws `authentication` on a bad signature; null for a genuine event this contract does not model. */
   verifyWebhook(rawBody: string, headers: Readonly<Record<string, string>>): Promise<PaymentEvent | null>;

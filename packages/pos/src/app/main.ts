@@ -4,9 +4,11 @@ import { parseCatalogue, type CatalogueItem } from "../catalogue.ts";
 import { receiptHtml, receiptModel } from "../receipt.ts";
 import * as sale from "../sale.ts";
 import { createScanCollector, parseScan, type UnreadableReason } from "../scan.ts";
+import { clockProblem } from "../clock.ts";
 import { statusLine } from "../status.ts";
-import { openStore, requestPersistence, type OpenCart, type PosStore } from "../store.ts";
+import { openStore, requestPersistence, type OpenCart, type PosStore, type StoredSale } from "../store.ts";
 import { createSync, httpTransport } from "../sync.ts";
+import * as till from "../till.ts";
 import { byId, h } from "./dom.ts";
 
 /** No terminal adapter ships yet. A host that has one passes it to `start`. */
@@ -24,10 +26,22 @@ const UNREADABLE: Record<UnreadableReason, string> = {
 };
 
 export async function start(options: AppOptions = {}): Promise<void> {
-  const store: PosStore = await openStore();
+  // Only a failure here is blamed on storage.
+  const device = async () => {
+    const store: PosStore = await openStore();
+    return { store, cart: await store.loadCart(), profile: await store.profile(), catalogueAt: await store.catalogueAt() };
+  };
+  const loaded = await device().catch((cause: unknown) => {
+    throw new till.StorageFailure("storage", { cause });
+  });
+  const { store } = loaded;
   const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("endpaper-pos") : null;
-  let open: OpenCart = await store.loadCart();
-  let profile = await store.profile();
+  let open: OpenCart = loaded.cart;
+  let { profile, catalogueAt } = loaded;
+  let behind = false;
+  // Set by the last download.
+  let ahead = false;
+  let triedAt = 0;
   let panel: Panel = { kind: "find" };
   let editing: string | null = null;
   // Kept across re-renders so a scan does not wipe what the cashier is typing.
@@ -42,8 +56,8 @@ export async function start(options: AppOptions = {}): Promise<void> {
   let catalogueRefused = false;
 
   const money = (cents: number) => fmtCad(cents);
-  const today = () => sale.storeDate(new Date(), profile!.time_zone);
-  const totals = () => sale.cartTotals(open.cart, profile!.province, today());
+  // Null while the clock is behind; callers that need a figure check `clockOk` first.
+  const totals = () => till.tillTotals(open.cart, profile, catalogueAt, new Date());
 
   const scanInput = byId<HTMLInputElement>("scan");
   const announce = (message: string) => (byId("announce").textContent = message);
@@ -52,6 +66,29 @@ export async function start(options: AppOptions = {}): Promise<void> {
     const box = byId("alert");
     box.textContent = message;
     box.hidden = message === "";
+  }
+
+  function showClock(): void {
+    behind = clockProblem(new Date(), catalogueAt) !== null;
+    const problem = behind ? "behind" : ahead ? "ahead" : null;
+    const message = problem ? till.clockMessage(problem, new Date(), profile?.time_zone) : "";
+    const box = byId("clock");
+    // Rewriting an alert announces it again.
+    if (box.textContent !== message) box.textContent = message;
+    box.hidden = message === "";
+    if (behind && panel.kind === "pay") panel = { kind: "find" };
+  }
+
+  /** False, with the reason on screen, when the clock rules out taking money. */
+  function clockOk(): boolean {
+    if (clockProblem(new Date(), catalogueAt) === null) return true;
+    render();
+    return false;
+  }
+
+  function resetEditing(source: till.CartSource): void {
+    editing = till.editingAfter(editing, open.cart, source);
+    if (editing === null) editor = null;
   }
 
   const sync = createSync({
@@ -68,13 +105,10 @@ export async function start(options: AppOptions = {}): Promise<void> {
     try {
       open = await store.updateCart(fn);
     } catch (error) {
-      alertUser(
-        error instanceof DOMException
-          ? "Not saved on this device. Free some storage, then try again."
-          : (error as Error).message,
-      );
+      alertUser(till.changeFailed(error));
       throw error;
     }
+    resetEditing("this_tab");
     alertUser("");
     channel?.postMessage("changed");
     render();
@@ -196,6 +230,11 @@ export async function start(options: AppOptions = {}): Promise<void> {
     const looksLikeCode = scanned || /^[\d\s-]{6,}[\dXx]$/.test(raw.trim()) || /^\S*\d\S*$/.test(raw.trim());
     const found = looksLikeCode ? await store.findByCode(scan) : [];
     if (found.length === 1) return addCatalogueItem(found[0]!);
+    const held = found.length === 0 ? await store.findHeld(scan) : undefined;
+    if (held) {
+      scanInput.value = "";
+      return void announce(till.heldMessage(held));
+    }
     if (found.length > 1) {
       resultList(found);
       return void announce(`${found.length} items share that code. Choose one.`);
@@ -266,7 +305,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   function renderSale(): void {
     const list = byId("lines");
     const sums = byId("sums");
-    const t = profile ? totals() : null;
+    const t = totals();
     const active = document.activeElement as HTMLElement | null;
     const focused = active?.dataset.key;
     const typing = active && editor?.form.contains(active) ? active : null;
@@ -284,7 +323,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
       ...(open.cart.lines.length === 0
         ? [h("li", { className: "empty" }, profile ? "Scan an item to start a sale." : "Connect once to download the catalogue.")]
         : open.cart.lines.map((line, i) => {
-            const amounts = t!.lines[i]!;
+            const amounts = t?.lines[i] ?? sale.lineAmounts(line);
             const edit = h("button", {
               type: "button",
               aria: { expanded: String(editing === line.id), label: `Edit discount or note for ${line.title}` },
@@ -326,8 +365,8 @@ export async function start(options: AppOptions = {}): Promise<void> {
       ? [["Subtotal", t.subtotal_cents], ...t.tax.components.map((c): [string, number] => [c.kind, c.collected_cents])]
       : [];
     sums.replaceChildren(...rows.flatMap(([label, cents]) => [h("dt", {}, label), h("dd", {}, money(cents))]));
-    byId("total").textContent = money(t?.total_cents ?? 0);
-    byId<HTMLButtonElement>("pay").disabled = panel.kind === "pay" || sale.isEmptyCart(open.cart);
+    byId("total").textContent = behind ? "—" : money(t?.total_cents ?? 0);
+    byId<HTMLButtonElement>("pay").disabled = behind || panel.kind === "pay" || sale.isEmptyCart(open.cart);
     byId<HTMLButtonElement>("clear").disabled = sale.isEmptyCart(open.cart);
     offerUpdate();
   }
@@ -337,8 +376,10 @@ export async function start(options: AppOptions = {}): Promise<void> {
     saving = true;
     const result = await store.completeSale({ rev: open.rev, sale_id: crypto.randomUUID(), sold_at: new Date() });
     saving = false;
-    open = await store.loadCart();
+    // After an upgrade by a newer till the reload also fails; the message below must still show.
+    open = await store.loadCart().catch(() => open);
     if (result.ok) {
+      resetEditing("completed");
       alertUser("");
       channel?.postMessage("changed");
       show({ kind: "done", sale_id: result.sale.sale_id });
@@ -347,32 +388,22 @@ export async function start(options: AppOptions = {}): Promise<void> {
       return;
     }
     const error = result.error;
-    alertUser(
-      error.kind === "not_saved"
-        ? `Sale not saved. ${error.reason} Keep this screen open, free some storage, and try again.`
-        : error.kind === "insufficient"
-          ? `${money(error.remaining_cents)} is still owed.`
-          : error.kind === "card_exceeds_total"
-            ? `Card payments exceed the total by ${money(error.excess_cents)}. Refund on the terminal and remove that payment.`
-            : error.kind === "card_unresolved"
-              ? "Resolve the card payment first."
-              : error.kind === "cart_changed"
-                ? "The sale changed in another window. Check it and try again."
-                : error.kind === "no_catalogue"
-                  ? "No catalogue yet. Connect and press Refresh catalogue."
-                  : "Add an item first.",
-    );
+    if (error.kind === "cart_changed") resetEditing("other_tab");
+    // Another tab may have downloaded the catalogue the clock is behind.
+    if (error.kind === "clock_behind") catalogueAt = await store.catalogueAt();
+    alertUser(till.saleFailed(error, money));
     render();
   }
 
   /** Records a tender and finishes the sale when nothing is left to pay. */
   async function tender(fn: (cart: sale.Cart) => sale.Cart): Promise<void> {
     // A double tap must not record the money twice.
-    if (tendering) return;
+    if (tendering || !clockOk()) return;
     tendering = true;
     try {
       await change(fn);
-      const paid = sale.settle(totals().total_cents, open.cart.tenders);
+      if (!clockOk()) return;
+      const paid = sale.settle(totals()!.total_cents, open.cart.tenders);
       if (paid.remaining_cents === 0 && open.cart.card === null) await complete();
     } catch {
       // `change` has already said why.
@@ -385,7 +416,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   const back = () => h("button", { type: "button", onclick: () => show({ kind: "find" }) }, "Back to scanning");
 
   function payPanel(): Node[] {
-    const total = totals().total_cents;
+    const total = totals()!.total_cents;
     const paid = sale.settle(total, open.cart.tenders);
     const owing = Math.max(total - paid.card_cents - paid.cash_tendered_cents, 0);
     const nodes: Node[] = [heading("Payment")];
@@ -466,9 +497,9 @@ export async function start(options: AppOptions = {}): Promise<void> {
           type: "button",
           onclick: () => {
             const cents = cardCents();
-            if (cents === null) return;
+            if (cents === null || !clockOk()) return;
             void chargeCard(change, options.terminal!, crypto.randomUUID(), cents)
-              .then(() => sale.settle(totals().total_cents, open.cart.tenders).remaining_cents === 0 && !open.cart.card ? complete() : undefined)
+              .then(() => clockOk() && sale.settle(totals()!.total_cents, open.cart.tenders).remaining_cents === 0 && !open.cart.card ? complete() : undefined)
               .catch(() => {});
           },
         }, "Send to terminal") : null,
@@ -531,6 +562,23 @@ export async function start(options: AppOptions = {}): Promise<void> {
     ];
   }
 
+  function download({ name, text }: till.SavedFile): void {
+    const url = URL.createObjectURL(new Blob([text], { type: "application/json" }));
+    h("a", { href: url, download: name }).click();
+    // Revoking at once can cancel the download.
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  }
+
+  async function saveCopies(ids: string[], file: (sales: StoredSale[]) => till.SavedFile): Promise<void> {
+    try {
+      const sales = (await Promise.all(ids.map((id) => store.getSale(id)))).filter((s) => s !== undefined);
+      if (sales.length < ids.length) return alertUser("That sale is no longer on this device.");
+      download(file(sales));
+    } catch {
+      alertUser("Could not read the sale on this device. Reload the till.");
+    }
+  }
+
   async function salesPanel(): Promise<Node[]> {
     const rows = await store.recentSales(20);
     const attention = await store.outbox("parked");
@@ -540,6 +588,9 @@ export async function start(options: AppOptions = {}): Promise<void> {
       heading("Sales on this till"),
       h("div", { className: "actions" },
         h("button", { type: "button", onclick: () => void drain(true).then(render) }, "Send now"),
+        attention.length > 0
+          ? h("button", { type: "button", onclick: () => void saveCopies(attention.map((e) => e.sale_id), till.saleCopies) }, "Save all that need attention")
+          : null,
         back()),
       h("ul", { className: "rows" }, ...[...attention, ...rows.filter((r) => !seen.has(r.sale_id))].map((entry) =>
         h("li", {},
@@ -549,9 +600,12 @@ export async function start(options: AppOptions = {}): Promise<void> {
           entry.state === "parked"
             ? h("button", { type: "button", onclick: () => void store.requeue(entry.sale_id).then(() => drain(true)).then(render) }, "Send again")
             : null,
+          entry.state === "parked"
+            ? h("button", { type: "button", onclick: () => void saveCopies([entry.sale_id], ([s]) => till.saleCopy(s!)) }, "Save a copy")
+            : null,
           h("button", { type: "button", onclick: () => void printReceipt(entry.sale_id) }, "Print"),
         ))),
-      rows.length === 0 ? h("p", {}, "No sales yet.") : h("p", { className: "line-meta" }, "A sale that needs attention stays here. Ask a manager to check the server before sending it again."),
+      rows.length === 0 ? h("p", {}, "No sales yet.") : h("p", { className: "line-meta" }, "A sale that needs attention stays here. Save a copy to give a manager or bookkeeper the sale exactly as recorded; it also stays on the till. Ask a manager to check the server before sending it again."),
     ];
   }
 
@@ -559,11 +613,11 @@ export async function start(options: AppOptions = {}): Promise<void> {
   let payDrawn = "";
   function renderPanel(): void {
     const box = byId("panel");
-    byId("find").hidden = panel.kind !== "find";
+    byId("find").hidden = byId("more").hidden = panel.kind !== "find";
     box.hidden = panel.kind === "find";
     const turn = ++drawn;
     // A background refresh must not wipe an amount or approval code being typed.
-    const payKey = panel.kind === "pay" ? `${open.rev}/${totals().total_cents}` : "";
+    const payKey = panel.kind === "pay" ? `${open.rev}/${totals()!.total_cents}` : "";
     if (payKey !== "" && payKey === payDrawn) return;
     payDrawn = payKey;
     if (panel.kind === "find") return box.replaceChildren();
@@ -576,12 +630,18 @@ export async function start(options: AppOptions = {}): Promise<void> {
     });
   }
 
+  function renderAllButPanel(): void {
+    showClock();
+    byId("store-name").textContent = profile?.name ?? "Endpaper till";
+    byId("prices").textContent = till.pricesFrom(catalogueAt, profile?.time_zone);
+    renderSale();
+    void renderStatus();
+  }
+
   function render(): void {
     if (panel.kind === "pay" && sale.isEmptyCart(open.cart)) panel = { kind: "find" };
-    byId("store-name").textContent = profile?.name ?? "Endpaper till";
-    renderSale();
+    renderAllButPanel();
     renderPanel();
-    void renderStatus();
   }
 
   async function renderStatus(): Promise<void> {
@@ -595,13 +655,17 @@ export async function start(options: AppOptions = {}): Promise<void> {
     });
   }
 
-  async function refreshCatalogue(asked: boolean): Promise<void> {
+  // A background try says nothing when it fails, unless there are no prices at all.
+  const refreshCatalogue = till.oneAtATime(async (asked) => {
+    const loud = () => asked() || !profile;
+    triedAt = Date.now();
     try {
       const response = await fetch("/api/pos/catalogue", { cache: "no-store" });
       if (response.status === 401 || response.status === 403) {
         signedOut = catalogueRefused = true;
         void renderStatus();
-        return alertUser("Sign in to download the catalogue.");
+        if (loud()) alertUser("Sign in to download the catalogue.");
+        return;
       }
       if (response.status === 409) {
         const reply = (await response.json().catch(() => null)) as { message?: unknown } | null;
@@ -609,21 +673,48 @@ export async function start(options: AppOptions = {}): Promise<void> {
           signedOut = false;
           catalogueRefused = true;
           void renderStatus();
-          return alertUser(reply.message);
+          if (loud()) alertUser(reply.message);
+          return;
         }
       }
       if (!response.ok) throw new Error();
-      await store.replaceCatalogue(parseCatalogue(await response.json()));
+      const snapshot = parseCatalogue(await response.json());
+      // New prices must not move an open payment; a later try brings them.
+      if (!asked() && panel.kind === "pay") {
+        triedAt = 0;
+        return;
+      }
+      await store.replaceCatalogue(snapshot);
       profile = await store.profile();
+      catalogueAt = await store.catalogueAt();
+      ahead = till.clockAhead(new Date(), snapshot.generated_at);
       if (catalogueRefused) alertUser("");
       signedOut = catalogueRefused = false;
       // Sales held for a sign-in can go now, whatever wait an earlier failure left them with.
       void drain((await store.syncState()).blocked === "sign_in");
-      if (asked) announce("Catalogue updated.");
-      render();
+      if (asked()) announce("Catalogue updated.");
+      // The panel is left alone, so focus stays where it is.
+      renderAllButPanel();
     } catch {
-      if (asked || !profile) alertUser("Catalogue not downloaded. The previous one is still in use. Try again when online.");
+      if (loud()) alertUser("Catalogue not downloaded. The previous one is still in use. Try again when online.");
     }
+  });
+
+  function refreshIfDue(reason: till.RefreshReason): void {
+    if (!navigator.onLine) return;
+    // Wait out an open payment, then try on the next tick.
+    if (panel.kind === "pay") {
+      triedAt = 0;
+      return;
+    }
+    if (till.refreshDue(reason, { now: Date.now(), catalogueAt, triedAt, ahead })) {
+      void refreshCatalogue(false);
+    }
+  }
+
+  /** Notices the clock going wrong or coming right without a reload. */
+  function checkClock(): void {
+    if ((clockProblem(new Date(), catalogueAt) !== null) !== behind) render();
   }
 
   function offerUpdate(): void {
@@ -657,13 +748,18 @@ export async function start(options: AppOptions = {}): Promise<void> {
     waiting.postMessage("activate");
   };
   byId<HTMLAnchorElement>("sign-in").href = "/admin/login?next=till";
-  byId("pay").onclick = () => show({ kind: "pay" });
+  byId("pay").onclick = () => {
+    if (clockOk()) show({ kind: "pay" });
+  };
   byId("clear").onclick = () => {
     if (open.cart.card) return alertUser("Resolve the card payment before clearing the sale.");
     const charged = open.cart.tenders.some((t) => t.kind === "card");
     const question = charged ? "A card was charged. Refund it on the terminal first. Clear the sale?" : "Clear the whole sale?";
     if (!confirm(question)) return;
-    act(() => sale.emptyCart());
+    void change(() => sale.emptyCart()).then(() => {
+      resetEditing("cleared");
+      renderSale();
+    }, () => {});
     show({ kind: "find" });
   };
   byId("sales-button").onclick = () => show({ kind: "sales" });
@@ -702,15 +798,25 @@ export async function start(options: AppOptions = {}): Promise<void> {
   window.addEventListener("online", () => {
     void renderStatus();
     void drain(true);
-    if (!profile) void refreshCatalogue(false);
+    refreshIfDue("online");
   });
   window.addEventListener("offline", () => void renderStatus());
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") void drain();
+    if (document.visibilityState !== "visible") return;
+    checkClock();
+    void drain();
+    refreshIfDue("visible");
   });
+  setInterval(() => {
+    checkClock();
+    refreshIfDue("tick");
+  }, 15_000);
   if (channel) {
     channel.onmessage = async () => {
       open = await store.loadCart();
+      profile = await store.profile();
+      catalogueAt = await store.catalogueAt();
+      resetEditing("other_tab");
       render();
     };
   }

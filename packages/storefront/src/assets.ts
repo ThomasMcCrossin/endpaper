@@ -1,7 +1,3 @@
-/** Enhancement only: submits a form when a marked control changes. */
-export const SCRIPT = `addEventListener("change",function(e){var c=e.target;if(c.matches("[data-autosubmit]")&&c.form&&c.form.requestSubmit)c.form.requestSubmit()});
-`;
-
 type Rgb = [number, number, number];
 
 const DEFAULT_ACCENT = "#2f5d50";

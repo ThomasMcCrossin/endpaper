@@ -1,4 +1,4 @@
-import { BASE_CSS, contentHash, SCRIPT, themeCss } from "./assets.ts";
+import { BASE_CSS, contentHash, themeCss } from "./assets.ts";
 import { cartCookie, isCartKey, MAX_ENTRIES, parseCart, type Cart } from "./cart.ts";
 import { fulfilmentOr, provinceOr, readCheckout, type CheckoutValues, type Errors } from "./form.ts";
 import { escapeHtml, safeUrl } from "./html.ts";
@@ -106,12 +106,9 @@ interface Route {
 export function createStorefront(options: StorefrontOptions): Storefront {
   const { source, orders, now } = options;
 
-  async function assets(store: StoreProfile) {
+  async function stylesheet(store: StoreProfile) {
     const css = themeCss(store.brand.accent) + BASE_CSS;
-    return {
-      css: { path: `/assets/app.${await contentHash(css)}.css`, body: css, type: "text/css; charset=utf-8" },
-      js: { path: `/assets/app.${await contentHash(SCRIPT)}.js`, body: SCRIPT, type: "text/javascript; charset=utf-8" },
-    };
+    return { path: `/assets/app.${await contentHash(css)}.css`, body: css, type: "text/css; charset=utf-8" };
   }
 
   function notFound(page: Page): Response {
@@ -310,7 +307,7 @@ export function createStorefront(options: StorefrontOptions): Storefront {
       now: page.now,
     });
     const submitted = form?.get("key") ?? "";
-    let key = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(submitted) ? submitted : crypto.randomUUID();
+    const key = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(submitted) ? submitted : crypto.randomUUID();
     const view = (status: number, notices: string[], shown: Errors = {}) =>
       privateHtml(
         page,
@@ -357,9 +354,12 @@ export function createStorefront(options: StorefrontOptions): Storefront {
 
     switch (result.status) {
       case "accepted":
-        return redirect(303, page.href(`/order-received?ref=${encodeURIComponent(result.reference)}`), {
+      case "already_placed": {
+        const earlier = result.status === "already_placed" ? "&earlier=1" : "";
+        return redirect(303, page.href(`/order-received?ref=${encodeURIComponent(result.reference)}${earlier}`), {
           "set-cookie": cartCookie(new Map(), page.url),
         });
+      }
       case "redirect": {
         const url = safeUrl(result.url);
         // A link, not a 303: browsers apply form-action 'self' to redirects that follow a form post.
@@ -367,7 +367,7 @@ export function createStorefront(options: StorefrontOptions): Storefront {
         return view(502, [t.rejected.payment_unavailable]);
       }
       case "rejected":
-        key = crypto.randomUUID();
+        // Same key: a rejection can mean this key already has an order, and a new one would place a second.
         return view(409, [t.rejected[result.reason] ?? t.rejected.other]);
     }
   }
@@ -384,7 +384,9 @@ export function createStorefront(options: StorefrontOptions): Storefront {
     methods: ["GET"],
     async handle(page) {
       const ref = page.url.searchParams.get("ref") ?? "";
-      return privateHtml(page, shop.receivedPage(page, /^[A-Za-z0-9-]{1,64}$/.test(ref) ? ref : null));
+      const reference = /^[A-Za-z0-9-]{1,64}$/.test(ref) ? ref : null;
+      const earlier = reference !== null && page.url.searchParams.get("earlier") === "1";
+      return privateHtml(page, shop.receivedPage(page, reference, earlier));
     },
   };
 
@@ -481,18 +483,19 @@ export function createStorefront(options: StorefrontOptions): Storefront {
       }
     }
     const notAllowed = (allow: string) => reply(405, "Method Not Allowed\n", TEXT, "no-store", { allow });
-    const files = await assets(store);
+    const styles = await stylesheet(store);
     const page = createPage({
       store,
       locale,
       now: now(),
       route: path,
       url,
-      assets: { css: files.css.path, js: files.js.path },
+      assets: { css: styles.path },
     });
 
-    const file = [files.css, files.js].find((f) => f.path === url.pathname);
-    if (file) return read ? reply(200, file.body, file.type, IMMUTABLE_CACHE) : notAllowed("GET, HEAD");
+    if (url.pathname === styles.path) {
+      return read ? reply(200, styles.body, styles.type, IMMUTABLE_CACHE) : notAllowed("GET, HEAD");
+    }
     if (url.pathname === "/robots.txt") return read ? robots(request, store) : notAllowed("GET, HEAD");
     if (url.pathname === "/sitemap.xml") return read ? sitemap(request, page) : notAllowed("GET, HEAD");
 

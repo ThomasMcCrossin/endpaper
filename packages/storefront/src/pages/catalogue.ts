@@ -1,5 +1,6 @@
+import { taxRuleFor } from "@endpaper/domain";
 import { html, paragraphs, safeUrl, type SafeHtml } from "../html.ts";
-import { maxQuantity } from "../pricing.ts";
+import { maxQuantity, notCollected, storeDate } from "../pricing.ts";
 import type { Category, StoreEvent, Title } from "../types.ts";
 import type { Page } from "./context.ts";
 import { absoluteUrl, type Document } from "./layout.ts";
@@ -19,7 +20,12 @@ function cover(page: Page, title: Title, eager: boolean): SafeHtml {
 }
 
 function price(page: Page, title: Title): SafeHtml {
-  const taxed = title.tax_class === "book" || title.tax_class === "standard";
+  const { province } = page.store.address;
+  const skipped = notCollected(page.store);
+  const { components } = taxRuleFor(province, storeDate(page.now, page.store.timezone));
+  // A store that collects only PST or QST adds nothing to a book.
+  const charged = components.some((c) => !skipped.includes(c.kind) && !(title.tax_class === "book" && c.books_exempt));
+  const taxed = (title.tax_class === "book" || title.tax_class === "standard") && charged;
   const note = taxed ? page.t.plusTax(page.store.address.province) : page.t.noTax;
   return html`<p class="price">${page.money(title.price_cents)} <small>${note}</small></p>`;
 }

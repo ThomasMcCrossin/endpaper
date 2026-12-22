@@ -498,6 +498,25 @@ export interface InspectorView {
   raw_preview: string | null;
 }
 
+// --- Catalogue ---------------------------------------------------------------------------------
+
+/** An item held back from sale until someone chooses its tax class. */
+export interface TaxReviewItem {
+  id: number;
+  key: string;
+  isbn13: string | null;
+  sku: string | null;
+  title: string;
+  contributors: string[] | null;
+  publisher: string | null;
+  format: string | null;
+  product_type: string | null;
+  price_cents: number;
+  tax_class: string;
+  publication_date: string | null;
+  on_hand: number | null;
+}
+
 // --- Setup wizard ------------------------------------------------------------------------------
 
 export const SETUP_STEPS = ["profile", "tax", "brand", "catalogue", "providers", "suppliers", "accounting", "publish"] as const;
@@ -525,7 +544,13 @@ export interface TaxPreview {
   book: { price_cents: number; tax_cents: number; rebate_cents: number; components: TaxPreviewComponent[] };
   merchandise: { price_cents: number; tax_cents: number; components: TaxPreviewComponent[] };
 }
-export interface TaxSettings { gst_hst_number: string | null; provincial_tax_number: string | null; confirmed_at: string }
+export interface TaxSettings {
+  gst_hst_number: string | null;
+  provincial_tax_number: string | null;
+  confirmed_at: string;
+  /** False: charges no GST or HST. Missing: registered. */
+  gst_hst_registered?: boolean;
+}
 export interface BrandSettings { display_name: string; tagline: string; accent: string }
 export interface CatalogueSettings { source: "empty" | "csv" | "bookmanager" | "onix" }
 export interface ProviderChoice {

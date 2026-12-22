@@ -90,7 +90,6 @@ ${alternates.map((a) => html`<link rel="alternate" hreflang="${a.lang}" href="${
 ${canonical ? html`<meta property="og:url" content="${canonical}">` : null}
 ${image ? html`<meta property="og:image" content="${absoluteUrl(page, image)}">` : null}
 <link rel="stylesheet" href="${page.assets.css}">
-<script src="${page.assets.js}" defer></script>
 ${(doc.data ?? []).map(jsonLd)}
 </head>
 <body>

@@ -17,10 +17,13 @@ export function loginPage(data: { store_name: string; error?: string; next?: "ti
 export function errorPage(data: { status: number; title: string; message: string; store_name: string }): string {
   return documentFrame(
     `${data.title} · ${data.store_name}`,
-    html`<main class="solo"><p class="store">${data.store_name}</p><h1>${data.title}</h1><p>${data.message}</p><p class="muted">Error ${data.status}</p><p><a href="/admin/edi">Back to the overview</a></p></main>`,
+    html`<main class="solo"><p class="store">${data.store_name}</p><h1>${data.title}</h1><p>${data.message}</p><p class="muted"><span lang="en-CA">Error ${data.status}</span> · <span lang="fr-CA">Erreur ${data.status}</span></p><p><a href="/admin/edi"><span lang="en-CA">Back to the overview</span> · <span lang="fr-CA">Retour à la vue d’ensemble</span></a></p></main>`,
   );
 }
 
+// Shoppers see this and the store's language is not passed in, so it says both.
 export function closedStorePage(storeName: string): string {
-  return documentFrame(storeName, html`<main class="solo closed"><h1>${storeName}</h1><p>Our online store is not open yet. Please visit us in person.</p></main>`);
+  return documentFrame(storeName, html`<main class="solo closed"><h1>${storeName}</h1>
+<p lang="en-CA">Our online store is not open yet. Please visit us in person.</p>
+<p lang="fr-CA">Notre boutique en ligne n’est pas encore ouverte. Venez nous voir en magasin.</p></main>`);
 }
