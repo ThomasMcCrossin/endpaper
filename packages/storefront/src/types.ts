@@ -40,6 +40,8 @@ export interface StoreProfile {
   locales: readonly Locale[];
   brand: { accent: string; logo?: ImageRef };
   features: { gift_cards: boolean; events: boolean; shipping: boolean };
+  /** false: the store is not registered for GST/HST and charges neither. Missing means registered. */
+  gst_hst_registered?: boolean;
   gift_card_denominations_cents: readonly number[];
   shipping_rate_cents: number;
 }
@@ -173,12 +175,17 @@ export type OrderResult =
   | { status: "accepted"; reference: string }
   /** Hosted payment page; must be https. */
   | { status: "redirect"; url: string }
+  /** The idempotency key already has an order that differs; `reference` is that first order. */
+  | { status: "already_placed"; reference: string }
   | { status: "rejected"; reason: RejectionReason };
 
 export interface OrderPort {
   /**
    * Takes a server-priced order. Repeating an idempotency key must not create a second order: return
-   * the first result for the same order, and `rejected` if the order differs from the first.
+   * the first result for the same order, and `already_placed` if the order differs from the first.
+   * "Differs" means what the shopper submitted: customer, fulfilment, and each line's item and
+   * quantity. Never compare the tax date, or waiting past midnight would look like a change.
+   * A `rejected` answer must not use up the key: the storefront sends it again with the next try.
    */
   submit(order: OrderSubmission): Promise<OrderResult>;
 }

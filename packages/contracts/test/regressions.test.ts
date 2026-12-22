@@ -46,6 +46,17 @@ describe("identifiers and files", () => {
     expect(EmailAttachment.safeParse({ ...attachment, content_type: "text/plain; charset=utf-8" }).success).toBe(true);
     expect(EmailAttachment.safeParse({ ...attachment, content_type: "text/plain;\r\n x=y" }).success).toBe(false);
   });
+
+  it("checks many content type parameters in linear time", () => {
+    const attachment = { filename: "a.txt", content_base64: "QUJD" };
+    const accepts = (content_type: string) => EmailAttachment.safeParse({ ...attachment, content_type }).success;
+    for (const good of ["a/b;x=y", "a/b \t; x=y z ;q=\"1 2\" \t ; r= ", "a/b; x=y\t;z=1 "]) expect(accepts(good)).toBe(true);
+    for (const bad of ["a/b;", "a/b; x=", "a/b; x=y\t", "a/b; x=\ty", "a/b; x y=1"]) expect(accepts(bad)).toBe(false);
+    // Kept short of the 255 cap, which would otherwise answer without the pattern mattering.
+    const started = performance.now();
+    expect(accepts(`a/b${";a=  ".repeat(50)};`)).toBe(false);
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
 });
 
 describe("provider-specific shapes", () => {
@@ -69,6 +80,10 @@ describe("provider-specific shapes", () => {
     expect(San.safeParse("123451X").success).toBe(true);
     for (const bad of ["12345X1", "123451x", "123-4567", "123456"]) expect(San.safeParse(bad).success).toBe(false);
   });
+  it("refuses a SAN with a wrong check digit", () => {
+    for (const san of ["1000012", "2000024", "100008X"]) expect(San.safeParse(san).success).toBe(true);
+    for (const bad of ["1000013", "1234567", "1000080", "1234510"]) expect(San.safeParse(bad).success).toBe(false);
+  });
   it("rejects a result that would produce an unusable retry delay", () => {
     const policy = { max_attempts: 3, base_delay_seconds: 10, max_delay_seconds: 60, provider_deduplicates: false };
     for (const retry_after_seconds of [Number.NaN, 12.5, -1]) {
@@ -84,14 +99,14 @@ it("sends a possibly delivered email to review, not failed, when attempts run ou
 });
 
 describe("PO box detection", () => {
-  it.each(["PO Box12", "POBox12", "P.O.Box #12", "Box45", "CP123", "C.P.123", "CP no 123", "BP7", "Case postale", "Case postale no 12", "12 Main St, CP 45", "RPO Main Box 45", "LCD 1 Box 45", "BDP Centre-ville Box 45", "POB 123", "P.O.B. 123", "Postal Box 45", "Post Box 45", "Boîte 45", "Case 45", "Succ Centre-ville, Boîte 45"])(
+  it.each(["P.O. Bag 12", "PO Drawer 7", "Drawer 7", "123 Main St Box 45", "123 Main St Box 45, Halifax", "123 rue Principale CP 45", "123 rue Principale C.P. 45 Montreal", "45 rue Principale Case postale 9", "CP 45 Place Example", "PO Box12", "POBox12", "P.O.Box #12", "Box45", "CP123", "C.P.123", "CP no 123", "BP7", "Case postale", "Case postale no 12", "12 Main St, CP 45", "RPO Main Box 45", "LCD 1 Box 45", "BDP Centre-ville Box 45", "POB 123", "P.O.B. 123", "Postal Box 45", "Post Box 45", "Boîte 45", "Case 45", "Succ Centre-ville, Boîte 45"])(
     "flags %s",
     (line) => expect(poBoxReason(line)).toBe("po_box"),
   );
   it.each(["RR2", "R.R.#2", "RR No. 2", "Site 5 Comp 12 RR 2", "1234 RR 2", "1234 R.R. 2", "12-1234 R.R. 2"])("flags rural route %s", (line) => {
     expect(poBoxReason(line)).toBe("rural_route");
   });
-  it.each(["123 Route 105, RR 1", "1234, rue Principale, RR 2", "12B Main St RR 3", "Example Farm, 1234 Highway 7, RR 2", "12 Boxwood Lane", "22 BP Plaza", "7 CP Rail Road", "4-123 Main St, RR 2", "4-1234, rue Principale, RR 2", "1234 100 Street, RR 2", "10025 102 Ave\nRR 2", "1234 Station Road, RR 2", "1234 General Brock Pkwy, RR 2", "22 Post Box Lane"])(
+  it.each(["123 Route 105, RR 1", "1234, rue Principale, RR 2", "12B Main St RR 3", "Example Farm, 1234 Highway 7, RR 2", "12 Boxwood Lane", "3 Drawer Pond Rd", "45 CP 100 Ave", "45 BP 100 Street", "12 Bagshot Row", "22 BP Plaza", "7 CP Rail Road", "4-123 Main St, RR 2", "4-1234, rue Principale, RR 2", "1234 100 Street, RR 2", "10025 102 Ave\nRR 2", "1234 Station Road, RR 2", "1234 General Brock Pkwy, RR 2", "22 Post Box Lane"])(
     "accepts %s",
     (line) => expect(isPoBoxAddress(line)).toBe(false),
   );
@@ -147,10 +162,9 @@ describe("posting batches", () => {
     },
   ];
 
-  it("requires tax_kind from the endpaper producer only", async () => {
+  it("requires tax_kind on tax detail", async () => {
     await expect(buildPostingBatch(drafts(), meta)).rejects.toThrow("tax_kind is required");
     expect((await buildPostingBatch(drafts("GST"), meta)).totals.balanced).toBe(true);
-    expect((await buildPostingBatch(drafts(), { ...meta, system: "tmc-commerce" })).totals.balanced).toBe(true);
   });
 
   it("records a zero-rated export and keeps two provinces' GST lines apart", async () => {

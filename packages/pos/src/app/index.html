@@ -23,6 +23,7 @@
         </div>
       </header>
       <p id="alert" role="alert" hidden></p>
+      <p id="clock" role="alert" hidden></p>
       <main>
         <section class="side scroll" aria-label="Find items or take payment">
           <div id="find">
@@ -33,13 +34,17 @@
                 <button type="submit">Find</button>
               </div>
             </form>
-            <p id="announce" aria-live="polite"></p>
+          </div>
+          <!-- Outside #find and #more, so it is still read out while they are hidden. -->
+          <p id="announce" aria-live="polite"></p>
+          <div id="more">
             <ul id="results"></ul>
             <div id="manual"></div>
             <div class="find-actions">
               <button type="button" id="manual-button">Enter an item by hand</button>
               <button type="button" id="refresh">Refresh catalogue</button>
             </div>
+            <p id="prices" class="line-meta"></p>
           </div>
           <div id="panel" hidden></div>
         </section>

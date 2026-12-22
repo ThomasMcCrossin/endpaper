@@ -1,4 +1,11 @@
-import { parseCatalogue, searchWords, type CatalogueItem, type CatalogueSnapshot } from "./catalogue.ts";
+import {
+  parseCatalogue,
+  searchWords,
+  type CatalogueItem,
+  type CatalogueSnapshot,
+  type NeedsReviewItem,
+} from "./catalogue.ts";
+import { clockProblem } from "./clock.ts";
 import {
   buildSale,
   emptyCart,
@@ -36,6 +43,8 @@ export interface OutboxEntry {
   state: "pending" | "parked" | "synced";
   attempts: number;
   next_attempt_at: number;
+  /** When that wait was set, to notice a clock that has since moved. */
+  waiting_since?: number;
   synced_at: number | null;
   /** Why the last try failed or why the sale is parked. */
   problem: string | null;
@@ -49,12 +58,31 @@ export interface StoredSale extends OutboxEntry {
 export interface SyncState {
   /** No request before this time, from a Retry-After. */
   hold_until: number;
+  held_since?: number;
   blocked: "sign_in" | "unreachable" | null;
 }
 
 export type CompleteResult =
   | { ok: true; sale: SaleDocument }
-  | { ok: false; error: SaleError | { kind: "cart_changed" | "no_catalogue" } | { kind: "not_saved"; reason: string } };
+  | { ok: false; error: SaleError | { kind: "cart_changed" | "no_catalogue" | "clock_behind" } | NotSaved };
+
+export interface NotSaved {
+  kind: "not_saved";
+  reason: string;
+  advice: "free_storage" | "reload" | "retry";
+}
+
+function notSaved(error: unknown): NotSaved {
+  const name = error instanceof Error || error instanceof DOMException ? error.name : "";
+  if (name === "QuotaExceededError") {
+    return { kind: "not_saved", reason: "The device is out of storage.", advice: "free_storage" };
+  }
+  // The database was upgraded by a newer till, which only a reload can pick up.
+  if (name === "VersionError") {
+    return { kind: "not_saved", reason: "A newer version of the till is on this device.", advice: "reload" };
+  }
+  return { kind: "not_saved", reason: "The device could not write it.", advice: "retry" };
+}
 
 export interface OpenCart {
   cart: Cart;
@@ -115,7 +143,24 @@ export async function requestPersistence(storage: StorageManager | undefined): P
 }
 
 export async function openStore(options: StoreOptions = {}) {
-  const db = await open(options);
+  let db = await open(options);
+  let closed = false;
+
+  /** A browser can close the connection under us. Nothing has run yet, so starting again is safe. */
+  async function begin(stores: string[], mode: IDBTransactionMode): Promise<IDBTransaction> {
+    const start = () => db.transaction(stores, mode, mode === "readwrite" ? { durability: "strict" } : {});
+    const stale = db;
+    try {
+      return start();
+    } catch (error) {
+      if (closed || (error as Error).name !== "InvalidStateError") throw error;
+      const fresh = await open(options);
+      // Another call may have reopened it first.
+      if (db === stale && !closed) db = fresh;
+      else fresh.close();
+      return start();
+    }
+  }
 
   /** Runs `work` in one transaction and resolves only after it has committed. */
   async function transact<T>(
@@ -123,7 +168,7 @@ export async function openStore(options: StoreOptions = {}) {
     mode: IDBTransactionMode,
     work: (tx: IDBTransaction) => Promise<T>,
   ): Promise<T> {
-    const tx = db.transaction(stores, mode, mode === "readwrite" ? { durability: "strict" } : {});
+    const tx = await begin(stores, mode);
     const done = finished(tx);
     done.catch(() => {});
     let value: T;
@@ -151,7 +196,10 @@ export async function openStore(options: StoreOptions = {}) {
     request(tx.objectStore("meta").get(key)) as Promise<T | undefined>;
 
   return {
-    close: () => db.close(),
+    close: () => {
+      closed = true;
+      db.close();
+    },
 
     loadCart: () => transact(["cart"], "readonly", readCart),
 
@@ -177,6 +225,10 @@ export async function openStore(options: StoreOptions = {}) {
             if (!profile) return { ok: false, error: { kind: "no_catalogue" } };
             const register = (await getMeta<string>(tx, "register")) ?? newRegisterId();
             const seq = ((await getMeta<number>(tx, "seq")) ?? 0) + 1;
+            // An old date could pick an old tax rate.
+            if (clockProblem(input.sold_at, await getMeta<string>(tx, "catalogue_at"))) {
+              return { ok: false, error: { kind: "clock_behind" } };
+            }
             const built = buildSale(current.cart, {
               sale_id: input.sale_id,
               register_id: register,
@@ -205,9 +257,7 @@ export async function openStore(options: StoreOptions = {}) {
           },
         );
       } catch (error) {
-        const name = error instanceof Error || error instanceof DOMException ? error.name : "";
-        const reason = name === "QuotaExceededError" ? "The device is out of storage." : "The device could not write it.";
-        return { ok: false, error: { kind: "not_saved", reason } };
+        return { ok: false, error: notSaved(error) };
       }
     },
 
@@ -312,10 +362,26 @@ export async function openStore(options: StoreOptions = {}) {
         }
         tx.objectStore("meta").put(snapshot.store, "profile");
         tx.objectStore("meta").put(snapshot.generated_at, "catalogue_at");
+        tx.objectStore("meta").put(snapshot.needs_review ?? [], "needs_review");
       });
     },
 
     profile: () => transact(["meta"], "readonly", (tx) => getMeta<StoreProfile>(tx, "profile")),
+
+    catalogueAt: () => transact(["meta"], "readonly", (tx) => getMeta<string>(tx, "catalogue_at")),
+
+    /** An item waiting for a tax decision, so a scan can say so. It is not for sale. */
+    findHeld(scan: ScanResult): Promise<NeedsReviewItem | undefined> {
+      return transact(["meta"], "readonly", async (tx) => {
+        const held = (await getMeta<NeedsReviewItem[]>(tx, "needs_review")) ?? [];
+        return held.find(
+          (item) =>
+            (scan.kind === "isbn" && item.isbn === scan.isbn) ||
+            (scan.kind === "ean" && item.barcode === scan.ean) ||
+            (scan.kind === "sku" && item.sku === scan.sku),
+        );
+      });
+    },
 
     findByCode(scan: ScanResult): Promise<CatalogueItem[]> {
       return transact(["items"], "readonly", async (tx) => {

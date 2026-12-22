@@ -1,6 +1,6 @@
 # @endpaper/storefront
 
-A server-rendered bookstore site in English and Canadian French. It works with JavaScript off. It is a function from `Request` to `Response` and uses only web standards.
+A server-rendered bookstore site in English and Canadian French. It ships no JavaScript. It is a function from `Request` to `Response` and uses only web standards.
 
 ```ts
 import { createStorefront } from "@endpaper/storefront";
@@ -22,7 +22,7 @@ It serves a synthetic store from memory on `PORT`, or on a free port, and prints
 You provide both. They are documented in `src/types.ts`.
 
 - `StorefrontSource` reads the store profile, titles, categories, events and sitemap entries.
-- `OrderPort` takes a server-priced order. It answers accepted, redirect (https) or rejected. It must treat a repeated idempotency key as the same order.
+- `OrderPort` takes a server-priced order. It answers accepted, redirect (https), already placed or rejected. A repeated idempotency key must never create a second order: the same order gets the first answer, a different one gets already placed. Only what the shopper submitted is compared, never the tax date. A rejection must not use up the key.
 
 ## Behaviour
 
@@ -31,7 +31,10 @@ You provide both. They are documented in `src/types.ts`.
 - The cart is a cookie of ISBNs, gift card amounts and quantities. Prices are read from the source on every render.
 - Catalogue pages are publicly cacheable and hold nothing about the visitor. Cart, checkout and order pages are not stored.
 - A hosted payment redirect is shown as a link on an interstitial page, because `form-action 'self'` blocks redirects after a form post.
-- The cart is cleared when the order port answers accepted. It is kept after a payment redirect.
+- The cart is cleared when the order port answers accepted or already placed. It is kept after a payment redirect.
+- A rejected order keeps its idempotency key, so a retry after a lost response cannot place a second one.
+- With shipping off, checkout and the order-received page say to pick up and pay in store.
+- A store with `gst_hst_registered: false` charges no GST or HST.
 
 ## What it does not do
 

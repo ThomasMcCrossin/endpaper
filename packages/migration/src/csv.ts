@@ -156,6 +156,11 @@ export function readCsv(input: Uint8Array | string, options: CsvOptions = {}): C
     text = decoded.text;
     table.encoding = decoded.encoding;
   }
+  // UTF-16 without a byte-order mark decodes as UTF-8 text full of NULs.
+  if (text.includes("\0")) {
+    findings.push(error("encoding_invalid", "The file contains NUL characters, as UTF-16 without a byte-order mark does.", "Export it again as UTF-8 CSV.", undefined, true));
+    return table;
+  }
   const delimiter = options.delimiter ?? detectDelimiter(text, findings);
   table.delimiter = delimiter;
 
@@ -184,6 +189,7 @@ export function readCsv(input: Uint8Array | string, options: CsvOptions = {}): C
 
       if (text[pos] === '"') {
         quotedAny = true;
+        const openedAt = line;
         pos++;
         let closed = false;
         while (pos < length) {
@@ -208,8 +214,20 @@ export function readCsv(input: Uint8Array | string, options: CsvOptions = {}): C
           break;
         }
         if (!closed) {
-          problems.push(error("unclosed_quote", "A quoted field is never closed, so the rest of the file is inside it.", "Add the closing quote on this record.", startLine));
-        } else if (pos < length && text[pos] !== delimiter && !isBreak(text[pos])) {
+          // Fatal: skipping the one bad row would silently drop everything after it.
+          const last = isBreak(text[length - 1]) ? line - 1 : line;
+          problems.push(error("unclosed_quote", `A quoted field is never closed, so the rest of the file (lines ${openedAt} to ${last}) is inside it.`, "Add the closing quote on this record.", startLine, true));
+        } else if (line > openedAt) {
+          // Legitimate for notes and addresses, but a stray quote swallows rows the same way.
+          findings.push({
+            severity: "warning",
+            code: "multiline_cell",
+            message: `One quoted field runs from line ${openedAt} to line ${line}.`,
+            fix: "Check that these lines are meant to be one cell.",
+            line: startLine,
+          });
+        }
+        if (pos < length && text[pos] !== delimiter && !isBreak(text[pos])) {
           problems.push(error("text_after_quote", "There is text after a closing quote.", "Quote the whole field and double any quote inside it.", startLine));
           while (pos < length && text[pos] !== delimiter && !isBreak(text[pos])) pos++;
         }
@@ -286,7 +304,8 @@ export function writeCsv(rows: readonly (readonly string[])[], delimiter: Delimi
     const blank = row.every((value) => value.trim() === "");
     return row
       .map((value, i) =>
-        value.includes(delimiter) || /["\r\n]/.test(value) || value.startsWith("\ufeff") || (blank && i === 0)
+        // ; tab and | too: a spreadsheet set to another delimiter would split the cell there.
+        value.includes(delimiter) || /["\r\n;\t|]/.test(value) || value.startsWith("\ufeff") || (blank && i === 0)
           ? `"${value.replaceAll('"', '""')}"`
           : value,
       )

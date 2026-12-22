@@ -1,9 +1,9 @@
 {
   "schema": "books.posting_batch/1",
   "plan_version": 6,
-  "batch_id": "cbd60a4c-2290-5e98-9dbb-b03c483a37a2",
+  "batch_id": "ed8c0fe5-77f3-56f0-aba3-6b6fd19ac92b",
   "source": {
-    "system": "tmc-commerce",
+    "system": "endpaper",
     "tenant": "example-books"
   },
   "legal_entity_ref": "le_example",
@@ -13,20 +13,21 @@
   "final": true,
   "lines": [
     {
-      "key": "d15220d0-b29e-5c4f-a100-b88e9154d266",
+      "key": "7d3eed97-1d70-5e19-9dc8-41c26e773772",
       "role": "till_cash",
       "side": "debit",
       "amount": "21.00",
       "memo": "Cash tendered, net of cash refunds"
     },
     {
-      "key": "b501eefe-8d4e-52db-957d-fb8e1cdfcf2e",
+      "key": "1540a4df-0f90-56f0-a621-7cd021cddc50",
       "role": "tax_component",
       "side": "credit",
       "amount": "2.80",
       "category": "book",
       "memo": "HST charged",
       "tax": {
+        "tax_kind": "HST",
         "jurisdiction": "NS",
         "rule": "NS@2025-04-01",
         "tax_class": "book",
@@ -37,13 +38,14 @@
       }
     },
     {
-      "key": "562f1a27-fbe5-5231-b615-940ccceb6747",
+      "key": "bc377459-7bc8-563e-a7df-b04d7bda83b4",
       "role": "pos_rebate",
       "side": "debit",
       "amount": "1.80",
       "category": "book",
       "memo": "Point-of-sale rebate on printed books",
       "tax": {
+        "tax_kind": "HST",
         "jurisdiction": "NS",
         "rule": "NS@2025-04-01",
         "tax_class": "book",
@@ -54,7 +56,7 @@
       }
     },
     {
-      "key": "e39e92b2-b429-58e2-b24e-2ca65e01a7f3",
+      "key": "3d0df418-6bc4-5bc5-a1c5-3eca40d14c85",
       "role": "revenue",
       "side": "credit",
       "amount": "20.00",
@@ -69,5 +71,5 @@
     "difference": "0.00",
     "lines": 4
   },
-  "payload_sha256": "cbc2eeb93e7a0c1c87dae8947c3b14b5ef975464e66b65f8ee69af0ffd367115"
+  "payload_sha256": "0642c5e2d522231f8ca0d3ed4b3856d2fde3d657285c36daaf0918a10fa3d8d2"
 }

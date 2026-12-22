@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createStorefront } from "../src/index.ts";
 import type { RejectionReason } from "../src/types.ts";
-import { createOrders, createSource, isbn, titles } from "./fixtures.ts";
+import { createOrders, createSource, isbn, store, titles } from "./fixtures.ts";
 import { hidden, setup } from "./helpers.ts";
 
 const cookie = `ep_cart=${isbn(1)}:1`;
@@ -116,7 +116,7 @@ describe("checkout", () => {
   });
 
   it.each<RejectionReason>(["out_of_stock", "price_changed", "address_not_serviceable", "payment_unavailable", "other"])(
-    "explains a %s rejection and issues a new key",
+    "explains a %s rejection and keeps the key, so no second order can follow",
     async (reason) => {
       const shop = setup({ result: { status: "rejected", reason } });
       const { fields } = await open(shop);
@@ -124,7 +124,7 @@ describe("checkout", () => {
       const page = await response.text();
       expect(response.status).toBe(409);
       expect(page).toContain('class="notice" role="alert"');
-      expect(hidden(page, "key")).not.toBe(fields.key);
+      expect(hidden(page, "key")).toBe(fields.key);
       expect(response.headers.get("set-cookie")).toBeNull();
     },
   );
@@ -184,5 +184,81 @@ describe("found in review", () => {
   it("keeps the shipping choice when the language changes", async () => {
     const { page } = await open(setup(), "/checkout?fulfilment=shipping&province=ON");
     expect(page).toContain('href="/fr/checkout?fulfilment=shipping&amp;province=ON"');
+  });
+});
+
+describe("a store not registered for GST/HST", () => {
+  const at = (province: "NS" | "BC") => ({
+    store: { gst_hst_registered: false, address: { ...store.address, province } },
+    titles: [{ ...titles[0]!, tax_class: "standard" as const }],
+  });
+
+  it("charges no tax in Nova Scotia and shows no tax row", async () => {
+    const shop = setup(at("NS"));
+    const { page, fields } = await open(shop);
+    expect(page).not.toContain("HST");
+    expect(fields.total).toBe("2000");
+    expect(await (await shop.get(`/books/${isbn(1)}`)).text()).toContain("<small>no tax</small>");
+  });
+
+  it("charges only PST in British Columbia", async () => {
+    const shop = setup(at("BC"));
+    const { page, fields } = await open(shop);
+    expect(page).toContain("<dt>PST 7%</dt>");
+    expect(page).not.toContain("GST");
+    expect(fields.total).toBe("2140");
+    expect(await (await shop.get(`/books/${isbn(1)}`)).text()).toContain("plus tax (BC)");
+  });
+
+  it.each(["BC", "NS"] as const)("notes no tax on a book in %s, where only GST/HST would apply", async (province) => {
+    const { store: over } = at(province);
+    const book = async (registered: boolean) =>
+      (await setup({ store: { ...over, gst_hst_registered: registered }, titles: [titles[0]!] }).get(`/books/${isbn(1)}`)).text();
+    expect(await book(false)).toContain("<small>no tax</small>");
+    expect(await book(true)).toContain(`plus tax (${province})`);
+  });
+});
+
+describe("gift cards with shipping", () => {
+  it("taxes only the gift card's share of shipping at the standard rate", async () => {
+    const shop = setup({
+      store: { shipping_rate_cents: 1000 },
+      titles: [{ ...titles[0]!, price_cents: 10000 }],
+    });
+    const basket = { cookie: `ep_cart=${isbn(1)}:1.g2500:1` };
+    const page = await (await shop.get("/checkout?fulfilment=shipping&province=ON", basket)).text();
+    // $5.00 on the book, then 40 cents on the book's $8 of shipping and 26 on the card's $2.
+    expect(hidden(page, "total")).toBe(String(10000 + 2500 + 1000 + 500 + 66));
+  });
+});
+
+describe("a store that does not ship", () => {
+  const off = { store: { features: { gift_cards: true, events: true, shipping: false } } };
+
+  it.each([
+    ["", "Pick up in store. Pay when you collect."],
+    ["/fr", "Ramassage en librairie. Vous payez au moment de venir chercher votre commande."],
+  ])("says pickup and unpaid at checkout and after ordering (%s)", async (prefix, line) => {
+    const shop = setup(off);
+    for (const path of ["/checkout", "/order-received?ref=NL-1001"]) {
+      const page = await (await shop.get(`${prefix}${path}`, { cookie })).text();
+      expect(page, path).toContain(line);
+      expect(page, path).not.toMatch(/email you|vous écrirons/);
+    }
+  });
+});
+
+describe("an order placed earlier under the same key", () => {
+  it("clears the cart and says later changes were not added", async () => {
+    const shop = setup({ result: { status: "already_placed", reference: "NL-1000" } });
+    const { fields } = await open(shop);
+    const response = await shop.post("/checkout", fields, { cookie });
+    expect(response.status).toBe(303);
+    expect(response.headers.get("set-cookie")).toContain("Max-Age=0");
+    const location = response.headers.get("location")!;
+    const page = await (await shop.get(location)).text();
+    expect(page).toContain("NL-1000");
+    expect(page).toContain("Changes you made after that were not added.");
+    expect(page).toContain('href="/fr/order-received?ref=NL-1000&amp;earlier=1"');
   });
 });

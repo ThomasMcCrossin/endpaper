@@ -15,6 +15,11 @@ export interface SaleTransport {
 
 const MAX_RETRY_AFTER_MS = 24 * 60 * 60 * 1000;
 
+/** The device clock can be moved, so a wait it cannot explain is over. Records from older versions have no `since`. */
+function stillWaiting(until: number, since: number | undefined, at: number): boolean {
+  return at < until && until - at <= MAX_RETRY_AFTER_MS && !(since !== undefined && at < since);
+}
+
 export function parseRetryAfter(header: string | null, now: number): number | undefined {
   if (header === null) return undefined;
   const ms = /^\d+$/.test(header.trim()) ? Number(header) * 1000 : Date.parse(header) - now;
@@ -125,10 +130,12 @@ export function createSync(options: SyncOptions) {
       await store.updatePending(entry.sale_id, { state: "parked", problem: outcome.message });
     } else if (outcome.kind === "retry") {
       const attempts = entry.attempts + 1;
-      const wait = Math.max(backoffMs(attempts, random()), outcome.retry_after_ms ?? 0);
+      const wait = Math.min(Math.max(backoffMs(attempts, random()), outcome.retry_after_ms ?? 0), MAX_RETRY_AFTER_MS);
+      const at = now();
       await store.updatePending(entry.sale_id, {
         attempts,
-        next_attempt_at: now() + wait,
+        next_attempt_at: at + wait,
+        waiting_since: at,
         problem: outcome.message,
       });
     }
@@ -136,13 +143,14 @@ export function createSync(options: SyncOptions) {
   }
 
   async function run(ignoreBackoff: boolean): Promise<void> {
-    if ((await store.syncState()).hold_until > now()) return;
+    const held = await store.syncState();
+    if (stillWaiting(held.hold_until, held.held_since, now())) return;
     const tried = new Set<string>();
     let failures = 0;
     for (;;) {
       // Read again each time: sales completed during the drain join it.
       const entry = (await store.outbox("pending")).find(
-        (e) => !tried.has(e.sale_id) && (ignoreBackoff || e.next_attempt_at <= now()),
+        (e) => !tried.has(e.sale_id) && (ignoreBackoff || !stillWaiting(e.next_attempt_at, e.waiting_since, now())),
       );
       if (!entry || stopped) break;
       tried.add(entry.sale_id);
@@ -154,9 +162,13 @@ export function createSync(options: SyncOptions) {
       }
       if (outcome.kind === "retry") {
         failures += 1;
-        const hold = outcome.retry_after_ms === undefined ? 0 : now() + outcome.retry_after_ms;
+        const at = now();
+        const hold =
+          outcome.retry_after_ms === undefined
+            ? { hold_until: 0 }
+            : { hold_until: at + Math.min(outcome.retry_after_ms, MAX_RETRY_AFTER_MS), held_since: at };
         if (outcome.server_wide || outcome.retry_after_ms !== undefined || failures >= 3) {
-          await store.setSyncState({ hold_until: hold, blocked: "unreachable" });
+          await store.setSyncState({ ...hold, blocked: "unreachable" });
           return;
         }
       } else {
@@ -176,8 +188,10 @@ export function createSync(options: SyncOptions) {
     const state = await store.syncState();
     const pending = await store.outbox("pending");
     if (pending.length === 0 || state.blocked === "sign_in") return;
-    const soonest = Math.min(...pending.map((e) => e.next_attempt_at));
-    const wait = Math.max(Math.max(soonest, state.hold_until) - now(), 1000);
+    const at = now();
+    const left = (until: number, since: number | undefined) => (stillWaiting(until, since, at) ? until - at : 0);
+    const soonest = Math.min(...pending.map((e) => left(e.next_attempt_at, e.waiting_since)));
+    const wait = Math.max(soonest, left(state.hold_until, state.held_since), 1000);
     timer = setTimer(() => {
       timer = undefined;
       drain().catch(() => {});

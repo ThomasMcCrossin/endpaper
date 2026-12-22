@@ -2,7 +2,7 @@ import { html, url, type SafeHtml } from "../html.ts";
 import { DOCUMENT_NAMES, documentName, when } from "../format.ts";
 import type { DirectoryEntry, DocumentType, Partner } from "../models.ts";
 import {
-  action, checkbox, emptyState, environmentMark, facts, fieldset, formBlock, layout, linkButton, mark, pageHead, radios, section, selectField, table,
+  action, checkbox, emptyState, environmentMark, facts, fieldset, formBlock, layout, linkButton, mark, pageHead, radios, section, table,
   textField, type FormState, type Shell,
 } from "../ui.ts";
 import { partnerStatusMark } from "../status.ts";
@@ -54,7 +54,8 @@ export function partnerFormPage(shell: Shell, data: { partner: Partner | null; d
   const { partner, form } = data;
   const values = form.values;
   const entry = data.directory.find((d) => d.id === (values.distributor_id ?? partner?.distributor_id));
-  const submitted = "name" in values || "san" in values;
+  // A directory entry arrives with name and SAN filled in; only a submitted form carries the radios.
+  const submitted = "environment" in values || "transport.kind" in values;
   const sftp = partner?.transport.kind === "sftp" ? partner.transport : null;
   const flag = (name: string, saved: boolean) => (submitted ? name in values && values[name] !== "false" : saved);
   const documents = submitted ? (values.documents ?? "").split(/[,\s]+/) : (partner?.documents ?? entry?.documents ?? ["850", "855", "856", "810", "997"]);

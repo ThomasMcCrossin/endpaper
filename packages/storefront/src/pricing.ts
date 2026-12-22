@@ -100,6 +100,11 @@ export function storeDate(now: Date, timezone: string): string {
   return `${part("year")}-${part("month")}-${part("day")}`;
 }
 
+/** The taxes this store does not charge. */
+export function notCollected(store: StoreProfile): TaxKind[] {
+  return store.gst_hst_registered === false ? ["GST", "HST"] : [];
+}
+
 export function computeTotals(input: {
   lines: readonly PricedLine[];
   store: StoreProfile;
@@ -110,7 +115,6 @@ export function computeTotals(input: {
   const { lines, store, fulfilment } = input;
   const date = storeDate(input.now, store.timezone);
   const province = fulfilment === "shipping" ? input.province : store.address.province;
-  const hasGiftCard = lines.some((line) => line.kind === "gift_card");
   const tax = computeCartTax({
     destination: { country: "CA", province },
     date,
@@ -118,9 +122,11 @@ export function computeTotals(input: {
       id: line.key,
       amount_cents: line.amount_cents,
       tax_class: line.kind === "book" ? line.title.tax_class : "zero",
+      ...(line.kind === "gift_card" ? { gift_card: true } : {}),
     })),
     shipping_cents: fulfilment === "shipping" ? store.shipping_rate_cents : 0,
-    shipping_treatment: hasGiftCard ? "standard_rated" : "proportional_to_goods",
+    shipping_treatment: "proportional_to_goods",
+    not_collected: notCollected(store),
   });
 
   const rule = taxRuleFor(tax.jurisdiction, date);

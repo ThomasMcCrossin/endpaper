@@ -282,3 +282,56 @@ describe("found in review", () => {
     expect(sent).toHaveLength(1);
   });
 });
+
+describe("a device clock that moves", () => {
+  const HOUR = 60 * 60 * 1000;
+  const failing = (status: number, headers: Record<string, string> = {}) => {
+    const down = { yes: true };
+    const wire = wired((send) => (down.yes ? Promise.resolve(Response.json({}, { status, headers })) : send()));
+    return { ...wire, down };
+  };
+
+  it.each([
+    ["a backoff", 500, {}],
+    ["a Retry-After", 429, { "Retry-After": "600" }],
+  ] as const)("sends the sale after a one-hour correction during %s", async (_name, status, headers) => {
+    const { store } = await newTill();
+    await ring(store);
+    const { transport, receiver, down } = failing(status, headers);
+    const { sync, clock } = harness(store, transport);
+    clock.now = 100 * HOUR;
+    await sync.drain();
+    down.yes = false;
+    clock.now -= HOUR;
+    await sync.drain();
+    expect(receiver.sales.size).toBe(1);
+  });
+
+  it.each([
+    ["back", -1],
+    ["forward", 1],
+  ])("never waits more than a day after a year's jump %s", async (_name, direction) => {
+    const { store } = await newTill();
+    await ring(store);
+    const { transport, sent } = failing(429, { "Retry-After": "86400" });
+    const { sync, clock, timers } = harness(store, transport);
+    clock.now = 1000 * 24 * HOUR;
+    await sync.drain();
+    clock.now += direction * 365 * 24 * HOUR;
+    await sync.drain();
+    await sync.drain();
+    // One try before the jump and one after: the new wait is then honoured.
+    expect(sent).toHaveLength(2);
+    expect(Math.max(...timers)).toBeLessThanOrEqual(24 * HOUR);
+  });
+
+  it("does not trust a longer wait saved without the time it was set", async () => {
+    const { store } = await newTill();
+    const sold = await ring(store);
+    await store.updatePending(sold.sale_id, { next_attempt_at: 365 * 24 * HOUR });
+    await store.setSyncState({ hold_until: 365 * 24 * HOUR, blocked: "unreachable" });
+    const { transport, receiver } = wired();
+    await harness(store, transport).sync.drain();
+    expect(receiver.sales.size).toBe(1);
+  });
+});

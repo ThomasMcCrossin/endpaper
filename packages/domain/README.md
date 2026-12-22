@@ -43,15 +43,16 @@ A date before a jurisdiction's first rule throws.
 
 - **No default province.** Pass `province`, or the store's `home_province`. With neither, the engine throws.
 - **`country` is where the goods are delivered.** A visitor buying in the store is a domestic sale, so do not pass their home country. It must be a two-letter ISO code (`GB`, not `UK`).
-- **Rounding** is half away from zero, per line and per component, so a return mirrors its sale.
+- **Rounding** is half away from zero, per line and per component, so returning a whole line mirrors its sale. Returning part of one does not: five items at $12.10 in Quebec collect 906 cents of tax, but five separately rounded returns refund 910. Use `computeReturnTax`, which refunds the tax on what was held less the tax on what is kept, so successive returns add up to the original.
 - **Book rebates:** the customer's tax is computed at the net 5% rate and the rebate is the remainder. Rounding the two separately can charge a cent too much or too little.
-- **Shipping** follows the goods in proportion to their value by default. Use `shipping_treatment: "standard_rated"` to tax it all as standard goods. Gift cards use the `zero` class, so by default their share of the shipping, or all of it on a gift-card-only order, is untaxed. Delivery of a gift card is generally a taxable service, so use `standard_rated` for those orders.
+- **Shipping** follows the goods in proportion to their value by default. Use `shipping_treatment: "standard_rated"` to tax it all as standard goods. Gift cards use the `zero` class; also set `gift_card: true` on the line, so that its share of the shipping (all of it on a gift-card-only order) is taxed as standard. Delivering a gift card is generally a taxable service.
+- **Registration.** Pass `not_collected` (for example `["GST", "HST"]`) for taxes the store is not registered to collect. Those components and their rebates are left out; the others still apply.
 - **`classifyBookTax` is a suggestion.** It returns `needs_review` when a catalogue record cannot settle the question, or when provinces treat the item differently. Examples are e-books, colouring books, audiobooks on CD, magazines, and printed books with no ISBN.
 
 ## Not modelled
 
 - The temporary federal GST/HST relief from 2024-12-14 to 2025-02-15, which covered printed books and some other goods. Do not use this engine to recompute sales from that period.
-- Whether a store is registered to collect another province's PST, RST or QST. The engine reports the destination's full tax.
+- Whether a store has to register for a tax, such as another province's PST, RST or QST. The engine reports the destination's full tax unless you pass `not_collected`.
 - Point-of-sale relief for First Nations customers, and category exemptions such as children's clothing.
 
 This is software, not tax advice. Confirm your setup with your accountant.

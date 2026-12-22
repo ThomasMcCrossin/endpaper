@@ -59,7 +59,9 @@ export function receiptModel(sale: SaleDocument, synced: boolean, locale: MoneyL
   }
   const { cash_rounding_cents: rounding } = sale.totals;
   const { province, qst_number } = sale.store;
-  const header = [sale.store.name, ...sale.store.address, `${words.registration} ${sale.store.gst_hst_number}`];
+  const { gst_hst_number } = sale.store;
+  const header = [sale.store.name, ...sale.store.address];
+  if (gst_hst_number !== null) header.push(`${words.registration} ${gst_hst_number}`);
   // QST is Quebec's own tax, so its number never belongs on another province's receipt.
   if (province === "QC" && qst_number) header.push(`${words.qstRegistration} ${qst_number}`);
   return {

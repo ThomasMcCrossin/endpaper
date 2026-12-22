@@ -66,6 +66,8 @@ export interface ParsedRow<T> {
   record: T;
   /** The untouched cells, used to tell identical rows from rows that only parse alike. */
   raw: string[];
+  /** The ISBN cell, trimmed. An earlier import may have stored it whole as a SKU. */
+  isbn_cell?: string;
 }
 
 export interface RejectedRow {
@@ -181,14 +183,31 @@ const scientific = () =>
     "Export again with this column formatted as text. It cannot be repaired.",
   );
 
+// "ISBN", "ISBN-13:" and the like, only when a number follows.
+const ISBN_LABEL = /^ISBN(?:-?1[03](?=[\s:#])| 1[03](?=\s*[:#]))?[\s:#-]*(?=\d)/i;
+// A 10 or 13 that may belong to the label or begin the number.
+const LENGTH_LABEL = /^ISBN[\s-]*1[03][\s:#-]+/i;
+
+function stripLabel(text: string): string {
+  const rest = text.replace(LENGTH_LABEL, "");
+  // Only a whole, valid ISBN after it shows that the 10 or 13 was part of the label.
+  const whole = rest !== text && /^(\d{9}[\dX]|\d{13})$/i.test(rest.replace(/[\s-]/g, "")) && normalizeIsbn(rest) !== null;
+  return whole ? rest : text.replace(ISBN_LABEL, "");
+}
+
+/** Spreadsheets write ="978..." to keep a number as text. */
+export const unwrapCell = (text: string): string => text.trim().replace(/^="(.*)"$/s, "$1").trim();
+
 /** Reads a cell from an ISBN or barcode column. A non-ISBN code comes back as `sku`. */
 export function parseIdentifier(text: string): Parsed<ItemRef> {
-  const value = text.trim();
+  const unwrapped = unwrapCell(text);
+  const value = stripLabel(unwrapped.replace(/[\p{Pd}\u2212]/gu, "-"));
   if (SCIENTIFIC.test(value)) return scientific();
   if (/^\d{9,13}[.,]0+$/.test(value)) {
     return no("isbn_as_decimal", "The identifier was saved as a decimal number.", "Export again with this column formatted as text.");
   }
-  if (!/^\d[\d\s-]*[\dXx]$/.test(value)) return ok({ isbn13: null, sku: value });
+  // A SKU keeps its own characters.
+  if (!/^\d[\d\s-]*[\dXx]$/.test(value)) return ok({ isbn13: null, sku: unwrapped });
   const compact = value.replace(/[\s-]/g, "").toUpperCase();
   // Twelve digits is a UPC. normalizeIsbn would read it as an ISBN-10 plus a price add-on.
   const isbn13 = compact.length === 12 ? null : normalizeIsbn(value);
@@ -204,11 +223,15 @@ export function parseIdentifier(text: string): Parsed<ItemRef> {
   if (/^(?:978\d|979[1-9])\d{9}$/.test(compact) || /^\d{9}[\dX]$/.test(compact)) {
     return no("isbn_checksum", `"${value}" looks like an ISBN but its check digit is wrong.`, "Check it against the book.");
   }
-  return ok({ isbn13: null, sku: value });
+  return ok({ isbn13: null, sku: unwrapped });
 }
+
+// A year, a year and month, or a month name and year. Zeros stand in for the unknown parts elsewhere.
+const PARTIAL_DATE = /^(?:\d{4}(?:[/.-]\d{1,2})?|\d{1,2}[/.-]\d{4}|\p{L}{3,}\.?[\s-]+\d{4}|\d{4}-00-\d{2}|\d{4}-\d{2}-00|00[/.-]\d{1,2}[/.-]\d{4}|\d{1,2}[/.-]00[/.-]\d{4})$/u;
 
 export function parseDate(text: string, order?: DateOrder): Parsed<string> {
   const value = text.trim();
+  if (PARTIAL_DATE.test(value)) return no("date_partial", `"${value}" is not a full date.`, "Use YYYY-MM-DD.");
   const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
   let year: number;
   let month: number;
@@ -294,7 +317,13 @@ const PARSERS: { [K in ImportKind]: (row: RowContext) => RecordOf[K] | null } = 
     const title = row.get("title") || row.error("title", "title_missing", "The title is blank.", "Add a title.");
     const price_cents = row.get("price") ? money(row, "price") : row.error("price", "price_missing", "The price is blank.", "Add a price.");
     const dateText = row.get("publication_date");
-    const publication_date = dateText ? row.take("publication_date", parseDate(dateText, row.options.date_order)) : null;
+    let publication_date: string | null = null;
+    if (dateText) {
+      const date = parseDate(dateText, row.options.date_order);
+      // A date known only in part must not hold back the title and its stock.
+      if (!date.ok && date.code === "date_partial") row.warn("publication_date", date.code, `${date.message} It was left out.`, date.fix);
+      else publication_date = row.take("publication_date", date);
+    }
     if (!ref || !title || price_cents === null) return null;
     const format = optional(row, "format");
     const product_type = optional(row, "product_type");
@@ -435,7 +464,8 @@ export function parseFile<K extends ImportKind>(kind: K, input: FileInput, optio
       },
     };
     const record = PARSERS[kind](context);
-    if (record && codes.length === 0) file.rows.push({ line: row.line, record: record as RecordOf[K], raw: row.fields });
+    const isbn_cell = context.get("isbn");
+    if (record && codes.length === 0) file.rows.push({ line: row.line, record: record as RecordOf[K], raw: row.fields, ...(isbn_cell ? { isbn_cell } : {}) });
     else file.rejected.push({ line: row.line, raw: row.fields, codes });
 
     // Totals come straight from the cells, so a row rejected for another reason still counts.

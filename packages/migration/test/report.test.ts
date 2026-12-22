@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -77,6 +77,22 @@ describe("parseSnapshot", () => {
   it.each([[[]], [{ nope: [] }], [{ catalogue: {} }], [{ store_credit: [{ customer: "C-1", balance_cents: 1.5 }] }]])("rejects %j", (bad) => {
     expect(() => parseSnapshot(bad)).toThrow(TypeError);
   });
+
+  const item = (extra: object) => ({ catalogue: [{ isbn13: isbn(1), title: "A", price_cents: 100, ...extra }] });
+
+  it.each([
+    [{ isbn13: `${isbn(1).slice(0, 3)}-${isbn(1).slice(3)}` }],
+    [{ isbn13: Number(isbn(1)) }],
+    [{ isbn13: "", sku: "S-1" }],
+    [{ tax_class: "bogus" }],
+    [{ tax_class: null }],
+  ])("rejects a catalogue item with %j", (extra) => {
+    expect(() => parseSnapshot(item(extra))).toThrow(TypeError);
+  });
+
+  it("accepts a null ISBN with a SKU and a known tax class", () => {
+    expect(parseSnapshot(item({ isbn13: null, sku: "S-1", tax_class: "zero" })).catalogue).toHaveLength(1);
+  });
 });
 
 describe("cli", () => {
@@ -114,6 +130,16 @@ describe("cli", () => {
     expect(result.code).toBe(1);
     expect(result.out).toContain("0 create, 0 update, 1 unchanged, 1 blocked");
     expect(readFileSync(join(dir, "r.csv"), "utf8")).toContain("catalogue,3,");
+  });
+
+  it("tightens the permissions of output files that already exist", async () => {
+    writeFileSync(join(dir, "c.csv"), "ISBN,Title,Price\nbad,,x\n");
+    for (const name of ["out.json", "r.csv"]) {
+      writeFileSync(join(dir, name), "old");
+      chmodSync(join(dir, name), 0o644);
+    }
+    await run("--catalogue", "c.csv", "--json", "out.json", "--rejected", "r.csv");
+    for (const name of ["out.json", "r.csv"]) expect(statSync(join(dir, name)).mode & 0o777).toBe(0o600);
   });
 
   it.each([

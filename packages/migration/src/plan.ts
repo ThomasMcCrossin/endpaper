@@ -1,8 +1,11 @@
+import { classifyBookTax } from "@endpaper/domain";
 import { canonical, compare, sha256Hex } from "./canonical.ts";
 import { IMPORT_KINDS, type Finding, type ImportKind } from "./finding.ts";
 import {
   collapseDuplicates,
   parseFile,
+  parseIdentifier,
+  unwrapCell,
   type CatalogueRecord,
   type CreditRecord,
   type CustomerRecord,
@@ -27,6 +30,9 @@ import {
 } from "./snapshot.ts";
 
 export const MAX_BATCH_SIZE = 1000;
+
+// The same characters parseIdentifier reads without removing a label or wrapper.
+const PLAIN_ISBN = /^\d[\d\s-]*[\dXx]$/;
 
 export interface PlanOptions extends ParseOptions {
   /** Let opening balances replace non-zero existing stock or credit. */
@@ -102,6 +108,21 @@ function mergeProvided<T extends object>(before: T | undefined, incoming: T): T 
   return merged as T;
 }
 
+// The classifier ignores case and separators, so a change in only those is no change.
+const term = (value: string | null) => (value ?? "").toLowerCase().replace(/[ _-]+/g, "-");
+
+/**
+ * An export carries no tax class, so the one staff chose stands while the facts behind it do.
+ * Filling in a blank is not a change; `disagrees` is the class those new facts would have given.
+ */
+function keptTaxClass(before: CatalogueRecord, after: CatalogueRecord): { tax_class: CatalogueRecord["tax_class"]; disagrees?: string } {
+  const fields = ["format", "product_type"] as const;
+  const differs = fields.filter((f) => term(before[f]) !== term(after[f]));
+  const worked = classifyBookTax({ isbn: after.isbn13, format: after.format, product_type: after.product_type }).tax_class;
+  if (before.tax_class === "needs_review" || differs.some((f) => term(before[f]) !== "")) return { tax_class: worked };
+  return { tax_class: before.tax_class, ...(differs.length > 0 && worked !== before.tax_class ? { disagrees: worked } : {}) };
+}
+
 export async function planImport({ files, existing = emptySnapshot(), options = {} }: PlanInput): Promise<Plan> {
   const batch_size = options.batch_size ?? 500;
   if (!Number.isInteger(batch_size) || batch_size < 1 || batch_size > MAX_BATCH_SIZE) {
@@ -167,7 +188,9 @@ export async function planImport({ files, existing = emptySnapshot(), options = 
   const byIsbn = new Map<string, string>();
   const bySku = new Map<string, string>();
   const sharedSkus = new Set<string>();
+  const isbnOf = new Map<string, string | null>();
   const remember = (key: string, ref: ItemRef) => {
+    isbnOf.set(key, ref.isbn13);
     if (ref.isbn13) byIsbn.set(ref.isbn13, key);
     if (ref.sku) {
       if ((bySku.get(ref.sku) ?? key) !== key) sharedSkus.add(ref.sku);
@@ -183,11 +206,55 @@ export async function planImport({ files, existing = emptySnapshot(), options = 
     if (ref.sku && sharedSkus.has(ref.sku) && isbnHit === undefined) return false;
     const skuHit = ref.sku && !sharedSkus.has(ref.sku) ? bySku.get(ref.sku) : undefined;
     if (isbnHit !== undefined && skuHit !== undefined && isbnHit !== skuHit) return false;
+    // A SKU match must not move an unknown ISBN onto another book.
+    if (ref.isbn13 && skuHit !== undefined && (isbnOf.get(skuHit) ?? ref.isbn13) !== ref.isbn13) return false;
     return isbnHit ?? skuHit ?? null;
   };
 
+  /**
+   * An earlier import may have stored an ISBN cell it could not read (label, wrapper or other dashes) as a SKU,
+   * or have ignored it beside a SKU. Such a row is that item, under its stored identifiers.
+   * Blocks and returns null if another item also matches.
+   */
+  const adopt = <T extends ItemRef>(entity: ImportKind, row: ParsedRow<T>): ParsedRow<T> | null => {
+    const { record, isbn_cell } = row;
+    if (!isbn_cell) return row;
+    const cell = unwrapCell(isbn_cell);
+    const read = parseIdentifier(isbn_cell);
+    const holdsIsbn = read.ok && read.value.isbn13 !== null;
+    // Without an ISBN in it, the cell names the item only if it is the row's one identifier. "N/A" beside a SKU or ISBN does not.
+    if (!holdsIsbn && (record.isbn13 !== null || record.sku !== cell)) return row;
+    // Digits and hyphens were always read as an ISBN, so another item's equal SKU is a coincidence.
+    const plain = holdsIsbn && PLAIN_ISBN.test(cell);
+    if (plain && cell === isbn_cell.trim()) return row;
+    const warn = (code: string, message: string, fix: string) => findings.push({ severity: "warning", code, message, fix, file: entity, line: row.line });
+
+    const hit = resolveItem(record);
+    const written = (plain ? [isbn_cell] : [isbn_cell, cell]).find((sku) => sku !== record.isbn13 && sku !== record.sku && bySku.has(sku));
+    if (written === undefined) {
+      if (record.isbn13 === null || typeof hit !== "string" || isbnOf.get(hit) !== null) return row;
+      warn("isbn_not_added", `This item is stored without an ISBN, so the row was matched by its SKU and ${record.isbn13} was not added.`, "Add the ISBN to the item.");
+      return { ...row, record: { ...record, isbn13: null } };
+    }
+    const key = bySku.get(written)!;
+    if (hit === key) return row;
+    const isbn13 = isbnOf.get(key) ?? null;
+    if (hit !== null || sharedSkus.has(written) || (isbn13 !== null && record.isbn13 !== null && isbn13 !== record.isbn13)) {
+      block(entity, catalogueKey(record), [row], "identifier_conflict", "This ISBN and SKU are tied to different items.", "Make each SKU and ISBN point to one item.");
+      return null;
+    }
+    if (record.isbn13 === null) {
+      warn("sku_as_written", "This item's SKU is stored as the cell is written, so the row was matched to it.", "Correct the item's SKU.");
+    } else {
+      const dropped = record.sku === null ? "" : ` The row's own SKU, ${JSON.stringify(record.sku)}, was not stored.`;
+      warn("sku_holds_isbn", `This item's SKU holds an ISBN, so the row was matched to it.${dropped}`, "Correct the item's SKU.");
+    }
+    return { ...row, record: { ...record, isbn13, sku: written } };
+  };
+  const adoptAll = <T extends ItemRef>(entity: ImportKind, rows: readonly ParsedRow<T>[]) => rows.flatMap((row) => adopt(entity, row) ?? []);
+
   if (parsed.catalogue) {
-    const rows = dedupe<CatalogueRecord>("catalogue", parsed.catalogue.rows, catalogueKey);
+    const rows = dedupe<CatalogueRecord>("catalogue", adoptAll("catalogue", parsed.catalogue.rows), catalogueKey);
     const skuUses = new Map<string, Set<string>>();
     for (const { record } of rows) {
       if (record.sku) skuUses.set(record.sku, (skuUses.get(record.sku) ?? new Set()).add(catalogueKey(record)));
@@ -210,7 +277,20 @@ export async function planImport({ files, existing = emptySnapshot(), options = 
         continue;
       }
       const after = mergeProvided<CatalogueRecord>(before, record);
-      if (before && record.tax_class === "needs_review") after.tax_class = before.tax_class;
+      if (before) {
+        const { tax_class, disagrees } = keptTaxClass(before, after);
+        after.tax_class = tax_class;
+        if (disagrees) {
+          findings.push({
+            severity: "warning",
+            code: "tax_class_kept",
+            message: `Line ${row.line}: these details suggest "${disagrees}", but the stored class "${tax_class}" was kept.`,
+            fix: "Decide which class is right and set it on the item.",
+            file: "catalogue",
+            line: row.line,
+          });
+        }
+      }
       commit("catalogue", before ? catalogueKey(before) : catalogueKey(record), row.line, before, after);
     }
     // Index again after planning, so one file row never matches another and replaced SKUs are forgotten.
@@ -219,6 +299,7 @@ export async function planImport({ files, existing = emptySnapshot(), options = 
     byIsbn.clear();
     bySku.clear();
     sharedSkus.clear();
+    isbnOf.clear();
     for (const [key, item] of planned) remember(key, item);
   }
 
@@ -272,7 +353,7 @@ export async function planImport({ files, existing = emptySnapshot(), options = 
 
   if (parsed.inventory) {
     const resolved: ParsedRow<InventoryEntry>[] = [];
-    for (const row of parsed.inventory.rows) {
+    for (const row of adoptAll("inventory", parsed.inventory.rows)) {
       const record: InventoryRecord = row.record;
       const item = resolveItem(record);
       if (item === null || item === false) {
