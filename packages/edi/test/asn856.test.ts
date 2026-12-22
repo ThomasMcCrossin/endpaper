@@ -317,3 +317,55 @@ describe("parse856 fault detection", () => {
     expect(codes(makeTx(rows))).toContain("BOOK_IDENTITY");
   });
 });
+
+describe("parse856 repeated HL numbers", () => {
+  const item = (id: string, parent: string, ...ids: string[]) => [
+    ["HL", id, parent, "I"],
+    ["LIN", "1", "EN", ISBN_A, ...ids],
+    ["SN1", "", "1", "UN"],
+  ];
+  const order = (id: string, po: string) => [["HL", id, "1", "O"], ["PRF", po]];
+  const parse = (body: string[][]) => {
+    const rows = [["BSN", "00", "SHIP-1001", "20260115", "1030", "0001"], ["DTM", "011", "20260115"], ["HL", "1", "", "S"], ...body];
+    const hls = rows.filter((row) => row[0] === "HL").length;
+    const qty = rows.filter((row) => row[0] === "SN1").length;
+    return parse856(makeTx([...rows, ["CTT", String(hls), String(qty)]]));
+  };
+  const pos = (asn: ReturnType<typeof parse>) => asn.items.map((i) => i.po_number);
+  const packed = (asn: ReturnType<typeof parse>) => asn.packs.flatMap((p) => p.item_occurrences);
+
+  it("resolves no PO through a repeated order number", () => {
+    const asn = parse([...order("2", "PO-1"), ...order("2", "PO-2"), ...item("3", "2"), ...item("4", "2")]);
+    expect(pos(asn)).toEqual([null, null]);
+    expect(asn.findings.map((f) => f.code)).toEqual(["DUPLICATE_HL", "UNRESOLVED_PO", "UNRESOLVED_PO"]);
+  });
+
+  const cartons = (po2: string, ...ids: string[]) => parse([
+    ...order("2", "PO-1"), ["HL", "3", "2", "P"], ["MAN", "GM", SSCC_A], ...item("4", "3", ...ids),
+    ...order("5", po2), ["HL", "3", "5", "P"], ["MAN", "GM", SSCC_B], ...item("6", "3", ...ids),
+  ]);
+
+  it("resolves neither PO nor pack through a repeated carton number", () => {
+    const asn = cartons("PO-2");
+    expect(pos(asn)).toEqual([null, null]);
+    expect(packed(asn)).toEqual([]);
+  });
+
+  it("lets a LIN PO override decide", () => {
+    const asn = cartons("PO-2", "PO", "PO-9");
+    expect(pos(asn)).toEqual(["PO-9", "PO-9"]);
+    expect(packed(asn)).toEqual([]);
+  });
+
+  it("uses the only PO the orders name", () => {
+    const asn = cartons("PO-1");
+    expect(pos(asn)).toEqual(["PO-1", "PO-1"]);
+    expect(packed(asn)).toEqual([]);
+  });
+
+  it("keeps each PO when only item numbers repeat", () => {
+    const asn = parse([...order("2", "PO-1"), ...item("3", "2"), ...order("4", "PO-2"), ...item("3", "4")]);
+    expect(pos(asn)).toEqual(["PO-1", "PO-2"]);
+    expect(asn.findings.map((f) => f.code)).toEqual(["DUPLICATE_HL"]);
+  });
+});

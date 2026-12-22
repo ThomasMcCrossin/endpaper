@@ -7,7 +7,7 @@ import { isbn10to13, isValidIsbn10, isValidIsbn13 } from "./isbn.ts";
 import { CBISAC_ACK_CODES, CREDIT_HOLD_CODES, CBISAC_DRAFT_ACK_CODES, type AckEffect } from "./ack-codes.ts";
 import { inboundUsageAccepted, isValidSan, x12ToCents, type X12Finding, type X12Group, type X12Interchange, type X12Segment, type X12Transaction } from "./x12.ts";
 
-export const EDI_855_ADAPTER = "x12-855-cbisac4010/5";
+export const EDI_855_ADAPTER = "x12-855-cbisac4010/6";
 
 export interface Edi855Ack {
   status: string; // ACK01: IA, IB or IR
@@ -201,8 +201,10 @@ export function parse855(tx: X12Transaction, element = "*"): Edi855 {
         }
         if (isbnsOf(subs).size > 1) err("ID_CONFLICT", `Line ${line.line_no}: the substitute identifiers name different books; the acknowledgement is held.`, seg);
         if (!UNITS.includes(ack.uom)) err("UNIT", `Line ${line.line_no}: ACK unit '${ack.uom || "-"}' is not a single copy (UN or EA).`, seg);
-        // ACK01 speaks only when ACK29 is empty: a code that can't be applied is never replaced by it.
+        // ACK01 speaks only when ACK29 is empty: a code that can't be applied is never replaced by it,
+        // except that a rejected item (IR) is cancelled, so its substitute is never counted as coming.
         if (!code) ack.effect = ACK01_EFFECT.get(ack.status) ?? null;
+        else if (!ack.effect && ack.status === "IR") ack.effect = "cancelled";
         if (ack.effect && ((ack.status === "IR") !== (ack.effect === "cancelled") || (ack.status === "IB" && ack.effect !== "backordered")))
           warn("ACK_CONFLICT", `Line ${line.line_no}: ACK01 '${ack.status}' and status '${code}' (${ack.effect}) disagree; the detailed status is used.`, seg);
         if (code && !ACK01_EFFECT.has(ack.status)) warn("ACK01", `Line ${line.line_no}: ACK01 '${ack.status}' is not IA, IB or IR.`, seg);
@@ -396,9 +398,10 @@ export function summarize855(poa: Edi855, transactionFindings: X12Finding[] = []
 
   // A substitution ships another item: the ordered ISBN is not coming for that quantity. AN and BC
   // mean a new edition or ISBN even when no identifier is sent. A substitute id naming the ordered
-  // book itself (ISBN-10, hyphens) is not a substitution; one unreadable as an ISBN is, so review sees it.
+  // book itself (ISBN-10, hyphens) is not a substitution; one sent as a book number but unreadable as
+  // an ISBN is, so review sees it. Item numbers (VN, SK, UP, …) name no other book.
   // Cancelled copies are never substituted: another book named on them is only a suggestion.
-  const otherBooks = (l: Edi855Line, a: Edi855Ack) => a.substitutes.filter((x) => { const isbn = pickIsbn13([x]); return isbn === null || isbn !== l.isbn13; });
+  const otherBooks = (l: Edi855Line, a: Edi855Ack) => a.substitutes.filter((x) => { const isbn = pickIsbn13([x]); return ISBN_QUALIFIERS.includes(x.qualifier) && (isbn === null || isbn !== l.isbn13); });
   const substituted = (l: Edi855Line) => l.acks.filter((a) => a.effect !== "cancelled"
     && ((a.cbisac && SUBSTITUTION_CODES.includes(a.code)) || otherBooks(l, a).length > 0));
 
@@ -447,6 +450,10 @@ export function summarize855(poa: Edi855, transactionFindings: X12Finding[] = []
     for (const a of subs) {
       const sub = a.substitutes.map((x) => `${x.wire} ${x.id}`).join(", ") || "an item not named";
       add("warning", "SUBSTITUTION", `Line ${no} (${l.isbn13 ?? "no ISBN"}): ${a.qty ?? "?"} ${a.code ? `(${a.code}) ` : ""}will come as ${sub} instead. They are not expected under the ordered ISBN; add the substitute on review if you accept it.`, line);
+    }
+    for (const a of l.acks.filter((a) => !subs.includes(a))) {
+      const items = a.substitutes.filter((x) => !ISBN_QUALIFIERS.includes(x.qualifier)).map((x) => `${x.wire} ${x.id}`);
+      if (items.length) add("warning", "ITEM_NUMBER", `Line ${no} (${l.isbn13 ?? "no ISBN"}): ${a.qty ?? "?"}${a.code ? ` (${a.code})` : ""} also named ${items.join(", ")}. ${items.length === 1 ? "That is not an ISBN" : "Those are not ISBNs"}, so the copies are not counted as a substitution.`, line);
     }
     const isbnList = (ids: Edi855Ack["substitutes"]) => [...new Set(ids.map((x) => pickIsbn13([x])).filter((x): x is string => x !== null))];
     const suggestions = l.acks.filter((a) => a.effect === "cancelled").map((a) => ({ a, others: otherBooks(l, a) })).filter((s) => s.others.length > 0);

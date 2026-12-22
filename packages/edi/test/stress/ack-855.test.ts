@@ -101,10 +101,11 @@ describe("codes the list does not have", () => {
   it("never counts as accepted, is reported once and holds", () => {
     check(fc.property(unknown, fc.constantFrom("IA", "IR"), fc.integer({ min: 1, max: 4 }), (code, ack01, repeats) => {
       const s = summary({ acks: Array.from({ length: repeats }, () => ({ code, qty: 2, status: ack01 })) });
-      expect(buckets(s)).toEqual(NONE);
+      // A rejected item (IR) is cancelled even so; nothing else is applied.
+      expect(buckets(s)).toEqual(ack01 === "IR" ? { ...NONE, cancelled: 2 * repeats } : NONE);
       expect(s.held).toBe(true);
       expect(s.hold_codes).toContain("UNKNOWN_ACK29");
-      expect(s.lines[0]!.statuses.every((x) => x.unknown && x.effect === null)).toBe(true);
+      expect(s.lines[0]!.statuses.every((x) => x.unknown && x.effect === (ack01 === "IR" ? "cancelled" : null))).toBe(true);
       expect(s.issues.filter((i) => i.code === "UNKNOWN_ACK29")).toHaveLength(repeats);
     }));
   });

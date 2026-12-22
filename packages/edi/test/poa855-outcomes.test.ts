@@ -4,12 +4,13 @@ import { parse855, summarize855, type X12Segment, type X12Transaction } from "..
 const ISBN = "9780000000019";
 const OTHER = "9780000000026";
 
-interface Ack { code?: string; status?: string; qty?: number; sub?: [string, string]; list?: [string, string] }
+interface Ack { code?: string; status?: string; qty?: number; sub?: [string, string]; sub2?: [string, string]; list?: [string, string] }
 
-function ack({ code = "", status = "IA", qty = 5, sub, list = ["BI", "ACK"] }: Ack): string[] {
+function ack({ code = "", status = "IA", qty = 5, sub, sub2, list = ["BI", "ACK"] }: Ack): string[] {
   const row = new Array<string>(30).fill("");
   row.splice(0, 4, "ACK", status, String(qty), "UN");
   if (sub) row.splice(7, 2, ...sub);
+  if (sub2) row.splice(9, 2, ...sub2);
   row.splice(27, 3, ...list, code);
   return row;
 }
@@ -124,5 +125,63 @@ describe("contradictions hold the acknowledgement", () => {
     const s = summary([]);
     expect(s.hold_codes).toEqual(["NO_ACK"]);
     expect(s.issues.find((i) => i.code === "NO_ACK")?.severity).toBe("error");
+  });
+});
+
+describe("a rejected item whose status code cannot be applied", () => {
+  it.each<[Ack, string]>([
+    [{ code: "ZZ" }, "UNKNOWN_ACK29"],
+    [{ code: "MB" }, "UNKNOWN_ACK29"],
+    [{ code: "AC", list: ["PO", "850"] }, "ACK_LIST"],
+  ])("is cancelled and still held (%o)", (a, hold) => {
+    const s = summary([{ ...a, status: "IR", sub: ["RR", OTHER] }]);
+    expect(buckets(s)).toEqual({ ...NONE, cancelled: 5 });
+    expect(s.lines[0]).toMatchObject({ qty_substituted: 0, suggested_isbns: [OTHER] });
+    expect(codes(s)).not.toContain("SUBSTITUTION");
+    expect(codes(s)).not.toContain("ACK_CONFLICT");
+    expect(s.hold_codes).toEqual([hold]);
+  });
+
+  it("is cancelled without a substitute too", () => {
+    const s = summary([{ code: "ZZ", status: "IR" }]);
+    expect(buckets(s)).toEqual({ ...NONE, cancelled: 5 });
+    expect(s.hold_codes).toEqual(["UNKNOWN_ACK29"]);
+  });
+
+  it.each(["IA", "IB"])("leaves %s without an effect", (status) => {
+    expect(buckets(summary([{ code: "ZZ", status }]))).toEqual(NONE);
+  });
+});
+
+describe("a supplier item number", () => {
+  it("is not another book", () => {
+    const s = summary([{ code: "AC", sub: ["VN", "SKU-123"] }]);
+    expect(buckets(s)).toEqual({ ...NONE, shipping: 5 });
+    expect(codes(s)).not.toContain("SUBSTITUTION");
+    expect(s.issues.filter((i) => i.code === "ITEM_NUMBER")).toEqual([{
+      severity: "warning", line: 1, code: "ITEM_NUMBER",
+      message: `Line 1 (${ISBN}): 5 (AC) also named VN SKU-123. That is not an ISBN, so the copies are not counted as a substitution.`,
+    }]);
+    expect(s.held).toBe(false);
+  });
+
+  it.each<Ack>([{ code: "CJ", status: "IR" }, { status: "IR" }])("is not suggested on cancelled copies (%o)", (a) => {
+    const s = summary([{ ...a, sub: ["VN", "SKU-123"] }]);
+    expect(buckets(s)).toEqual({ ...NONE, cancelled: 5 });
+    expect(codes(s)).not.toContain("SUGGESTION");
+    expect(codes(s)).toContain("ITEM_NUMBER");
+  });
+
+  it.each<Ack>([{ code: "AN", sub: ["VN", "SKU-123"] }, { code: "AC", sub: ["RR", "unreadable"] }])("leaves a substitution as it was (%o)", (a) => {
+    const s = summary([a]);
+    expect(s.counts.substituted).toBe(5);
+    expect(codes(s)).not.toContain("ITEM_NUMBER");
+  });
+
+  it.each([[["VN", "SKU-123"], ["RR", OTHER]], [["RR", OTHER], ["VN", "SKU-123"]]])("sent beside another book is still a substitution (%o)", (first, second) => {
+    const s = summary([{ code: "AC", sub: first as [string, string], sub2: second as [string, string] }]);
+    expect(s.counts.substituted).toBe(5);
+    expect(s.lines[0]?.substitute_isbns).toEqual([OTHER]);
+    expect(codes(s)).not.toContain("ITEM_NUMBER");
   });
 });
