@@ -1,0 +1,78 @@
+# @endpaper/pos
+
+A till that runs in the browser and keeps selling when the internet is down.
+
+## Run it
+
+```bash
+npm run dev --workspace @endpaper/pos     # builds, serves a synthetic store, prints the URL
+npm run build --workspace @endpaper/pos   # writes packages/pos/dist/
+```
+
+`PORT` sets the dev server port. Serve `dist/` over HTTPS (or localhost), at any path, from the same origin as `/api/pos/`. Connect once so the till can download the catalogue.
+
+## Server contract
+
+The server must implement two endpoints. `test/support/receiver.ts` is a reference for the second.
+
+### `GET /api/pos/catalogue`
+
+```json
+{
+  "schema": "endpaper.pos_catalogue/1",
+  "generated_at": "2026-01-15T12:00:00Z",
+  "store": { "name": "Northern Leaf Books", "address": ["12 Example Lane"],
+             "gst_hst_number": "000000000 RT0000", "province": "ON", "time_zone": "America/Toronto" },
+  "items": [{ "sku": "NL-1001", "title": "A Title", "author": "A Name", "isbn": "...",
+              "barcode": "...", "price_cents": 2499, "tax_class": "book" }]
+}
+```
+
+`tax_class` is `book`, `standard`, `zero` or `exempt`. SKUs must be unique. A SKU made only of digits must not be 10, 12, 13, 15 or 18 long, or 11, 14, 16, 17 or more than 18, because those read as barcodes or partial barcodes.
+
+### `POST /api/pos/sales`
+
+Headers: `Content-Type: application/json`, `Idempotency-Key: <sale_id>`. The body is one `endpaper.pos_sale/1` document (`SaleDocument` in `src/sale.ts`). The till replays the same bytes until it gets an answer.
+
+| Server has for this key | Reply |
+| --- | --- |
+| nothing | store the sale; `201 {"sale_id": "...", "status": "accepted"}` |
+| the same body | `200 {"sale_id": "...", "status": "already_accepted"}` |
+| a different body | `409 {"error": "idempotency_conflict", "message": "..."}` |
+
+- Check and store in one transaction, so two requests with one key make one sale.
+- A 2xx counts only if it names the `sale_id` and one of the two statuses.
+- `401` or `403`: the till stops sending, keeps everything, and asks for sign-in.
+- `408`, `425`, `429`, other `409`, `5xx`: retried with backoff. `Retry-After` is honoured.
+- Any other `4xx`: the sale is parked for a person, with `message` shown. Later sales still go.
+
+## How sales are kept
+
+- A sale, its outbox entry, its receipt number and the cleared cart are written in one IndexedDB transaction. The screen says saved only after it commits.
+- Nothing is deleted before the server acknowledges it. Acknowledged sales are removed after 30 days.
+- A Web Lock stops two tabs sending at once. Without `navigator.locks` they may both send a sale; the server's idempotency key is what keeps it to one.
+- The till asks for persistent storage. A browser can refuse, and clearing site data deletes unsent sales.
+- Receipt numbers are `<register>-<sequence>`. The register id is random per device and is not checked against other devices.
+
+## Money
+
+Tax comes from `computeCartTax` for the store's province on the store's local date. Cash is rounded to 5 cents only on what is left after card payments, and only when cash is taken. The rounding is its own field; tax is not rounded to match.
+
+Card payments are taken on a separate terminal and the till records the approval code. `CardTerminal` in `src/card.ts` is the port for a connected terminal. No adapter ships, and the built app does not load one: a host calls `start({ terminal })` from `src/app/main.ts`. An unknown outcome blocks the sale until it is checked or resolved by hand. The till never sends a second charge for it.
+
+## Updates
+
+A new version waits. The Update button appears when the cart is empty. If every till window is closed, the browser may switch versions on the next open; the open cart is kept.
+
+## Not built
+
+- Returns, refunds, voids of completed sales
+- Gift cards, store credit, deposits, special orders
+- Customer accounts, tax-exempt customers, sales to another province
+- Stock levels
+- Cash drawer control, cash counts, end-of-day reports
+- Direct receipt printer commands (receipts use browser print, 80 mm)
+- A French user interface (only receipts are in French)
+- Sign-in itself; the server owns it
+
+The tests run in Node with `fake-indexeddb`. They do not cover real browsers, scanners, terminals or printers.

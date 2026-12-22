@@ -1,0 +1,13 @@
+{
+  "name": "Endpaper till",
+  "short_name": "Till",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#14532d",
+  "theme_color": "#14532d",
+  "icons": [
+    { "src": "__ICON__", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "__ICON__", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
+  ]
+}

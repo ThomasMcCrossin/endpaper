@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en-CA">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="color-scheme" content="light dark">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; object-src 'none'; base-uri 'none'">
+    <title>Endpaper till</title>
+    <link rel="manifest" href="__MANIFEST__">
+    <link rel="icon" href="__ICON__" type="image/svg+xml">
+    <link rel="stylesheet" href="__STYLES__">
+    <script type="module" src="__SCRIPT__"></script>
+  </head>
+  <body>
+    <div id="app">
+      <header class="bar">
+        <h1 id="store-name">Endpaper till</h1>
+        <p id="status" role="status">Starting.</p>
+        <div class="bar-actions">
+          <button type="button" id="update" hidden>Update</button>
+          <button type="button" id="sales-button">Sales</button>
+        </div>
+      </header>
+      <p id="alert" role="alert" hidden></p>
+      <main>
+        <section class="side scroll" aria-label="Find items or take payment">
+          <div id="find">
+            <form id="scan-form" autocomplete="off">
+              <label for="scan">Scan or search</label>
+              <div class="field-row">
+                <input id="scan" type="search" enterkeyhint="search" spellcheck="false">
+                <button type="submit">Find</button>
+              </div>
+            </form>
+            <p id="announce" aria-live="polite"></p>
+            <ul id="results"></ul>
+            <div id="manual"></div>
+            <div class="find-actions">
+              <button type="button" id="manual-button">Enter an item by hand</button>
+              <button type="button" id="refresh">Refresh catalogue</button>
+            </div>
+          </div>
+          <div id="panel" hidden></div>
+        </section>
+        <section class="sale" aria-labelledby="sale-heading">
+          <h2 id="sale-heading">Sale</h2>
+          <ol id="lines" class="scroll"></ol>
+          <div class="sum">
+            <dl id="sums"></dl>
+            <p class="total"><span>Total</span> <output id="total">$0.00</output></p>
+            <div class="sum-actions">
+              <button type="button" id="clear">Clear sale</button>
+              <button type="button" id="pay" class="primary">Pay</button>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+    <div id="print"></div>
+  </body>
+</html>
