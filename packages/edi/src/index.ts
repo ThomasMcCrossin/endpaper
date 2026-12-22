@@ -12,3 +12,4 @@ export * from "./transports/types.ts";
 export * from "./transports/outbound.ts";
 export * from "./transports/sftp.ts";
 export * from "./transports/virtual.ts";
+export * from "./transports/run-record.ts";

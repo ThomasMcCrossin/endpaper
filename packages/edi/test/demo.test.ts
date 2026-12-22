@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { runMultiStDemo } from "../src/demo.ts";
+import { runFaultDemo, runMultiStDemo } from "../src/demo.ts";
 
 describe("runMultiStDemo", () => {
   it("ties every transaction in the multi-ST files to its own order", async () => {
@@ -35,5 +35,16 @@ describe("runMultiStDemo", () => {
   it("matches distributor names and leaves an unlisted one unmatched", async () => {
     const { distributors } = await runMultiStDemo({ silent: true });
     expect(distributors.map((d) => d.name)).toEqual(["Raincoast Books", "Simon & Schuster Canada", "Nimbus Publishing", null]);
+  });
+});
+
+describe("runFaultDemo", () => {
+  it("injects all four faults and settles every reply", async () => {
+    const record = await runFaultDemo({ silent: true });
+    expect(record.interchanges.map((item) => [item.document_type, item.isa15, item.outcome])).toEqual([
+      ["850", "T", "sent"], ["997", "P", "accepted"], ["855", "P", "accepted"],
+      ["810", "P", "archived"], ["810", "P", "accepted"],
+    ]);
+    expect(Object.values(record.faults).every((fault) => fault.enabled && fault.injections.length > 0)).toBe(true);
   });
 });

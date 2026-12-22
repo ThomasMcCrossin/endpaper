@@ -4,13 +4,17 @@
 // accepts one outbound file with one or more 850 purchase orders and enqueues a realistic CBISAC
 // 4010 mailbox response (997, 855, 856 and 810) for the bookstore to inspect and settle. Several
 // orders in one interchange are answered with one file per document type, one ST/SE per order.
+// Faults can be switched on so the bookstore can practise on the mistakes real distributors make.
 
-import { centsToX12, renderX12Group, x12DateTime, type X12Group, type X12Interchange } from "../x12.ts";
+import { centsToX12, parseX12, renderX12Group, x12DateTime, type X12Group, type X12Interchange } from "../x12.ts";
 import { parse850, type Edi850Parsed } from "../po850.ts";
 import { render997 } from "../fa997.ts";
 import { decimal810, multiply810, roundedCents810, type Exact810 } from "../invoice810.ts";
 import { EDI_DOCUMENT_TYPES } from "./types.ts";
 import { assertOutbound, payloadBytes } from "./outbound.ts";
+import type {
+  VirtualPartnerFaultInjection, VirtualPartnerFaultName, VirtualPartnerRunRecord,
+} from "./run-record.ts";
 import type {
   EdiPutInput, EdiPutResult, EdiSettleInput, EdiTransport, EdiTransportCapabilities, EdiTransportObject,
 } from "./types.ts";
@@ -26,6 +30,18 @@ export interface VirtualPartnerHistoryEntry {
   status: "pending" | "settled" | "outbound";
   metadata?: Record<string, string>;
   settlement: (EdiSettleInput & { settled_at: string }) | null;
+}
+
+/** Ways the partner can misbehave on request; every one is off by default. */
+export interface VirtualPartnerFaults {
+  /** Every reply carries ISA15 "P", although the connection is still a sandbox. */
+  liveMarkInPractice?: boolean;
+  /** A first invoice overstates freight by $5.00 and a second, same number, puts it right. */
+  correctedInvoice?: boolean;
+  /** No 856 is sent. */
+  omitShipNotice?: boolean;
+  /** The 856 and 810 carry one copy fewer than the 855 promised. */
+  shortShipment?: boolean;
 }
 
 export interface VirtualPartnerConfig {
@@ -46,6 +62,7 @@ export interface VirtualPartnerConfig {
   /** The last control and carton number already used, for a partner rebuilt between orders; default 0. */
   lastSequence?: number;
   now?: () => Date;
+  faults?: VirtualPartnerFaults;
 }
 
 interface ResolvedVirtualPartnerConfig {
@@ -60,9 +77,19 @@ interface ResolvedVirtualPartnerConfig {
   gstRatePercent: number;
   backorderByIsbn: Record<string, number>;
   now: () => Date;
+  faults: Required<VirtualPartnerFaults>;
+}
+
+/** What the run record needs to know about a file besides its bytes. */
+interface FileFacts {
+  poNumbers: string[];
+  invoiceNumbers: string[];
 }
 
 interface StoredRecord {
+  facts: FileFacts;
+  isa13: string;
+  isa15: string;
   id: string;
   filename: string;
   bytes: Uint8Array;
@@ -79,7 +106,17 @@ interface GeneratedDocument {
   document_type: string;
   content: string;
   metadata: Record<string, string>;
+  facts: FileFacts;
 }
+
+type Injections = Record<VirtualPartnerFaultName, VirtualPartnerFaultInjection[]>;
+
+const noInjections = (): Injections => ({
+  liveMarkInPractice: [], correctedInvoice: [], omitShipNotice: [], shortShipment: [],
+});
+
+/** How much too much freight the first of two invoices states. */
+const OVERSTATED_FREIGHT_CENTS = 500n;
 
 interface LinePlan {
   lineNo: string;
@@ -87,6 +124,9 @@ interface LinePlan {
   description: string;
   ordered: number;
   backordered: number;
+  /** Copies the 855 promises. */
+  acknowledged: number;
+  /** Copies the 856 and 810 carry; fewer than promised only in a short shipment. */
   shipped: number;
   basis: "SR" | "NT";
   listCents: number;
@@ -190,6 +230,17 @@ function clampBackorder(value: number | undefined, ordered: number): number {
   return Math.min(whole, ordered);
 }
 
+/**
+ * The line a short shipment takes one copy from: the first with two or more, or else the first of
+ * several single copies. -1 when the order could not be short and still ship.
+ */
+function shortLineIndex(acknowledged: number[]): number {
+  const several = acknowledged.findIndex((quantity) => quantity >= 2);
+  if (several >= 0) return several;
+  const singles = acknowledged.filter((quantity) => quantity > 0).length;
+  return singles > 1 ? acknowledged.findIndex((quantity) => quantity > 0) : -1;
+}
+
 function cloneObject(record: StoredRecord): EdiTransportObject {
   return {
     id: record.id,
@@ -217,6 +268,7 @@ export class VirtualPartnerTransport implements EdiTransport {
   private inboundSequence = 0;
   private outboundSequence = 0;
   private ssccSequence = 0;
+  private readonly injections = noInjections();
 
   constructor(config: VirtualPartnerConfig = {}) {
     this.config = {
@@ -231,6 +283,12 @@ export class VirtualPartnerTransport implements EdiTransport {
       gstRatePercent: config.gstRatePercent ?? 5,
       backorderByIsbn: { ...(config.backorderByIsbn ?? {}) },
       now: config.now ?? (() => new Date()),
+      faults: {
+        liveMarkInPractice: config.faults?.liveMarkInPractice ?? false,
+        correctedInvoice: config.faults?.correctedInvoice ?? false,
+        omitShipNotice: config.faults?.omitShipNotice ?? false,
+        shortShipment: config.faults?.shortShipment ?? false,
+      },
     };
     if (!Number.isSafeInteger(this.config.freightCents) || this.config.freightCents < 0) {
       throw new Error("freightCents must be a non-negative whole number of cents.");
@@ -315,6 +373,37 @@ export class VirtualPartnerTransport implements EdiTransport {
     }));
   }
 
+  /** What was exchanged and which faults were injected; a fresh copy on every call. */
+  getRunRecord(): VirtualPartnerRunRecord {
+    const fault = (name: VirtualPartnerFaultName) => ({
+      enabled: this.config.faults[name],
+      injections: this.injections[name].map((injection) => ({ ...injection })),
+    });
+    return {
+      partner: { name: this.config.partnerName, mailbox: this.config.partnerMailbox },
+      bookstore: { name: this.config.bookstoreName, mailbox: this.config.bookstoreMailbox },
+      interchanges: this.records.map((record) => ({
+        direction: record.direction === "outbound" ? "sent" : "received",
+        document_type: record.document_type ?? "",
+        filename: record.filename,
+        isa13: record.isa13,
+        isa15: record.isa15,
+        po_numbers: [...record.facts.poNumbers],
+        invoice_numbers: [...record.facts.invoiceNumbers],
+        byte_length: record.bytes.length,
+        time: record.received_at,
+        outcome: record.direction === "outbound" ? "sent" : record.settlement?.outcome ?? "waiting",
+        note: record.settlement?.note ?? null,
+      })),
+      faults: {
+        liveMarkInPractice: fault("liveMarkInPractice"),
+        correctedInvoice: fault("correctedInvoice"),
+        omitShipNotice: fault("omitShipNotice"),
+        shortShipment: fault("shortShipment"),
+      },
+    };
+  }
+
   private now(): Date {
     const value = this.config.now();
     if (!(value instanceof Date) || Number.isNaN(value.getTime())) {
@@ -332,12 +421,20 @@ export class VirtualPartnerTransport implements EdiTransport {
     return String(control).padStart(4, "0");
   }
 
-  private storeOutbound(at: Date, input: EdiPutInput, bytes: Uint8Array, documentType: string): StoredRecord {
+  private storeOutbound(
+    at: Date,
+    input: EdiPutInput,
+    bytes: Uint8Array,
+    documentType: string,
+    poNumbers: string[] = [],
+  ): StoredRecord {
     const id = `out-${String(++this.outboundSequence).padStart(4, "0")}`;
     const record: StoredRecord = {
       id,
       filename: input.filename,
       bytes,
+      ...this.envelopeOf(bytes),
+      facts: { poNumbers, invoiceNumbers: [] },
       direction: "outbound",
       document_type: documentType,
       metadata: input.metadata ? { ...input.metadata } : undefined,
@@ -350,21 +447,22 @@ export class VirtualPartnerTransport implements EdiTransport {
     return record;
   }
 
-  private storeInbound(
-    at: Date,
-    filename: string,
-    documentType: string,
-    content: string,
-    metadata: Record<string, string>,
-  ): StoredRecord {
+  private envelopeOf(bytes: Uint8Array): { isa13: string; isa15: string } {
+    const [interchange] = parseX12(bytes).interchanges;
+    return { isa13: interchange.isa13, isa15: interchange.usage };
+  }
+
+  private storeInbound(at: Date, { filename, document_type, content, metadata, facts }: GeneratedDocument): StoredRecord {
     const bytes = new TextEncoder().encode(content);
     const id = `in-${String(++this.inboundSequence).padStart(4, "0")}`;
     const record: StoredRecord = {
       id,
       filename,
       bytes,
+      ...this.envelopeOf(bytes),
+      facts,
       direction: "inbound",
-      document_type: documentType,
+      document_type,
       metadata: { ...metadata },
       received_at: at.toISOString(),
       status: "pending",
@@ -406,16 +504,16 @@ export class VirtualPartnerTransport implements EdiTransport {
     const at = this.now();
     const counters = [this.controlCounter, this.ssccSequence] as const;
     let generated: GeneratedDocument[];
+    const injected = noInjections(); // kept only once the whole order is accepted
     try {
-      generated = this.generatePartnerDocuments(at, interchange.isa13, group, plans, discountText, input.metadata);
+      generated = this.generatePartnerDocuments(at, interchange.isa13, group, plans, discountText, input.metadata, injected);
     } catch (error) {
       [this.controlCounter, this.ssccSequence] = counters; // a refused order uses up no numbers
       throw error;
     }
-    const outbound = this.storeOutbound(at, input, bytes, "850");
-    for (const doc of generated) {
-      this.storeInbound(at, doc.filename, doc.document_type, doc.content, doc.metadata);
-    }
+    const outbound = this.storeOutbound(at, input, bytes, "850", [...poNumbers]);
+    for (const doc of generated) this.storeInbound(at, doc);
+    for (const name of Object.keys(injected) as VirtualPartnerFaultName[]) this.injections[name].push(...injected[name]);
     return outbound;
   }
 
@@ -437,23 +535,28 @@ export class VirtualPartnerTransport implements EdiTransport {
       if (!listExact) throw new Error(`PO line ${line.line_no || index + 1} has an unreadable list price.`);
       const netExact = multiply810(listExact, discount);
       const backordered = clampBackorder(this.config.backorderByIsbn[isbn], ordered);
-      const shipped = ordered - backordered;
-      const extensionExact = multiply810(netExact, { numerator: String(shipped), denominator: "1" });
-      const extensionCents = BigInt(roundedCents810(extensionExact));
+      const acknowledged = ordered - backordered;
       return {
         lineNo: (line.line_no || String(index + 1)).slice(0, 20),
         isbn,
         description: cleanDescription(line.description),
         ordered,
         backordered,
-        shipped,
+        acknowledged,
+        shipped: acknowledged,
         basis,
         listCents,
         listExact,
         netExact,
-        extensionCents,
+        extensionCents: 0n,
       };
     });
+    const short = this.config.faults.shortShipment ? shortLineIndex(linePlans.map((line) => line.acknowledged)) : -1;
+    if (short >= 0) linePlans[short].shipped -= 1;
+    for (const line of linePlans) {
+      const extension = multiply810(line.netExact, { numerator: String(line.shipped), denominator: "1" });
+      line.extensionCents = BigInt(roundedCents810(extension));
+    }
 
     const orderedTotal = linePlans.reduce((sum, line) => sum + line.ordered, 0);
     const shippedTotal = linePlans.reduce((sum, line) => sum + line.shipped, 0);
@@ -490,7 +593,7 @@ export class VirtualPartnerTransport implements EdiTransport {
       body.push(["PO1", line.lineNo, String(line.ordered), "UN", centsToX12(line.listCents), line.basis, "EN", line.isbn]);
       body.push(["CTP", "", "SLP", centsToX12(line.listCents), "", "", "DIS", discountText]);
       body.push(["PID", "F", "", "", "", line.description]);
-      if (line.shipped > 0) body.push(this.build855Ack(line.shipped, "AC", shipDate));
+      if (line.acknowledged > 0) body.push(this.build855Ack(line.acknowledged, "AC", shipDate));
       if (line.backordered > 0) body.push(this.build855Ack(line.backordered, "BO", backorderDate));
     }
     body.push(["CTT", String(linePlans.length), String(orderedTotal)]);
@@ -532,10 +635,10 @@ export class VirtualPartnerTransport implements EdiTransport {
     plan: OrderPlan,
     date: string,
     discountText: string,
+    freightCents: bigint,
   ): { body: string[][]; invoiceNumber: string } {
     const { poNumber, shippedLines, shippedTotal, invoiceNumber } = plan;
     const goodsCents = shippedLines.reduce((sum, line) => sum + line.extensionCents, 0n);
-    const freightCents = BigInt(this.config.freightCents);
     const totalGstCents = computeTaxCents(goodsCents + freightCents, this.config.gstRatePercent);
     const freightGstCents = computeTaxCents(freightCents, this.config.gstRatePercent);
     const totalCents = goodsCents + freightCents + totalGstCents;
@@ -589,7 +692,7 @@ export class VirtualPartnerTransport implements EdiTransport {
       receiver_id: this.config.bookstoreMailbox,
       isa13: control,
       gs06: control,
-      usage: "T",
+      usage: this.replyUsage(),
       date,
       time,
       functional_id: functionalId,
@@ -601,6 +704,10 @@ export class VirtualPartnerTransport implements EdiTransport {
     });
   }
 
+  private replyUsage(): "P" | "T" {
+    return this.config.faults.liveMarkInPractice ? "P" : "T";
+  }
+
   private generatePartnerDocuments(
     at: Date,
     isa13: string,
@@ -608,6 +715,7 @@ export class VirtualPartnerTransport implements EdiTransport {
     plans: OrderPlan[],
     discountText: string,
     inputMetadata: Record<string, string> | undefined,
+    injected: Injections,
   ): GeneratedDocument[] {
     const { date, time } = x12DateTime(at);
     const shipDate = date;
@@ -629,8 +737,15 @@ export class VirtualPartnerTransport implements EdiTransport {
     };
 
     const bodies855 = plans.map((plan) => this.build855Body(plan, date, shipDate, backorderDate, discountText));
-    const bodies856 = shipped.map((plan) => this.build856Body(plan, date, time, shipDate));
-    const bodies810 = shipped.map((plan) => this.build810Body(plan, date, discountText));
+    const { faults } = this.config;
+    // A partner that forgets the ship notice packs no numbered carton either.
+    const bodies856 = faults.omitShipNotice ? [] : shipped.map((plan) => this.build856Body(plan, date, time, shipDate));
+    const freightCents = BigInt(this.config.freightCents);
+    const bodies810 = shipped.map((plan) => this.build810Body(plan, date, discountText, freightCents));
+    const overstatedFreight = freightCents + OVERSTATED_FREIGHT_CENTS;
+    const overstated810 = faults.correctedInvoice
+      ? shipped.map((plan) => this.build810Body(plan, date, discountText, overstatedFreight))
+      : [];
 
     const named = (orders: OrderPlan[]): Record<string, string> =>
       multi ? { po_numbers: orders.map((plan) => plan.poNumber).join(",") } : {};
@@ -645,7 +760,7 @@ export class VirtualPartnerTransport implements EdiTransport {
           receiver_id: this.config.bookstoreMailbox,
           isa13: control,
           gs06: control,
-          usage: "T",
+          usage: this.replyUsage(),
           date,
           time,
           st02: multi ? "0001" : this.st02For(control),
@@ -669,6 +784,7 @@ export class VirtualPartnerTransport implements EdiTransport {
         document_type: "997",
         content: ack,
         metadata: { ...metadataBase, ...named(plans), document_type: "997" },
+        facts: { poNumbers, invoiceNumbers: [] },
       });
     }
 
@@ -680,13 +796,14 @@ export class VirtualPartnerTransport implements EdiTransport {
         document_type: "855",
         content,
         metadata: { ...metadataBase, ...named(plans), document_type: "855" },
+        facts: { poNumbers, invoiceNumbers: [] },
       });
     }
 
-    if (!shipped.length) return documents;
+    const shippedPoNumbers = shipped.map((plan) => plan.poNumber);
 
     // 3. 856 Advance Ship Notice: one carton and SSCC per order.
-    {
+    if (bodies856.length) {
       const content = this.renderPartnerGroup(date, time, "SH", "856", bodies856.map((built) => built.body), multi);
       const ssccs = bodies856.map((built) => built.sscc);
       documents.push({
@@ -699,15 +816,16 @@ export class VirtualPartnerTransport implements EdiTransport {
           document_type: "856",
           sscc: ssccs.join(","),
         },
+        facts: { poNumbers: shippedPoNumbers, invoiceNumbers: [] },
       });
     }
 
     // 4. 810 Invoice: exact-rational line nets, additive freight, GST with an included breakdown.
-    {
-      const content = this.renderPartnerGroup(date, time, "IN", "810", bodies810.map((built) => built.body), multi);
-      const invoiceNumbers = bodies810.map((built) => built.invoiceNumber);
-      documents.push({
-        filename: multi ? `810-BATCH-${isa13}.edi` : `810-${poNumbers[0]}.edi`,
+    const invoiceFile = (built: { body: string[][]; invoiceNumber: string }[], suffix: string): GeneratedDocument => {
+      const content = this.renderPartnerGroup(date, time, "IN", "810", built.map((invoice) => invoice.body), multi);
+      const invoiceNumbers = built.map((invoice) => invoice.invoiceNumber);
+      return {
+        filename: multi ? `810-BATCH-${isa13}${suffix}.edi` : `810-${poNumbers[0]}${suffix}.edi`,
         document_type: "810",
         content,
         metadata: {
@@ -716,10 +834,49 @@ export class VirtualPartnerTransport implements EdiTransport {
           document_type: "810",
           invoice_number: invoiceNumbers.join(","),
         },
-      });
+        facts: { poNumbers: shippedPoNumbers, invoiceNumbers },
+      };
+    };
+    if (shipped.length) {
+      // The wrong invoice goes first, so the one that puts it right is the later of the two.
+      if (overstated810.length) documents.push(invoiceFile(overstated810, ""), invoiceFile(bodies810, "-CORRECTED"));
+      else documents.push(invoiceFile(bodies810, ""));
     }
 
+    this.noteInjections(injected, plans, documents);
     return documents;
+  }
+
+  /** Say where each switched-on fault landed, order by order. */
+  private noteInjections(injected: Injections, plans: OrderPlan[], documents: GeneratedDocument[]): void {
+    const { faults } = this.config;
+    if (faults.liveMarkInPractice) {
+      for (const doc of documents) {
+        for (const po_number of doc.facts.poNumbers) {
+          injected.liveMarkInPractice.push({ po_number, detail: `${doc.filename}: ${doc.document_type} marked live (ISA15 P)` });
+        }
+      }
+    }
+    for (const plan of plans.filter((candidate) => candidate.shippedLines.length > 0)) {
+      const po_number = plan.poNumber;
+      if (faults.correctedInvoice) {
+        const freight = BigInt(this.config.freightCents);
+        injected.correctedInvoice.push({
+          po_number,
+          detail: `invoice ${plan.invoiceNumber}: freight $${formatCentsAsDollars(freight + OVERSTATED_FREIGHT_CENTS)}, `
+            + `then corrected to $${formatCentsAsDollars(freight)}`,
+        });
+      }
+      if (faults.omitShipNotice) {
+        injected.omitShipNotice.push({ po_number, detail: `no 856 for ${plan.shippedTotal} shipped` });
+      }
+      for (const line of plan.linePlans.filter((candidate) => candidate.shipped < candidate.acknowledged)) {
+        injected.shortShipment.push({
+          po_number,
+          detail: `ISBN ${line.isbn}: acknowledged ${line.acknowledged}, shipped ${line.shipped}`,
+        });
+      }
+    }
   }
 
   private build855Ack(quantity: number, code: "AC" | "BO", shipDate: string): string[] {
