@@ -235,11 +235,14 @@ describe("counting a delivery", () => {
   it("reads the filled rows of the count form", () => {
     const form = new FormData();
     for (const [name, value] of Object.entries({
-      command_id: "c1", reference: "", "lines.0.isbn13": A, "lines.0.quantity": "0", "lines.1.isbn13": B, "lines.1.quantity": "3", "lines.1.price": "$1,200.50",
+      command_id: "c1", order_id: "po_1", reference: "", "lines.0.isbn13": A, "lines.0.quantity": "0", "lines.1.isbn13": B, "lines.1.quantity": "3", "lines.1.price": "$1,200.50",
       "lines.2.isbn13": C, "lines.3.isbn13": C, "lines.3.quantity": "1", "lines.3.price": "24,95",
+      "lines.5000.isbn13": A,
     })) form.set(name, value);
-    expect(countInput(formTree(form))).toEqual({
-      command_id: "c1", lines: [{ isbn13: B, quantity: 3, price_cents: 120050 }, { isbn13: C, quantity: 1, price_cents: null }],
-    });
+    const counted = [{ isbn13: B, quantity: 3, price_cents: 120050 }, { isbn13: C, quantity: 1, price_cents: null }];
+    // A book the order lists may be left blank. One typed in without a quantity is kept, so it is refused.
+    expect(countInput(formTree(form))).toEqual({ command_id: "c1", order_id: "po_1", lines: [...counted, { isbn13: A, quantity: undefined }] });
+    form.delete("order_id");
+    expect(countInput(formTree(form)).lines).toEqual([counted[0], { isbn13: C, quantity: undefined }, counted[1], { isbn13: A, quantity: undefined }]);
   });
 });
