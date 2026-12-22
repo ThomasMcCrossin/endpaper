@@ -63,9 +63,61 @@ The answer holds the store's owner key, shown once. The owner signs in with it a
 
 The Worker looks up the hostname, then passes the request to that store's object. The object checks that it is the store the Worker named, and has no way to address another. The Worker remembers a hostname for up to a minute, so allow that long after moving one between stores.
 
+## Staff
+
+The owner adds people under **Staff** in the admin. Each gets a personal sign-in key, shown once, for `/admin/login` and the till. Only its hash is stored.
+
+| Role | May |
+|---|---|
+| `associate` | Read orders, files, deliveries and supplier settings, never passwords; write draft orders; count deliveries; use the till; close online orders; stop all sending |
+| `manager` | Also prepare, release, retry and cancel files, start sending again, deal with held files and receipts owed, settle tax classes, list till sales |
+| `owner` | Also staff, adding and changing suppliers, setup, imports, bookkeeping, backups, and releasing the hold after a restore |
+
+A request beyond someone's role answers 403. A route that names no role is the owner's alone. The key from the operator API always works as an owner, and issuing a new one signs everyone out.
+
+| Request | What it does |
+|---|---|
+| `POST /api/auth/sign-in` | Takes `{"key": "…"}`, sets the session cookie and returns who signed in |
+| `GET /api/staff`, `POST /api/staff` | List people, or add one with `name`, `email` and `role`. Adding returns `sign_in_key`. |
+| `POST /api/staff/:id` | Change a name, email or role |
+| `POST /api/staff/:id/{reset-key,deactivate,activate}` | Issue a new key, or end and restore access. Someone reactivated needs a new key. |
+
+A role change or deactivation applies to the person's next request. People are deactivated, never deleted.
+
+Every purchase order, delivery count and till sale stores `actor_id` and `actor_name`: who made it, with their name at the time. They are returned with orders and count receipts, and by `GET /api/pos/sales`. They are null on records from before staff sign-in. A till sale carries whoever was signed in when it reached the server, so on a shared till that was offline this can be someone other than the cashier.
+
+## Backups
+
+`GET /api/admin/backup/export`, or **Backups** in the admin, downloads the whole store as one JSON file. The same data always gives the same bytes. The last line holds the SHA-256 of everything before it, also sent as `x-endpaper-sha256`.
+
+Supplier passwords, API keys and everyone's sign-in keys are left out. The file does hold customers' details and sales, so keep it somewhere private. One file may be up to 64 MB. A larger store gets an error and no file, never part of one.
+
+```bash
+curl "https://books.example.com/api/admin/backup/restore?confirm=Northern%20Leaf%20Books" \
+  -H "authorization: Bearer $OWNER_KEY" --data-binary @endpaper-backup-2026-12-22.json
+```
+
+- Restoring replaces everything in the store, so `confirm` must be the store's name. The admin page takes files up to 20 MB.
+- The file is checked before anything changes, and it is all restored or none of it is. A backup from an older version is brought up to date; one from a newer version is refused.
+- All sending stops in the same step. See [After restoring a backup](#after-restoring-a-backup).
+- Current sign-in keys, control numbers, used PO numbers and [filed journals](#books) are kept. An order sent since the backup comes back as sent, without its file. Where that is not certain, it comes back as a draft that will not go out until you have asked the supplier and given it a new PO number. So are stored passwords and API keys, except where the backup changes the server or service they are for; enter those again. People found only in the backup come back deactivated, so an old backup never restores access that was taken away.
+- In a new store, enter supplier passwords and API keys again and issue new staff keys.
+
+To keep copies automatically, subclass the store object and say where they go. A store in use is copied about once a day, and an idle one not at all. Without this, no copies are kept.
+
+```ts
+export class BusinessDO extends Base {
+  protected override snapshots: SnapshotStore = async ({ tenant_id, created_at, filename, chunks }) => {
+    await this.env.BACKUPS.put(`${tenant_id}/${created_at}-${filename}`, new Blob(chunks as BlobPart[]));
+  };
+}
+```
+
+A copy that fails is tried again an hour later, and the Backups page shows why. A store too large for one file is tried again only after it changes, at most once a day.
+
 ## EDI control plane
 
-The admin pages and the JSON API under `/api` run the same actions. The API takes the owner key as a bearer token.
+The admin pages and the JSON API under `/api` run the same actions. The API takes the owner key, or a [staff key](#staff), as a bearer token.
 
 | Area | Endpoints |
 |---|---|
@@ -79,7 +131,7 @@ The admin pages and the JSON API under `/api` run the same actions. The API take
 | Held files and documents | `POST /api/edi/files/:id/{reprocess,dismiss}`, `POST /api/edi/transactions/:id/{apply,dismiss}` |
 | Receipts owed (997) | `POST /api/edi/acks/:id/{send,waive}` |
 | Shipments and invoices | `/api/edi/shipments`, `/api/edi/sscc/:sscc`, `/api/edi/invoices` |
-| Stop and restart sending | `POST /api/edi/hold`, `POST /api/edi/hold/release` |
+| Stop and restart sending | `POST /api/edi/hold`, `POST /api/edi/hold/release`; after a restore, `POST /api/edi/restore-hold/release` |
 
 A new order may leave `po_number` out or blank: the last number used is counted on by one (`NL-2001`, then `NL-2002`). The order screens also take a pasted list, one ISBN per line with the number of copies, and fill in titles and Canadian list prices from the catalogue.
 
@@ -89,21 +141,34 @@ A new order may leave `po_number` out or blank: the last number used is counted 
 - Nothing leaves until a person releases it.
 - A failure before the upload starts is retried, with longer waits each time. If the connection drops once an upload has started, the file may have arrived, so it is marked `unknown` and waits for a person. It is never sent again by itself.
 - A partner's reply to an order proves the order arrived.
+- An `unknown` file that is sent again may already be with the supplier from the first try. It shows `may_have_arrived`. Cancelling it then needs `{"confirm_not_received": true}`: ask the supplier first. Without it the answer is 409 `may_have_arrived`.
+- A send that has no answer after two minutes becomes `unknown`, and the files behind it wait for the next wake.
 
 ### After restoring a backup
 
-A restored store has old control numbers, and may believe that orders it already sent are still waiting. Place a hold first:
+A restored store has old control numbers, and may believe that orders it already sent are still waiting. So [restoring a backup](#backups) stops all sending until an owner releases it. If you put data back some other way, place the same hold yourself:
 
 ```bash
 curl https://books.example.com/api/edi/hold -H "authorization: Bearer $OWNER_KEY" \
   -H "content-type: application/json" -d '{"reason": "restore", "note": "Restored from Tuesday"}'
 ```
 
-Ask each supplier for the last interchange control number (ISA13) they received from you. Releasing the hold asks for those numbers and continues after them. Any unsent file with a number the supplier has already seen becomes `unknown`. If you added a supplier after the backup was taken, add and activate it again before you release the hold, so that it is asked about too.
+Ask each supplier for the last interchange control number (ISA13) they received from you. `POST /api/edi/restore-hold/release` asks for those numbers, as `{"last_control_numbers": {"<supplier id>": 1042}}`, for every supplier, with 0 for one that has received nothing, and continues after them. The overview page has the same form. Until then nobody can download a file for a supplier either. Any unsent file with a number the supplier has already seen becomes `unknown`. If you added a supplier after the backup was taken, add and activate it again before you release the hold, so that it is asked about too.
+
+A supplier who names a higher number than the store knows has files the backup does not. Any order the backup has as a draft, prepared, sent or rejected may be in one of them, so it shows `may_have_been_sent`, and preparing it answers 409 `may_have_been_sent`. Ask the supplier, then delete it, or add `"confirm_not_received": true` to `POST /api/edi/orders/freeze`. Sending an `unknown` file again asks the same about its orders.
 
 ### What gets held
 
 A file is stored before it is read. It is held, with the reason, when the sender is unknown, it is addressed to another store, or its envelope is damaged or cut short. Inside a good file, a damaged transaction is rejected in the 997 and its siblings are still filed. Credit memos and documents that name no known order also wait for a person.
+
+A document is dropped as a repeat only when its content is the same. These also wait for a person:
+
+- a different document under a control number already used
+- a shipping notice that replaces or cancels an earlier one
+- an acknowledgement whose envelope or addresses do not fit the store and supplier, or that comes in a file with several groups
+- a file from one supplier in another's mailbox, until its own supplier's mailbox, or an upload, brings it
+- a receipt that could answer both a live and a practice file. Processing it again files it under the live one
+- an older invoice, shipping notice or receipt, once a later one is filed. If it was already waiting, accepting it asks once more
 
 Tax printed under an 810's freight charge is read as part of the invoice's tax of the same type, not as an extra amount. Check it against the supplier's paper invoice before you rely on the total.
 
@@ -127,11 +192,11 @@ export { TenantRegistry };
 export default worker;
 ```
 
-Until then, an SFTP supplier's files stay queued and say why. Store owners choose the server address, so the connector must refuse private network addresses.
+Until then, an SFTP supplier's files stay queued and say why. Store owners choose the server address, so the connector must refuse private network addresses. It must also give up on a server that stops answering: a restore waits for every send to finish.
 
 ## Importing a catalogue
 
-Two calls, both with the owner key. The first shows what would change and writes nothing; the second applies exactly what was shown.
+Two calls, both for the owner. The first shows what would change and writes nothing; the second applies exactly what was shown.
 
 ```bash
 curl https://books.example.com/api/import/preview -H "authorization: Bearer $OWNER_KEY" \
@@ -152,7 +217,7 @@ Some items cannot be given a tax class from the file, such as audiobooks. Neithe
 
 ## Till
 
-`GET /api/pos/catalogue` and `POST /api/pos/sales` follow the contract in [`@endpaper/pos`](../pos/README.md). The till signs in as the owner does. The catalogue needs the store's profile and GST/HST number, because both are printed on receipts.
+`GET /api/pos/catalogue` and `POST /api/pos/sales` follow the contract in [`@endpaper/pos`](../pos/README.md). Anyone on the staff can sign in to it. The catalogue needs the store's profile and GST/HST number, because both are printed on receipts.
 
 - A sale is stored once for its `Idempotency-Key`, with the exact bytes the till sent, and its copies leave the shelf in the same transaction.
 - The server works out the tax and the 5-cent cash rounding again. A sale that does not add up is refused, and the till keeps it for a person.
@@ -178,6 +243,7 @@ curl https://books.example.com/api/receiving -H "authorization: Bearer $OWNER_KE
   -d '{"command_id": "count-0001", "order_id": "…", "reference": "Packing slip 12", "lines": [{"isbn13": "9780000000019", "quantity": 2}]}'
 ```
 
+- A practice (`sandbox`) supplier sends no books, so its orders are not listed here and cannot be counted (409 `practice_order`).
 - `command_id` names one count. It answers 201 when recorded. Sending the same count again answers 200 with the same receipt and adds nothing; a different count under the same id is refused.
 - Leave out `order_id` for a delivery with no purchase order, including extra copies for a finished order.
 - Books that are not on the order, such as extras and substitutes, can be counted against it.
@@ -195,7 +261,7 @@ Categories, events, gift cards, shipping, cover images and opening hours are not
 
 ## Books
 
-With the BorealBooks export turned on in the setup wizard, each day's till sales become one balanced `books.posting_batch/1` journal. The owner checks and files it under **Books** in the admin, and BorealBooks collects it with the owner key.
+With the BorealBooks export turned on in the setup wizard, each day's till sales become one balanced `books.posting_batch/1` journal. The owner checks and files it under **Books** in the admin, and BorealBooks collects it with the owner key, or the key of someone with the owner role.
 
 | Request | What it does |
 |---|---|

@@ -3,11 +3,11 @@ import { render850, render997, VirtualPartnerTransport, type VirtualPartnerConfi
 import { describe, expect, it, vi } from "vitest";
 import { readBytes, writeSetting } from "../src/db/store.ts";
 import {
-  applyHeld, dismissFile, dismissTransaction, duePolls, fileBytes, getFile, ingestFile, listFiles, pollPartner, reprocessFile, waiveObligation,
+  applyHeld, dismissFile, dismissTransaction, duePolls, fileBytes, getFile, getTransaction, ingestFile, listFiles, pollPartner, reprocessFile, waiveObligation,
 } from "../src/edi/inbound.ts";
 import { createOrder, getOrder } from "../src/edi/orders.ts";
-import { cancelOutbound, flushOutbound, freezeOrders, getOutbound, queueAck, releaseOutbound } from "../src/edi/outbound.ts";
-import { activatePartner, confirmSan, createPartner } from "../src/edi/partners.ts";
+import { flushOutbound, freezeOrders, getOutbound, queueAck, releaseOutbound } from "../src/edi/outbound.ts";
+import { activatePartner, confirmSan, createPartner, updatePartner } from "../src/edi/partners.ts";
 import { listInvoices, listShipments } from "../src/edi/receiving.ts";
 import { recomputeOrder } from "../src/edi/reconcile.ts";
 import { NodeSqlDriver, testTenant, type TestTenant } from "./support/tenant.ts";
@@ -110,7 +110,10 @@ describe("the practice partner from order to invoice", () => {
   it("refuses to check a partner whose files are moved by hand", async () => {
     const ctx = tenant();
     const p = await partner(ctx);
+    ctx.sql.run("UPDATE partners SET next_poll_at = ? WHERE id = ?", ctx.now().toISOString(), p.id);
     await expect(pollPartner(ctx, p.id)).rejects.toMatchObject({ code: "manual_partner" });
+    // Or the alarm would come straight back for it.
+    expect(duePolls(ctx)).toEqual([]);
   });
 });
 
@@ -425,6 +428,20 @@ describe("which partner a file belongs to", () => {
     expect(await reply("PO-3", "T")).toMatchObject({ status: "processed", partner_id: sandbox.id });
     expect(await reply("PO-4", "T", production.id)).toMatchObject({ status: "held", hold_reason: expect.stringContaining("not the partner") });
   });
+
+  it("stops checks for a supplier changed to files by hand, and starts them again when it is changed back", async () => {
+    const ctx = tenant();
+    const p = await partner(ctx);
+    const next = () => ctx.sql.get<{ next_poll_at: string | null }>("SELECT next_poll_at FROM partners WHERE id = ?", p.id)!.next_poll_at;
+    await updatePartner(ctx, p.id, { transport: { kind: "virtual" }, poll_minutes: 15 });
+    expect(next()).not.toBeNull();
+    await updatePartner(ctx, p.id, { transport: { kind: "manual" } });
+    expect(next()).toBeNull();
+    activatePartner(ctx, p.id);
+    expect(next()).toBeNull();
+    await updatePartner(ctx, p.id, { transport: { kind: "virtual" } });
+    expect(next()).not.toBeNull();
+  });
 });
 
 describe("a file stays with the partner it was collected for", () => {
@@ -558,13 +575,12 @@ describe("a receipt that could answer the live or the practice side", () => {
   }
 
   it("is held, so a practice receipt never marks a live order as sent", async () => {
-    const { ctx, real, tried, receipt } = await both();
+    const { ctx, real, receipt } = await both();
     const file = await upload(ctx, receipt);
-    expect(getFile(ctx, file.file_id)).toMatchObject({ status: "held", partner_id: null, hold_reason: expect.stringContaining("both Maple Live (live) and Maple Book Distribution (practice)") });
+    expect(getFile(ctx, file.file_id)).toMatchObject({ status: "held", partner_id: null, hold_reason: expect.stringContaining("may be for Maple Live (live) or for Maple Book Distribution (practice)") });
     expect(getOutbound(ctx, real.out.id)).toMatchObject({ status: "manual", ack_status: "none" });
     expect(getOrder(ctx, real.ids[0]!).status).toBe("frozen");
-    // With the practice file out of the way only the live one fits.
-    cancelOutbound(ctx, tried.out.id);
+    // Reading why and processing it again says it is the live one's.
     expect((await reprocessFile(ctx, file.file_id)).status).toBe("processed");
     expect(getOutbound(ctx, real.out.id)).toMatchObject({ status: "sent", ack_status: "accepted" });
   });
@@ -574,5 +590,97 @@ describe("a receipt that could answer the live or the practice side", () => {
     expect(await upload(ctx, receipt, practice.id)).toMatchObject({ status: "processed" });
     expect(getOutbound(ctx, tried.out.id).ack_status).toBe("accepted");
     expect(getOutbound(ctx, real.out.id).ack_status).toBe("none");
+  });
+});
+
+describe("a receipt that came before the live side had such a file", () => {
+  it("goes to the practice side, so it can never be applied to the live file", async () => {
+    const ctx = tenant();
+    const practice = await partner(ctx);
+    const made = await createPartner(ctx, { name: "Maple Live", san: "2000024", environment: "production", transport: { kind: "manual" } });
+    confirmSan(ctx, made.id);
+    activatePartner(ctx, made.id);
+    const tried = await order(ctx, practice, { "TEST-1": [[A, 1]] });
+    const receipt = edit((await answers(tried.bytes))["997"], (t) => t.replace(/^(ISA(?:\*[^*]*){14}\*)T/, "$1P"));
+    const file = await upload(ctx, receipt);
+    expect(getFile(ctx, file.file_id)).toMatchObject({ status: "processed", partner_id: practice.id });
+    expect(getOutbound(ctx, tried.out.id).ack_status).toBe("accepted");
+  });
+});
+
+describe("a stray that reaches the right place later", () => {
+  const collect = (ctx: TestTenant, bytes: Uint8Array, partner_id: string) =>
+    ingestFile(ctx, { bytes, filename: "in.edi", source: "transport", transport_object_id: "in:in.edi", partner_id });
+  async function strays() {
+    const ctx = tenant();
+    const maple = await partner(ctx);
+    const birch = await partner(ctx, { name: "Birch Wholesale", san: "3000036" });
+    return { ctx, maple, birch, ...await order(ctx, maple, { "PO-1": [[A, 2]] }) };
+  }
+
+  it("is filed from a hand upload, for a supplier with no mailbox", async () => {
+    const { ctx, birch, ids, bytes } = await strays();
+    const reply = (await answers(bytes))["855"];
+    const first = await collect(ctx, reply, birch.id);
+    dismissFile(ctx, first.file_id);
+    expect(await upload(ctx, reply)).toEqual({ file_id: first.file_id, duplicate: false, status: "processed" });
+    expect(getOrder(ctx, ids[0]!).status).toBe("acknowledged");
+    expect((await upload(ctx, reply)).duplicate).toBe(true);
+  });
+
+  it("does not replace a corrected invoice that arrived in between", async () => {
+    const { ctx, maple, birch, bytes } = await strays();
+    const invoice = (await answers(bytes))["810"];
+    const first = await collect(ctx, invoice, birch.id);
+    ctx.at("2026-12-21T16:00:00.000Z");
+    const later = edit(invoice, (t) => t.replace(/^(BIG\*)\d{8}/m, "$120261222").replace(/^(ISA(?:\*[^*]*){12}\*)\d{9}/, "$1000000901").replace(/^(GS(?:\*[^*]*){5}\*)\d+/m, "$1901").replace(/^(GE\*\d+\*)\d+/m, "$1901").replace(/^(IEA\*1\*)\d+/m, "$1000000901"));
+    const corrected = only(ctx, (await collect(ctx, later, maple.id)).file_id);
+    expect(corrected.status).toBe("applied");
+    ctx.at("2026-12-21T17:00:00.000Z");
+    await collect(ctx, invoice, maple.id);
+    const old = only(ctx, first.file_id);
+    expect(old).toMatchObject({ status: "held", hold_reason: expect.stringContaining("later version of invoice") });
+    expect(getTransaction(ctx, corrected.id).status).toBe("applied");
+    // The reason was there to read, so one acceptance is enough.
+    expect(applyHeld(ctx, old.id).status).toBe("applied");
+  });
+
+  it("does not undo a newer acknowledgement or receipt", async () => {
+    const { ctx, maple, birch, ids, out, bytes } = await strays();
+    const all = await answers(bytes), short = await answers(bytes, { fill_rate: 0.5 } as VirtualPartnerConfig);
+    const renumbered = (doc: Uint8Array) => edit(doc, (t) => t.replace(/^(ISA(?:\*[^*]*){12}\*)\d{9}/, "$1000000902").replace(/^(GS(?:\*[^*]*){5}\*)\d+/m, "$1902").replace(/^(GE\*\d+\*)\d+/m, "$1902").replace(/^(IEA\*1\*)\d+/m, "$1000000902"));
+    const rejecting = edit(all["997"], (t) => t.replace("AK5*A", "AK5*R").replace(/AK9\*A\*(\d+)\*(\d+)\*\d+/, "AK9*R*$1*$2*0"));
+    const oldAnswer = edit(short["855"], (t) => t.replace(/^(ACK\*)\w+\*\d+/m, "$1IA*1"));
+    await collect(ctx, oldAnswer, birch.id);
+    const receipt = await collect(ctx, rejecting, birch.id);
+    ctx.at("2026-12-21T16:00:00.000Z");
+    await collect(ctx, renumbered(all["997"]), maple.id);
+    await collect(ctx, renumbered(all["855"]), maple.id);
+    const before = getOrder(ctx, ids[0]!).lines;
+    ctx.at("2026-12-21T17:00:00.000Z");
+    await collect(ctx, oldAnswer, maple.id);
+    await collect(ctx, rejecting, maple.id);
+    expect(getOrder(ctx, ids[0]!)).toMatchObject({ status: "acknowledged", lines: before });
+    expect(only(ctx, receipt.file_id)).toMatchObject({ status: "held", hold_reason: expect.stringContaining("later receipt") });
+    expect(getOutbound(ctx, out.id).ack_status).toBe("accepted");
+  });
+
+  it("moves from the practice mailbox to the live one when practice knew none of its orders", async () => {
+    const ctx = tenant();
+    const practice = await partner(ctx);
+    const made = await createPartner(ctx, { name: "Maple Live", san: "2000024", environment: "production", transport: { kind: "manual" } });
+    confirmSan(ctx, made.id);
+    const live = activatePartner(ctx, made.id);
+    const real = await order(ctx, live, { "LIVE-1": [[A, 1]] });
+    const reply = (await answers(edit(real.bytes, (t) => t.replace(/^(ISA(?:\*[^*]*){14}\*)P/, "$1T"))))["855"];
+    const marked = edit(reply, (t) => t.replace(/^(ISA(?:\*[^*]*){14}\*)T/, "$1P"));
+    const first = await collect(ctx, marked, practice.id);
+    expect(only(ctx, first.file_id).status).toBe("held");
+    expect(await collect(ctx, marked, live.id)).toMatchObject({ file_id: first.file_id, duplicate: false });
+    expect(getFile(ctx, first.file_id)).toMatchObject({ partner_id: live.id });
+    expect(getFile(ctx, first.file_id).transactions.map((t) => t.status).sort()).toEqual(["applied", "dismissed"]);
+    expect(getOrder(ctx, real.ids[0]!).status).toBe("acknowledged");
+    // Back in the practice mailbox, it stays where it was filed.
+    expect((await collect(ctx, marked, practice.id)).duplicate).toBe(true);
   });
 });

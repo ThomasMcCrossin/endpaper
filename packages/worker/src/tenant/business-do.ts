@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import type { EmailProvider, EmailProviderConfig } from "@endpaper/contracts";
 import type { SftpConnect } from "@endpaper/edi";
 import { setOwnerKeyHash } from "../auth.ts";
+import { nextBackup, noteChange, runScheduledBackup, type SnapshotStore } from "../backup.ts";
 import { type SftpIdentity, type TenantContext, timeOrderedId, type Vault } from "../context.ts";
 import { durableDriver } from "../db/durable-driver.ts";
 import { migrate } from "../db/migrations.ts";
@@ -41,6 +42,12 @@ export class BusinessDO extends DurableObject<Env> {
    */
   protected email: (config: EmailProviderConfig) => EmailProvider | null = (config) => createEmailProvider(config, outgoing);
 
+  /**
+   * Keeps this deployment's scheduled backups, about one a day while a store is in use. Assign it in
+   * a subclass, as above. It receives each file whole and must keep one store's away from another's.
+   */
+  protected snapshots: SnapshotStore | null = null;
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.driver = durableDriver(ctx.storage);
@@ -52,6 +59,7 @@ export class BusinessDO extends DurableObject<Env> {
     this.vault ??= this.env.CREDENTIAL_KEY ? createVault(this.env.CREDENTIAL_KEY, tenantId) : null;
     return {
       tenant_id: tenantId,
+      actor: null,
       sql: new Sql(this.driver),
       now: () => new Date(),
       id: (prefix) => timeOrderedId(prefix, Date.now()),
@@ -60,6 +68,7 @@ export class BusinessDO extends DurableObject<Env> {
       sftp: this.sftp,
       fetch: outgoing,
       email: this.email,
+      snapshots: this.snapshots,
     };
   }
 
@@ -75,7 +84,11 @@ export class BusinessDO extends DurableObject<Env> {
     if (tenant.status === "suspended") return secure(new Response("This store is suspended. Contact whoever hosts it.", { status: 403 }));
     const context = await this.context(tenant.tenant_id);
     const response = secure(await handleTenant(context, request));
-    if (request.method === "POST") await this.schedule(context);
+    if (request.method === "POST") {
+      // An import that stops part way answers 409 and keeps what it had written.
+      if (this.snapshots && (response.status < 400 || response.status === 409)) noteChange(context);
+      await this.schedule(context);
+    }
     response.headers.set("x-endpaper-rows-read", String(context.sql.rowsRead));
     return response;
   }
@@ -84,7 +97,7 @@ export class BusinessDO extends DurableObject<Env> {
   private async schedule(context: TenantContext): Promise<void> {
     // It may have been suspended or closed while the request ran.
     if (this.record()?.status !== "active") return;
-    const wake = [nextWake(context), nextDigestAt(context)].filter((at) => at !== null).sort()[0] ?? null;
+    const wake = [nextWake(context), nextDigestAt(context), this.snapshots && nextBackup(context)].filter((at) => at !== null).sort()[0] ?? null;
     const current = await this.ctx.storage.getAlarm();
     if (wake === null) { if (current !== null) await this.ctx.storage.deleteAlarm(); return; }
     const at = Math.max(Date.parse(wake), Date.now() + 1_000);
@@ -98,10 +111,12 @@ export class BusinessDO extends DurableObject<Env> {
     for (const partner of duePolls(context)) {
       if (this.record()?.status !== "active") return;
       // A partner that cannot be reached records its own error and next check; the rest still run.
-      try { await pollPartner(context, partner); } catch (error) { console.error("mailbox check failed", partner, error); }
+      try { if ((await pollPartner(context, partner)).fetched && this.snapshots) noteChange(context); } catch (error) { console.error("mailbox check failed", partner, error); }
     }
-    await flushOutbound(context);
+    const sent = await flushOutbound(context);
+    if (this.snapshots && Object.values(sent).some(Boolean)) noteChange(context);
     try { await sendDigest(context); } catch (error) { console.error("daily email failed", error); }
+    if (this.snapshots && this.record()?.status === "active") await runScheduledBackup(context, this.snapshots);
     await this.schedule(context);
   }
 

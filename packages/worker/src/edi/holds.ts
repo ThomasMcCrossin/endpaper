@@ -1,6 +1,7 @@
 // A send hold stops every transmission for the store.
 import type { SendHold } from "@endpaper/admin";
 import { z } from "zod";
+import { requireRole } from "../auth.ts";
 import { type TenantContext, nowIso } from "../context.ts";
 import { deleteSetting, groupCounter, isaCounter, raiseCounter, readSetting, takeNumbers, writeSetting } from "../db/store.ts";
 import { AppError, conflict } from "../errors.ts";
@@ -71,7 +72,7 @@ const missingKey = (partnerId: string): string => `edi.restore_missing:${partner
 
 function noteMissing(ctx: TenantContext, partnerId: string, missing: number): void {
   const before = readSetting<Missing>(ctx.sql, missingKey(partnerId));
-  const open = ctx.sql.all<{ id: string }>("SELECT id FROM orders WHERE partner_id = ? AND status IN ('draft', 'frozen', 'rejected')", partnerId);
+  const open = ctx.sql.all<{ id: string }>("SELECT id FROM orders WHERE partner_id = ? AND status IN ('draft', 'frozen', 'sent', 'rejected')", partnerId);
   const ids = [...new Set([...(before?.order_ids ?? []), ...open.map((order) => order.id)])];
   // An earlier restore raised the counter, so these files are further ones.
   if (ids.length) writeSetting(ctx, missingKey(partnerId), { missing: (before?.missing ?? 0) + missing, order_ids: ids } satisfies Missing);
@@ -85,12 +86,15 @@ function inQuestion(ctx: TenantContext): (Missing & { id: string; name: string }
   });
 }
 
+/** The orders a supplier may already have, for the screens. */
+export const mayHaveBeenSent = (ctx: TenantContext): Set<string> => new Set(inQuestion(ctx).flatMap((entry) => entry.order_ids));
+
 export function refuseIfMayHaveBeenSent(ctx: TenantContext, orders: { id: string; po_number: string }[]): void {
   for (const { name, missing, order_ids } of inQuestion(ctx)) {
     const listed = new Set(order_ids);
     const pos = orders.filter((order) => listed.has(order.id)).map((order) => `PO ${order.po_number}`);
     if (pos.length) throw conflict("may_have_been_sent",
-      `${name} has ${missing} ${missing === 1 ? "file" : "files"} from you that the restored backup does not. ${pos.join(", ")} may have been sent already. Ask ${name}. Do not send again what they have; for what they do not have, prepare it again and confirm they have not received it.`);
+      `${name} has ${missing} ${missing === 1 ? "file" : "files"} from you that the restored backup does not. ${pos.join(", ")} may have been sent already. Ask ${name}. Do not send again what they have; for what they do not have, try again and confirm they have not received it.`);
   }
 }
 
@@ -109,12 +113,14 @@ export function releaseSendHold(ctx: TenantContext, input: unknown = {}): void {
   ctx.sql.tx(() => {
     const hold = getSendHold(ctx);
     if (!hold) return;
+    // Only the owner can say that a restored store may trade again.
+    requireRole(ctx, hold.reason === "restore" ? "owner" : "manager");
     if (hold.reason === "restore") {
-      const partners = ctx.sql.all<{ id: string; name: string; status: string }>("SELECT id, name, status FROM partners ORDER BY id");
+      const partners = ctx.sql.all<{ id: string; name: string }>("SELECT id, name FROM partners ORDER BY id");
       const fields: Record<string, string> = {};
-      for (const { id, name, status } of partners) {
+      for (const { id, name } of partners) {
         // The backup may be older than a partner's first file, so having none here proves nothing.
-        if (numbers[id] === undefined && (status !== "setup" || ctx.sql.get("SELECT 1 FROM outbound WHERE partner_id = ? LIMIT 1", id)))
+        if (numbers[id] === undefined)
           fields[`last_control_numbers.${id}`] = `Ask ${name} for the last interchange control number (ISA13) they received from you.`;
       }
       for (const id of Object.keys(numbers)) {
@@ -134,4 +140,11 @@ export function releaseSendHold(ctx: TenantContext, input: unknown = {}): void {
     }
     deleteSetting(ctx.sql, KEY);
   });
+}
+
+/** Release the hold a restore placed, and no other. */
+export function releaseRestoreHold(ctx: TenantContext, input: unknown): void {
+  requireRole(ctx, "owner");
+  if (getSendHold(ctx)?.reason !== "restore") throw conflict("no_restore_hold", "Sending is not held because of a restore.");
+  releaseSendHold(ctx, input);
 }

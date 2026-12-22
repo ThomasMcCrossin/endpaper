@@ -7,7 +7,7 @@ import { acknowledgeGroup, inboundUsageAccepted, MAX_X12_BYTES, stageInterchange
 import { type TenantContext, nowIso } from "../context.ts";
 import { cursorId, deleteSetting, pageLimit, type PageRequest, putBytes, readBytes, readSetting, sha256, toPage, writeSetting } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
-import { applyDocument, type DocumentInput, recordTransaction } from "./documents.ts";
+import { applyDocument, type DocumentInput, LaterFiled, recordTransaction } from "./documents.ts";
 import { queueAck } from "./outbound.ts";
 import { findPartnerByMailbox, getPartner, storeIdentity } from "./partners.ts";
 import { CALL_MS, openTransport, TimedOut, within } from "./transports.ts";
@@ -62,26 +62,32 @@ function findingsJson(findings: readonly Finding[]): string {
 /**
  * A supplier's live and practice sides share a mailbox and each count their files from 1, so a receipt
  * uploaded by hand can fit a file of either. Every other document names a PO, which only one of them has.
+ * Returns the practice side when only it can be meant, or the question when either can.
  */
-function eitherReceipt(ctx: TenantContext, staged: StagedFile, found: readonly Partner[]): string | null {
+function whoseReceipt(ctx: TenantContext, staged: StagedFile, found: readonly Partner[]): Partner | string | null {
   const live = found.find((p) => p.environment === "production");
   const practice = found.find((p) => p.environment === "sandbox" && p.transport.kind !== "virtual"); // the built-in one never needs an upload
   if (!live || !practice) return null;
-  const sent = (partner: Partner, gs06: string) => ctx.sql.get<{ status: string; ack_status: string }>(
-    "SELECT status, ack_status FROM outbound WHERE partner_id = ? AND kind = '850' AND gs06 = ?", partner.id, Number(gs06),
+  const sent = (partner: Partner, gs06: number) => ctx.sql.get<{ status: string; ack_status: string }>(
+    "SELECT status, ack_status FROM outbound WHERE partner_id = ? AND kind = '850' AND gs06 = ?", partner.id, gs06,
   );
+  const fits: number[] = [];
+  let either = false;
   for (const { document } of staged.transactions) {
     if (document.type !== "997" || !/^\d{1,9}$/.test(document.value.group_control)) continue;
-    const { group_control } = document.value;
-    const waiting = sent(practice, group_control);
-    if (waiting && waiting.status !== "cancelled" && waiting.ack_status === "none" && sent(live, group_control))
-      return `This receipt answers order file ${Number(group_control)}, and both ${live.name} (live) and ${practice.name} (practice) have one with that number. If it is for the practice file, dismiss it. If it is for the live one, cancel the practice file and process this again, or dismiss it and ask for a receipt marked live from their own mailbox.`;
+    const number = Number(document.value.group_control);
+    const waiting = sent(practice, number);
+    if (waiting && waiting.status !== "cancelled" && waiting.ack_status === "none") fits.push(number);
+    if (sent(live, number)) either = true;
   }
-  return null;
+  if (!fits.length) return null;
+  return either
+    ? `This receipt answers order file ${fits[0]}, and it may be for ${live.name} (live) or for ${practice.name} (practice). If it is for the practice file, dismiss it. If it is for the live one, process this file again to file it there.`
+    : practice;
 }
 
-/** Who sent a file, or why nobody can be trusted to have. */
-function route(ctx: TenantContext, staged: StagedFile, partner_id: string | undefined): Route {
+/** Who sent a file, or why nobody can be trusted to have. `told` is what a person read before asking again. */
+function route(ctx: TenantContext, staged: StagedFile, partner_id: string | undefined, told: string | null = null): Route {
   const held = (reason: string, partner: Partner | null = null): Route => ({ partner, reason });
   const interchanges = staged.groups.map((g) => g.interchange);
   if (!staged.transactions.length)
@@ -105,8 +111,9 @@ function route(ctx: TenantContext, staged: StagedFile, partner_id: string | unde
     const kind = usage === "P" ? "live" : "test";
     return held(`No trading partner is set up for ${kind} files from ${sender_id}. Add or update the partner, then process the file again.`);
   }
-  const doubt = partner_id ? null : eitherReceipt(ctx, staged, found);
-  if (doubt) return held(doubt);
+  const whose = partner_id ? null : whoseReceipt(ctx, staged, found);
+  if (typeof whose === "string") return whose === told ? { partner: found.find((p) => p.environment === "production")!, reason: null } : held(whose);
+  if (whose) return { partner: whose, reason: null };
   if (partner_id && partner_id !== partner.id)
     return held(`This file is from ${partner.name}, not the partner it was collected for. Have it put in ${partner.name}'s own mailbox and check that mailbox, or dismiss it and ask ${partner.name} to send it again.`);
   return { partner, reason: null };
@@ -160,6 +167,24 @@ async function sendAcks(ctx: TenantContext, partner: Partner | null, owed: reado
   }
 }
 
+/**
+ * Whether the first copy of a file came the wrong way and this one did not. Nothing may have been filed
+ * from the first. A dismissed file keeps its reason to be held; one that was read has none.
+ */
+function strayed(ctx: TenantContext, first: { id: string; partner_id: string | null; hold_reason: string | null }, staged: StagedFile, partner_id: string | undefined): boolean {
+  const interchange = staged.groups[0]?.interchange;
+  const was = first.partner_id;
+  if (!interchange || was === (partner_id ?? null)) return false;
+  const senders = sendersOf(ctx, interchange.sender_id, interchange.usage).map((p) => p.id);
+  if (partner_id ? !senders.includes(partner_id) : !senders.length) return false;
+  if (first.hold_reason !== null) return !(was && senders.includes(was));
+  // Read under the supplier's other side, live or practice, which knew none of its orders.
+  return !!partner_id && !ctx.sql.get(
+    `SELECT t.id FROM transactions t WHERE t.file_id = ? AND (t.status NOT IN ('held', 'dismissed')
+       OR EXISTS (SELECT 1 FROM transaction_orders o WHERE o.transaction_id = t.id)) LIMIT 1`, first.id,
+  );
+}
+
 export async function ingestFile(ctx: TenantContext, input: IngestInput): Promise<IngestResult> {
   const { bytes } = input;
   if (!bytes.length) throw new AppError(400, "empty_file", "The file is empty.");
@@ -170,14 +195,8 @@ export async function ingestFile(ctx: TenantContext, input: IngestInput): Promis
   );
   const staged = stageInterchanges(bytes);
   if (existing) {
-    // Nothing was filed from it, since it came by the wrong way, and now it is in the sender's own mailbox.
-    // A dismissed file keeps its reason; one that was filed has none.
-    const { id, status, partner_id: was } = existing;
-    const interchange = staged.groups[0]?.interchange;
-    if (existing.hold_reason !== null && input.partner_id && was !== input.partner_id && interchange) {
-      const senders = sendersOf(ctx, interchange.sender_id, interchange.usage).map((p) => p.id);
-      if (senders.includes(input.partner_id) && !(was && senders.includes(was))) return reprocess(ctx, id, input.partner_id);
-    }
+    const { id, status } = existing;
+    if (strayed(ctx, existing, staged, input.partner_id)) return reprocess(ctx, id, { partner_id: input.partner_id });
     return { file_id: id, duplicate: true, status };
   }
 
@@ -230,13 +249,18 @@ function heldFile(ctx: TenantContext, id: string): FileRow {
 
 export const reprocessFile = (ctx: TenantContext, file_id: string): Promise<IngestResult> => reprocess(ctx, file_id);
 
-/** Read a held file again, under the partner it was collected for, or `moved_to` when it has turned up there, dismissed or not. */
-async function reprocess(ctx: TenantContext, file_id: string, moved_to?: string): Promise<IngestResult> {
+/** Read a held file again, under the partner it was collected for. `moved` is where a stray, dismissed or not, has turned up since. */
+async function reprocess(ctx: TenantContext, file_id: string, moved?: { partner_id: string | undefined }): Promise<IngestResult> {
   const done = ctx.sql.tx(() => {
-    const row = moved_to ? fileRow(ctx, file_id) : heldFile(ctx, file_id);
+    const row = moved ? fileRow(ctx, file_id) : heldFile(ctx, file_id);
     const staged = stageInterchanges(readBytes(ctx.sql, file_id));
-    const collected = moved_to ?? row.partner_id ?? undefined;
-    const { partner, reason } = route(ctx, staged, collected);
+    const collected = moved ? moved.partner_id : row.partner_id ?? undefined;
+    const { partner, reason } = route(ctx, staged, collected, row.hold_reason);
+    if (moved) {
+      ctx.sql.run("UPDATE transactions SET status = 'dismissed', hold_reason = 'This file was filed again from the right mailbox.' WHERE file_id = ? AND status = 'held'", file_id);
+      ctx.sql.run("DELETE FROM invoices WHERE transaction_id IN (SELECT id FROM transactions WHERE file_id = ?)", file_id);
+      ctx.sql.run("UPDATE ack_obligations SET status = 'waived' WHERE file_id = ? AND status = 'due'", file_id);
+    }
     const status: FileStatus = reason ? "held" : "processed";
     ctx.sql.run("UPDATE files SET partner_id = ?, status = ?, hold_reason = ? WHERE id = ?", collected ?? partner?.id ?? null, status, reason, file_id);
     return { status, partner, owed: reason ? [] : fileDocuments(ctx, file_id, partner!, staged, row.received_at) };
@@ -279,49 +303,37 @@ const summary = (row: TransactionRow): EdiTransactionSummary => ({
 
 export const getTransaction = (ctx: TenantContext, id: string): EdiTransactionSummary => summary(transactionRow(ctx, id));
 
-/**
- * A later version of the same invoice or shipment may have been filed while this one waited. Say so on
- * the document before a person files the older one over it. Returns the reason the first time.
- */
-function newerFiled(ctx: TenantContext, transaction_id: string): string | null {
-  return ctx.sql.tx(() => {
-    const row = heldTransaction(ctx, transaction_id);
-    const newer = ctx.sql.get<{ id: string; received_at: string }>(
-      "SELECT id, received_at FROM transactions WHERE partner_id = ? AND st01 = ? AND reference = ? AND status = 'applied' AND st01 IN ('810', '856')",
-      row.partner_id, row.st01, row.reference,
-    );
-    if (!newer || newer.id < row.id) return null;
-    const reason = `A later version of ${row.reference}, received ${newer.received_at.slice(0, 16).replace("T", " ")} UTC, is already filed. Dismiss this older one, unless the supplier says it is the right one; accepting it now replaces the later version.`;
-    if (row.hold_reason === reason) return null;
-    ctx.sql.run("UPDATE transactions SET hold_reason = ? WHERE id = ?", reason, row.id);
-    return reason;
-  });
-}
-
 /** File a held document after a person has read its findings. Refused changes leave it as it was. */
 export function applyHeld(ctx: TenantContext, transaction_id: string): EdiTransactionSummary {
-  const newer = newerFiled(ctx, transaction_id);
-  if (newer) throw conflict("newer_filed", newer);
-  return ctx.sql.tx(() => {
-    const row = heldTransaction(ctx, transaction_id);
-    if (!["997", "855", "856", "810"].includes(row.st01))
-      throw conflict("cannot_apply", "Only an acknowledgement, shipment notice or invoice can be accepted by hand.");
-    const partner = getPartner(ctx, row.partner_id);
-    const staged = stageInterchanges(readBytes(ctx.sql, row.file_id));
-    // An accepted reuse of a control number carries "\n" + its id after the key.
-    const key = row.wire_key.replace(`\n${row.id}`, "");
-    const group = staged.groups.find((g) => g.transactions.some((t) => `${partner.id}/${t.key}` === key));
-    const tx = group?.transactions.find((t) => `${partner.id}/${t.key}` === key);
-    if (!group || !tx) throw conflict("cannot_apply", "The document could not be found in the stored file.");
+  try {
+    return ctx.sql.tx(() => fileHeld(ctx, transaction_id));
+  } catch (error) {
+    if (!(error instanceof LaterFiled)) throw error;
+    // Kept on the document, so accepting it again means they have read it.
+    ctx.sql.run("UPDATE transactions SET hold_reason = coalesce(hold_reason || ' ', '') || ? WHERE id = ?", error.message, transaction_id);
+    throw conflict("newer_filed", error.message);
+  }
+}
 
-    ctx.sql.run("DELETE FROM transactions WHERE id = ?", row.id);
-    ctx.sql.run("DELETE FROM transaction_orders WHERE transaction_id = ?", row.id);
-    ctx.sql.run("DELETE FROM invoices WHERE transaction_id = ?", row.id);
-    const result = applyDocument(ctx, { ...inputFor(row.id, row.file_id, partner, staged, group, tx, row.received_at), accept: true });
-    // Throwing rolls the deletes back.
-    if (result.status !== "applied") throw conflict("cannot_apply", result.hold_reason ?? "This document cannot be accepted.");
-    return getTransaction(ctx, row.id);
-  });
+function fileHeld(ctx: TenantContext, transaction_id: string): EdiTransactionSummary {
+  const row = heldTransaction(ctx, transaction_id);
+  if (!["997", "855", "856", "810"].includes(row.st01))
+    throw conflict("cannot_apply", "Only an acknowledgement, shipment notice or invoice can be accepted by hand.");
+  const partner = getPartner(ctx, row.partner_id);
+  const staged = stageInterchanges(readBytes(ctx.sql, row.file_id));
+  // An accepted reuse of a control number carries "\n" + its id after the key.
+  const key = row.wire_key.replace(`\n${row.id}`, "");
+  const group = staged.groups.find((g) => g.transactions.some((t) => `${partner.id}/${t.key}` === key));
+  const tx = group?.transactions.find((t) => `${partner.id}/${t.key}` === key);
+  if (!group || !tx) throw conflict("cannot_apply", "The document could not be found in the stored file.");
+
+  ctx.sql.run("DELETE FROM transactions WHERE id = ?", row.id);
+  ctx.sql.run("DELETE FROM transaction_orders WHERE transaction_id = ?", row.id);
+  ctx.sql.run("DELETE FROM invoices WHERE transaction_id = ?", row.id);
+  const result = applyDocument(ctx, { ...inputFor(row.id, row.file_id, partner, staged, group, tx, row.received_at), accept: true, told: row.hold_reason });
+  // Throwing rolls the deletes back.
+  if (result.status !== "applied") throw conflict("cannot_apply", result.hold_reason ?? "This document cannot be accepted.");
+  return getTransaction(ctx, row.id);
 }
 
 export function dismissTransaction(ctx: TenantContext, transaction_id: string): void {

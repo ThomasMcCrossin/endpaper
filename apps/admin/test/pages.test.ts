@@ -1,8 +1,8 @@
 import { describe, expect, it, onTestFinished } from "vitest";
 import {
-  ADMIN_JS, brandCss, closedStorePage, CONNECTED_PROVIDERS, countPage, errorPage, filePage, html, inboundPage, inspector, invoicesPage, loginPage, openOrdersPage, orderFormPage, orderPage, ordersPage,
-  outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, raw, receiptPage, setupPage, shipmentPage, shipmentsPage, shopOrdersPage, SETUP_STEPS, taxReviewPage, url,
-  type InspectorView, type OpenOrder, type OrderStatus, type OutboundStatus, type Receipt, type SetupState, type TaxReviewItem,
+  ADMIN_JS, backupsPage, brandCss, canSee, closedStorePage, CONNECTED_PROVIDERS, countPage, errorPage, filePage, html, inboundPage, inspector, invoicesPage, loginPage, openOrdersPage, orderFormPage, orderPage, ordersPage,
+  outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, raw, receiptPage, setupPage, shipmentPage, shipmentsPage, shopOrdersPage, SETUP_STEPS, staffKeyPage, staffMemberPage, staffPage, taxReviewPage, url,
+  type BackupStatus, type InspectorView, type OpenOrder, type OrderStatus, type OutboundStatus, type Receipt, type Role, type SetupState, type Shell, type StaffMember, type TaxReviewItem,
 } from "../src/index.ts";
 import { directory, file, order, outbound, overview, partner, setup, shell, shopOrder, view } from "./fixtures.ts";
 
@@ -17,10 +17,16 @@ const toCount = (over: Partial<OpenOrder> = {}): OpenOrder => ({
   ...over,
 });
 const receipt = (over: Partial<Receipt> = {}): Receipt => ({
-  id: "rc1", command_id: "c1", order_id: "r1", po_number: "NL-1042", order_status: "shipping", reference: null, unit_count: 3, received_at: "2026-12-21T14:05:00Z",
+  actor_id: "st1", actor_name: "Robin Example", id: "rc1", command_id: "c1", order_id: "r1", po_number: "NL-1042", order_status: "shipping", reference: null, unit_count: 3, received_at: "2026-12-21T14:05:00Z",
   lines: [{ isbn13: "9780000000019", title: "Small Harbours", quantity: 3, on_hand: 7, on_order: true, added: false, needs_review: false }], ...over,
 });
 const noForm = { values: {}, errors: {} };
+const member = (over: Partial<StaffMember> = {}): StaffMember => ({
+  id: "st1", name: "Robin Example", email: "robin@example.com", role: "associate", active: true,
+  created_at: "2026-12-21T14:05:00Z", updated_at: "2026-12-21T14:05:00Z", last_sign_in_at: null, ...over,
+});
+const copies: BackupStatus = { scheduled: false, last_at: null, last_sha256: null, last_error: null, next_at: null };
+const as = (role: Role): Shell => ({ ...shell, actor: { name: "Robin Example", role } });
 const posts = (page: string) => [...page.matchAll(/<form method="post" action="([^"]*)"/g)].map((m) => m[1]!).filter((target) => target !== "/admin/logout");
 
 /** No tag or attribute may come from data. */
@@ -80,6 +86,10 @@ describe("escaping", () => {
         lines: [{ isbn13: EVIL, title: EVIL, quantity: 1, unit_price_cents: 1, amount_cents: 1 }],
       })], next_cursor: EVIL }, { all: true }),
       setupPage(s, setup({ directory: [{ ...directory[0]!, name: EVIL, id: EVIL }] }), "suppliers", form),
+      staffPage({ ...s, actor: { name: EVIL, role: "owner" } }, [member({ id: EVIL, name: EVIL, email: EVIL })], form),
+      staffMemberPage(s, member({ id: EVIL, name: EVIL, email: EVIL }), form),
+      staffKeyPage(s, { staff: member({ name: EVIL, email: EVIL }), sign_in_key: EVIL }),
+      backupsPage(s, { status: { scheduled: true, last_at: EVIL, last_sha256: EVIL, last_error: EVIL, next_at: EVIL }, store_name: EVIL, hold: { reason: "restore", note: EVIL, since: EVIL }, form }),
     ]) expectInert(page);
   });
 
@@ -116,7 +126,17 @@ describe("outbound actions by status", () => {
     expect(page).toContain("double order");
     expect(page).toContain('name="outcome" value="resend"');
     expect(page).toContain('value="delivered"');
-    expect(page).toContain('type="checkbox" required');
+    expect(page).toContain('type="checkbox" name="confirm_not_received" value="true" required');
+  });
+
+  it.each(["queued", "manual", "failed"] as const)("asks for the supplier's word before cancelling a %s file they may have", (status) => {
+    const page = outboundDetailPage(shell, outbound({ status, may_have_arrived: true }), view());
+    expect(page).toContain('name="confirm_not_received" value="true" required');
+    expect(page).toMatch(/the supplier may (already )?have/i);
+    expect(page).not.toContain("certainly did not arrive");
+    expect(posts(page)).toContain("/admin/edi/outbound/o1/cancel");
+    expect(posts(page).includes("/admin/edi/outbound/o1/delivered")).toBe(status !== "failed");
+    expect(outboundDetailPage(shell, outbound({ status }), view())).not.toContain("confirm_not_received");
   });
 });
 
@@ -165,6 +185,17 @@ describe("order, partner, file and hold actions", () => {
     expect(one.match(/name="order_ids"/g)).toHaveLength(1);
     expect(one).toContain("?partner_id=p1&amp;cursor=c2");
     expect(ordersPage(shell, { items, next_cursor: null }, {}, [partner()])).not.toContain("order_ids");
+    expect(one).not.toContain("confirm_not_received");
+  });
+
+  it("asks about a draft the supplier may already have, wherever it can be prepared", () => {
+    const draft = order({ status: "draft", may_have_been_sent: true });
+    const list = ordersPage(shell, { items: [draft, order({ id: "r2", status: "draft" })], next_cursor: null }, { partner_id: "p1" }, [partner()]);
+    expect(list.match(/May have been sent<\/span>/g)).toHaveLength(1);
+    expect(list).toContain('name="confirm_not_received" value="true"');
+    const page = orderPage(shell, draft);
+    expect(page).toContain('name="confirm_not_received" value="true" required');
+    expect(posts(page).filter((target) => target === "/admin/edi/orders/freeze")).toHaveLength(1);
   });
 });
 
@@ -428,7 +459,7 @@ describe("public pages", () => {
   it("gives the error page's fixed text in both languages", () => {
     const page = errorPage({ status: 404, title: "Page not found", message: "Gone.", store_name: "Northern Leaf Books" });
     expect(page).toContain('<span lang="fr-CA">Erreur 404</span>');
-    expect(page).toContain('<span lang="en-CA">Back to the overview</span> · <span lang="fr-CA">Retour');
+    expect(page).toContain('<span lang="en-CA">Back to the start page</span> · <span lang="fr-CA">Retour');
   });
 });
 
@@ -505,7 +536,7 @@ describe("inspector and shipments", () => {
   });
 
   it("nests cartons and survives a looping pack graph", () => {
-    const base = { transaction_id: "t2", partner_id: "p1", partner_name: "Maple", shipment_id: "SHP-1", ship_date: null, carton_count: 1, unit_count: 3, received_at: "2026-12-18T10:00:00Z" };
+    const base = { transaction_id: "t2", partner_id: "p1", partner_name: "Maple", environment: "sandbox" as const, shipment_id: "SHP-1", ship_date: null, carton_count: 1, unit_count: 3, received_at: "2026-12-18T10:00:00Z" };
     const nested = shipmentPage(shell, { ...base, packs: [
       { hl: 1, parent_hl: null, kind: "shipment", sscc: null, items: [] },
       { hl: 2, parent_hl: 1, kind: "carton", sscc: "000000000000000018", items: [{ isbn13: "9780000000019", po_number: "NL-1042", quantity: 3, ordered: false }] },
@@ -513,6 +544,7 @@ describe("inspector and shipments", () => {
       { hl: 4, parent_hl: 3, kind: "carton", sscc: "LOOP-B", items: [] },
     ] });
     expect(nested).toContain("000000000000000018");
+    expect(nested).toContain('class="env sandbox"');
     expect(nested).toContain("Not on the order");
     expect(nested.match(/LOOP-A/g)).toHaveLength(1);
     expect(nested.match(/LOOP-B/g)).toHaveLength(1);
@@ -520,5 +552,91 @@ describe("inspector and shipments", () => {
 
   it("ships a script that parses", () => {
     expect(() => new Function(ADMIN_JS)).not.toThrow();
+  });
+});
+
+describe("roles", () => {
+  const links = (role: Role) => [...overviewPage(as(role), overview()).split("</nav>")[0]!.matchAll(/<li><a href="([^"]*)"/g)].map((m) => m[1]);
+  const ownerOnly = ["/admin/edi/partners", "/admin/books", "/admin/staff", "/admin/backups", "/admin/setup/profile"];
+
+  it("ranks roles", () => {
+    expect([canSee(as("owner"), "associate"), canSee(as("manager"), "manager"), canSee(as("manager"), "owner"), canSee(as("associate"), "manager")]).toEqual([true, true, false, false]);
+  });
+
+  it("shows owner pages to the owner only, and who is signed in", () => {
+    expect(links("owner")).toEqual(expect.arrayContaining(ownerOnly));
+    expect(links("owner").slice(-5)).toEqual(["/admin/shop/orders", "/admin/books", "/admin/staff", "/admin/backups", "/admin/setup/profile"]);
+    for (const role of ["manager", "associate"] as const) for (const href of ownerOnly) expect(links(role)).not.toContain(href);
+    expect(overviewPage(as("associate"), overview())).toContain('<p class="muted">Robin Example</p><button>Sign out');
+    expect(staffPage({ ...shell, path: "/admin/staff/st1" }, [], noForm)).toMatch(/href="\/admin\/staff" aria-current="page"/);
+    expect(backupsPage({ ...shell, path: "/admin/backups" }, { status: copies, store_name: "Northern Leaf Books", hold: null, form: noForm })).toMatch(/href="\/admin\/backups" aria-current="page"/);
+    expect(overviewPage({ ...as("manager"), published: false }, overview())).not.toContain("not published");
+    expect(overviewPage({ ...as("owner"), published: false }, overview())).toContain("not published");
+  });
+
+  it("hides preparing, releasing and dealing with held files from associates", () => {
+    const held = file({ status: "held" });
+    held.transactions[0]!.status = "held";
+    for (const page of [
+      orderPage(as("associate"), order({ status: "rejected" })),
+      outboundDetailPage(as("associate"), outbound(), view()),
+      outboundDetailPage(as("associate"), outbound({ status: "unknown" }), view()),
+      filePage(as("associate"), held, view()),
+      inboundPage(as("associate"), { items: [], next_cursor: null }),
+      ordersPage(as("associate"), { items: [order({ status: "draft" })], next_cursor: null }, { partner_id: "p1" }, [partner()]),
+    ]) expect(posts(page)).toEqual([]);
+    expect(posts(orderPage(as("associate"), order({ status: "draft" })))).toEqual(["/admin/edi/orders/r1/delete"]);
+    expect(posts(orderPage(as("manager"), order({ status: "draft" })))).toContain("/admin/edi/orders/freeze");
+    expect(posts(filePage(as("manager"), held, view()))).toHaveLength(6);
+  });
+
+  it("keeps overview controls to the roles that may use them", () => {
+    const restore = overview({ hold: { reason: "restore", note: "Restored", since: "2026-12-21T00:00:00Z" } });
+    const stopped = overview({ hold: { reason: "operator", note: "Stocktake", since: "2026-12-21T00:00:00Z" } });
+    expect(posts(overviewPage(as("owner"), restore))).toContain("/admin/edi/restore-hold/release");
+    expect(posts(overviewPage(as("manager"), restore))).not.toContain("/admin/edi/restore-hold/release");
+    expect(overviewPage(as("manager"), restore)).toContain("The owner must release this");
+    expect(posts(overviewPage(as("manager"), stopped))).toContain("/admin/edi/hold/release");
+    expect(posts(overviewPage(as("associate"), stopped))).not.toContain("/admin/edi/hold/release");
+    expect(posts(overviewPage(as("manager"), overview()))).toContain("/admin/edi/flush");
+    expect(posts(overviewPage(as("associate"), overview()))).toEqual(["/admin/edi/hold"]);
+    expect(overviewPage(as("owner"), overview())).toContain('href="/admin/edi/partners/p1"');
+    expect(overviewPage(as("manager"), overview())).not.toContain('href="/admin/edi/partners/p1"');
+  });
+
+  it("says who made an order and counted a delivery", () => {
+    expect(orderPage(shell, order())).toContain("<dt>Created by</dt><dd>Robin Example</dd>");
+    expect(orderPage(shell, order({ actor_name: null }))).toContain("<dt>Created by</dt><dd>Not recorded</dd>");
+    expect(receiptPage(shell, receipt())).toContain("<dt>Counted by</dt><dd>Robin Example</dd>");
+    expect(receiptPage(shell, receipt({ actor_name: null }))).toContain("<dt>Counted by</dt><dd>Not recorded</dd>");
+  });
+});
+
+describe("staff and backups", () => {
+  it("adds, edits and offers only the sign-in actions that apply", () => {
+    expect(posts(staffPage(shell, [member()], noForm))).toEqual(["/admin/staff"]);
+    expect(staffPage(shell, [member()], noForm)).toContain('href="/admin/staff/st1"');
+    expect(posts(staffMemberPage(shell, member(), noForm))).toEqual(["/admin/staff/st1", "/admin/staff/st1/reset-key", "/admin/staff/st1/deactivate"]);
+    expect(posts(staffMemberPage(shell, member({ active: false }), noForm))).toEqual(["/admin/staff/st1", "/admin/staff/st1/activate"]);
+  });
+
+  it("shows a new key and how to use it", () => {
+    const page = staffKeyPage(shell, { staff: member(), sign_in_key: "synthetic-key-123" });
+    expect(page).toContain('<code class="hash">synthetic-key-123</code>');
+    expect(page).toContain("not shown again");
+    expect(page).toContain("/admin/login");
+  });
+
+  it("downloads, and restores only with a file and the store name", () => {
+    const page = backupsPage(shell, { status: copies, store_name: "Northern Leaf Books", hold: null, form: noForm });
+    expect(page).toContain('href="/api/admin/backup/export"');
+    expect(page).toContain("keeps no scheduled copies");
+    expect(page).toContain('<form method="post" action="/admin/backups/restore" class="form" novalidate enctype="multipart/form-data">');
+    expect(page).toContain('name="file" type="file"');
+    expect(page).toContain('name="confirm"');
+    expect(page).toContain("20 MB");
+    const held = backupsPage(shell, { status: { ...copies, scheduled: true }, store_name: "Northern Leaf Books", hold: { reason: "restore", note: "Restored", since: "2026-12-21T00:00:00Z" }, form: noForm });
+    expect(held).toContain('href="/admin/edi"');
+    expect(held).not.toContain("keeps no scheduled copies");
   });
 });

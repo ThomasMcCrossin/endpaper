@@ -2,6 +2,8 @@
 import { AppError } from "./errors.ts";
 
 export const MAX_FORM_BYTES = 1_000_000;
+/** A backup sent through the admin page. A form is copied as it is read, so larger ones go to the API. */
+export const MAX_RESTORE_FORM_BYTES = 20_000_000;
 export const MAX_UPLOAD_BYTES = 8_200_000; // one full-size interchange and its multipart wrapping
 
 const SECURITY_HEADERS: Record<string, string> = {
@@ -23,9 +25,9 @@ export const seeOther = (location: string): Response => new Response(null, { sta
 export const errorJson = (error: AppError): Response =>
   json({ error: { code: error.code, message: error.message, fields: error.fields } }, error.status);
 
-/** Read a body without trusting content-length. */
-export async function readBody(request: Request, limit: number): Promise<Uint8Array> {
-  if (!request.body) return new Uint8Array();
+/** Read a body without trusting content-length, in the pieces it arrived in. */
+export async function readChunks(request: Request, limit: number): Promise<Uint8Array[]> {
+  if (!request.body) return [];
   const tooLarge = () => new AppError(413, "too_large", `The request is larger than ${Math.floor(limit / 1_000_000) || 1} MB.`);
   if (Number(request.headers.get("content-length") ?? 0) > limit) throw tooLarge();
   const chunks: Uint8Array[] = [];
@@ -38,7 +40,12 @@ export async function readBody(request: Request, limit: number): Promise<Uint8Ar
     if (size > limit) { await reader.cancel(); throw tooLarge(); }
     chunks.push(value);
   }
-  const out = new Uint8Array(size);
+  return chunks;
+}
+
+export async function readBody(request: Request, limit: number): Promise<Uint8Array> {
+  const chunks = await readChunks(request, limit);
+  const out = new Uint8Array(chunks.reduce((sum, chunk) => sum + chunk.length, 0));
   let at = 0;
   for (const chunk of chunks) { out.set(chunk, at); at += chunk.length; }
   return out;

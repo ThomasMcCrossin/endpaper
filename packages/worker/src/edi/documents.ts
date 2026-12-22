@@ -23,6 +23,8 @@ export interface DocumentInput {
   framing: Finding[];
   /** A person has read the content findings and wants the document filed anyway. */
   accept?: boolean;
+  /** Why the document was held: what that person read. */
+  told?: string | null;
 }
 export interface DocumentResult { status: TransactionStatus; hold_reason: string | null }
 
@@ -206,7 +208,7 @@ function repeats855(ctx: TenantContext, input: DocumentInput, orders: Iterable<O
   return [...orders].every((order) => {
     const latest = ctx.sql.get<Filed>(
       `SELECT t.id, t.file_id, t.wire_key, t.received_at FROM transaction_orders o CROSS JOIN transactions t ON t.id = o.transaction_id
-       WHERE o.order_id = ? AND t.st01 = '855' AND t.status = 'applied' ORDER BY o.transaction_id DESC LIMIT 1`, order.id,
+       WHERE o.order_id = ? AND t.st01 = '855' AND t.status = 'applied' ORDER BY t.received_at DESC, t.id DESC LIMIT 1`, order.id,
     );
     return latest !== null && filedContent(ctx, input, latest) === said;
   });
@@ -355,6 +357,29 @@ function writeInvoice(ctx: TenantContext, input: DocumentInput, invoice: Edi810,
 const DAMAGED = "This document arrived damaged: its segment counts or control numbers do not match. Ask the supplier to send it again.";
 const VERSION = "This document is in an X12 version the store cannot read. Ask the supplier to send it as 004010.";
 const REUSED = "The supplier reused a control number: this differs from a document already filed under it. Accept it if it is a new document, or dismiss it.";
+/** Thrown when a person accepts a document over a later one without having been told of it. */
+export class LaterFiled extends Error {}
+
+/**
+ * A document that waited, or first came to the wrong mailbox, may be older than one filed since. Returns
+ * what a person must read before it takes that one's place, and stops an acceptance made without reading it.
+ */
+function laterFiled(input: DocumentInput, what: string, later: { received_at: string } | null): string | null {
+  if (!later || later.received_at <= input.received_at) return null;
+  const said = `A later ${what}, received ${later.received_at.slice(0, 16).replace("T", " ")} UTC, is already filed. Dismiss this older one, unless the supplier says it is the right one; accepting it puts it in place of the later one.`;
+  if (input.accept && !input.told?.includes(said)) throw new LaterFiled(said);
+  return said;
+}
+
+/** When the last receipt filed for any of these orders arrived. */
+function lastReceipt(ctx: TenantContext, orders: readonly Order[]): { received_at: string } | null {
+  const times = orders.flatMap((order) => ctx.sql.get<{ received_at: string | null }>(
+    `SELECT max(t.received_at) AS received_at FROM transaction_orders o CROSS JOIN transactions t ON t.id = o.transaction_id
+     WHERE o.order_id = ? AND t.st01 = '997' AND t.status = 'applied'`, order.id,
+  )?.received_at ?? []);
+  return times.length ? { received_at: times.reduce((max, at) => (at > max ? at : max)) } : null;
+}
+
 const CANCELLED_FILE = "This acknowledges an order file you cancelled, so the supplier may be filling an order the store thinks was never sent. Ask them before sending it again, then dismiss this.";
 
 /** Name what an 810 that is not billed appears to be, from BIG07 and BIG08. */
@@ -378,8 +403,9 @@ function applyAck(ctx: TenantContext, input: DocumentInput, findings: Finding[],
   }
   const orders = ctx.sql.all<Order & { st02: string | null }>("SELECT id, po_number, outbound_id, st02 FROM orders WHERE outbound_id = ?", row.id);
   const poNumbers = orders.map((o) => o.po_number);
+  const later = row.status === "cancelled" ? null : laterFiled(input, "receipt for this order file", lastReceipt(ctx, orders));
   const doubts = row.status === "cancelled" ? [CANCELLED_FILE]
-    : input.accept ? [] : [reused ? REUSED : null, neverSent(ctx, row.id) ? unsent(poNumbers) : null].filter((d) => d !== null);
+    : input.accept ? [] : [reused ? REUSED : null, neverSent(ctx, row.id) ? unsent(poNumbers) : null, later].filter((d) => d !== null);
   if (doubts.length) {
     const result: DocumentResult = { status: "held", hold_reason: doubts.join(" ") };
     recordTransaction(ctx, input, result, reference, poNumbers, findings);
@@ -472,6 +498,8 @@ export function applyDocument(ctx: TenantContext, input: DocumentInput): Documen
 
   const waiting = [...orders.values()].filter((o) => o.outbound_id !== null && neverSent(ctx, o.outbound_id));
   const doubts = [reused ? REUSED : null, draftDoubt, waiting.length ? unsent(waiting.map((o) => o.po_number)) : null];
+  // An older acknowledgement does no harm: the newest answer for each book stands.
+  if (doc.type !== "855") doubts.push(laterFiled(input, doc.type === "810" ? `version of invoice ${reference}` : `notice for shipment ${reference}`, filed));
   const notes: Finding[] = [];
   if (filed) {
     const what = doc.type === "810" ? "invoice" : "shipment";

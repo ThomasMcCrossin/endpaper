@@ -589,10 +589,13 @@ describe("a server that never answers a send", () => {
     expect(vi.getTimerCount()).toBe(0);
     expect(getOutbound(ctx, stuck.id)).toMatchObject({ status: "unknown", last_error: expect.stringContaining("did not answer in time") });
     expect(getOutbound(ctx, waiting.id)).toMatchObject({ status: "queued", attempts: 0 });
+    // A restore must not start while the file could still arrive.
+    expect(ctx.running.size).toBe(1);
 
     remote.state.mode = "ok";
     remote.release();
     for (let i = 0; i < 5; i += 1) await turn();
+    expect(ctx.running.size).toBe(0);
     expect([...remote.state.files.keys()]).toEqual([expect.stringMatching(/\.partial$/)]);
     expect([...remote.state.files.keys()].filter((name) => !name.endsWith(".partial"))).toEqual([]);
     expect(getOutbound(ctx, stuck.id).status).toBe("unknown");

@@ -1,5 +1,6 @@
 // Stored credentials. Each tenant gets its own key from the deployment key, and each value is bound
 // to its tenant and name, so a row copied elsewhere will not open.
+import { requireRole } from "./auth.ts";
 import { type TenantContext, nowIso, type Vault } from "./context.ts";
 import { AppError } from "./errors.ts";
 
@@ -41,10 +42,14 @@ const unavailable = (): AppError =>
 export async function sealCredential(ctx: TenantContext, name: string, plaintext: string): Promise<() => void> {
   if (!ctx.vault) throw unavailable();
   const { iv, ciphertext } = await ctx.vault.seal(name, plaintext);
-  return () => ctx.sql.run(
-    "INSERT INTO credentials (name, iv, ciphertext, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (name) DO UPDATE SET iv = excluded.iv, ciphertext = excluded.ciphertext, updated_at = excluded.updated_at",
-    name, iv, ciphertext, nowIso(ctx),
-  );
+  return () => {
+    // Sealing waits, and the owner's access may have been taken away meanwhile.
+    requireRole(ctx, "owner");
+    ctx.sql.run(
+      "INSERT INTO credentials (name, iv, ciphertext, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT (name) DO UPDATE SET iv = excluded.iv, ciphertext = excluded.ciphertext, updated_at = excluded.updated_at",
+      name, iv, ciphertext, nowIso(ctx),
+    );
+  };
 }
 
 export async function readCredential(ctx: TenantContext, name: string): Promise<string | null> {

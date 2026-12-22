@@ -1,6 +1,6 @@
 // Counting a delivery into stock. Only a person's count moves stock: a shipping notice says what should
 // be in the box, so it is shown as a hint and never added.
-import type { OpenOrder, OpenOrderLine, OrderStatus, Page, Receipt, ReceiptLine, ReceivingResult } from "@endpaper/admin";
+import type { OpenOrder, OpenOrderLine, OrderStatus, Page, Receipt, ReceiptLine, ReceivingResult, Stamp } from "@endpaper/admin";
 import { normalizeIsbn } from "@endpaper/edi";
 import { MAX_UNIT_CENTS } from "@endpaper/pos/sale";
 import { z } from "zod";
@@ -8,7 +8,7 @@ import { addStock, getItem, putItem } from "./catalogue/items.ts";
 import { nowIso, type TenantContext } from "./context.ts";
 import { cursorId, type PageRequest, pageLimit, toPage } from "./db/store.ts";
 import { orderLines, type OrderRow, readOrderRow } from "./edi/orders.ts";
-import { invalid, parseInput } from "./edi/partners.ts";
+import { getPartner, invalid, parseInput } from "./edi/partners.ts";
 import { lineProgress, receivedCopies, recomputeOrder, substitutesToCome } from "./edi/reconcile.ts";
 import { AppError, conflict, notFound } from "./errors.ts";
 
@@ -56,8 +56,9 @@ function summed(lines: readonly CountLine[]): (CountLine & { at: number })[] {
 }
 
 /** Refuse an order whose books cannot be on a shelf yet, or are all there already. */
-function receivable(order: OrderRow): OrderRow {
+function receivable(ctx: TenantContext, order: OrderRow): OrderRow {
   const po = `PO ${order.po_number}`;
+  if (getPartner(ctx, order.partner_id).environment === "sandbox") throw conflict("practice_order", `${po} is a practice order, so no books are coming. Record books that did come as a delivery without an order.`);
   if (order.status === "draft" || order.status === "frozen") throw conflict("order_not_sent", `${po} has not gone to the supplier. Send it, or mark its file delivered, first.`);
   if (order.status === "complete") throw conflict("order_complete", `${po} is complete. Record extra copies as a delivery without an order.`);
   if (order.status === "rejected") throw conflict("order_rejected", `The supplier rejected ${po}, so nothing can be counted against it. Record books that came anyway as a delivery without an order.`);
@@ -68,6 +69,10 @@ function receivable(order: OrderRow): OrderRow {
 const listPrice = (order: OrderRow | null, line: { price_basis: "SR" | "NT"; unit_price_cents: number } | undefined): number | null =>
   line && line.price_basis === "SR" && order?.currency === "CAD" ? line.unit_price_cents : null;
 
+/** The stamp is read from its columns: receipts stored before staff sign-in have none in their JSON. */
+type StoredReceipt = Stamp & { result: string };
+const receiptOf = ({ result, actor_id, actor_name }: StoredReceipt): Receipt => ({ ...(JSON.parse(result) as Receipt), actor_id, actor_name });
+
 /** Add the counted copies to stock, once for each `command_id`. Everything is written or nothing is. */
 export function receiveCount(ctx: TenantContext, input: unknown): ReceivingResult {
   if (Array.isArray((input as { lines?: unknown } | null)?.lines) && !(input as { lines: unknown[] }).lines.length) throw invalid("lines", NOTHING_COUNTED);
@@ -75,12 +80,12 @@ export function receiveCount(ctx: TenantContext, input: unknown): ReceivingResul
   const body = stable(data);
   return ctx.sql.tx((): ReceivingResult => {
     // A replay is answered before the order is looked at: the first count may have completed it.
-    const stored = ctx.sql.get<{ body: string; result: string }>("SELECT body, result FROM receipts WHERE command_id = ?", data.command_id);
+    const stored = ctx.sql.get<StoredReceipt & { body: string }>("SELECT body, result, actor_id, actor_name FROM receipts WHERE command_id = ?", data.command_id);
     if (stored) {
       if (stored.body !== body) throw conflict("idempotency_conflict", "This form was already used for a different count, so nothing was added. Start a new count.");
-      return { status: "already_recorded", receipt: JSON.parse(stored.result) as Receipt };
+      return { status: "already_recorded", receipt: receiptOf(stored) };
     }
-    const order = data.order_id === undefined ? null : receivable(readOrderRow(ctx, data.order_id));
+    const order = data.order_id === undefined ? null : receivable(ctx, readOrderRow(ctx, data.order_id));
     const ordered = new Map((order ? orderLines(ctx, order.id) : []).map((line) => [line.isbn13, line]));
 
     // Every new book is checked before anything is written, so all the problems are reported together.
@@ -118,10 +123,11 @@ export function receiveCount(ctx: TenantContext, input: unknown): ReceivingResul
       id: ctx.id("rc"), command_id: data.command_id, order_id: order?.id ?? null, po_number: order?.po_number ?? null,
       order_status: order ? readOrderRow(ctx, order.id).status : null, reference: data.reference,
       unit_count: lines.reduce((sum, line) => sum + line.quantity, 0), lines, received_at: nowIso(ctx),
+      actor_id: ctx.actor?.id ?? null, actor_name: ctx.actor?.name ?? null,
     };
     ctx.sql.run(
-      "INSERT INTO receipts (id, command_id, order_id, body, result, received_at) VALUES (?, ?, ?, ?, ?, ?)",
-      receipt.id, receipt.command_id, receipt.order_id, body, JSON.stringify(receipt), receipt.received_at,
+      "INSERT INTO receipts (id, command_id, order_id, body, result, received_at, actor_id, actor_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      receipt.id, receipt.command_id, receipt.order_id, body, JSON.stringify(receipt), receipt.received_at, receipt.actor_id, receipt.actor_name,
     );
     return { status: "recorded", receipt };
   });
@@ -169,11 +175,11 @@ function openOrder(ctx: TenantContext, row: NamedOrderRow): OpenOrder {
   };
 }
 
-/** Orders with copies still to count, newest first. */
+/** Orders with copies still to count, newest first. No books come from a practice supplier. */
 export function listOpenOrders(ctx: TenantContext, request: PageRequest = {}): Page<OpenOrder> {
   const limit = pageLimit({ limit: request.limit ?? 20 });
   const rows = ctx.sql.all<NamedOrderRow>(
-    `${NAMED} INDEXED BY orders_receivable WHERE ${RECEIVABLE_SQL} AND id < ? ORDER BY id DESC LIMIT ?`,
+    `${NAMED} INDEXED BY orders_receivable WHERE ${RECEIVABLE_SQL} AND id < ? AND partner_id NOT IN (SELECT id FROM partners WHERE environment = 'sandbox') ORDER BY id DESC LIMIT ?`,
     cursorId(request), limit + 1,
   );
   return toPage(rows, limit, (row) => openOrder(ctx, row));
@@ -182,12 +188,12 @@ export function listOpenOrders(ctx: TenantContext, request: PageRequest = {}): P
 export function getOpenOrder(ctx: TenantContext, id: string): OpenOrder {
   const row = ctx.sql.get<NamedOrderRow>(`${NAMED} WHERE id = ?`, id);
   if (!row) throw notFound("The purchase order");
-  receivable(row);
+  receivable(ctx, row);
   return openOrder(ctx, row);
 }
 
 export function getReceipt(ctx: TenantContext, id: string): Receipt {
-  const row = ctx.sql.get<{ result: string }>("SELECT result FROM receipts WHERE id = ?", id);
+  const row = ctx.sql.get<StoredReceipt>("SELECT result, actor_id, actor_name FROM receipts WHERE id = ?", id);
   if (!row) throw notFound("The receipt");
-  return JSON.parse(row.result) as Receipt;
+  return receiptOf(row);
 }

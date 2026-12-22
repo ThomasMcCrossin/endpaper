@@ -25,7 +25,8 @@ describe("receiving deliveries in the Workers runtime", () => {
   const open = async (): Promise<any[]> => ok(await store.get("/receiving/open")).items;
 
   const supplier = async (san: string, name: string, kind: "manual" | "virtual"): Promise<string> => {
-    const { id } = ok(await store.post("/edi/partners/new", { name, san, environment: "sandbox", transport: { kind } }));
+    const { id } = ok(await store.post("/edi/partners/new", { name, san, environment: kind === "virtual" ? "sandbox" : "production", transport: { kind } }));
+    if (kind !== "virtual") ok(await store.post(`/edi/partners/${id}/confirm-san`));
     ok(await store.post(`/edi/partners/${id}/activate`));
     return id;
   };
@@ -113,7 +114,7 @@ describe("receiving deliveries in the Workers runtime", () => {
     expect(await page(NEW)).toContain("In stock: 3");
   });
 
-  it("shows what a shipping notice expects without moving stock until it is counted", async () => {
+  it("never puts a practice supplier's books on the shelf, whatever its documents say", async () => {
     const order = await draft(virtual, "NL-3003", [line(A, "Tides of Fundy", 4), line(B, "Snowbound", 2, 1999)]);
     await send(virtual, order);
     const before = { stock: await stock(), a: await page(A), b: await page(B) };
@@ -122,17 +123,12 @@ describe("receiving deliveries in the Workers runtime", () => {
     const noticed = ok(await store.get(`/edi/orders/${order}`));
     expect(noticed.status).toBe("invoiced");
     expect(noticed.documents.map((d: any) => d.st01)).toEqual(expect.arrayContaining(["855", "856", "810"]));
-    expect(ok(await store.get(`/receiving/open/${order}`))).toMatchObject({
-      expected: 6, received: 0, outstanding: 6,
-      lines: [{ isbn13: A, expected: 4, received: 0 }, { isbn13: B, expected: 2, received: 0 }],
-    });
+    expect((await open()).map((o) => o.id)).not.toContain(order);
+    const refused = await store.post("/receiving", { command_id: "count-0004", order_id: order, lines: [{ isbn13: A, quantity: 4 }, { isbn13: B, quantity: 2 }] });
+    expect([refused.status, refused.body.error.code]).toEqual([409, "practice_order"]);
     expect({ stock: await stock(), a: await page(A), b: await page(B) }).toEqual(before);
-
-    ok(await store.post("/receiving", { command_id: "count-0004", order_id: order, lines: [{ isbn13: A, quantity: 4 }, { isbn13: B, quantity: 2 }] }));
-    expect(await stock()).toMatchObject({ [A]: 10, [B]: 4 });
-    expect(await page(A)).toContain("In stock: 10");
-    expect(ok(await store.get(`/edi/orders/${order}`))).toMatchObject({ status: "complete", exceptions: [] });
-    expect(ok(await store.get("/edi/invoices")).items).toMatchObject([{ po_numbers: ["NL-3003"], match: "matched" }]);
+    expect(ok(await store.get("/edi/shipments")).items).toMatchObject([{ environment: "sandbox" }]);
+    expect(ok(await store.get("/edi/invoices")).items).toMatchObject([{ po_numbers: ["NL-3003"], match: "matched", environment: "sandbox" }]);
   });
 
   it("needs the key, keeps stores apart and refuses an order that was never sent", async () => {

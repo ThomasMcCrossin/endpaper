@@ -209,7 +209,21 @@ const V4 = [
   ) WITHOUT ROWID`,
 ];
 
-export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4];
+const V5 = [
+  // People who sign in with their own key. Nobody is deleted, so a record's actor can always be looked up.
+  // `key_hash` is null for someone who has no working key.
+  `CREATE TABLE staff (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL COLLATE NOCASE UNIQUE, role TEXT NOT NULL, active INTEGER NOT NULL,
+    key_hash TEXT UNIQUE, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_sign_in_at TEXT
+  ) WITHOUT ROWID`,
+  // Null is the owner key.
+  `ALTER TABLE sessions ADD COLUMN staff_id TEXT`,
+  `CREATE INDEX sessions_staff ON sessions (staff_id) WHERE staff_id IS NOT NULL`,
+  // Who wrote each record, with their name as it was then. Null on records from before staff sign-in.
+  ...["orders", "receipts", "sales"].flatMap((table) => [`ALTER TABLE ${table} ADD COLUMN actor_id TEXT`, `ALTER TABLE ${table} ADD COLUMN actor_name TEXT`]),
+];
+
+export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5];
 
 export function migrate(sql: Sql): void {
   sql.run("CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");

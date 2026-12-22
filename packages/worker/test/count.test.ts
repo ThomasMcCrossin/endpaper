@@ -5,7 +5,7 @@ import { writeSetting } from "../src/db/store.ts";
 import { ingestFile } from "../src/edi/inbound.ts";
 import { createOrder, getOrder } from "../src/edi/orders.ts";
 import { freezeOrders, releaseOutbound } from "../src/edi/outbound.ts";
-import { activatePartner, createPartner } from "../src/edi/partners.ts";
+import { activatePartner, confirmSan, createPartner } from "../src/edi/partners.ts";
 import { recomputeOrder } from "../src/edi/reconcile.ts";
 import { AppError } from "../src/errors.ts";
 import { formTree } from "../src/http.ts";
@@ -21,7 +21,8 @@ async function setup() {
     store_name: "Northern Leaf Books", legal_name: "Northern Leaf Books", san: "1000012", mailbox_id: "S1000012",
     province: "NS", timezone: "America/Halifax", contact_email: "orders@example.com",
   });
-  const made = await createPartner(ctx, { name: "Maple Book Distribution", san: "2000024", environment: "sandbox", transport: { kind: "manual" } });
+  const made = await createPartner(ctx, { name: "Maple Book Distribution", san: "2000024", environment: "production", transport: { kind: "manual" } });
+  confirmSan(ctx, made.id);
   const partner = await activatePartner(ctx, made.id);
   let number = 0;
   const draft = (lines: [string, number][], more: object = {}) => createOrder(ctx, {
@@ -210,7 +211,8 @@ describe("counting a delivery", () => {
     const practice = new VirtualPartnerTransport({ now: () => ctx.now() });
     await practice.put({ filename: "850.edi", payload: new TextEncoder().encode(onlyA) });
     const notice = (await practice.list()).find((object) => object.document_type === "856")!;
-    await ingestFile(ctx, { bytes: await practice.get(notice.id), filename: "856.edi", source: "upload" });
+    const live = new TextDecoder().decode(await practice.get(notice.id)).replace(/^(ISA(?:\*[^*]*){14}\*)T/, "$1P");
+    await ingestFile(ctx, { bytes: new TextEncoder().encode(live), filename: "856.edi", source: "upload" });
 
     expect(getOpenOrder(ctx, id)).toMatchObject({
       status: "shipping", expected: 2, received: 0, outstanding: 3, shipments: [{ carton_count: 1 }],
@@ -270,5 +272,49 @@ describe("counting a delivery", () => {
     expect(countInput(formTree(form))).toEqual({ command_id: "c1", order_id: "po_1", lines: [...counted, { isbn13: A, quantity: undefined }] });
     form.delete("order_id");
     expect(countInput(formTree(form)).lines).toEqual([counted[0], { isbn13: C, quantity: undefined }, counted[1], { isbn13: A, quantity: undefined }]);
+  });
+});
+
+describe("who counted", () => {
+  const robin = { id: "staff_1", name: "Robin Example", role: "associate" } as const;
+  const sam = { id: "staff_2", name: "Sam Example", role: "manager" } as const;
+  const stamp = { actor_id: "staff_1", actor_name: "Robin Example" };
+  const nobody = { actor_id: null, actor_name: null };
+
+  it("stamps a receipt and keeps the first person on a replay", async () => {
+    const { ctx } = await setup();
+    add(ctx, A);
+    const input = { command_id: "stamped", lines: [{ isbn13: A, quantity: 1 }] };
+    const first = receiveCount({ ...ctx, actor: robin }, input);
+    expect(first.receipt).toMatchObject(stamp);
+    expect(receiveCount({ ...ctx, actor: sam }, input)).toMatchObject({ status: "already_recorded", receipt: stamp });
+    expect(getReceipt(ctx, first.receipt.id)).toMatchObject(stamp);
+  });
+
+  it("gives nulls when nobody is signed in, and for receipts stored without the fields", async () => {
+    const { ctx } = await setup();
+    add(ctx, A);
+    const input = { command_id: "unstamped", lines: [{ isbn13: A, quantity: 1 }] };
+    const { receipt } = receiveCount({ ...ctx, actor: null }, input);
+    expect(receipt).toMatchObject(nobody);
+    ctx.sql.run("UPDATE receipts SET result = json_remove(result, '$.actor_id', '$.actor_name') WHERE id = ?", receipt.id);
+    expect(getReceipt(ctx, receipt.id)).toMatchObject(nobody);
+    expect(receiveCount(ctx, input).receipt).toMatchObject(nobody);
+  });
+});
+
+describe("a practice order", () => {
+  it("brings no books, so it is not listed and cannot be counted", async () => {
+    const { ctx, sent } = await setup();
+    const real = sent([[A, 1]]);
+    const made = await createPartner(ctx, { name: "Practice", san: "2000024", environment: "sandbox", transport: { kind: "virtual" } });
+    const practice = Array.from({ length: 3 }, (_, i) => sent([[A, 5]], { partner_id: made.id, po_number: `TRY-${i}` }));
+    expect(listOpenOrders(ctx, { limit: 1 })).toMatchObject({ items: [{ id: real }], next_cursor: null });
+    const before = written(ctx);
+    for (const run of [() => getOpenOrder(ctx, practice[0]!), () => count(ctx, [{ isbn13: A, quantity: 5 }], { order_id: practice[0] })])
+      expect(failure(run)).toMatchObject({ status: 409, code: "practice_order", message: expect.stringContaining("TRY-0 is a practice order") });
+    expect(written(ctx)).toEqual(before);
+    count(ctx, [{ isbn13: A, quantity: 1 }], { order_id: real });
+    expect(getOrder(ctx, real).status).toBe("complete");
   });
 });

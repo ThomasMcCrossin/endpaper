@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { writeSetting } from "../src/db/store.ts";
 import { getSendHold, placeSendHold, releaseSendHold } from "../src/edi/holds.ts";
-import { createOrder, deleteOrder, getOrder, reopenRejected, updateOrder } from "../src/edi/orders.ts";
+import { createOrder, deleteOrder, getOrder, listOrders, reopenRejected, updateOrder } from "../src/edi/orders.ts";
 import { cancelOutbound, freezeOrders, getOutbound, resolveUnknown } from "../src/edi/outbound.ts";
 import { activatePartner, createPartner } from "../src/edi/partners.ts";
 import { testTenant } from "./support/tenant.ts";
@@ -81,10 +81,11 @@ describe("send hold", () => {
     throws(() => releaseSendHold(ctx), { status: 422 });
   });
 
-  it("asks nothing of a partner that has been sent nothing", async () => {
-    const { ctx } = await setup();
+  it("asks about a partner still in setup too, because it may have been switched on after the backup", async () => {
+    const { ctx, partner } = await setup();
     placeSendHold(ctx, { reason: "restore", note: "Restored" });
-    releaseSendHold(ctx, {});
+    throws(() => releaseSendHold(ctx, {}), { status: 422 });
+    releaseSendHold(ctx, { last_control_numbers: { [partner.id]: 0 } });
     expect(getSendHold(ctx)).toBeNull();
   });
 });
@@ -95,9 +96,10 @@ describe("orders that may be in files the backup lacks", () => {
     const { ctx, partner } = made;
     let n = 0;
     const draft = () => createOrder(ctx, { partner_id: partner.id, po_number: `D-${++n}`, lines: [{ isbn13: "9780000000002", qty: 1, unit_price_cents: 1000 }] }).id;
-    const restore = (last: number, supplier = partner.id) => {
+    const restore = (last: number) => {
       placeSendHold(ctx, { reason: "restore", note: "Restored" });
-      releaseSendHold(ctx, { last_control_numbers: { [supplier]: last } });
+      const others = ctx.sql.all<{ id: string }>("SELECT id FROM partners").map(({ id }) => [id, 0]);
+      releaseSendHold(ctx, { last_control_numbers: { ...Object.fromEntries(others), [partner.id]: last } });
     };
     const send = (ids: string[], more: object = {}, supplier = partner.id) => freezeOrders(ctx, { partner_id: supplier, order_ids: ids, ...more });
     const entries = () => ctx.sql.all<{ value: string }>("SELECT value FROM settings WHERE key >= 'edi.restore_missing:' AND key < 'edi.restore_missing;'")
@@ -114,7 +116,8 @@ describe("orders that may be in files the backup lacks", () => {
       status: 409, code: "may_have_been_sent", message: expect.stringMatching(/3 files.*PO D-1 may have been sent/),
     });
     await expect(send([a], { confirm_not_received: "yes" })).rejects.toMatchObject({ status: 422 });
-    expect(getOrder(ctx, a).status).toBe("draft");
+    expect(getOrder(ctx, a)).toMatchObject({ status: "draft", may_have_been_sent: true });
+    expect(listOrders(ctx, {}).items.map((order) => [order.id, order.may_have_been_sent])).toEqual([[later, false], [b, true], [a, true]]);
     // The refusal used up no control number.
     expect((await send([later]))[0]!.isa13).toBe(4);
     updateOrder(ctx, a, { backorder: "B" });
@@ -125,17 +128,21 @@ describe("orders that may be in files the backup lacks", () => {
     expect(entries()).toEqual([]);
   });
 
-  it.each(["rejected", "frozen"] as const)("include an order the backup has as %s, which may have gone again since", async (status) => {
+  it.each(["rejected", "sent", "frozen"] as const)("include an order the backup has as %s, which may have gone again since", async (status) => {
     const { ctx, partner, draft, restore, send } = await restored();
     activatePartner(ctx, partner.id);
     const a = draft();
     const [file] = await send([a]);
-    if (status === "rejected") ctx.sql.run("UPDATE orders SET status = 'rejected' WHERE id = ?", a);
+    if (status !== "frozen") ctx.sql.run("UPDATE orders SET status = ? WHERE id = ?", status, a);
     restore(2);
-    if (status === "rejected") reopenRejected(ctx, a);
+    if (status === "sent") ctx.sql.run("UPDATE orders SET status = 'rejected' WHERE id = ?", a); // its rejection is read again
+    if (status !== "frozen") reopenRejected(ctx, a);
     else {
-      resolveUnknown(ctx, file!.id, "resend");
-      cancelOutbound(ctx, file!.id, { confirm_not_received: true });
+      // The order may have gone in another file since, so sending this one again asks too.
+      throws(() => resolveUnknown(ctx, file!.id, "resend"), { code: "may_have_been_sent" });
+      expect(getOutbound(ctx, file!.id).status).toBe("unknown");
+      expect(resolveUnknown(ctx, file!.id, "resend", { confirm_not_received: true }).status).toBe("manual");
+      return;
     }
     await expect(send([a])).rejects.toMatchObject({ code: "may_have_been_sent" });
     expect(await send([a], { confirm_not_received: true })).toHaveLength(1);

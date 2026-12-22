@@ -388,3 +388,13 @@ describe("an acknowledgement sent again", () => {
     expect(getFile(ctx, file.file_id).transactions[0]!.findings.map((f) => f.code)).not.toContain("ENVELOPE_855");
   });
 });
+
+it("keeps why a document was held when a later one is filed, and never offers what cannot be done", async () => {
+  const { ctx, docs } = await setup();
+  const memo = await send(ctx, edit(docs["810"], (t) => t.replace(/^(BIG\*[^\n~]*)/m, (big) => [...big.split("*"), "", "", "", "", "", ""].slice(0, 7).join("*") + "*CR")));
+  expect(memo).toMatchObject(held("credit memo"));
+  ctx.at("2026-12-21T16:00:00.000Z");
+  expect((await send(ctx, renumber(docs["810"]))).status).toBe("applied");
+  expect(() => applyHeld(ctx, memo.id)).toThrow(expect.objectContaining({ code: "cannot_apply" }));
+  expect(getTransaction(ctx, memo.id).hold_reason).toBe(memo.hold_reason);
+});

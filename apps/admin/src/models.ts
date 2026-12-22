@@ -17,6 +17,37 @@ export interface Page<T> {
   next_cursor: string | null;
 }
 
+// --- People and backups ---------------------------------------------------------------------------
+
+/** Each role can do everything the ones after it can. */
+export const ROLES = ["owner", "manager", "associate"] as const;
+export type Role = (typeof ROLES)[number];
+
+export interface StaffMember {
+  id: string;
+  name: string;
+  email: string;
+  role: Role;
+  active: boolean;
+  created_at: string;
+  updated_at: string;
+  last_sign_in_at: string | null;
+}
+/** `sign_in_key` is returned once, when it is made. Only its hash is stored. */
+export interface StaffWithKey { staff: StaffMember; sign_in_key: string }
+
+/** Who made a record, with their name at the time. Both are null on records older than staff sign-in. */
+export interface Stamp { actor_id: string | null; actor_name: string | null }
+
+/** The deployment's scheduled copies, when it has somewhere to put them. */
+export interface BackupStatus {
+  scheduled: boolean;
+  last_at: string | null;
+  last_sha256: string | null;
+  last_error: string | null;
+  next_at: string | null;
+}
+
 // --- Trading partners --------------------------------------------------------------------------
 
 export interface SftpTransportSettings {
@@ -81,7 +112,7 @@ export interface DirectoryEntry {
  */
 export type OrderStatus = "draft" | "frozen" | "sent" | "acknowledged" | "shipping" | "invoiced" | "complete" | "rejected";
 
-export interface OrderSummary {
+export interface OrderSummary extends Stamp {
   id: string;
   partner_id: string;
   partner_name: string;
@@ -95,6 +126,8 @@ export interface OrderSummary {
   outbound_id: string | null;
   created_at: string;
   updated_at: string;
+  /** A draft that a restored backup shows as waiting, but that the supplier may already have. */
+  may_have_been_sent: boolean;
 }
 
 /** Copies at each step, taken from the documents that name this order. */
@@ -184,6 +217,8 @@ export interface OutboundInterchange {
   created_at: string;
   sent_at: string | null;
   acknowledged_at: string | null;
+  /** This file, or an earlier try of it, may be with the supplier, so cancelling it needs their word that it is not. */
+  may_have_arrived: boolean;
 }
 
 // --- Inbound files -----------------------------------------------------------------------------
@@ -266,6 +301,7 @@ export interface Shipment {
   transaction_id: string;
   partner_id: string;
   partner_name: string;
+  environment: Environment;
   shipment_id: string;
   ship_date: string | null;
   carton_count: number;
@@ -280,6 +316,7 @@ export interface Invoice {
   transaction_id: string;
   partner_id: string;
   partner_name: string;
+  environment: Environment;
   invoice_number: string;
   invoice_date: string;
   currency: string | null;
@@ -340,7 +377,7 @@ export interface ReceiptLine {
   needs_review: boolean;
 }
 /** One recorded count. It never changes, so sending the same command again returns the same receipt. */
-export interface Receipt {
+export interface Receipt extends Stamp {
   id: string;
   command_id: string;
   /** Null for a delivery without a purchase order. */

@@ -238,8 +238,8 @@ export async function updatePartner(ctx: TenantContext, id: string, input: unkno
     if (row.status !== "active") return;
     // A live partner may not go on sending to a SAN nobody has confirmed.
     if (next.environment === "production" && (sanChanged || !row.san_confirmed_at)) pausePartner(ctx, id);
-    else if (!manual && (next.poll_minutes !== row.poll_minutes || (JSON.parse(row.transport) as TransportSettings).kind === "manual"))
-      ctx.sql.run("UPDATE partners SET next_poll_at = ? WHERE id = ?", next.poll_minutes === null ? null : at, id);
+    else if (next.poll_minutes === null || manual) ctx.sql.run("UPDATE partners SET next_poll_at = NULL WHERE id = ?", id);
+    else if (next.poll_minutes !== row.poll_minutes || row.next_poll_at === null) ctx.sql.run("UPDATE partners SET next_poll_at = ? WHERE id = ?", at, id);
   });
   return getPartner(ctx, id);
 }

@@ -3,8 +3,9 @@ import type { OrderDetail, OrderDocument, OrderException, OrderStatus, OrderSumm
 import { type BackorderRule, build850Body, type Edi850Order, MAX_850_LINES, normalizeIsbn, X12RenderError } from "@endpaper/edi";
 import { z } from "zod";
 import { type TenantContext, nowIso } from "../context.ts";
-import { cursorId, type PageRequest, pageLimit, readSetting, toPage, writeSetting } from "../db/store.ts";
+import { cursorId, deleteSetting, type PageRequest, pageLimit, readSetting, toPage, writeSetting } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
+import { mayHaveBeenSent, settleMayHaveBeenSent } from "./holds.ts";
 import { invalid, parseInput, storeIdentity } from "./partners.ts";
 import { lineProgress, receivedCopies } from "./reconcile.ts";
 
@@ -12,7 +13,7 @@ export interface OrderRow {
   id: string; partner_id: string; po_number: string; order_date: string; currency: "CAD" | "USD";
   backorder: BackorderRule; promo_code: string | null; cancel_after: string | null; status: OrderStatus;
   line_count: number; unit_count: number; exception_count: number; exceptions: string; outbound_id: string | null;
-  st02: string | null; ack_result: string | null; created_at: string; updated_at: string;
+  st02: string | null; ack_result: string | null; created_at: string; updated_at: string; actor_id: string | null; actor_name: string | null;
 }
 export interface OrderLineRow {
   line_no: number; isbn13: string; description: string; qty: number; price_basis: "SR" | "NT"; unit_price_cents: number;
@@ -45,9 +46,16 @@ const orderSchema = z.object({
 type OrderInput = z.output<typeof orderSchema>;
 // Only a new order may leave its number out: one is chosen when it is saved.
 const newOrderSchema = orderSchema.extend({ po_number: z.string({ error: "Enter a PO number." }).trim().default("") });
-const LAST_PO = "orders.last_po_number";
+export const LAST_PO = "orders.last_po_number";
 /** Marks a number whose order was deleted or renumbered. The supplier may have seen it, so it is not handed out again. */
-const retiredPo = (number: string): string => `orders.retired_po:${number}`;
+export const retiredPo = (number: string): string => `orders.retired_po:${number}`;
+
+/**
+ * What an order went out as in a file that a restore took away. It may not go again until it gets a new
+ * number, which says that the supplier was asked.
+ */
+export interface PreparedBefore { po_number: string; supplier: string }
+export const preparedBefore = (orderId: string): string => `orders.prepared_before:${orderId}`;
 
 /** The last number used, counted on by one with its prefix and zero padding kept. Takes nothing. */
 export function nextPoNumber(ctx: TenantContext, maxLength = 22): string {
@@ -117,9 +125,9 @@ function save(ctx: TenantContext, id: string, data: OrderInput, exists: boolean)
     ctx.sql.run("DELETE FROM order_lines WHERE order_id = ?", id);
   } else {
     ctx.sql.run(
-      `INSERT INTO orders (partner_id, po_number, order_date, currency, backorder, promo_code, cancel_after, line_count, unit_count, updated_at, id, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?)`,
-      ...values, id, nowIso(ctx),
+      `INSERT INTO orders (partner_id, po_number, order_date, currency, backorder, promo_code, cancel_after, line_count, unit_count, updated_at, id, status, created_at, actor_id, actor_name)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?)`,
+      ...values, id, nowIso(ctx), ctx.actor?.id ?? null, ctx.actor?.name ?? null,
     );
   }
   data.lines.forEach((line, index) => ctx.sql.run(
@@ -157,7 +165,13 @@ export function updateOrder(ctx: TenantContext, id: string, input: unknown): Ord
       ...changes,
     });
     save(ctx, id, data, true);
-    if (data.po_number !== row.po_number) writeSetting(ctx, retiredPo(row.po_number), true);
+    if (data.po_number !== row.po_number) {
+      writeSetting(ctx, retiredPo(row.po_number), true);
+      if (readSetting(ctx.sql, preparedBefore(id)) !== null) {
+        deleteSetting(ctx.sql, preparedBefore(id));
+        settleMayHaveBeenSent(ctx, [id]); // the same question, answered once
+      }
+    }
   });
   return getOrder(ctx, id);
 }
@@ -187,11 +201,12 @@ export function reopenRejected(ctx: TenantContext, id: string): OrderDetail {
 type NamedOrderRow = OrderRow & { partner_name: string };
 const NAMED = "SELECT *, (SELECT name FROM partners WHERE partners.id = orders.partner_id) AS partner_name FROM orders";
 
-function summary(row: NamedOrderRow): OrderSummary {
+function summary(row: NamedOrderRow, asked: Set<string>): OrderSummary {
   return {
     id: row.id, partner_id: row.partner_id, partner_name: row.partner_name, po_number: row.po_number, order_date: row.order_date,
     currency: row.currency, status: row.status, line_count: row.line_count, unit_count: row.unit_count,
-    exception_count: row.exception_count, outbound_id: row.outbound_id, created_at: row.created_at, updated_at: row.updated_at,
+    exception_count: row.exception_count, outbound_id: row.outbound_id, created_at: row.created_at, updated_at: row.updated_at, actor_id: row.actor_id, actor_name: row.actor_name,
+    may_have_been_sent: row.status === "draft" && asked.has(row.id),
   };
 }
 
@@ -205,7 +220,7 @@ export function getOrder(ctx: TenantContext, id: string): OrderDetail {
     id,
   ) satisfies OrderDocument[];
   return {
-    ...summary(row),
+    ...summary(row, mayHaveBeenSent(ctx)),
     backorder: row.backorder, promo_code: row.promo_code, cancel_after: row.cancel_after,
     lines: orderLines(ctx, id).map(({ qty, ...line }) => ({
       ...line,
@@ -232,5 +247,6 @@ export function listOrders(ctx: TenantContext, filter: OrderFilter): Page<OrderS
   const rows = ctx.sql.all<NamedOrderRow>(
     `${NAMED} WHERE ${[...where, "id < ?"].join(" AND ")} ORDER BY id DESC LIMIT ?`, ...bindings, cursorId(filter), limit + 1,
   );
-  return toPage(rows, limit, summary);
+  const asked = mayHaveBeenSent(ctx);
+  return toPage(rows, limit, (row) => summary(row, asked));
 }

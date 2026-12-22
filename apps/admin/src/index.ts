@@ -1,6 +1,7 @@
 export * from "./models.ts";
 export { html, raw, url, escapeHtml, SafeHtml } from "./html.ts";
 export type { Shell, FormState } from "./ui.ts";
+export { canSee } from "./ui.ts";
 export { ADMIN_CSS, brandCss } from "./styles.ts";
 export { ADMIN_JS } from "./script.ts";
 export { overviewPage } from "./pages/overview.ts";
@@ -14,4 +15,6 @@ export { shopOrdersPage } from "./pages/shop-orders.ts";
 export { booksPage } from "./pages/books.ts";
 export { CONNECTED_PROVIDERS, setupPage } from "./pages/setup.ts";
 export { taxReviewPage } from "./pages/tax-review.ts";
+export { staffPage, staffMemberPage, staffKeyPage } from "./pages/staff.ts";
+export { backupsPage } from "./pages/backups.ts";
 export { loginPage, errorPage, closedStorePage } from "./pages/public.ts";

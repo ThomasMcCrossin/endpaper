@@ -2,7 +2,7 @@ import { html, raw, url, type SafeHtml } from "../html.ts";
 import { dollars, formatDate, money, plural, when } from "../format.ts";
 import type { Invoice, OpenOrder, OpenOrderLine, Page, Receipt, ReceivingPack, Shipment, ShipmentDetail } from "../models.ts";
 import {
-  emptyState, facts, formBlock, layout, linkButton, mark, orderLink, pageHead, pager, section, selectField, table, textField, type FormState, type Shell,
+  emptyState, environmentMark, facts, formBlock, layout, linkButton, mark, orderLink, pageHead, pager, section, selectField, table, textField, type FormState, type Shell,
 } from "../ui.ts";
 import { matchStatusMark, orderStatusMark } from "../status.ts";
 
@@ -119,6 +119,7 @@ export function receiptPage(shell: Shell, receipt: Receipt): string {
       ["Order", receipt.order_id ? orderLink(receipt.order_id, receipt.po_number ?? "") : "None"],
       ...(receipt.order_status ? [["Order status after this count", orderStatusMark(receipt.order_status)] as [string, SafeHtml]] : []),
       ["Packing slip or note", receipt.reference ?? "None"],
+      ["Counted by", receipt.actor_name ?? "Not recorded"],
     ]),
     review ? html`<p class="banner">Books marked “Tax not set” are in stock, but the till and online store will not offer them until their tax class is set.</p>` : "",
     table(
@@ -147,7 +148,7 @@ export function shipmentsPage(shell: Shell, page: Page<Shipment>): string {
           page.items.map((s) => ({
             cells: [
               html`<a href="${url`/admin/edi/shipments/${s.transaction_id}`}">${s.shipment_id}</a>`,
-              s.partner_name,
+              html`${s.partner_name} ${environmentMark(s.environment)}`,
               formatDate(s.ship_date),
               s.carton_count,
               s.unit_count,
@@ -182,7 +183,7 @@ ${children.length ? html`<ul>${children.map(node)}</ul>` : ""}</li>`;
 
 export function shipmentPage(shell: Shell, s: ShipmentDetail): string {
   return layout(shell, `Shipment ${s.shipment_id}`, [
-    pageHead(`Shipment ${s.shipment_id}`, `From ${s.partner_name}`),
+    pageHead(`Shipment ${s.shipment_id}`, html`From ${s.partner_name} ${environmentMark(s.environment)}`),
     facts([
       ["Ship date", formatDate(s.ship_date)],
       ["Cartons", s.carton_count],
@@ -204,7 +205,7 @@ export function invoicesPage(shell: Shell, page: Page<Invoice>): string {
             flag: i.match === "matched" ? undefined : i.match === "held" ? "bad" : "warn",
             cells: [
               i.invoice_number,
-              i.partner_name,
+              html`${i.partner_name} ${environmentMark(i.environment)}`,
               formatDate(i.invoice_date),
               i.po_numbers.join(", "),
               money(i.total_cents, i.currency),

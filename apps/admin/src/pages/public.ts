@@ -8,7 +8,7 @@ export function loginPage(data: { store_name: string; error?: string; next?: "ti
     `Sign in · ${data.store_name}`,
     html`<main class="solo"><p class="store">${data.store_name}</p><h1>Sign in</h1>${formBlock(form, "/admin/login", [
       data.next ? html`<input type="hidden" name="next" value="${data.next}">` : "",
-      textField(form, "key", "Admin key", { type: "password", autocomplete: "current-password", required: true }),
+      textField(form, "key", "Sign-in key", { type: "password", autocomplete: "current-password", required: true, hint: "Staff: use the key the owner gave you." }),
       html`<button class="primary">Sign in</button>`,
     ])}</main>`,
   );
@@ -17,7 +17,7 @@ export function loginPage(data: { store_name: string; error?: string; next?: "ti
 export function errorPage(data: { status: number; title: string; message: string; store_name: string }): string {
   return documentFrame(
     `${data.title} · ${data.store_name}`,
-    html`<main class="solo"><p class="store">${data.store_name}</p><h1>${data.title}</h1><p>${data.message}</p><p class="muted"><span lang="en-CA">Error ${data.status}</span> · <span lang="fr-CA">Erreur ${data.status}</span></p><p><a href="/admin/edi"><span lang="en-CA">Back to the overview</span> · <span lang="fr-CA">Retour à la vue d’ensemble</span></a></p></main>`,
+    html`<main class="solo"><p class="store">${data.store_name}</p><h1>${data.title}</h1><p>${data.message}</p><p class="muted"><span lang="en-CA">Error ${data.status}</span> · <span lang="fr-CA">Erreur ${data.status}</span></p><p><a href="/admin"><span lang="en-CA">Back to the start page</span> · <span lang="fr-CA">Retour à la page d’accueil</span></a></p></main>`,
   );
 }
 

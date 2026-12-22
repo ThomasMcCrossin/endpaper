@@ -165,3 +165,23 @@ describe("automatic PO numbers", () => {
     expect(nextPoNumber(ctx)).toBe("PO-1002");
   });
 });
+
+describe("who made an order", () => {
+  const robin = { id: "staff_1", name: "Robin Example", role: "associate" } as const;
+  const sam = { id: "staff_2", name: "Sam Example", role: "manager" } as const;
+  const stamp = { actor_id: "staff_1", actor_name: "Robin Example" };
+  const nobody = { actor_id: null, actor_name: null };
+
+  it("stamps a new order and keeps the creator through edits", async () => {
+    const { ctx, partner } = await setup();
+    const made = createOrder({ ...ctx, actor: robin }, { partner_id: partner.id, po_number: "PO-1", lines: [LINE] });
+    expect(made).toMatchObject(stamp);
+    expect(updateOrder({ ...ctx, actor: sam }, made.id, { backorder: "B" })).toMatchObject(stamp);
+    expect(listOrders(ctx, {}).items[0]).toMatchObject(stamp);
+  });
+
+  it("leaves the stamp empty when nobody is signed in", async () => {
+    const { ctx, partner } = await setup();
+    expect(createOrder({ ...ctx, actor: null }, { partner_id: partner.id, po_number: "PO-1", lines: [LINE] })).toMatchObject(nobody);
+  });
+});
