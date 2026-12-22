@@ -17,7 +17,8 @@ const GENERATED = /^ITEM\.(\d+)$/i;
 export function posCatalogue(ctx: TenantContext): CatalogueSnapshot {
   const profile = readSetting<StoreProfile>(ctx.sql, "setup.profile");
   if (!profile) throw conflict("store_not_set_up", "Set up the store profile before using the till.");
-  const gst_hst_number = readSetting<TaxSettings>(ctx.sql, "setup.tax")?.gst_hst_number;
+  const tax = readSetting<TaxSettings>(ctx.sql, "setup.tax");
+  const gst_hst_number = tax?.gst_hst_number;
   if (!gst_hst_number) throw conflict("tax_number_missing", "Add your GST/HST number in store setup. The till prints it on every receipt.");
 
   const { street, city, province, postal_code } = profile;
@@ -51,6 +52,8 @@ export function posCatalogue(ctx: TenantContext): CatalogueSnapshot {
       name: profile.store_name,
       address: street || city ? [street, locality].filter((line): line is string => !!line) : [],
       gst_hst_number,
+      // Only in Quebec is the provincial number a QST number; elsewhere it is for PST or RST.
+      ...(province === "QC" && tax?.provincial_tax_number ? { qst_number: tax.provincial_tax_number } : {}),
       province: province as CatalogueSnapshot["store"]["province"],
       time_zone: profile.timezone,
     },

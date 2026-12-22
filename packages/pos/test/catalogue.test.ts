@@ -18,6 +18,29 @@ function download(...extra: object[]): CatalogueSnapshot {
   return { ...good, items: [...extra, ...good.items] } as CatalogueSnapshot;
 }
 
+describe("store QST number", () => {
+  const parse = (qst_number: unknown) => {
+    const good = syntheticCatalogue({ province: "QC" });
+    return parseCatalogue({ ...good, store: { ...good.store, qst_number } }).store;
+  };
+
+  it("keeps the number", () => {
+    expect(parse("0000000000 TQ0000").qst_number).toBe("0000000000 TQ0000");
+  });
+
+  it.each([undefined, null, ""])("leaves the key out for %j", (value) => {
+    expect(parse(value)).not.toHaveProperty("qst_number");
+  });
+
+  it("leaves the key out of a catalogue that never had it", () => {
+    expect(parseCatalogue(syntheticCatalogue()).store).not.toHaveProperty("qst_number");
+  });
+
+  it.each([5, false, {}])("rejects %j", (value) => {
+    expect(() => parse(value)).toThrow(/store\.qst_number/);
+  });
+});
+
 describe("items needing tax review", () => {
   // Parsed, since codes are normalised on the way in.
   const good = parseCatalogue(syntheticCatalogue()).items;

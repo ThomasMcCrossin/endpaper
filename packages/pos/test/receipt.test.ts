@@ -5,7 +5,7 @@ import { statusLine } from "../src/status.ts";
 import { syntheticCatalogue } from "./support/catalogue.ts";
 import { item } from "./support/till.ts";
 
-function sold(province: "ON" | "QC") {
+function sold(province: "ON" | "QC", extra: { qst_number?: string } = {}) {
   let cart = sale.addItem(sale.emptyCart(), { ...item(2000, "book"), title: "Maps <& Moons>" });
   cart = sale.addItem(cart, item(1001));
   cart = sale.setDiscount(cart, "L1", { kind: "percent", percent: 10 });
@@ -16,7 +16,7 @@ function sold(province: "ON" | "QC") {
     register_id: "R",
     receipt_number: "R-000009",
     sold_at: new Date("2026-01-15T17:00:00Z"),
-    store: syntheticCatalogue({ province }).store,
+    store: syntheticCatalogue({ province, ...extra }).store,
   });
   if (!built.ok) throw new Error(built.error.kind);
   return built.sale;
@@ -42,6 +42,28 @@ describe("receipt", () => {
     expect(r.taxes.map((t) => t.label.split(" ")[0])).toEqual(["TPS", "TVQ"]);
     expect(r.lines[0]!.discount!.label).toContain("Rabais");
     expect(r.offline).toMatch(/hors ligne/);
+  });
+
+  const qst = { qst_number: "0000000000 TQ0000" };
+
+  it.each([
+    ["en-CA", "GST/HST No. 000000000 RT0000", "QST No. 0000000000 TQ0000"],
+    ["fr-CA", "N° TPS/TVH 000000000 RT0000", "N° TVQ 0000000000 TQ0000"],
+  ] as const)("prints both registration numbers in Quebec (%s)", (locale, gst, line) => {
+    const built = sold("QC", qst);
+    expect(built.store.qst_number).toBe(qst.qst_number);
+    const r = receiptModel(built, true, locale);
+    expect(r.header.slice(-2)).toEqual([gst, line]);
+    expect(receiptHtml(r)).toContain(`<div>${gst}</div><div>${line}</div>`);
+  });
+
+  it.each([
+    ["a Quebec store without the number", "QC", {}],
+    ["an Ontario store with the number", "ON", qst],
+  ] as const)("prints only GST/HST for %s", (_label, province, extra) => {
+    const r = receiptModel(sold(province, extra), true);
+    expect(r.header.at(-1)).toBe("GST/HST No. 000000000 RT0000");
+    expect(receiptHtml(r)).not.toContain("QST No.");
   });
 
   it("escapes text in the print view", () => {

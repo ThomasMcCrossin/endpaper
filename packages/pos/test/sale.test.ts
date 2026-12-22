@@ -81,6 +81,16 @@ describe("cart", () => {
   });
 });
 
+describe("store date in Whitehorse", () => {
+  // Yukon stays on UTC-7 all year.
+  it.each([
+    ["2026-01-15T06:30:00Z", "2026-01-14"],
+    ["2026-01-15T07:30:00Z", "2026-01-15"],
+  ])("%s is %s", (instant, date) => {
+    expect(sale.storeDate(new Date(instant), "America/Whitehorse")).toBe(date);
+  });
+});
+
 describe("tenders", () => {
   it("rounds only the cash remainder, for every split of many totals", () => {
     for (let total = 1; total <= 260; total++) {

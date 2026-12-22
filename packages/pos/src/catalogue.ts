@@ -56,10 +56,13 @@ function parseProfile(value: unknown): StoreProfile {
     fail("store.time_zone");
   }
   if (!Array.isArray(store.address)) fail("store.address");
+  // Left out when unset: the server checks the store strictly, and older snapshots have no such key.
+  const qst = store.qst_number;
   return {
     name: text(store.name, "store.name"),
     address: store.address.map((line) => text(line, "store.address")),
     gst_hst_number: text(store.gst_hst_number, "store.gst_hst_number"),
+    ...(qst != null && qst !== "" && { qst_number: text(qst, "store.qst_number") }),
     province,
     time_zone,
   };

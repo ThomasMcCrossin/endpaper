@@ -28,6 +28,8 @@ The server must implement two endpoints. [`@endpaper/worker`](../worker/README.m
 }
 ```
 
+A Quebec store may add `"qst_number"` to `store`. Receipts print it under the GST/HST number, only when `province` is `QC`. Leave it out, or send `null` or `""`, when there is none; the till then omits it from the sale's `store`.
+
 `tax_class` is `book`, `standard`, `zero` or `exempt`. SKUs must be unique. A SKU made only of digits must not be 10, 12, 13, 15 or 18 long, or 11, 14, 16, 17 or more than 18, because those read as barcodes or partial barcodes.
 
 ### `POST /api/pos/sales`

@@ -3,14 +3,14 @@ import type { SaleDocument } from "./sale.ts";
 
 const WORDS = {
   "en-CA": {
-    receipt: "Receipt", registration: "GST/HST No.", subtotal: "Subtotal", discount: "Discount",
+    receipt: "Receipt", registration: "GST/HST No.", qstRegistration: "QST No.", subtotal: "Subtotal", discount: "Discount",
     rebate: "Book rebate", total: "Total", rounding: "Cash rounding", cash: "Cash",
     card: "Card", approval: "approval", change: "Change", thanks: "Thank you",
     offline: "Offline copy: this sale has not been sent to the server yet.",
     tax: { GST: "GST", HST: "HST", PST: "PST", RST: "RST", QST: "QST" },
   },
   "fr-CA": {
-    receipt: "Reçu", registration: "N° TPS/TVH", subtotal: "Sous-total", discount: "Rabais",
+    receipt: "Reçu", registration: "N° TPS/TVH", qstRegistration: "N° TVQ", subtotal: "Sous-total", discount: "Rabais",
     rebate: "Remboursement sur les livres", total: "Total", rounding: "Arrondissement comptant",
     cash: "Comptant", card: "Carte", approval: "autorisation", change: "Monnaie", thanks: "Merci",
     offline: "Copie hors ligne : cette vente n’a pas encore été transmise au serveur.",
@@ -58,9 +58,13 @@ export function receiptModel(sale: SaleDocument, synced: boolean, locale: MoneyL
     }
   }
   const { cash_rounding_cents: rounding } = sale.totals;
+  const { province, qst_number } = sale.store;
+  const header = [sale.store.name, ...sale.store.address, `${words.registration} ${sale.store.gst_hst_number}`];
+  // QST is Quebec's own tax, so its number never belongs on another province's receipt.
+  if (province === "QC" && qst_number) header.push(`${words.qstRegistration} ${qst_number}`);
   return {
     locale,
-    header: [sale.store.name, ...sale.store.address, `${words.registration} ${sale.store.gst_hst_number}`],
+    header,
     number: `${words.receipt} ${sale.receipt_number}`,
     date: new Intl.DateTimeFormat(locale, {
       dateStyle: "medium",

@@ -85,6 +85,21 @@ describe("till catalogue", () => {
     expect(failure(() => posCatalogue(store("ON", null)))).toMatchObject({ status: 409, code: "tax_number_missing" });
   });
 
+  it("carries the QST number for a Quebec store only, and records the sale that prints it", () => {
+    const withNumber = (province: Province) => {
+      const ctx = stocked(province);
+      writeSetting(ctx, "setup.tax", { gst_hst_number: "123456782RT0001", provincial_tax_number: "0000000000 TQ0000", confirmed_at: "2026-12-01T00:00:00.000Z" });
+      return ctx;
+    };
+    const quebec = withNumber("QC");
+    const doc = ring(quebec);
+    expect(parseCatalogue(JSON.parse(JSON.stringify(posCatalogue(quebec)))).store.qst_number).toBe("0000000000 TQ0000");
+    expect(doc.store.qst_number).toBe("0000000000 TQ0000");
+    expect(post(quebec, doc).status).toBe(201);
+    expect(posCatalogue(withNumber("BC")).store).not.toHaveProperty("qst_number");
+    expect(posCatalogue(stocked("QC")).store).not.toHaveProperty("qst_number");
+  });
+
   it("gives unreadable, barcode, repeated and reserved SKUs a generated one that leads back to the item", () => {
     const ctx = store();
     const skus = ["012345678905", "NL 1", "ITEM.1", "NL-DUP"];
