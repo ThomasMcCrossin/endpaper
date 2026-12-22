@@ -71,11 +71,11 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
   if (closed) items.push(closed);
   const digest = digestProblem(ctx);
   if (digest) items.push(digest);
-  take(sql.all<{ command_id: string; receipt_number: string; business_date: string; received_at: string }>(
-    "SELECT command_id, receipt_number, business_date, received_at FROM sales WHERE flag IS NOT NULL AND received_at >= ? ORDER BY received_at DESC LIMIT ?",
+  take(sql.all<{ command_id: string; receipt_number: string; business_date: string; received_at: string; flag: string }>(
+    "SELECT command_id, receipt_number, business_date, received_at, flag FROM sales WHERE flag IS NOT NULL AND received_at >= ? ORDER BY received_at DESC LIMIT ?",
     new Date(ctx.now().getTime() - RECENT_MS).toISOString(), EACH + 1), (row) => ({
     kind: "sale_flagged", title: `Check the tax on receipt ${row.receipt_number} of ${row.business_date}`,
-    detail: "The till used other tax rates than this version of Endpaper. Update that till by reopening it online, and have whoever does the books check the tax.",
+    detail: `${row.flag === "store_settings" ? "The till went by another province or GST/HST registration than your store has now." : "The till used other tax rates than this version of Endpaper."} Update that till by reopening it online, and have whoever does the books check the tax.`,
     ref_id: row.command_id, partner_name: null, since: row.received_at,
   }));
   // Those three statuses share a partial index, which SQLite uses only when its whole condition is repeated.

@@ -128,6 +128,8 @@ describe("what needs a person", () => {
       { kind: "sale_flagged", ref_id: "sale-2" },
     ]);
     expect(attention(ctx).items[0]!.detail).toMatch(/other tax rates.*reopening it online.*books/);
+    sale(ctx, 5, "2026-12-21T14:30:00.000Z", "store_settings");
+    expect(attention(ctx).items[0]!.detail).toMatch(/another province or GST\/HST registration.*reopening it online.*books/);
     const plan = ctx.sql.all<{ detail: string }>("EXPLAIN QUERY PLAN SELECT command_id FROM sales WHERE flag IS NOT NULL AND received_at >= '2026' ORDER BY received_at DESC LIMIT 21");
     expect(plan.map((row) => row.detail).join()).toContain("sales_flagged");
     for (let n = 5; n < 30; n += 1) sale(ctx, n, "2026-12-21T14:30:00.000Z");

@@ -225,6 +225,7 @@ const V5 = [
 
 const V6 = [
   // Why a till sale was accepted but needs a look, or null. `own_rates`: it adds up, but not at this version's tax rates.
+  // `store_settings`: the till went by another province or registration than the store has.
   `ALTER TABLE sales ADD COLUMN flag TEXT`,
   `CREATE INDEX sales_flagged ON sales (received_at) WHERE flag IS NOT NULL`,
   // A count taken back. The receipt stays as it was recorded.
