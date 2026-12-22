@@ -11,7 +11,7 @@ import { MAX_X12_BYTES, normalizeIsbn } from "@endpaper/edi";
 import { createStorefront } from "@endpaper/storefront";
 import { journalDay, journalResponse, revisionsResponse } from "../books/filing.ts";
 import { webhookUrl } from "../books/notice.ts";
-import { previewImport } from "../catalogue/import.ts";
+import { previewImport, readImportForm } from "../catalogue/import.ts";
 import { listNeedsReview } from "../catalogue/items.ts";
 import type { TenantContext } from "../context.ts";
 import { MAX_PAGE, pageLimit, type PageRequest, readSetting } from "../db/store.ts";
@@ -256,7 +256,7 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
   if (path === "/admin/backup/restore") {
     return json(await restoreBackup(ctx, await allowed(ctx, "owner", () => readChunks(request, MAX_BACKUP_BYTES)), { confirm: url.searchParams.get("confirm") }));
   }
-  if (path === "/import/preview") return json(await previewImport(ctx, await allowed(ctx, "owner", () => readForm(request, MAX_UPLOAD_BYTES))));
+  if (path === "/import/preview") return json(await previewImport(ctx, await allowed(ctx, "owner", () => readImportForm(request))));
   const found = find(ACTION_TABLE, path);
   if (!found) throw notFound("That address");
   const input = await allowed(ctx, found.access, () => readJson(request));
