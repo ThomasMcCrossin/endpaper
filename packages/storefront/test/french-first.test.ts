@@ -81,8 +81,20 @@ describe("a French-first store with both languages", () => {
     }
     const head = await storefront.fetch(new Request(`${ORIGIN}/fr/cart`, { method: "HEAD" }));
     expect(head.headers.get("location")).toBe("/cart");
-    const posted = await storefront.fetch(new Request(`${ORIGIN}/fr/cart`, { method: "POST" }));
-    expect(posted.status).toBe(404);
+  });
+
+  it("still takes a form posted from an old /fr page", async () => {
+    const { post } = french();
+    const added = await post("/fr/cart", { action: "add", item: isbn(1) });
+    expect(added.status).toBe(303);
+    expect(added.headers.get("location")).toBe("/cart?notice=added");
+    const cookie = cookieOf(added);
+    expect(cookie).toContain(isbn(1));
+    const checkout = await post("/fr/checkout", { name: "Ada" }, { cookie });
+    expect(checkout.status).toBe(422);
+    const body = await checkout.text();
+    expect(body).toContain('<html lang="fr-CA">');
+    expect(body).toContain('value="Ada"');
   });
 
   it("never redirects off the site", async () => {

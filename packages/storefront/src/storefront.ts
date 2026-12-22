@@ -472,9 +472,13 @@ export function createStorefront(options: StorefrontOptions): Storefront {
         path = rest;
       }
       // French pages used to live under /fr even when French came first; keep those links working.
-      const old = root === "fr-CA" && read ? underPrefix(url.pathname, languagePrefix(root)) : null;
-      // One leading slash only: "//host" in a Location header would leave the site.
-      if (old !== null) return redirect(301, `${old.replace(/^\/+/, "/")}${url.search}`);
+      const old = root === "fr-CA" ? underPrefix(url.pathname, languagePrefix(root)) : null;
+      if (old !== null) {
+        // One leading slash only: "//host" in a Location header would leave the site.
+        path = old.replace(/^\/+/, "/");
+        if (read) return redirect(301, `${path}${url.search}`);
+        // A redirect would drop a form's contents, so a post from a page opened earlier is handled here.
+      }
     }
     const notAllowed = (allow: string) => reply(405, "Method Not Allowed\n", TEXT, "no-store", { allow });
     const files = await assets(store);
