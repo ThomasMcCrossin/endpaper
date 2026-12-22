@@ -43,6 +43,8 @@ export interface VirtualPartnerConfig {
   gstRatePercent?: number;
   /** Copies to backorder per ISBN so an acknowledgement can show a partial backorder. */
   backorderByIsbn?: Record<string, number>;
+  /** The last control and carton number already used, for a partner rebuilt between orders; default 0. */
+  lastSequence?: number;
   now?: () => Date;
 }
 
@@ -234,6 +236,10 @@ export class VirtualPartnerTransport implements EdiTransport {
       throw new Error("freightCents must be a non-negative whole number of cents.");
     }
     computeTaxCents(0n, this.config.gstRatePercent); // throws on an unusable rate
+    const lastSequence = config.lastSequence ?? 0;
+    if (!Number.isSafeInteger(lastSequence) || lastSequence < 0) throw new Error("lastSequence must be a non-negative whole number.");
+    this.controlCounter = lastSequence;
+    this.ssccSequence = lastSequence;
     const discount = decimal810(this.config.discountMultiplier, 10);
     if (!discount || BigInt(discount.numerator) > BigInt(discount.denominator)) {
       throw new Error("discountMultiplier must be a decimal from 0 to 1, such as \"0.60\".");

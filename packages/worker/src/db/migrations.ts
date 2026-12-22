@@ -1,0 +1,147 @@
+// Per-tenant schema. Append a migration; never edit one that has shipped. The version check reads
+// one row, so waking an up-to-date object does no schema work.
+import type { Sql } from "./sql.ts";
+
+const V1 = [
+  // Small singleton documents: store profile, setup steps, send hold.
+  `CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL) WITHOUT ROWID`,
+  // AES-GCM sealed credentials. See secrets.ts.
+  `CREATE TABLE credentials (name TEXT PRIMARY KEY, iv BLOB NOT NULL, ciphertext BLOB NOT NULL, updated_at TEXT NOT NULL) WITHOUT ROWID`,
+  `CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, created_at TEXT NOT NULL, expires_at TEXT NOT NULL) WITHOUT ROWID`,
+  `CREATE INDEX sessions_expiry ON sessions (expires_at)`,
+  // Control numbers and sandbox sequences. A number is taken once and never reused.
+  `CREATE TABLE counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL) WITHOUT ROWID`,
+
+  `CREATE TABLE partners (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, distributor_id TEXT, san TEXT NOT NULL, mailbox_id TEXT NOT NULL,
+    qualifier TEXT NOT NULL, environment TEXT NOT NULL, transport TEXT NOT NULL, supports_multi_st INTEGER NOT NULL,
+    documents TEXT NOT NULL, max_po_length INTEGER NOT NULL, auto_997 INTEGER NOT NULL, poll_minutes INTEGER,
+    status TEXT NOT NULL, san_confirmed_at TEXT, last_polled_at TEXT, next_poll_at TEXT, last_error TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  ) WITHOUT ROWID`,
+  // One partner per mailbox and environment, so an inbound sender names exactly one.
+  `CREATE UNIQUE INDEX partners_mailbox ON partners (mailbox_id, environment)`,
+  `CREATE INDEX partners_poll ON partners (next_poll_at) WHERE next_poll_at IS NOT NULL`,
+
+  `CREATE TABLE orders (
+    id TEXT PRIMARY KEY, partner_id TEXT NOT NULL, po_number TEXT NOT NULL, order_date TEXT NOT NULL,
+    currency TEXT NOT NULL, backorder TEXT NOT NULL, promo_code TEXT, cancel_after TEXT, status TEXT NOT NULL,
+    line_count INTEGER NOT NULL, unit_count INTEGER NOT NULL, exception_count INTEGER NOT NULL DEFAULT 0,
+    exceptions TEXT NOT NULL DEFAULT '[]', outbound_id TEXT, st02 TEXT, ack_result TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE UNIQUE INDEX orders_po ON orders (po_number)`,
+  // id is time-ordered, so it is also the page key.
+  `CREATE INDEX orders_status ON orders (status, id)`,
+  `CREATE INDEX orders_partner ON orders (partner_id, id)`,
+  `CREATE INDEX orders_outbound ON orders (outbound_id) WHERE outbound_id IS NOT NULL`,
+  `CREATE INDEX orders_exceptions ON orders (id) WHERE exception_count > 0`,
+  `CREATE TABLE order_lines (
+    order_id TEXT NOT NULL, line_no INTEGER NOT NULL, isbn13 TEXT NOT NULL, description TEXT NOT NULL,
+    qty INTEGER NOT NULL, price_basis TEXT NOT NULL, unit_price_cents INTEGER NOT NULL,
+    PRIMARY KEY (order_id, line_no)
+  ) WITHOUT ROWID`,
+
+  // Every interchange in or out, stored before anything reads it. Bytes live in blob_chunks.
+  `CREATE TABLE files (
+    id TEXT PRIMARY KEY, direction TEXT NOT NULL, partner_id TEXT, filename TEXT NOT NULL, byte_length INTEGER NOT NULL,
+    sha256 TEXT NOT NULL, source TEXT NOT NULL, transport_object_id TEXT, status TEXT NOT NULL, hold_reason TEXT,
+    sender_id TEXT NOT NULL, receiver_id TEXT NOT NULL, isa13 TEXT NOT NULL, findings TEXT NOT NULL, received_at TEXT NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE UNIQUE INDEX files_inbound_sha ON files (sha256) WHERE direction = 'inbound'`,
+  `CREATE INDEX files_direction ON files (direction, id)`,
+  `CREATE INDEX files_held ON files (id) WHERE status = 'held'`,
+  `CREATE TABLE blob_chunks (owner_id TEXT NOT NULL, seq INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (owner_id, seq)) WITHOUT ROWID`,
+
+  `CREATE TABLE transactions (
+    id TEXT PRIMARY KEY, file_id TEXT NOT NULL, partner_id TEXT, wire_key TEXT NOT NULL, st01 TEXT NOT NULL,
+    st02 TEXT NOT NULL, gs06 TEXT NOT NULL, status TEXT NOT NULL, hold_reason TEXT, reference TEXT NOT NULL,
+    po_numbers TEXT NOT NULL, findings TEXT NOT NULL, received_at TEXT NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE INDEX transactions_file ON transactions (file_id)`,
+  `CREATE INDEX transactions_held ON transactions (id) WHERE status = 'held'`,
+  // A wire key is applied at most once, whichever file brings it.
+  `CREATE UNIQUE INDEX transactions_wire ON transactions (wire_key) WHERE status = 'applied'`,
+  // So is a supplier's own document number.
+  `CREATE UNIQUE INDEX transactions_reference ON transactions (partner_id, st01, reference) WHERE status = 'applied' AND st01 IN ('810', '856')`,
+  `CREATE TABLE transaction_orders (
+    order_id TEXT NOT NULL, transaction_id TEXT NOT NULL, PRIMARY KEY (order_id, transaction_id)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX transaction_orders_tx ON transaction_orders (transaction_id)`,
+
+  // What applied documents say about an order, one row per document line. Reconciliation reads only these.
+  `CREATE TABLE order_facts (
+    order_id TEXT NOT NULL, transaction_id TEXT NOT NULL, ordinal INTEGER NOT NULL, st01 TEXT NOT NULL,
+    isbn13 TEXT, shipping INTEGER NOT NULL DEFAULT 0, backordered INTEGER NOT NULL DEFAULT 0,
+    cancelled INTEGER NOT NULL DEFAULT 0, substituted INTEGER NOT NULL DEFAULT 0, shipped INTEGER NOT NULL DEFAULT 0,
+    invoiced INTEGER NOT NULL DEFAULT 0, net_numerator TEXT, net_denominator TEXT,
+    list_numerator TEXT, list_denominator TEXT, currency TEXT,
+    PRIMARY KEY (order_id, transaction_id, ordinal)
+  ) WITHOUT ROWID`,
+
+  `CREATE TABLE shipments (
+    transaction_id TEXT PRIMARY KEY, partner_id TEXT NOT NULL, shipment_id TEXT NOT NULL, ship_date TEXT,
+    carton_count INTEGER NOT NULL, unit_count INTEGER NOT NULL, received_at TEXT NOT NULL
+  ) WITHOUT ROWID`,
+  // The 856 pack graph as receiving will scan it.
+  `CREATE TABLE shipment_packs (
+    transaction_id TEXT NOT NULL, hl INTEGER NOT NULL, parent_hl INTEGER, kind TEXT NOT NULL, sscc TEXT,
+    PRIMARY KEY (transaction_id, hl)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX shipment_packs_sscc ON shipment_packs (sscc) WHERE sscc IS NOT NULL`,
+  `CREATE TABLE shipment_items (
+    transaction_id TEXT NOT NULL, hl INTEGER NOT NULL, ordinal INTEGER NOT NULL, isbn13 TEXT, po_number TEXT,
+    quantity INTEGER, ordered INTEGER NOT NULL, PRIMARY KEY (transaction_id, hl, ordinal)
+  ) WITHOUT ROWID`,
+
+  `CREATE TABLE invoices (
+    transaction_id TEXT PRIMARY KEY, partner_id TEXT NOT NULL, invoice_number TEXT NOT NULL, invoice_date TEXT NOT NULL,
+    currency TEXT, po_numbers TEXT NOT NULL, total_cents INTEGER, residual_cents INTEGER, match TEXT NOT NULL, received_at TEXT NOT NULL
+  ) WITHOUT ROWID`,
+
+  `CREATE TABLE outbound (
+    id TEXT PRIMARY KEY, partner_id TEXT NOT NULL, kind TEXT NOT NULL, environment TEXT NOT NULL, file_id TEXT NOT NULL,
+    filename TEXT NOT NULL, byte_length INTEGER NOT NULL, sha256 TEXT NOT NULL, isa13 INTEGER NOT NULL, gs06 INTEGER NOT NULL,
+    refs TEXT NOT NULL, sent_group TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT, last_error TEXT, ack_status TEXT NOT NULL DEFAULT 'none', ack_issues TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL, sent_at TEXT, acknowledged_at TEXT
+  ) WITHOUT ROWID`,
+  `CREATE UNIQUE INDEX outbound_isa ON outbound (partner_id, isa13)`,
+  `CREATE UNIQUE INDEX outbound_group ON outbound (partner_id, kind, gs06)`,
+  `CREATE INDEX outbound_due ON outbound (next_attempt_at) WHERE status = 'queued'`,
+  // Pausing a partner clears these rows' next_attempt_at; resuming sets it again.
+  `CREATE INDEX outbound_queued_partner ON outbound (partner_id) WHERE status = 'queued'`,
+  `CREATE INDEX outbound_open ON outbound (status, id) WHERE status IN ('frozen', 'sending', 'manual', 'failed', 'unknown')`,
+  // 850s that went out and have not been answered.
+  `CREATE INDEX outbound_unacked ON outbound (sent_at) WHERE kind = '850' AND status = 'sent' AND ack_status = 'none'`,
+  `CREATE INDEX outbound_ack_bad ON outbound (id) WHERE ack_status IN ('errors', 'partial', 'rejected', 'unreported')`,
+
+  `CREATE TABLE ack_obligations (
+    id TEXT PRIMARY KEY, file_id TEXT NOT NULL, partner_id TEXT NOT NULL, group_code TEXT NOT NULL, group_control TEXT NOT NULL,
+    result TEXT NOT NULL, accepted INTEGER NOT NULL, received INTEGER NOT NULL, body TEXT NOT NULL, status TEXT NOT NULL,
+    outbound_id TEXT, created_at TEXT NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE INDEX ack_obligations_file ON ack_obligations (file_id)`,
+  `CREATE INDEX ack_obligations_due ON ack_obligations (id) WHERE status = 'due'`,
+  `CREATE INDEX ack_obligations_outbound ON ack_obligations (outbound_id) WHERE outbound_id IS NOT NULL`,
+
+  // The practice partner's mailbox. Bytes live in blob_chunks.
+  `CREATE TABLE sandbox_inbox (
+    id TEXT PRIMARY KEY, partner_id TEXT NOT NULL, filename TEXT NOT NULL, document_type TEXT, byte_length INTEGER NOT NULL,
+    received_at TEXT NOT NULL, settled_at TEXT
+  ) WITHOUT ROWID`,
+  `CREATE INDEX sandbox_inbox_pending ON sandbox_inbox (partner_id, id) WHERE settled_at IS NULL`,
+];
+
+export const MIGRATIONS: readonly (readonly string[])[] = [V1];
+
+export function migrate(sql: Sql): void {
+  sql.run("CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");
+  const current = sql.get<{ version: number }>("SELECT version FROM schema_version WHERE id = 1")?.version ?? 0;
+  if (current > MIGRATIONS.length) throw new Error(`Database schema ${current} is newer than this code (${MIGRATIONS.length}).`);
+  if (current === MIGRATIONS.length) return;
+  sql.tx(() => {
+    for (const statements of MIGRATIONS.slice(current)) for (const statement of statements) sql.run(statement);
+    sql.run("INSERT INTO schema_version (id, version) VALUES (1, ?) ON CONFLICT (id) DO UPDATE SET version = excluded.version", MIGRATIONS.length);
+  });
+}

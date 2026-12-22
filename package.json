@@ -6,7 +6,8 @@
   "license": "AGPL-3.0-only",
   "description": "Open-source, EDI-first bookstore operating system for independent Canadian bookstores",
   "workspaces": [
-    "packages/*"
+    "packages/*",
+    "apps/*"
   ],
   "engines": {
     "node": ">=20.0.0"
