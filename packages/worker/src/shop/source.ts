@@ -1,5 +1,5 @@
 // The online store's read side of one tenant: the profile from setup and the listed part of the catalogue.
-import type { BrandSettings, StoreProfile as Setup, TaxSettings } from "@endpaper/admin";
+import { type BrandSettings, shopClosedPage, type StoreProfile as Setup, type TaxSettings } from "@endpaper/admin";
 import type { Province, TaxClass } from "@endpaper/domain";
 import {
   type BookFormat, createStorefront as storefront, type Storefront, type StorefrontOptions, type StorefrontSource, type StoreProfile, type Title,
@@ -8,6 +8,7 @@ import { type CatalogueItem, LISTED, listedCount, selectItems } from "../catalog
 import type { TenantContext } from "../context.ts";
 import { readSetting } from "../db/store.ts";
 import { AppError } from "../errors.ts";
+import { page } from "../http.ts";
 import { gstRegistered } from "../setup/steps.ts";
 
 const DEFAULT_ACCENT = "#1f4e5f";
@@ -120,6 +121,21 @@ export function storefrontSource(ctx: TenantContext, origin: string): Storefront
       event_slugs: [],
     }),
   };
+}
+
+/**
+ * What shoppers get while the sales tax question is open, in place of the admin's error page: the store's own
+ * page, temporary to crawlers. Any other error is thrown on.
+ */
+export function closedForTax(ctx: TenantContext, path: string, error: unknown): Response {
+  if (!(error instanceof AppError && error.code === "tax_not_set")) throw error;
+  const setup = readSetting<Setup>(ctx.sql, "setup.profile")!; // read before the tax step was
+  const prefix = /^\/(en|fr)(\/|$)/.exec(path)?.[1];
+  const lang = (prefix ?? (setup.province === "QC" ? "fr" : "en")) === "fr" ? "fr-CA" : "en-CA";
+  const response = page(shopClosedPage(readSetting<BrandSettings>(ctx.sql, "setup.brand")?.display_name || setup.store_name, lang), 503);
+  response.headers.set("retry-after", "3600");
+  response.headers.set("cache-control", "no-store");
+  return response;
 }
 
 /**

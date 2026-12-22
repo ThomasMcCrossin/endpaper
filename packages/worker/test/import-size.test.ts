@@ -70,6 +70,12 @@ describe("import size", () => {
     expect(ctx.sql.all("SELECT id FROM import_plans WHERE status = 'planned' ORDER BY id LIMIT 1")).toEqual([]);
   });
 
+  it("counts both sorts of line end in one file, and CR LF once", async () => {
+    const most = MAX_IMPORT_ROWS - 1_000;
+    const mixed = rows(most) + rows(most, "\r");
+    await expect(previewImport(testTenant(), form({ catalogue: mixed }))).rejects.toMatchObject(refused);
+  });
+
   it("takes exactly as many rows as the limit", async () => {
     const report = await previewImport(testTenant(), form({ catalogue: rows(MAX_IMPORT_ROWS, "\r\n") }));
     expect(report.counts.catalogue.create).toBe(MAX_IMPORT_ROWS);

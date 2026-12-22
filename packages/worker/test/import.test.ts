@@ -1,8 +1,8 @@
 import { readFileSync } from "node:fs";
-import { planBatches, planImport } from "@endpaper/migration";
+import { type CatalogueRecord, planBatches, planImport } from "@endpaper/migration";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyImport, importSink, previewImport, stockGuard } from "../src/catalogue/import.ts";
-import { getItem, putStock, setTaxClass, takeStock } from "../src/catalogue/items.ts";
+import { getItem, putItem, putStock, setTaxClass, takeStock } from "../src/catalogue/items.ts";
 import { putBytes, readBytes } from "../src/db/store.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
 
@@ -232,6 +232,46 @@ describe("import", () => {
     });
     await expect(applyImport(ctx, { plan_id })).rejects.toMatchObject({ status: 409, code: "import_conflict", message: expect.stringContaining("Preview the import again") });
     expect(stored(ctx)).toEqual([]);
+  });
+
+  const sale = (ctx: TestTenant, sku: string, over: Partial<CatalogueRecord> = {}) => ctx.sql.tx(() => putItem(ctx.sql, `sku:${sku}`, {
+    isbn13: null, sku, title: "Elsewhere", contributors: null, publisher: null, format: null, product_type: null, price_cents: 100,
+    tax_class: "book", publication_date: null, ...over,
+  }));
+
+  it("loads only what the files name, so a change to anything else does not refuse the import", async () => {
+    const ctx = testTenant();
+    sale(ctx, "OTHER");
+    ctx.sql.tx(() => putStock(ctx.sql, { item: "sku:OTHER", location: "", on_hand: 5, unit_cost_cents: null }));
+    await load(ctx, form({ catalogue, customers: "Customer ID,Name\nu1,Uninvolved\n" }));
+    const report = await previewImport(ctx, form({ inventory: stock(4) }));
+    const stored = JSON.parse(new TextDecoder().decode(readBytes(ctx.sql, `import:${report.plan_id}`)));
+    ctx.sql.tx(() => takeStock(ctx.sql, "sku:OTHER", 1));
+    sale(ctx, "OTHER", { price_cents: 150 });
+    expect(await applyImport(ctx, { plan_id: report.plan_id })).toMatchObject({ operations_written: 1 });
+    expect((await importSink(ctx, undefined, stored.wanted).readSnapshot())).toMatchObject({ catalogue: [{ isbn13: ISBN }], customers: [] });
+  });
+
+  it.each([
+    ["a title with its SKU", "catalogue", "sku,title,price\nNEW-1,Tide,1.00\n", (ctx: TestTenant) => sale(ctx, "x", { sku: "NEW-1" })],
+    ["a customer with its card", "customers", "Customer ID,Card Code,Name\nc9,CARD-9,Rowan Vale\n",
+      (ctx: TestTenant) => ctx.sql.run("INSERT INTO customers (source_id, card_code) VALUES ('c1', 'CARD-9')")],
+  ] as const)("still refuses a plan when %s appeared since the preview", async (_name, kind, data, appear) => {
+    const ctx = testTenant();
+    const report = await previewImport(ctx, form({ [kind]: data }));
+    appear(ctx);
+    await expect(applyImport(ctx, { plan_id: report.plan_id })).rejects.toMatchObject({ status: 409, code: "snapshot_changed" });
+  });
+
+  it("asks for a new preview of a plan stored without what it looked up", async () => {
+    const ctx = testTenant();
+    const { plan_id } = await previewImport(ctx, form({ catalogue }));
+    const { wanted: _gone, ...old } = JSON.parse(new TextDecoder().decode(readBytes(ctx.sql, `import:${plan_id}`)));
+    ctx.sql.tx(() => {
+      ctx.sql.run("DELETE FROM blob_chunks WHERE owner_id = ?", `import:${plan_id}`);
+      putBytes(ctx.sql, `import:${plan_id}`, new TextEncoder().encode(JSON.stringify(old)));
+    });
+    await expect(applyImport(ctx, { plan_id })).rejects.toMatchObject({ status: 409, code: "import_conflict" });
   });
 
   it("keeps a tax class a person settled when the file is imported again", async () => {

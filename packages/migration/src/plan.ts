@@ -27,6 +27,7 @@ import {
   type EntryOf,
   type InventoryEntry,
   type Snapshot,
+  type Wanted,
 } from "./snapshot.ts";
 
 export const MAX_BATCH_SIZE = 1000;
@@ -42,7 +43,8 @@ export interface PlanOptions extends ParseOptions {
 
 export interface PlanInput {
   files: Partial<Record<ImportKind, FileInput>>;
-  existing?: Snapshot;
+  /** Or a reader of just the records these files can match, for a store too large to hold whole. */
+  existing?: Snapshot | ((wanted: Wanted) => Snapshot);
   options?: PlanOptions;
 }
 
@@ -123,7 +125,30 @@ function keptTaxClass(before: CatalogueRecord, after: CatalogueRecord): { tax_cl
   return { tax_class: before.tax_class, ...(differs.length > 0 && worked !== before.tax_class ? { disagrees: worked } : {}) };
 }
 
-export async function planImport({ files, existing = emptySnapshot(), options = {} }: PlanInput): Promise<Plan> {
+/** Every identifier the planner below looks a stored record up by, the ISBN cell's other readings included. */
+function wantedBy(parsed: { [K in ImportKind]?: ParsedFile<K> }): Wanted {
+  const items = new Set<string>(), customers = new Set<string>(), cards = new Set<string>();
+  const add = (set: Set<string>, ...values: (string | null | undefined)[]) => {
+    for (const value of values) if (value) set.add(value);
+  };
+  for (const { record, isbn_cell } of [...(parsed.catalogue?.rows ?? []), ...(parsed.inventory?.rows ?? [])]) {
+    add(items, record.isbn13, record.sku);
+    if (!isbn_cell) continue;
+    const read = parseIdentifier(isbn_cell);
+    add(items, isbn_cell, unwrapCell(isbn_cell), ...(read.ok ? [read.value.isbn13, read.value.sku] : []));
+  }
+  for (const { record } of parsed.customers?.rows ?? []) {
+    add(customers, record.source_id);
+    add(cards, record.card_code);
+  }
+  for (const { record } of parsed.store_credit?.rows ?? []) {
+    add(customers, record.customer_id);
+    add(cards, record.card_code);
+  }
+  return { items: [...items], customers: [...customers], cards: [...cards] };
+}
+
+export async function planImport({ files, existing: given = emptySnapshot(), options = {} }: PlanInput): Promise<Plan> {
   const batch_size = options.batch_size ?? 500;
   if (!Number.isInteger(batch_size) || batch_size < 1 || batch_size > MAX_BATCH_SIZE) {
     throw new RangeError(`batch_size must be an integer from 1 to ${MAX_BATCH_SIZE}`);
@@ -134,6 +159,8 @@ export async function planImport({ files, existing = emptySnapshot(), options = 
     const input = files[kind];
     if (input) parsed[kind] = parseFile(kind, input, options) as never;
   }
+
+  const existing = typeof given === "function" ? given(wantedBy(parsed)) : given;
 
   const findings: Finding[] = [];
   const operations: Operation[] = [];

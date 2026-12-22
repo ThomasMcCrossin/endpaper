@@ -155,7 +155,7 @@ describe("platform API", () => {
     expect(object.purge).not.toHaveBeenCalled();
     calls = [];
     expect((await remove("Northern Leaf Books")).status).toBe(200);
-    expect(calls).toEqual(["cf:remove", "removeHostname", "purge"]);
+    expect(calls).toEqual(["cf:remove", "removeHostname", "object:closed", "purge"]);
     expect(count()).toBe(0);
   });
 });
@@ -196,6 +196,18 @@ describe("changes during a delete", () => {
     expect((await remove(id)).status).toBe(500);
     expect((await call("GET", `/platform/tenants/${id}`)).body.tenant).toMatchObject({ status: "closed", deleting: true });
     expect((await call("POST", `/platform/tenants/${id}/resume`)).body.error.code).toBe("tenant_deleting");
+    expect((await remove(id)).status).toBe(200);
+    expect(count()).toBe(0);
+  });
+
+  it("finishes a delete although a delayed resume reached the store object after it was closed", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const id = await closed();
+    // As the store object behaves: only a closed store is erased.
+    let status = "closed";
+    vi.mocked(object.setStatus).mockImplementation(async (s) => { status = s; });
+    vi.mocked(object.purge).mockImplementation(async () => { if (status !== "closed") throw new Error("not erased"); });
+    vi.mocked(adapter.remove).mockImplementationOnce(async () => { await object.setStatus("active"); });
     expect((await remove(id)).status).toBe(200);
     expect(count()).toBe(0);
   });

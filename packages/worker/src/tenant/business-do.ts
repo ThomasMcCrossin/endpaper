@@ -175,6 +175,8 @@ export class BusinessDO extends DurableObject<Env> {
 
   async setStatus(status: TenantStatus): Promise<void> {
     const tenant = this.record();
+    // An erased store is as closed as it can be: a delete repeated after the erase has to get past here.
+    if (!tenant && status === "closed") return;
     if (!tenant) throw new Error("This tenant is not provisioned.");
     const context = await this.context(tenant.tenant_id);
     writeSetting(context, "tenant", { ...tenant, status } satisfies TenantRecord);

@@ -17,4 +17,4 @@ export { CONNECTED_PROVIDERS, setupPage } from "./pages/setup.ts";
 export { taxReviewPage } from "./pages/tax-review.ts";
 export { staffPage, staffMemberPage, staffKeyPage } from "./pages/staff.ts";
 export { backupsPage } from "./pages/backups.ts";
-export { loginPage, errorPage, closedStorePage } from "./pages/public.ts";
+export { loginPage, errorPage, closedStorePage, shopClosedPage } from "./pages/public.ts";

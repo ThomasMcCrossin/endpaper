@@ -32,7 +32,7 @@ import { listSales, recordSale } from "../pos/sales.ts";
 import { getSetup } from "../setup/steps.ts";
 import { localDate } from "../setup/tax-preview.ts";
 import { listShopOrders, orderPort } from "../shop/orders.ts";
-import { createStorefront, storefrontSource } from "../shop/source.ts";
+import { createStorefront, closedForTax, storefrontSource } from "../shop/source.ts";
 import { getStaff, listStaff } from "../staff.ts";
 import { ACTIONS, type Action } from "./actions.ts";
 
@@ -383,7 +383,8 @@ const asset = (body: string, type: string): Response => new Response(body, { hea
 /** The public store. It answers every path that is not the API's or the admin's, and signs nobody in. */
 function shop(ctx: TenantContext, request: Request, url: URL): Response | Promise<Response> {
   if (readSetting(ctx.sql, "setup.published_at") === null) return page(closedStorePage(storeName(ctx)), url.pathname === "/" ? 200 : 404);
-  return createStorefront({ source: storefrontSource(ctx, url.origin), orders: orderPort(ctx), now: () => ctx.now() }).fetch(request);
+  return createStorefront({ source: storefrontSource(ctx, url.origin), orders: orderPort(ctx), now: () => ctx.now() }).fetch(request)
+    .catch((error: unknown) => closedForTax(ctx, url.pathname, error));
 }
 
 export async function handleTenant(ctx: TenantContext, request: Request): Promise<Response> {

@@ -269,13 +269,30 @@ describe("GST/HST registration online", () => {
     writeSetting(ctx, "setup.published_at", "2026-12-01T00:00:00.000Z");
     for (const path of ["/", "/checkout", `/books/${SHELF}`]) {
       const page = await handleTenant(ctx, new Request(`${ORIGIN}${path}`, { headers: { cookie } }));
-      expect(page.status, path).toBe(409);
+      expect(page.status, path).toBe(503);
       const body = await page.text();
       expect(body).toContain("closed while we check our sales tax settings");
       expect(body).not.toContain("$");
     }
     expect(await orderPort(ctx).submit({ ...sent, idempotency_key: "another" })).toEqual({ status: "rejected", reason: "other" });
     expect(orders(ctx)).toHaveLength(1);
+  });
+
+  it.each([
+    ["NS", "/", "en-CA"], ["NS", "/fr", "fr-CA"], ["NS", "/fr/search?q=sea", "fr-CA"], ["QC", "/", "fr-CA"], ["QC", "/en", "en-CA"], ["NS", "/robots.txt", "en-CA"],
+  ])("tells shoppers in %s at %s that the shop is closed for now, in %s and with no way into the admin", async (province, path, lang) => {
+    const { ctx } = shop(province);
+    tax(ctx, null);
+    writeSetting(ctx, "setup.published_at", "2026-12-01T00:00:00.000Z");
+    const answer = await handleTenant(ctx, new Request(`${ORIGIN}${path}`));
+    expect(answer.status).toBe(503);
+    expect(answer.headers.get("retry-after")).toBe("3600");
+    expect(answer.headers.get("cache-control")).toBe("no-store");
+    const body = await answer.text();
+    expect(body).toContain(`<main class="solo closed" lang="${lang}">`);
+    expect(body).toContain(lang === "fr-CA" ? "Notre boutique en ligne est fermée" : "Our online store is closed");
+    expect(body).toContain("Northern Leaf Books");
+    expect(body).not.toMatch(/href="\/admin(?!\/app\.css)|Back to the start page|Error \d/);
   });
 
   it("treats a number saved before the question as registered", async () => {
