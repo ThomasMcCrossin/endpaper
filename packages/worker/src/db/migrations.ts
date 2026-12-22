@@ -178,7 +178,18 @@ const V2 = [
   `CREATE INDEX shop_orders_open ON shop_orders (id) WHERE status = 'open'`,
 ];
 
-export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2];
+const V3 = [
+  // One row per physical count. `body` is the command as it was understood, `result` the receipt it returned.
+  `CREATE TABLE receipts (
+    id TEXT PRIMARY KEY, command_id TEXT NOT NULL UNIQUE, order_id TEXT, body TEXT NOT NULL, result TEXT NOT NULL, received_at TEXT NOT NULL
+  ) WITHOUT ROWID`,
+  // Copies counted against an order. Kept apart from order_facts, which holds only what documents say.
+  `CREATE TABLE order_received (order_id TEXT NOT NULL, isbn13 TEXT NOT NULL, received INTEGER NOT NULL, PRIMARY KEY (order_id, isbn13)) WITHOUT ROWID`,
+  // Orders that may still have books to count. The open-order list repeats this condition exactly.
+  `CREATE INDEX orders_receivable ON orders (id) WHERE status IN ('sent', 'acknowledged', 'shipping', 'invoiced')`,
+];
+
+export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3];
 
 export function migrate(sql: Sql): void {
   sql.run("CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");
