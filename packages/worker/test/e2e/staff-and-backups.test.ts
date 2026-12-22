@@ -246,7 +246,10 @@ describe("staff and backups in the Workers runtime", () => {
       method: "POST", headers: { cookie, origin: fresh.origin, "content-type": `multipart/form-data; boundary=${edge}` }, body: `${part("file", text)}${part("confirm", confirm)}--${edge}--\r\n`,
     });
     expect((await send("wrong")).status).toBe(422);
-    expect((await send("Northern Leaf Books")).headers.get("location")).toBe("/admin/edi");
+    const asked = await send("Northern Leaf Books");
+    expect(asked.status).toBe(409);
+    expect(await asked.text()).toContain("type exactly: Northern Leaf Books from another store");
+    expect((await send("Northern Leaf Books from another store")).headers.get("location")).toBe("/admin/edi");
     await owner.visit("/admin/edi"); // still signed in
     expect(owner.html).toContain('action="/admin/edi/restore-hold/release"');
     expect(ok(await fresh.get(`/edi/orders/${order}`))).toMatchObject({ po_number: "NL-1001", actor_name: "Robin Example" });
