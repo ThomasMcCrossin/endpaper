@@ -137,7 +137,7 @@ const V1 = [
 ];
 
 const V2 = [
-  // `key` is the importer's: the ISBN-13, or `sku:` and the SKU. It never changes. `on_hand` is the sum of
+  // `key` is the importer's: the ISBN-13, or `sku:` and the SKU. Only a count changes it, once, from SKU to ISBN. `on_hand` is the sum of
   // the item's inventory rows, or null when its stock has never been counted.
   `CREATE TABLE catalogue_items (
     id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, isbn13 TEXT, sku TEXT, title TEXT NOT NULL, contributors TEXT,

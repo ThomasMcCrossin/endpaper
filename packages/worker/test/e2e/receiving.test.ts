@@ -253,6 +253,10 @@ describe("receiving deliveries in the Workers runtime", () => {
     expect((await stock())[A]).toBe(before);
     expect(ok(await store.get(`/receiving/receipts?order_id=${order}`)).items).toMatchObject([{ id: made.id, voided_at: expect.any(String) }]);
     expect((await store.get("/receiving/receipts?cursor=%27")).status).toBe(400);
+    await browser.visit(`/admin/receiving/receipts?order_id=${order}`);
+    expect(browser.status).toBe(200);
+    expect(browser.html).toContain("Past counts");
+    expect(browser.html).toContain(`/admin/receiving/receipts/${made.id}`);
     expect((await other.get(`/receiving/receipts?order_id=${order}`)).body.items).toEqual([]);
     expect((await other.post(`/receiving/receipts/${made.id}/void`, {})).status).toBe(404);
     await browser.visit(`/admin/receiving/receipts?order_id=${order}`);
