@@ -63,4 +63,4 @@ Any optional AI/LLM extraction or assistance is strictly opt-in and off by defau
 
 - Input bounds are enforced at protocol boundaries: maximum byte size, segment limits, and strict field validation.
 - All monetary arithmetic is exact-rational; no IEEE-754 floating-point accumulation for totals or line extensions.
-- `npm run check:oss` runs in CI to guard against accidental leakage of secrets, credentials, private tenant data, or internal references in the public repository.
+- CI runs `npm run check:oss`, which looks for secrets, home directories, private network addresses and personal email addresses.
