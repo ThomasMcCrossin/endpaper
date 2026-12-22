@@ -21,6 +21,10 @@ describe("isValidIsbn", () => {
     ["0-306-40615-3", false],
     ["978-0-306-40615-8", false],
     ["9790260000438", false],
+    ["9790000000018", false],
+    ["979-0-0000-0001-8", false],
+    ["9791000000008", true],
+    ["9798000000007", true],
     ["0-8044-2957-1", false],
     ["978030640615", false],
     ["97803064061571", false],
@@ -220,6 +224,13 @@ describe("classifyBookTax", () => {
     [
       "printed book rejects 9790",
       { format: "paperback", isbn: "9790260000438" },
+      "needs_review",
+      "invalid_isbn",
+    ],
+
+    [
+      "printed book with a correct 979-0 code",
+      { format: "paperback", isbn: "979-0-0000-0001-8" },
       "needs_review",
       "invalid_isbn",
     ],

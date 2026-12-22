@@ -25,10 +25,13 @@ function isbn13CheckDigit(first12: string): string {
   return String((10 - (sum % 10)) % 10);
 }
 
-/** Accepts ISBN-10 or ISBN-13 with spaces/hyphens; returns a 978/979 ISBN-13 or null. */
+// 979-0 is ISMN (printed music), not ISBN.
+const ISBN13_SHAPE = /^(?:978\d|979[1-9])\d{9}$/;
+
+/** Accepts ISBN-10 or ISBN-13 with spaces/hyphens; returns a 978 or 979-1 to 979-9 ISBN-13, or null. */
 export function normalizeIsbn13(input: string): string | null {
   const compact = input.replace(/[\s-]+/g, "").toUpperCase();
-  if (/^(?:978|979)\d{10}$/.test(compact)) {
+  if (ISBN13_SHAPE.test(compact)) {
     return isbn13CheckDigit(compact.slice(0, 12)) === compact[12] ? compact : null;
   }
   if (/^\d{9}[\dX]$/.test(compact)) {
@@ -46,7 +49,7 @@ export function normalizeIsbn13(input: string): string | null {
 
 export const Isbn13 = z
   .string()
-  .regex(/^(?:978|979)\d{10}$/, "expected a 13-digit ISBN starting with 978 or 979")
+  .regex(ISBN13_SHAPE, "expected a 13-digit ISBN starting with 978 or 979-1 to 979-9")
   .refine((value) => normalizeIsbn13(value) === value, "invalid ISBN-13 check digit");
 export type Isbn13 = z.infer<typeof Isbn13>;
 

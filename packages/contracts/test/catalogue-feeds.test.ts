@@ -18,8 +18,8 @@ describe("normalizeIsbn13", () => {
     ["0306406152", "9780306406157"],
     ["0-8044-2957-X", "9780804429573"],
     ["080442957x", "9780804429573"],
-    ["9790000000001", "9790000000001"],
-    ["979-0-0000-0000-1", "9790000000001"],
+    ["9791000000008", "9791000000008"],
+    ["979-8-0000-0000-7", "9798000000007"],
   ])("normalizes %j to %j", (input, expected) => {
     expect(normalizeIsbn13(input)).toBe(expected);
   });
@@ -28,6 +28,9 @@ describe("normalizeIsbn13", () => {
     "9780306406158",
     "9770306406157",
     "9790000000000",
+    // Correct check digits, but 979-0 is printed music.
+    "9790000000018",
+    "979-0-0000-0001-8",
     "0-306-40615-3",
     "030640615",
     "0306406152X",
@@ -47,6 +50,10 @@ describe("Isbn13", () => {
     expect(Isbn13.safeParse("9780306406158").success).toBe(false);
     expect(Isbn13.safeParse("0-306-40615-2").success).toBe(false);
     expect(Isbn13.safeParse("9770306406157").success).toBe(false);
+    expect(Isbn13.parse("9791000000008")).toBe("9791000000008");
+    expect(Isbn13.parse("9798000000007")).toBe("9798000000007");
+    expect(Isbn13.safeParse("9790000000018").success).toBe(false);
+    expect(Isbn13.safeParse("979-0-0000-0001-8").success).toBe(false);
   });
 });
 
@@ -167,6 +174,7 @@ describe("CatalogueRecord", () => {
   it.each([
     ["un-normalized isbn13", { ...sampleRecord, isbn13: "978-0-306-40615-7" }],
     ["bad isbn13 check digit", { ...sampleRecord, isbn13: "9780306406158" }],
+    ["a 979-0 (printed music) isbn13", { ...sampleRecord, isbn13: "9790000000018" }],
     ["bad contributor role", { ...sampleRecord, contributors: [{ name: "A", role_code: "A1" }] }],
     ["bad subject scheme", { ...sampleRecord, subjects: [{ scheme: "bic", code: "FIC" }] }],
     ["bad price type", { ...sampleRecord, prices: [{ ...sampleRecord.prices[0]!, price_type: "list" }] }],
