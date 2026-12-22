@@ -3,6 +3,9 @@
 // The parser stops at the first fault it cannot read past and does not return envelope segments, so
 // the file is tokenised again here, from the ISA delimiters, by the parser's own framing rules. Only
 // offsets are kept for the whole file; elements are read for the page that was asked for.
+//
+// A response stays small whatever the file holds: the envelope tree covers the page only, and
+// findings and text are capped. Sizes are counted as the bytes they take in JSON.
 import type { Finding, InspectorEnvelope, InspectorSegment, InspectorView } from "@endpaper/admin";
 import {
   ISA_LENGTH, MAX_X12_BYTES, MAX_X12_SEGMENTS, MAX_X12_SEGMENT_BYTES, bytesToLatin1, stageInterchanges,
@@ -12,6 +15,11 @@ import { AppError } from "../errors.ts";
 
 const MAX_LIMIT = 500;
 const PREVIEW_BYTES = 2_000;
+const MAX_ELEMENT_BYTES = 800_000; // every element on a page, names and punctuation included
+const MAX_FILE_FINDINGS = 200;
+const MAX_SEGMENT_FINDINGS = 500;
+const MAX_MESSAGE_BYTES = 600;
+const MAX_HEADER_BYTES = 32; // the longest real envelope or transaction header value is far shorter
 const ISA_WIDTHS = [2, 10, 2, 10, 2, 15, 2, 15, 6, 4, 1, 5, 9, 1, 1, 1];
 
 const LABELS: Record<string, string> = {
@@ -38,11 +46,16 @@ interface Slice {
   id: string;
   depth: number;
   delimiters: X12Delimiters;
+  /** Where the segment sits, to build the tree for a page. */
+  envelope: Envelope | null;
+  group: Group | null;
+  tx: Transaction | null;
 }
 
 /** The envelope as it is built, with each transaction's byte range kept to judge it by. */
 type ShownGroup = InspectorEnvelope["groups"][number];
-type Group = Omit<ShownGroup, "transactions"> & { transactions: (ShownGroup["transactions"][number] & { start: number; end: number })[] };
+type Transaction = ShownGroup["transactions"][number] & { start: number; end: number };
+type Group = Omit<ShownGroup, "transactions"> & { transactions: Transaction[] };
 type Envelope = Omit<InspectorEnvelope, "groups"> & { groups: Group[] };
 
 export function inspectX12(bytes: Uint8Array, { offset = 0, limit = 200 }: { offset?: number; limit?: number } = {}): InspectorView {
@@ -54,7 +67,8 @@ export function inspectX12(bytes: Uint8Array, { offset = 0, limit = 200 }: { off
   // The parser refuses an oversized file, so there is nothing to line segments up with.
   const text = bytes.length > MAX_X12_BYTES ? "" : bytesToLatin1(bytes);
   const { slices, envelopes, truncated } = tokenise(text);
-  if (truncated) findings.push({ severity: "warning", code: "VIEW_TRUNCATED", message: `Only the first ${MAX_X12_SEGMENTS} segments are shown.`, offset: null });
+  // First, so the cap on findings cannot drop it.
+  if (truncated) findings.unshift({ severity: "warning", code: "VIEW_TRUNCATED", message: `Only the first ${MAX_X12_SEGMENTS} segments are shown.`, offset: null });
 
   const onSegment = new Map<number, Finding[]>();
   const file_findings: Finding[] = [];
@@ -71,32 +85,55 @@ export function inspectX12(bytes: Uint8Array, { offset = 0, limit = 200 }: { off
   }
   errorOffsets.sort((a, b) => a - b);
 
-  const segments = slices.slice(offset, offset + limit).map((slice, i): InspectorSegment => ({
-    index: offset + i + 1,
-    id: slice.id,
-    label: Object.hasOwn(LABELS, slice.id) ? LABELS[slice.id]! : null,
-    start: slice.start,
-    end: slice.end,
-    depth: slice.depth,
-    elements: elementsOf(text, slice),
-    findings: onSegment.get(offset + i) ?? [],
-  }));
+  const page = slices.slice(offset, offset + limit);
+  const found = page.map((_, i) => onSegment.get(offset + i) ?? []);
+  const findingShare = fairShare(found.map((list) => list.length), MAX_SEGMENT_FINDINGS);
+  const textShare = fairShare(page.map((slice) => elementBytes(text, slice)), MAX_ELEMENT_BYTES);
+  let shortened = false;
+  const segments = page.map((slice, i): InspectorSegment => {
+    const { elements, short } = elementsWithin(text, slice, textShare);
+    shortened ||= short;
+    return {
+      index: offset + i + 1,
+      id: slice.id,
+      label: Object.hasOwn(LABELS, slice.id) ? LABELS[slice.id]! : null,
+      start: slice.start,
+      end: slice.end,
+      depth: slice.depth,
+      elements,
+      findings: found[i]!.slice(0, findingShare).map(brief),
+    };
+  });
+
+  const hidden = Math.max(0, file_findings.length - MAX_FILE_FINDINGS)
+    + found.reduce((sum, list) => sum + Math.max(0, list.length - findingShare), 0);
+  const fileShown = file_findings.slice(0, MAX_FILE_FINDINGS).map(brief);
+  if (hidden) fileShown.push({ severity: "warning", code: "FINDINGS_NOT_SHOWN", message: `${hidden} more findings are not shown. Correct the ones listed, then check the new file.`, offset: null });
+  if (shortened) fileShown.push({ severity: "warning", code: "TEXT_SHORTENED", message: "Some long segments are cut short here (…). Open the original file to see them whole.", offset: null });
+
+  // Only what the page touches, plus the first envelope, which names the sender and the separators.
+  const onPage = new Set<Envelope | Group | Transaction | null>(page.flatMap((slice) => [slice.envelope, slice.group, slice.tx]));
+  const header = (value: string) => cut(value, MAX_HEADER_BYTES);
 
   return {
     ok: staged.ok && slices.length > 0,
     byte_length: bytes.length,
-    envelopes: envelopes.map((envelope) => ({
+    envelopes: envelopes.filter((envelope, i) => i === 0 || onPage.has(envelope)).map((envelope) => ({
       ...envelope,
-      groups: envelope.groups.map((group) => ({
-        ...group,
-        transactions: group.transactions.map(({ start, end, ok, ...tx }) => ({ ...tx, ok: ok && !anyWithin(errorOffsets, start, end) })),
+      groups: envelope.groups.filter((group) => onPage.has(group)).map((group) => ({
+        gs01: header(group.gs01),
+        gs06: header(group.gs06),
+        gs08: header(group.gs08),
+        transactions: group.transactions.filter((tx) => onPage.has(tx)).map(({ start, end, ok, st01, st02, ...tx }) => (
+          { ...tx, st01: header(st01), st02: header(st02), ok: ok && !anyWithin(errorOffsets, start, end) }
+        )),
       })),
     })),
     segments,
     segment_total: slices.length,
     offset,
     next_offset: offset + limit < slices.length ? offset + limit : null,
-    file_findings,
+    file_findings: fileShown,
     raw_preview: slices.length ? null : preview(bytes),
   };
 }
@@ -140,7 +177,7 @@ function tokenise(text: string): { slices: Slice[]; envelopes: Envelope[]; trunc
   let delimiters: X12Delimiters | null = null;
   let envelope: Envelope | null = null;
   let group: Group | null = null;
-  let tx: Group["transactions"][number] | null = null;
+  let tx: Transaction | null = null;
   let pos = skipWhitespace(text, 0);
 
   while (pos < text.length) {
@@ -159,6 +196,8 @@ function tokenise(text: string): { slices: Slice[]; envelopes: Envelope[]; trunc
     const id = head[0]!.slice(0, 16);
     const e = (n: number) => head[n] ?? "";
     let depth = tx ? 3 : group ? 2 : envelope ? 1 : 0;
+    // A trailer still belongs to what it closes.
+    const open = { envelope, group, tx };
 
     if (isa) {
       depth = 0;
@@ -195,7 +234,11 @@ function tokenise(text: string): { slices: Slice[]; envelopes: Envelope[]; trunc
       }
     }
 
-    slices.push({ start: pos, end, stop, id, depth, delimiters });
+    slices.push({
+      start: pos, end, stop, id, depth, delimiters,
+      // A header belongs to what it opens.
+      envelope: envelope ?? open.envelope, group: group ?? (isa ? null : open.group), tx: tx ?? (id === "SE" ? open.tx : null),
+    });
     pos = end;
     // A CR and/or LF after another terminator is line wrapping, not data.
     if (delimiters.segment !== "\n") {
@@ -212,15 +255,78 @@ function created(date: string, time: string): string {
   return `20${date.slice(0, 2)}-${date.slice(2, 4)}-${date.slice(4)} ${time.slice(0, 2)}:${time.slice(2)}`;
 }
 
+/** Bytes a string takes in JSON, rounded up. */
+function weight(code: number): number {
+  if (code < 0x20 || (code >= 0xd800 && code < 0xe000)) return 6;
+  if (code === 0x22 || code === 0x5c) return 2;
+  return code < 0x80 ? 1 : code < 0x800 ? 2 : 3;
+}
+
+function size(value: string): number {
+  let total = 0;
+  for (let i = 0; i < value.length; i++) total += weight(value.charCodeAt(i));
+  return total;
+}
+
+/** `value`, cut with "…" when it takes more than `max` bytes. */
+function cut(value: string, max: number): string {
+  let used = 0;
+  for (let i = 0; i < value.length; i++) {
+    used += weight(value.charCodeAt(i));
+    if (used > max) return `${value.slice(0, i)}…`;
+  }
+  return value;
+}
+
+const brief = (finding: Finding): Finding => ({ ...finding, message: cut(finding.message, MAX_MESSAGE_BYTES) });
+
+/** The most each item may keep so that all of them fit in `total`: small ones stay whole. */
+function fairShare(sizes: readonly number[], total: number): number {
+  let left = total;
+  const sorted = [...sizes].sort((a, b) => a - b);
+  for (let i = 0; i < sorted.length; i++) {
+    const share = Math.floor(left / (sorted.length - i));
+    if (sorted[i]! > share) return share;
+    left -= sorted[i]!;
+  }
+  return Infinity;
+}
+
 /** Values exactly as sent. A segment past the X12 size limit is cut, and says so. */
-function elementsOf(text: string, slice: Slice): InspectorSegment["elements"] {
-  const cut = slice.stop - slice.start > MAX_X12_SEGMENT_BYTES;
-  const raw = text.slice(slice.start, cut ? slice.start + MAX_X12_SEGMENT_BYTES : slice.stop);
-  const values = raw.split(slice.delimiters.element).slice(1);
+function valuesOf(text: string, slice: Slice): string[] {
+  const long = slice.stop - slice.start > MAX_X12_SEGMENT_BYTES;
+  const raw = text.slice(slice.start, long ? slice.start + MAX_X12_SEGMENT_BYTES : slice.stop);
   // ISA16 is the component separator itself, which the fixed layout keeps out of the split.
-  const elements = values.map((value, i) => ({ ref: `${slice.id}${String(i + 1).padStart(2, "0")}`, value }));
-  if (cut && elements.length) elements[elements.length - 1]!.value += "…";
-  return elements;
+  const values = raw.split(slice.delimiters.element).slice(1);
+  if (long && values.length) values[values.length - 1] += "…";
+  return values;
+}
+
+/** What one element takes besides its value: `{"ref":"BEG03","value":""},`. */
+const elementOverhead = (slice: Slice): number => 26 + size(slice.id);
+
+function elementBytes(text: string, slice: Slice): number {
+  const overhead = elementOverhead(slice);
+  return valuesOf(text, slice).reduce((sum, value) => sum + overhead + size(value), 0);
+}
+
+/** The segment's elements, as many as fit in `max` bytes; the last one kept may be cut. */
+function elementsWithin(text: string, slice: Slice, max: number): { elements: InspectorSegment["elements"]; short: boolean } {
+  const overhead = elementOverhead(slice);
+  const elements: InspectorSegment["elements"] = [];
+  let left = max;
+  for (const [i, value] of valuesOf(text, slice).entries()) {
+    const room = left - overhead;
+    const kept = room < 0 ? null : cut(value, room);
+    if (kept !== null) elements.push({ ref: `${slice.id}${String(i + 1).padStart(2, "0")}`, value: kept });
+    if (kept !== value) {
+      // With no room for another element, the one before says there was more.
+      if (kept === null && elements.length) elements[elements.length - 1]!.value += "…";
+      return { elements, short: true };
+    }
+    left = room - size(value);
+  }
+  return { elements, short: false };
 }
 
 /** Index of the segment holding byte `offset`, or -1 when it falls between segments. */
