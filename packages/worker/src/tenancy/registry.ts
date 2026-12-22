@@ -24,6 +24,8 @@ export interface HostnameRecord {
 }
 export interface TenantWithHostnames extends TenantRecord {
   hostnames: HostnameRecord[];
+  /** Present once a delete has begun. Repeating it finishes it. */
+  deleting?: true;
 }
 export interface ResolvedHost {
   tenant_id: string;
@@ -34,6 +36,8 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS tenants (id TEXT PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('active', 'suspended', 'closed')), created_at TEXT NOT NULL, updated_at TEXT NOT NULL) WITHOUT ROWID`,
   `CREATE TABLE IF NOT EXISTS hostnames (hostname TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('active', 'pending')), external_id TEXT, created_at TEXT NOT NULL) WITHOUT ROWID`,
   `CREATE INDEX IF NOT EXISTS hostnames_tenant ON hostnames (tenant_id)`,
+  // A delete makes slow calls elsewhere. While its row is here, the store cannot be reopened under it.
+  `CREATE TABLE IF NOT EXISTS deletions (tenant_id TEXT PRIMARY KEY, started_at TEXT NOT NULL) WITHOUT ROWID`,
 ];
 
 export function migrateRegistry(sql: Sql): void {
@@ -58,9 +62,14 @@ const findTenant = (sql: Sql, id: string): TenantRecord => {
 const hostnamesOf = (sql: Sql, tenantId: string): HostnameRecord[] =>
   sql.all<HostnameRecord>("SELECT hostname, status, external_id, created_at FROM hostnames WHERE tenant_id = ? ORDER BY hostname", tenantId);
 
+const isDeleting = (sql: Sql, id: string): boolean => sql.get("SELECT 1 AS found FROM deletions WHERE tenant_id = ?", id) !== null;
+function refuseWhileDeleting(sql: Sql, id: string): void {
+  if (isDeleting(sql, id)) throw conflict("tenant_deleting", "This store is being deleted. Repeat the delete request to finish it.");
+}
+
 export function getTenant(sql: Sql, id: string): TenantWithHostnames | null {
   const row = sql.get<TenantRecord>("SELECT id, name, status, created_at, updated_at FROM tenants WHERE id = ?", id);
-  return row ? { ...row, hostnames: hostnamesOf(sql, id) } : null;
+  return row ? { ...row, hostnames: hostnamesOf(sql, id), ...(isDeleting(sql, id) ? { deleting: true as const } : {}) } : null;
 }
 
 export function listTenants(sql: Sql, request: PageRequest): Page<TenantRecord> {
@@ -91,6 +100,7 @@ export function addHostname(
 ): void {
   sql.tx(() => {
     findTenant(sql, input.tenant_id);
+    refuseWhileDeleting(sql, input.tenant_id);
     // A hostname never moves: an existing row wins, whoever owns it.
     const row = sql.get(
       "INSERT INTO hostnames (hostname, tenant_id, status, external_id, created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT (hostname) DO NOTHING RETURNING hostname",
@@ -111,13 +121,29 @@ export function setHostnameStatus(sql: Sql, tenantId: string, hostname: string, 
 }
 
 export function setTenantStatus(sql: Sql, id: string, status: TenantStatus, now: string): void {
-  const row = sql.get("UPDATE tenants SET status = ?, updated_at = ? WHERE id = ? RETURNING id", status, now, id);
-  if (!row) throw notFound("The tenant");
+  sql.tx(() => {
+    if (status !== "closed") refuseWhileDeleting(sql, id);
+    const row = sql.get("UPDATE tenants SET status = ?, updated_at = ? WHERE id = ? RETURNING id", status, now, id);
+    if (!row) throw notFound("The tenant");
+  });
+}
+
+const requireClosed = (sql: Sql, id: string): void => {
+  if (findTenant(sql, id).status !== "closed") throw conflict("tenant_not_closed", "Close the store before deleting it.");
+};
+
+/** Repeating it is how a delete that failed part way is continued. */
+export function beginDeletion(sql: Sql, id: string, now: string): void {
+  sql.tx(() => {
+    requireClosed(sql, id);
+    sql.run("INSERT INTO deletions (tenant_id, started_at) VALUES (?, ?) ON CONFLICT (tenant_id) DO NOTHING", id, now);
+  });
 }
 
 export function deleteTenant(sql: Sql, id: string): void {
   sql.tx(() => {
-    if (findTenant(sql, id).status !== "closed") throw conflict("tenant_not_closed", "Close the store before deleting it.");
+    requireClosed(sql, id);
+    sql.run("DELETE FROM deletions WHERE tenant_id = ?", id);
     sql.run("DELETE FROM hostnames WHERE tenant_id = ?", id);
     sql.run("DELETE FROM tenants WHERE id = ?", id);
   });

@@ -46,8 +46,8 @@ export default {
   },
 };`;
 
-/** `snapshots` keeps scheduled backups in memory; read them with the query `SNAPSHOTS`. */
-export async function deploy(options: { snapshots?: boolean } = {}): Promise<Deployment> {
+/** `snapshots` keeps scheduled backups in memory; read them with the query `SNAPSHOTS`. `credentialKey` replaces the good one. */
+export async function deploy(options: { snapshots?: boolean; credentialKey?: string } = {}): Promise<Deployment> {
   const src = fileURLToPath(new URL("../../src/", import.meta.url));
   const bundle = await build({
     define: { SNAPSHOTS: String(options.snapshots ?? false) },
@@ -61,7 +61,7 @@ export async function deploy(options: { snapshots?: boolean } = {}): Promise<Dep
         name: "endpaper",
         compatibilityDate: "2026-12-01",
         manifest: { mainModule: "index.js", modules: { "index.js": { type: "esm", contents: bundle.outputFiles[0]!.text } } },
-        env: { PLATFORM_ADMIN_TOKEN: text(PLATFORM_TOKEN), PLATFORM_HOSTNAME: text("platform.test"), CREDENTIAL_KEY: text(Buffer.alloc(32, 7).toString("base64")) },
+        env: { PLATFORM_ADMIN_TOKEN: text(PLATFORM_TOKEN), PLATFORM_HOSTNAME: text("platform.test"), CREDENTIAL_KEY: text(options.credentialKey ?? Buffer.alloc(32, 7).toString("base64")) },
         exports: { BusinessDO: { type: "durable-object", storage: "sqlite" }, TenantRegistry: { type: "durable-object", storage: "sqlite" } },
       },
     }],

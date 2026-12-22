@@ -11,13 +11,15 @@ import { readSetting, writeSetting } from "../db/store.ts";
 import { duePolls, pollPartner } from "../edi/inbound.ts";
 import { flushOutbound, nextWake } from "../edi/outbound.ts";
 import { type Env, TENANT_HEADER } from "../env.ts";
-import { secure } from "../http.ts";
+import { errorResponse, secure, unexpected } from "../http.ts";
 import { nextDigestAt, sendDigest } from "../notifications/digest.ts";
 import { createEmailProvider } from "../notifications/email.ts";
 import { createVault } from "../vault.ts";
 import { handleTenant } from "./router.ts";
 
 const outgoing: TenantContext["fetch"] = (url, init) => fetch(url, init);
+/** How soon the alarm comes back after a step fails unexpectedly. Whatever was due still is, so without this it would spin. */
+const RETRY_MS = 5 * 60 * 1000;
 
 type TenantStatus = "active" | "suspended" | "closed";
 interface TenantRecord { tenant_id: string; name: string; status: TenantStatus }
@@ -25,7 +27,7 @@ interface TenantRecord { tenant_id: string; name: string; status: TenantStatus }
 /** One bookstore. Its SQLite database is reachable only through this object. */
 export class BusinessDO extends DurableObject<Env> {
   private readonly driver;
-  private vault: Promise<Vault> | null = null;
+  private vault: Promise<Vault | null> | null = null;
   private readonly running = new Set<string>();
 
   /**
@@ -56,7 +58,11 @@ export class BusinessDO extends DurableObject<Env> {
 
   /** A fresh row count per request, over the one database. */
   private async context(tenantId: string): Promise<TenantContext> {
-    this.vault ??= this.env.CREDENTIAL_KEY ? createVault(this.env.CREDENTIAL_KEY, tenantId) : null;
+    // A bad key must not take the store down: without a vault, only what needs a credential says so.
+    this.vault ??= this.env.CREDENTIAL_KEY ? createVault(this.env.CREDENTIAL_KEY, tenantId).catch((error: unknown) => {
+      console.error("CREDENTIAL_KEY cannot be used, so no credential can be stored or read.", error instanceof Error ? error.message : "");
+      return null;
+    }) : null;
     return {
       tenant_id: tenantId,
       actor: null,
@@ -77,30 +83,50 @@ export class BusinessDO extends DurableObject<Env> {
   }
 
   override async fetch(request: Request): Promise<Response> {
-    const tenant = this.record();
-    // The Worker names the tenant it resolved. Disagreement means a routing fault, so serve nothing.
-    if (!tenant || tenant.tenant_id !== request.headers.get(TENANT_HEADER) || tenant.status === "closed")
-      return secure(new Response("Not found", { status: 404 }));
-    if (tenant.status === "suspended") return secure(new Response("This store is suspended. Contact whoever hosts it.", { status: 403 }));
-    const context = await this.context(tenant.tenant_id);
-    const response = secure(await handleTenant(context, request));
+    let context: TenantContext | null = null;
+    let response: Response;
+    try {
+      const tenant = this.record();
+      // The Worker names the tenant it resolved. Disagreement means a routing fault, so serve nothing.
+      if (!tenant || tenant.tenant_id !== request.headers.get(TENANT_HEADER) || tenant.status === "closed")
+        return secure(new Response("Not found", { status: 404 }));
+      if (tenant.status === "suspended") return secure(new Response("This store is suspended. Contact whoever hosts it.", { status: 403 }));
+      context = await this.context(tenant.tenant_id);
+      response = await handleTenant(context, request);
+    } catch (error) {
+      console.error("request failed", error);
+      response = errorResponse(new URL(request.url).pathname, unexpected(), this.storeName());
+    }
+    secure(response);
+    if (!context) return response;
+    // Also after a failure, which may have come after something was saved. Neither step may replace the answer.
     if (request.method === "POST") {
-      // An import that stops part way answers 409 and keeps what it had written.
-      if (this.snapshots && (response.status < 400 || response.status === 409)) noteChange(context);
-      await this.schedule(context);
+      try {
+        // An import that stops part way answers 409 and keeps what it had written.
+        if (this.snapshots && (response.status < 400 || response.status === 409 || response.status === 500)) noteChange(context);
+      } catch (error) { console.error("noting a change failed", error); }
+      try { await this.schedule(context); } catch (error) { console.error("setting the alarm failed", error); }
     }
     response.headers.set("x-endpaper-rows-read", String(context.sql.rowsRead));
     return response;
   }
 
+  /** For an error page, which must still be shown when the database is what failed. */
+  private storeName(): string {
+    try {
+      return readSetting<{ store_name: string }>(new Sql(this.driver), "setup.profile")?.store_name ?? this.record()?.name ?? "Endpaper";
+    } catch { return "Endpaper"; }
+  }
+
   /** Set the alarm for the next due send, mailbox check or daily email. An idle store has no alarm. */
-  private async schedule(context: TenantContext): Promise<void> {
+  private async schedule(context: TenantContext, failed = false): Promise<void> {
     // It may have been suspended or closed while the request ran.
     if (this.record()?.status !== "active") return;
     const wake = [nextWake(context), nextDigestAt(context), this.snapshots && nextBackup(context)].filter((at) => at !== null).sort()[0] ?? null;
     const current = await this.ctx.storage.getAlarm();
-    if (wake === null) { if (current !== null) await this.ctx.storage.deleteAlarm(); return; }
-    const at = Math.max(Date.parse(wake), Date.now() + 1_000);
+    if (wake === null && !failed) { if (current !== null) await this.ctx.storage.deleteAlarm(); return; }
+    const soonest = Date.now() + (failed ? RETRY_MS : 1_000);
+    const at = wake === null ? soonest : Math.max(Date.parse(wake), soonest);
     if (current === null || Math.abs(current - at) > 1_000) await this.ctx.storage.setAlarm(at);
   }
 
@@ -108,16 +134,31 @@ export class BusinessDO extends DurableObject<Env> {
     const tenant = this.record();
     if (tenant?.status !== "active") return;
     const context = await this.context(tenant.tenant_id);
-    for (const partner of duePolls(context)) {
-      if (this.record()?.status !== "active") return;
-      // A partner that cannot be reached records its own error and next check; the rest still run.
-      try { if ((await pollPartner(context, partner)).fetched && this.snapshots) noteChange(context); } catch (error) { console.error("mailbox check failed", partner, error); }
+    let failed = false;
+    // One failing step must not stop the others, or the next alarm.
+    const step = async (name: string, run: () => Promise<void>): Promise<void> => {
+      try { await run(); } catch (error) { failed = true; console.error(`${name} failed`, error); }
+    };
+    await step("mailbox checks", async () => {
+      for (const partner of duePolls(context)) {
+        if (this.record()?.status !== "active") return;
+        // A partner that cannot be reached records its own error and next check; the rest still run.
+        await step(`mailbox check for ${partner}`, async () => { if ((await pollPartner(context, partner)).fetched && this.snapshots) noteChange(context); });
+      }
+    });
+    if (this.record()?.status !== "active") return;
+    await step("sending", async () => {
+      let changed = true; // a send that throws may have saved something first
+      try { changed = Object.values(await flushOutbound(context)).some(Boolean); } finally { if (changed && this.snapshots) noteChange(context); }
+    });
+    await step("daily email", async () => { await sendDigest(context); });
+    await step("backup", async () => { if (this.snapshots && this.record()?.status === "active") await runScheduledBackup(context, this.snapshots); });
+    try {
+      await this.schedule(context, failed);
+    } catch (error) {
+      console.error("setting the alarm failed", error);
+      if (this.record()?.status === "active") await this.ctx.storage.setAlarm(Date.now() + RETRY_MS);
     }
-    const sent = await flushOutbound(context);
-    if (this.snapshots && Object.values(sent).some(Boolean)) noteChange(context);
-    try { await sendDigest(context); } catch (error) { console.error("daily email failed", error); }
-    if (this.snapshots && this.record()?.status === "active") await runScheduledBackup(context, this.snapshots);
-    await this.schedule(context);
   }
 
   // --- Called by the platform API only ---------------------------------------------------------

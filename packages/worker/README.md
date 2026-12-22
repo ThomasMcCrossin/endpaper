@@ -21,21 +21,33 @@ Then create a store with the operator API, as below, using `localhost` as its ho
 
 ## Deploy
 
+The first deploy creates the Worker, and must bring both secrets with it in a file. `.env.deploy` is ignored by git.
+
+```bash
+cd packages/worker
+(umask 077; cat > .env.deploy <<EOF
+PLATFORM_ADMIN_TOKEN=$(openssl rand -hex 32)
+CREDENTIAL_KEY=$(openssl rand -base64 32)
+EOF
+)
+npm run check     # builds and stops before uploading
+npm run deploy -- --secrets-file .env.deploy
+```
+
+Keep the values somewhere safe. A `$` in this kind of file is expanded, and a variable of the same name set in your shell wins over the file; the values generated above have no `$`. Later deploys are `npm run deploy`, and keep the secrets. To change one:
+
 ```bash
 npx cf workers secrets update PLATFORM_ADMIN_TOKEN --worker endpaper --type secret_text
-npx cf workers secrets update CREDENTIAL_KEY --worker endpaper --type secret_text
-npm run check     # builds and stops before uploading
-npm run deploy
 ```
 
 | Setting | Needed | What it does |
 |---|---|---|
 | `PLATFORM_ADMIN_TOKEN` | to create stores | Bearer token for `/platform/*`. The operator API is off without it. |
-| `CREDENTIAL_KEY` | to store passwords and API keys | 32 random bytes in base64. Seals each store's credentials with a key of its own. Keep a copy: without it the stored credentials cannot be read. |
+| `CREDENTIAL_KEY` | to store passwords and API keys | 32 random bytes in base64. Seals each store's credentials with a key of its own. Keep a copy: without it the stored credentials cannot be read. A value in any other shape is logged and treated as missing. |
 | `PLATFORM_HOSTNAME` | recommended | Serves `/platform/*` on this hostname only. |
 | `SAAS_ZONE_ID`, `SAAS_API_TOKEN` | for stores with their own domains | Registers hostnames through Cloudflare for SaaS. Without them, route each hostname to the Worker yourself. |
 
-Set the optional ones the same way, as secrets.
+Set the optional ones as secrets with `cf workers secrets update`, after the first deploy.
 
 To roll back, deploy the previous version, unless the newer one added a database migration (`src/db/migrations.ts`). Each store applies migrations the next time it wakes, and older code refuses to open a store that already has a newer schema. In that case deploy a fix instead.
 
@@ -51,6 +63,8 @@ curl https://platform.example.com/platform/tenants \
 
 The answer holds the store's owner key, shown once. The owner signs in with it at `https://books.example.com/admin`.
 
+Use HTTPS. Except on localhost, a plain HTTP read is redirected to HTTPS and anything else is refused (the health check at `/healthz` answers either way), and HTTPS answers send `strict-transport-security`.
+
 | Request | What it does |
 |---|---|
 | `GET /platform/tenants`, `GET /platform/tenants/:id` | List stores, or read one |
@@ -60,6 +74,8 @@ The answer holds the store's owner key, shown once. The owner signs in with it a
 | `POST /platform/tenants/:id/hostnames/:host/refresh` | Ask Cloudflare whether a pending hostname is ready |
 | `DELETE /platform/tenants/:id/hostnames/:host` | Remove a hostname |
 | `DELETE /platform/tenants/:id` | Delete a closed store and all its data. The body must repeat its name: `{"confirm": "Northern Leaf Books"}`. |
+
+Once a delete has begun, reading the store shows `"deleting": true`, and resuming, suspending or adding a hostname answers 409 `tenant_deleting`. If the delete fails part way, send it again to finish.
 
 The Worker looks up the hostname, then passes the request to that store's object. The object checks that it is the store the Worker named, and has no way to address another. The Worker remembers a hostname for up to a minute, so allow that long after moving one between stores.
 
@@ -284,7 +300,7 @@ The wizard saves the choices. The adapters that take payments and ship parcels a
 
 ## What it costs to run
 
-Durable Objects bill each SQLite row visited. Lists and most shop pages read one page from an index, the list of orders to count also reads each listed order's lines, a shop search visits its matches, the work queue reads only open items, a journal reads one day's sales, and a store with nothing due has no alarm. One with an email service wakes at least once a day. An import preview, an import and a till catalogue download each read the whole catalogue. Every response carries `x-endpaper-rows-read`, and the tests fail a query that scans a table that grows.
+Durable Objects bill each SQLite row visited. Lists and most shop pages read one page from an index, the list of orders to count also reads each listed order's lines, a shop search visits its matches, the work queue reads only open items, a journal reads one day's sales, and a store with nothing due has no alarm. One with an email service wakes at least once a day. An import preview, an import and a till catalogue download each read the whole catalogue. Answers from an active store carry `x-endpaper-rows-read`; the health check, the operator API, redirects to HTTPS and answers for an unknown, suspended or closed store do not. The tests fail a query that scans a table that grows.
 
 ## Tests
 

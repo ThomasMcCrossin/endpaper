@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { Sql } from "../src/db/sql.ts";
 import {
-  addHostname, createTenant, deleteTenant, getTenant, listTenants, migrateRegistry, removeHostname, resolveHost,
+  addHostname, beginDeletion, createTenant, deleteTenant, getTenant, listTenants, migrateRegistry, removeHostname, resolveHost,
   setHostnameStatus, setTenantStatus,
 } from "../src/tenancy/registry.ts";
 import { NodeSqlDriver } from "./support/tenant.ts";
@@ -51,6 +51,23 @@ describe("registry", () => {
     expect(second.items.map((t) => t.id)).toEqual(["t_a"]);
     expect(second.next_cursor).toBeNull();
     expect(() => listTenants(sql, { limit: 0 })).toThrow("limit");
+  });
+  it("holds a tenant closed once its deletion has begun", () => {
+    const sql = registry();
+    expect(() => beginDeletion(sql, "t_a", now)).toThrow("Close the store");
+    expect(() => beginDeletion(sql, "t_none", now)).toThrow("not found");
+    setTenantStatus(sql, "t_a", "closed", now);
+    beginDeletion(sql, "t_a", now);
+    beginDeletion(sql, "t_a", now); // a repeated delete continues
+    migrateRegistry(sql); // as after a restart
+    for (const change of [() => setTenantStatus(sql, "t_a", "active", now), () => setTenantStatus(sql, "t_a", "suspended", now), () => addHostname(sql, host("t_a", "x.example.com"))])
+      expect(change).toThrow("Repeat the delete");
+    setTenantStatus(sql, "t_a", "closed", now);
+    expect(getTenant(sql, "t_a")).toMatchObject({ status: "closed", deleting: true });
+    addHostname(sql, host("t_b", "b.example.com"));
+    expect(getTenant(sql, "t_b")).not.toHaveProperty("deleting");
+    deleteTenant(sql, "t_a");
+    expect(sql.all("SELECT tenant_id FROM deletions WHERE tenant_id = ?", "t_a")).toEqual([]);
   });
   it("deletes only a closed tenant, with its hostnames", () => {
     const sql = registry();

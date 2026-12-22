@@ -5,6 +5,7 @@ import {
   openOrdersPage, orderFormPage, orderPage, ordersPage, outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, receiptPage,
   type Role, SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrdersPage, staffMemberPage, staffPage,
 } from "@endpaper/admin";
+import type { OrderStatus } from "@endpaper/admin";
 import { assertSameOrigin, authenticate, clearedCookie, requireRole, sessionCookie, sessionToken, signIn, signOut } from "../auth.ts";
 import { backupStatus, exportBackup, MAX_BACKUP_BYTES, restoreBackup } from "../backup.ts";
 import { MAX_X12_BYTES, normalizeIsbn } from "@endpaper/edi";
@@ -24,7 +25,7 @@ import { flushOutbound, getOutbound, listOutbound } from "../edi/outbound.ts";
 import { directory, getPartner, invalid, listPartners } from "../edi/partners.ts";
 import { findBySscc, getShipment, listInvoices, listShipments } from "../edi/receiving.ts";
 import { getSendHold } from "../edi/holds.ts";
-import { AppError, conflict, notFound } from "../errors.ts";
+import { AppError, conflict, MethodError, notFound } from "../errors.ts";
 import { errorJson, formTree, formValues, json, matchPath, MAX_FORM_BYTES, MAX_RESTORE_FORM_BYTES, MAX_UPLOAD_BYTES, page, type Params, readBody, readChunks, readForm, readJson, seeOther } from "../http.ts";
 import { posApp } from "../pos-app.ts";
 import { posCatalogue } from "../pos/catalogue.ts";
@@ -43,9 +44,12 @@ function paging(url: URL): PageRequest {
   const limit = url.searchParams.get("limit");
   return { cursor: url.searchParams.get("cursor"), ...(limit ? { limit: /^\d{1,3}$/.test(limit) ? Number(limit) : MAX_PAGE + 1 } : {}) };
 }
+const ORDER_STATUSES: Record<OrderStatus, true> = { draft: true, frozen: true, sent: true, acknowledged: true, shipping: true, invoiced: true, complete: true, rejected: true };
 function orderFilter(url: URL) {
-  const pick = (name: string) => url.searchParams.get(name) || undefined;
-  return { partner_id: pick("partner_id"), status: pick("status"), exceptions: url.searchParams.has("exceptions") || undefined };
+  const pick = (name: string) => url.searchParams.get(name) || undefined; // the filter form sends blanks
+  const status = pick("status");
+  if (status && !Object.hasOwn(ORDER_STATUSES, status)) throw new AppError(400, "bad_filter", "There is no order status by that name. Choose one from the list.");
+  return { partner_id: pick("partner_id"), status, exceptions: url.searchParams.has("exceptions") || undefined };
 }
 /** Orders still to hand over, unless everything is asked for. */
 const shopFilter = (url: URL): Parameters<typeof listShopOrders>[1] => ({ ...(url.searchParams.has("all") ? {} : { status: "open" as const }), ...paging(url) });
@@ -235,16 +239,33 @@ async function allowed<T>(ctx: TenantContext, role: Role, read: () => Promise<T>
   return body;
 }
 
+const reading = (request: Request): boolean => request.method === "GET" || request.method === "HEAD";
+type Match = { params: Params } | null;
+/** An address with no route table of its own, such as an upload. */
+const EXACT: Match = { params: {} };
+/**
+ * 404 for an address nothing answers, 405 for the wrong method. A path spelled out on one side beats an
+ * `:id` on the other: `/edi/orders/freeze` is only for posting, not an order to read.
+ */
+function checkMethod(request: Request, read: Match, write: Match, what: string): void {
+  const depth = (match: Match) => (match ? Object.keys(match.params).length : Infinity);
+  const best = Math.min(depth(read), depth(write));
+  const methods = [...(read && depth(read) === best ? ["GET", "HEAD"] : []), ...(write && depth(write) === best ? ["POST"] : [])];
+  if (!methods.length) throw notFound(what);
+  if (!methods.includes(request.method)) throw new MethodError(methods);
+}
+const only = (request: Request, ...methods: string[]): void => { if (!methods.includes(request.method)) throw new MethodError(methods); };
+const API_UPLOADS = ["/edi/inbound", "/pos/sales", "/admin/backup/restore", "/import/preview"];
+
 async function api(ctx: TenantContext, request: Request, url: URL): Promise<Response> {
   const path = url.pathname.slice("/api".length);
-  if (request.method === "GET") {
-    const found = find(READS, path);
-    if (!found) throw notFound("That address");
+  checkMethod(request, find(READS, path), API_UPLOADS.includes(path) ? EXACT : find(ACTION_TABLE, path), "That address");
+  if (reading(request)) {
+    const found = find(READS, path)!;
     requireRole(ctx, found.access);
     const result = await found.value(ctx, found.params, url);
     return result instanceof Response ? result : json(result);
   }
-  if (request.method !== "POST") throw new AppError(400, "method", "Use GET or POST.");
   if (path === "/edi/inbound") {
     const result = await receive(ctx, await allowed(ctx, "manager", () => readBody(request, MAX_X12_BYTES)), url.searchParams.get("filename"));
     return json(result, result.duplicate ? 200 : 201);
@@ -257,8 +278,7 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
     return json(await restoreBackup(ctx, await allowed(ctx, "owner", () => readChunks(request, MAX_BACKUP_BYTES)), { confirm: url.searchParams.get("confirm") }));
   }
   if (path === "/import/preview") return json(await previewImport(ctx, await allowed(ctx, "owner", () => readForm(request, MAX_UPLOAD_BYTES))));
-  const found = find(ACTION_TABLE, path);
-  if (!found) throw notFound("That address");
+  const found = find(ACTION_TABLE, path)!;
   const input = await allowed(ctx, found.access, () => readJson(request));
   if (typeof input !== "object" || input === null || Array.isArray(input)) throw new AppError(400, "bad_json", "Send a JSON object.");
   const { result, status } = await found.value.run(ctx, found.params, input as Record<string, unknown>);
@@ -335,15 +355,17 @@ function backTo(path: string): string {
 
 async function admin(ctx: TenantContext, request: Request, url: URL): Promise<Response> {
   const path = url.pathname.slice("/admin".length);
+  const screen = find(SCREENS, path);
+  const action = path === "/edi/inbound" || path === "/backups/restore" ? EXACT : find(ACTION_TABLE, path);
+  // A setup step that exists is spelled out on both sides, though the routes say `:step`.
+  const step = SETUP_STEPS.includes(screen?.params.step as SetupStep);
+  checkMethod(request, step || path === "" || path === "/" || path === "/setup" ? EXACT : screen, step && action ? EXACT : action, "That page");
   if ((path === "" || path === "/") && ctx.actor?.role !== "owner") return seeOther("/admin/edi");
   if (path === "" || path === "/") return seeOther(getSetup(ctx).published_at ? "/admin/edi" : `/admin/setup/${getSetup(ctx).current}`);
   if (path === "/setup") return seeOther(`/admin/setup/${getSetup(ctx).current}`);
   if (request.method === "POST") return submit(ctx, request, url, path);
-  if (request.method !== "GET" && request.method !== "HEAD") throw new AppError(400, "method", "Use GET or POST.");
-  const found = find(SCREENS, path);
-  if (!found) throw notFound("That page");
-  requireRole(ctx, found.access);
-  const body = await found.value(ctx, shell(ctx, request, url.pathname), found.params, url, NO_FORM);
+  requireRole(ctx, screen!.access);
+  const body = await screen!.value(ctx, shell(ctx, request, url.pathname), screen!.params, url, NO_FORM);
   if (body instanceof Response) return body;
   const response = page(body);
   if (readNotice(request)) response.headers.append("set-cookie", `${NOTICE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict`);
@@ -362,6 +384,7 @@ export async function handleTenant(ctx: TenantContext, request: Request): Promis
   const url = new URL(request.url);
   const isApi = url.pathname.startsWith("/api/");
   try {
+    if (url.pathname === "/admin/app.css" || url.pathname === "/admin/app.js") only(request, "GET", "HEAD");
     if (url.pathname === "/admin/app.css") return asset(`${ADMIN_CSS}\n${brandCss(readSetting<{ accent: string }>(ctx.sql, "setup.brand")?.accent ?? "#1f4b3f")}`, "text/css");
     if (url.pathname === "/admin/app.js") return asset(ADMIN_JS, "text/javascript");
     if (url.pathname === "/pos" || url.pathname.startsWith("/pos/")) return posApp(request);
@@ -370,13 +393,14 @@ export async function handleTenant(ctx: TenantContext, request: Request): Promis
 
     const who = await authenticate(ctx, request);
     if (who?.via !== "key") assertSameOrigin(request);
-    if (url.pathname === "/admin/login") return await login(ctx, request, who !== null);
-    if (url.pathname === "/api/auth/sign-in" && request.method === "POST") return await signInWithJson(ctx, request);
+    if (url.pathname === "/admin/login") { only(request, "GET", "HEAD", "POST"); return await login(ctx, request, who !== null); }
+    if (url.pathname === "/api/auth/sign-in") { only(request, "POST"); return await signInWithJson(ctx, request); }
     if (!who) {
       if (isApi) throw new AppError(401, "unauthorized", "Sign in, or send a sign-in key as a bearer token.");
       return seeOther("/admin/login");
     }
-    if (url.pathname === "/admin/logout" && request.method === "POST") {
+    if (url.pathname === "/admin/logout") {
+      only(request, "POST");
       await signOut(ctx, sessionToken(request) ?? "");
       const response = seeOther("/admin/login");
       response.headers.append("set-cookie", clearedCookie());
@@ -386,11 +410,17 @@ export async function handleTenant(ctx: TenantContext, request: Request): Promis
     return await (isApi ? api(acting, request, url) : admin(acting, request, url));
   } catch (error) {
     if (!(error instanceof AppError)) throw error;
-    // The till reads `error` as a code and shows `message` to the cashier.
-    if (url.pathname.startsWith("/api/pos/")) return json({ error: error.code, message: error.message }, error.status);
-    if (isApi) return errorJson(error);
-    return page(errorPage({ status: error.status, title: error.status === 404 ? "Page not found" : "That did not work", message: error.message, store_name: storeName(ctx) }), error.status);
+    const response = failed(ctx, url, isApi, error);
+    if (error instanceof MethodError) response.headers.set("allow", error.allow);
+    return response;
   }
+}
+
+function failed(ctx: TenantContext, url: URL, isApi: boolean, error: AppError): Response {
+  // The till reads `error` as a code and shows `message` to the cashier.
+  if (url.pathname.startsWith("/api/pos/")) return json({ error: error.code, message: error.message }, error.status);
+  if (isApi) return errorJson(error);
+  return page(errorPage({ status: error.status, title: error.status === 404 ? "Page not found" : "That did not work", message: error.message, store_name: storeName(ctx) }), error.status);
 }
 
 async function signInWithJson(ctx: TenantContext, request: Request): Promise<Response> {

@@ -21,6 +21,7 @@ const OPERATIONS = {
   removeHostname: (sql: Sql, tenant: string, hostname: string) => registry.removeHostname(sql, tenant, hostname),
   setHostnameStatus: (sql: Sql, tenant: string, hostname: string, status: registry.HostnameStatus) => registry.setHostnameStatus(sql, tenant, hostname, status),
   setTenantStatus: (sql: Sql, id: string, status: registry.TenantStatus, now: string) => registry.setTenantStatus(sql, id, status, now),
+  beginDeletion: (sql: Sql, id: string, now: string) => registry.beginDeletion(sql, id, now),
   deleteTenant: (sql: Sql, id: string) => registry.deleteTenant(sql, id),
 };
 type Operation = keyof typeof OPERATIONS;
@@ -63,6 +64,7 @@ export function remoteDirectory(object: { call(operation: Operation, args: unkno
     removeHostname: (tenant, hostname) => call("removeHostname", tenant, hostname),
     setHostnameStatus: (tenant, hostname, status) => call("setHostnameStatus", tenant, hostname, status),
     setTenantStatus: (id, status, now) => call("setTenantStatus", id, status, now),
+    beginDeletion: (id, now) => call("beginDeletion", id, now),
     deleteTenant: (id) => call("deleteTenant", id),
   };
 }
