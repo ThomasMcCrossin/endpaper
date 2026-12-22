@@ -13,7 +13,7 @@ npm run build --workspace @endpaper/pos   # writes packages/pos/dist/
 
 ## Server contract
 
-The server must implement two endpoints. `test/support/receiver.ts` is a reference for the second.
+The server must implement two endpoints. [`@endpaper/worker`](../worker/README.md#till) does; `test/support/receiver.ts` is a small reference for the second.
 
 ### `GET /api/pos/catalogue`
 

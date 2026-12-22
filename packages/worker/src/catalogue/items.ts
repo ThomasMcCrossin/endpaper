@@ -1,0 +1,115 @@
+// The catalogue and its stock. The importer, the till and the online store all go through here, so the
+// search index, the listed count and the on-hand total cannot drift from the items they describe.
+import type { CatalogueRecord, InventoryEntry } from "@endpaper/migration";
+import type { TenantContext } from "../context.ts";
+import type { Sql } from "../db/sql.ts";
+import { takeNumbers } from "../db/store.ts";
+import { AppError, notFound } from "../errors.ts";
+
+interface ItemRow extends Omit<CatalogueRecord, "contributors"> { id: number; key: string; contributors: string | null; on_hand: number | null }
+export interface CatalogueItem extends CatalogueRecord {
+  id: number;
+  key: string;
+  /** Null when the item's stock has never been counted. */
+  on_hand: number | null;
+}
+
+const COLUMNS = "id, key, isbn13, sku, title, contributors, publisher, format, product_type, price_cents, tax_class, publication_date, on_hand";
+/** What shoppers can see. Written exactly as in the partial index, or SQLite will not use it. */
+export const LISTED = "isbn13 IS NOT NULL AND tax_class <> 'needs_review'";
+const LISTED_COUNT = "catalogue:listed";
+const isListed = (item: CatalogueRecord): boolean => item.isbn13 !== null && item.tax_class !== "needs_review";
+
+const toItem = (row: ItemRow): CatalogueItem => ({ ...row, contributors: row.contributors === null ? null : JSON.parse(row.contributors) as string[] });
+/** Run a query that ends in `FROM catalogue_items …`; `tail` is everything after the table name. */
+export const selectItems = (sql: Sql, tail: string, ...bindings: (string | number)[]): CatalogueItem[] =>
+  sql.all<ItemRow>(`SELECT ${COLUMNS} FROM catalogue_items ${tail}`, ...bindings).map(toItem);
+export const getItem = (sql: Sql, key: string): CatalogueItem | null => selectItems(sql, "WHERE key = ?", key)[0] ?? null;
+
+const PAGE = 2_000;
+/** Every item in id order, a page at a time. Reads the whole catalogue: for imports and the till's copy only. */
+export function* allItems(sql: Sql): Generator<CatalogueItem> {
+  for (let after = 0; ;) {
+    const rows = selectItems(sql, "WHERE id > ? ORDER BY id LIMIT ?", after, PAGE);
+    yield* rows;
+    if (rows.length < PAGE) return;
+    after = rows[rows.length - 1]!.id;
+  }
+}
+
+/** Exactly what the importer planned, without this store's own columns. */
+export function toRecord(item: CatalogueItem): CatalogueRecord {
+  const { id: _id, key: _key, on_hand: _onHand, ...record } = item;
+  return record;
+}
+
+/** Create or replace one item. Call inside a transaction. */
+export function putItem(sql: Sql, key: string, record: CatalogueRecord): void {
+  const before = getItem(sql, key);
+  const values = [
+    record.isbn13, record.sku, record.title, record.contributors === null ? null : JSON.stringify(record.contributors), record.publisher,
+    record.format, record.product_type, record.price_cents, record.tax_class, record.publication_date,
+  ];
+  const { id } = sql.get<{ id: number }>(
+    `INSERT INTO catalogue_items (key, isbn13, sku, title, contributors, publisher, format, product_type, price_cents, tax_class, publication_date)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT (key) DO UPDATE SET isbn13 = excluded.isbn13, sku = excluded.sku, title = excluded.title, contributors = excluded.contributors,
+       publisher = excluded.publisher, format = excluded.format, product_type = excluded.product_type, price_cents = excluded.price_cents,
+       tax_class = excluded.tax_class, publication_date = excluded.publication_date RETURNING id`,
+    key, ...values,
+  )!;
+  const was = before !== null && isListed(before), is = isListed(record);
+  if (was) sql.run("DELETE FROM catalogue_search WHERE rowid = ?", id);
+  if (is) sql.run("INSERT INTO catalogue_search (rowid, title, contributors, publisher) VALUES (?, ?, ?, ?)", id, record.title, record.contributors?.join(", ") ?? "", record.publisher ?? "");
+  if (was !== is) takeNumbers(sql, LISTED_COUNT, is ? 1 : -1);
+}
+export const listedCount = (sql: Sql): number => sql.get<{ value: number }>("SELECT value FROM counters WHERE name = ?", LISTED_COUNT)?.value ?? 0;
+
+// --- Stock -------------------------------------------------------------------------------------
+
+/** Set the count at one location. Call inside a transaction. */
+export function putStock(sql: Sql, entry: InventoryEntry): void {
+  sql.run(
+    "INSERT INTO inventory (item, location, on_hand, unit_cost_cents) VALUES (?, ?, ?, ?) ON CONFLICT (item, location) DO UPDATE SET on_hand = excluded.on_hand, unit_cost_cents = excluded.unit_cost_cents",
+    entry.item, entry.location, entry.on_hand, entry.unit_cost_cents,
+  );
+  sql.run("UPDATE catalogue_items SET on_hand = (SELECT sum(on_hand) FROM inventory WHERE item = ?) WHERE key = ?", entry.item, entry.item);
+}
+
+/**
+ * Take sold copies off the shelf, fullest location first. What is left over goes negative there: the copies
+ * were sold, so the count was wrong. An item that was never counted stays uncounted. Call inside a transaction.
+ */
+export function takeStock(sql: Sql, key: string, quantity: number): void {
+  const shelves = sql.all<InventoryEntry>("SELECT item, location, on_hand, unit_cost_cents FROM inventory WHERE item = ? ORDER BY on_hand DESC, location", key);
+  let left = quantity;
+  shelves.forEach((shelf) => {
+    const taken = Math.min(left, Math.max(0, shelf.on_hand));
+    shelf.on_hand -= taken;
+    left -= taken;
+    if (taken > 0) putStock(sql, shelf);
+  });
+  if (left > 0 && shelves[0]) putStock(sql, { ...shelves[0], on_hand: shelves[0].on_hand - left });
+}
+
+// --- Items whose tax class a person must settle -------------------------------------------------
+
+const TAX_CLASSES = ["book", "standard", "zero"] as const;
+
+/** Neither the till nor the online store offers these until someone decides. */
+export function listNeedsReview(ctx: TenantContext, after: number, limit: number): { items: CatalogueItem[]; next_cursor: string | null } {
+  const rows = selectItems(ctx.sql, "WHERE tax_class = 'needs_review' AND id > ? ORDER BY id LIMIT ?", after, limit + 1);
+  const items = rows.slice(0, limit);
+  return { items, next_cursor: rows.length > limit ? String(items[items.length - 1]!.id) : null };
+}
+
+export function setTaxClass(ctx: TenantContext, input: { key?: unknown; tax_class?: unknown }): CatalogueItem {
+  const tax_class = TAX_CLASSES.find((name) => name === input.tax_class);
+  if (!tax_class) throw new AppError(422, "invalid", "Choose a tax class.", { tax_class: `Use one of: ${TAX_CLASSES.join(", ")}.` });
+  return ctx.sql.tx(() => {
+    const item = typeof input.key === "string" ? getItem(ctx.sql, input.key) : null;
+    if (!item) throw notFound("The item");
+    putItem(ctx.sql, item.key, { ...toRecord(item), tax_class });
+    return getItem(ctx.sql, item.key)!;
+  });
+}

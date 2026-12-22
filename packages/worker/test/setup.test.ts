@@ -57,6 +57,29 @@ describe("profile and tax", () => {
     expect(state.profile!.mailbox_id).toBe("S2000024");
   });
 
+  it("keeps an optional address and phone, tidied, and stores null for what is left out", async () => {
+    const ctx = testTenant();
+    const none = { street: null, city: null, postal_code: null, phone: null };
+    expect((await saveStep(ctx, "profile", PROFILE)).profile).toMatchObject(none);
+    const full = { street: " 12 Example Lane ", city: "Sampleton", postal_code: "a1a1a1", phone: "+1 (555) 010-0142" };
+    expect((await saveStep(ctx, "profile", { ...PROFILE, ...full })).profile).toMatchObject({
+      street: "12 Example Lane", city: "Sampleton", postal_code: "A1A 1A1", phone: "+1 (555) 010-0142",
+    });
+    expect((await saveStep(ctx, "profile", { ...PROFILE, street: "  ", city: null, postal_code: "", phone: "" })).profile).toMatchObject(none);
+  });
+
+  it("refuses a malformed address or phone", async () => {
+    const bad = [
+      { street: "x".repeat(121), city: "x".repeat(81), postal_code: "12345", phone: "555-010" },
+      { street: "two\nlines", city: "a\tb", postal_code: "D1A 1A1", phone: "1".repeat(16) },
+      { street: 5, city: 5, postal_code: "A1A  1A1", phone: "call 555-0142" },
+    ];
+    for (const change of bad) {
+      const error = await failure(saveStep(testTenant(), "profile", { ...PROFILE, ...change }));
+      expect(Object.keys(error.fields).sort()).toEqual(["city", "phone", "postal_code", "street"]);
+    }
+  });
+
   it("names every bad field", async () => {
     const error = await failure(saveStep(testTenant(), "profile", { san: "1000013", province: "XX", timezone: "+05:00", contact_email: "nope" }));
     expect(error.status).toBe(422);

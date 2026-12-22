@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   ADMIN_JS, brandCss, closedStorePage, errorPage, filePage, html, inboundPage, inspector, invoicesPage, loginPage, orderFormPage, orderPage, ordersPage,
-  outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, raw, setupPage, shipmentPage, shipmentsPage, SETUP_STEPS, url,
+  outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, raw, setupPage, shipmentPage, shipmentsPage, shopOrdersPage, SETUP_STEPS, url,
   type OrderStatus, type OutboundStatus,
 } from "../src/index.ts";
-import { directory, file, order, outbound, overview, partner, setup, shell, view } from "./fixtures.ts";
+import { directory, file, order, outbound, overview, partner, setup, shell, shopOrder, view } from "./fixtures.ts";
 
 const EVIL = `"'><script>alert(1)</script><img src=x onerror=alert(2)>`;
 const noForm = { values: {}, errors: {} };
@@ -58,6 +58,10 @@ describe("escaping", () => {
       loginPage({ store_name: EVIL, error: EVIL }),
       errorPage({ status: 404, title: EVIL, message: EVIL, store_name: EVIL }),
       closedStorePage(EVIL),
+      shopOrdersPage(s, { items: [shopOrder({
+        id: EVIL, reference: EVIL, customer: { name: EVIL, email: EVIL, phone: EVIL },
+        lines: [{ isbn13: EVIL, title: EVIL, quantity: 1, unit_price_cents: 1, amount_cents: 1 }],
+      })], next_cursor: EVIL }, { all: true }),
       setupPage(s, setup({ directory: [{ ...directory[0]!, name: EVIL, id: EVIL }] }), "suppliers", form),
     ]) expectInert(page);
   });
@@ -175,6 +179,37 @@ describe("forms", () => {
   });
 });
 
+describe("online orders", () => {
+  const list = (items = [shopOrder()], all = false, next_cursor: string | null = null) =>
+    shopOrdersPage({ ...shell, path: "/admin/shop/orders" }, { items, next_cursor }, { all });
+
+  it("shows what to hand over and who to tell", () => {
+    const page = list();
+    for (const text of ["W-12", "Robin Reader", "robin@example.test", "555-010-0142", "2 ×", "9780000000019", "$52.48", "21 Dec 2026"]) expect(page).toContain(text);
+    expect(page).toMatch(/href="\/admin\/shop\/orders" aria-current="page">Online orders/);
+  });
+
+  it("closes only open orders, as collected or cancelled", () => {
+    const page = list();
+    expect(posts(page)).toEqual(["/admin/shop/orders/w1/close", "/admin/shop/orders/w1/close"]);
+    expect(page).toMatch(/value="collected"><button class="">Collected</);
+    expect(page).toMatch(/value="cancelled"><button class="danger">Cancel order</);
+    for (const status of ["collected", "cancelled"] as const) expect(posts(list([shopOrder({ status })], true))).toEqual([]);
+  });
+
+  it("switches between waiting and all orders, keeping the filter across pages", () => {
+    expect(list()).toContain('href="/admin/shop/orders?all=1"');
+    expect(list([shopOrder()], false, "c2")).toContain('href="/admin/shop/orders?cursor=c2"');
+    const all = list([shopOrder()], true, "c2");
+    expect(all).toContain('href="/admin/shop/orders">');
+    expect(all).toContain('href="/admin/shop/orders?all=1&amp;cursor=c2"');
+  });
+
+  it("says what will appear when there is nothing", () => {
+    for (const all of [false, true]) expect(list([], all)).toContain('class="empty"');
+  });
+});
+
 describe("setup wizard for a brand-new store", () => {
   it.each([...SETUP_STEPS])("renders %s", (step) => {
     const page = setupPage({ ...shell, published: false, path: `/admin/setup/${step}` }, setup(), step, noForm);
@@ -184,6 +219,20 @@ describe("setup wizard for a brand-new store", () => {
       expect(page).toContain("Still needed");
     } else expect(posts(page)).toEqual([`/admin/setup/${step}`]);
     expect(page.includes("Skip for now")).toBe(!["profile", "tax", "publish"].includes(step));
+  });
+
+  it("asks for an optional address and phone and shows what is saved", () => {
+    const blank = setupPage(shell, setup(), "profile", noForm);
+    for (const label of ["Street address", "City or town", "Postal code", "Phone"]) expect(blank).toContain(`${label} (optional)`);
+    expect(blank).toContain("Printed on receipts and shown in your online store.");
+    const profile = {
+      store_name: "Northern Leaf Books", legal_name: "Northern Leaf Books Ltd.", san: "1000012", mailbox_id: "S1000012", province: "ON",
+      timezone: "America/Toronto", contact_email: "owner@example.com", street: "12 Example Lane", city: null, postal_code: "A1A 1A1", phone: null,
+    };
+    const saved = setupPage(shell, setup({ profile }), "profile", noForm);
+    expect(saved).toContain('value="12 Example Lane"');
+    expect(saved).toContain('value="A1A 1A1"');
+    expect(saved).not.toContain('value="null"');
   });
 
   it("posts each provider field once and disables real providers without a credential key", () => {

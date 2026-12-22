@@ -16,6 +16,8 @@ export interface TenantContext {
   now(): Date;
   /** A unique id that sorts by creation time, e.g. `po_0mbx...`. */
   id(prefix: string): string;
+  /** Names of long jobs running in this object now. In memory only, so a restart clears it. */
+  readonly running: Set<string>;
   /** Seals credentials. Null when the deployment has no key, and then none can be stored. */
   readonly vault: Vault | null;
   /** Opens SFTP sessions for one partner. Null when this deployment has no SFTP connector. */

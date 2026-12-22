@@ -3,12 +3,15 @@
 import {
   ADMIN_CSS, ADMIN_JS, brandCss, closedStorePage, errorPage, filePage, type FormState, inboundPage, invoicesPage, loginPage,
   orderFormPage, orderPage, ordersPage, outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage,
-  SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage,
+  SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrdersPage,
 } from "@endpaper/admin";
 import { assertSameOrigin, authenticate, clearedCookie, sessionCookie, sessionToken, signIn, signOut } from "../auth.ts";
 import { MAX_X12_BYTES } from "@endpaper/edi";
+import { createStorefront } from "@endpaper/storefront";
+import { previewImport } from "../catalogue/import.ts";
+import { listNeedsReview } from "../catalogue/items.ts";
 import type { TenantContext } from "../context.ts";
-import { MAX_PAGE, type PageRequest, readSetting } from "../db/store.ts";
+import { MAX_PAGE, pageLimit, type PageRequest, readSetting } from "../db/store.ts";
 import { attention, overview } from "../edi/attention.ts";
 import { fileBytes, getFile, ingestFile, listFiles } from "../edi/inbound.ts";
 import { inspectX12 } from "../edi/inspector.ts";
@@ -18,8 +21,12 @@ import { directory, getPartner, listPartners } from "../edi/partners.ts";
 import { findBySscc, getShipment, listInvoices, listShipments } from "../edi/receiving.ts";
 import { getSendHold } from "../edi/holds.ts";
 import { AppError, notFound } from "../errors.ts";
-import { errorJson, formTree, formValues, json, matchPath, MAX_UPLOAD_BYTES, page, type Params, readBody, readForm, readJson, seeOther } from "../http.ts";
+import { errorJson, formTree, formValues, json, matchPath, MAX_FORM_BYTES, MAX_UPLOAD_BYTES, page, type Params, readBody, readForm, readJson, seeOther } from "../http.ts";
+import { posCatalogue } from "../pos/catalogue.ts";
+import { recordSale } from "../pos/sales.ts";
 import { getSetup } from "../setup/steps.ts";
+import { listShopOrders, orderPort } from "../shop/orders.ts";
+import { storefrontSource } from "../shop/source.ts";
 import { ACTIONS, type Action } from "./actions.ts";
 
 type Reader = (ctx: TenantContext, params: Params, url: URL) => unknown;
@@ -32,6 +39,8 @@ function orderFilter(url: URL) {
   const pick = (name: string) => url.searchParams.get(name) || undefined;
   return { partner_id: pick("partner_id"), status: pick("status"), exceptions: url.searchParams.has("exceptions") || undefined };
 }
+/** Orders still to hand over, unless everything is asked for. */
+const shopFilter = (url: URL): Parameters<typeof listShopOrders>[1] => ({ ...(url.searchParams.has("all") ? {} : { status: "open" as const }), ...paging(url) });
 function inspect(ctx: TenantContext, fileId: string, url: URL) {
   const read = (name: string, fallback: number) => { const v = url.searchParams.get(name); return v && /^\d{1,7}$/.test(v) ? Number(v) : fallback; };
   return inspectX12(fileBytes(ctx, fileId).bytes, { offset: read("offset", 0), limit: Math.min(500, Math.max(1, read("limit", 200))) });
@@ -59,6 +68,12 @@ const READS: readonly [string, Reader][] = [
   ["/edi/shipments/:id", (ctx, { id }) => getShipment(ctx, id!)],
   ["/edi/sscc/:sscc", (ctx, { sscc }) => ({ items: findBySscc(ctx, sscc!) })],
   ["/edi/invoices", (ctx, _params, url) => listInvoices(ctx, paging(url))],
+  ["/pos/catalogue", (ctx) => posCatalogue(ctx)],
+  ["/catalogue/review", (ctx, _params, url) => {
+    const { cursor, limit } = paging(url);
+    return listNeedsReview(ctx, /^\d{1,15}$/.test(cursor ?? "") ? Number(cursor) : 0, pageLimit(limit === undefined ? {} : { limit }));
+  }],
+  ["/shop/orders", (ctx, _params, url) => listShopOrders(ctx, shopFilter(url))],
   ["/setup", (ctx) => getSetup(ctx)],
 ];
 
@@ -90,6 +105,7 @@ const SCREENS: readonly [string, Screen][] = [
   ["/edi/shipments", (ctx, shell, _params, url) => shipmentsPage(shell, listShipments(ctx, paging(url)))],
   ["/edi/shipments/:id", (ctx, shell, { id }) => shipmentPage(shell, getShipment(ctx, id!))],
   ["/edi/invoices", (ctx, shell, _params, url) => invoicesPage(shell, listInvoices(ctx, paging(url)))],
+  ["/shop/orders", (ctx, shell, _params, url) => shopOrdersPage(shell, listShopOrders(ctx, shopFilter(url)), { all: url.searchParams.has("all") })],
   ["/setup/:step", (ctx, shell, { step }, _url, form) => {
     if (!SETUP_STEPS.includes(step as SetupStep)) throw notFound("That setup step");
     return setupPage(shell, getSetup(ctx), step as SetupStep, form);
@@ -150,6 +166,11 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
     const result = await receive(ctx, await readBody(request, MAX_X12_BYTES), url.searchParams.get("filename"));
     return json(result, result.duplicate ? 200 : 201);
   }
+  if (path === "/pos/sales") {
+    const { status, body } = await recordSale(ctx, request.headers.get("idempotency-key"), await readBody(request, MAX_FORM_BYTES));
+    return json(body, status);
+  }
+  if (path === "/import/preview") return json(await previewImport(ctx, await readForm(request, MAX_UPLOAD_BYTES)));
   const found = find(ACTION_TABLE, path);
   if (!found) throw notFound("That address");
   const input = await readJson(request);
@@ -194,7 +215,7 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
 /** Where a failed button came from: `/edi/outbound/x/release` -> its detail page. */
 function backTo(path: string): string {
   const parent = path.split("/").slice(0, -1).join("/");
-  return find(SCREENS, parent) ? `/admin${parent}` : parent.startsWith("/edi/orders") ? "/admin/edi/orders" : parent.startsWith("/edi/transactions") ? "/admin/edi/inbound" : "/admin/edi";
+  return find(SCREENS, parent) ? `/admin${parent}` : parent.startsWith("/shop/orders") ? "/admin/shop/orders" : parent.startsWith("/edi/orders") ? "/admin/edi/orders" : parent.startsWith("/edi/transactions") ? "/admin/edi/inbound" : "/admin/edi";
 }
 
 async function admin(ctx: TenantContext, request: Request, url: URL): Promise<Response> {
@@ -214,6 +235,12 @@ async function admin(ctx: TenantContext, request: Request, url: URL): Promise<Re
 
 const asset = (body: string, type: string): Response => new Response(body, { headers: { "content-type": `${type}; charset=utf-8`, "cache-control": "private, max-age=300" } });
 
+/** The public store. It answers every path that is not the API's or the admin's, and signs nobody in. */
+function shop(ctx: TenantContext, request: Request, url: URL): Response | Promise<Response> {
+  if (readSetting(ctx.sql, "setup.published_at") === null) return page(closedStorePage(storeName(ctx)), url.pathname === "/" ? 200 : 404);
+  return createStorefront({ source: storefrontSource(ctx, url.origin), orders: orderPort(ctx), now: () => ctx.now() }).fetch(request);
+}
+
 export async function handleTenant(ctx: TenantContext, request: Request): Promise<Response> {
   const url = new URL(request.url);
   const isApi = url.pathname.startsWith("/api/");
@@ -221,7 +248,7 @@ export async function handleTenant(ctx: TenantContext, request: Request): Promis
     if (url.pathname === "/admin/app.css") return asset(`${ADMIN_CSS}\n${brandCss(readSetting<{ accent: string }>(ctx.sql, "setup.brand")?.accent ?? "#1f4b3f")}`, "text/css");
     if (url.pathname === "/admin/app.js") return asset(ADMIN_JS, "text/javascript");
     if (!isApi && url.pathname !== "/admin" && !url.pathname.startsWith("/admin/"))
-      return page(closedStorePage(storeName(ctx)), url.pathname === "/" ? 200 : 404); // the storefront package will serve these
+      return await shop(ctx, request, url);
 
     const who = await authenticate(ctx, request);
     if (who !== "key") assertSameOrigin(request);
@@ -239,6 +266,8 @@ export async function handleTenant(ctx: TenantContext, request: Request): Promis
     return await (isApi ? api(ctx, request, url) : admin(ctx, request, url));
   } catch (error) {
     if (!(error instanceof AppError)) throw error;
+    // The till reads `error` as a code and shows `message` to the cashier.
+    if (url.pathname.startsWith("/api/pos/")) return json({ error: error.code, message: error.message }, error.status);
     if (isApi) return errorJson(error);
     return page(errorPage({ status: error.status, title: error.status === 404 ? "Page not found" : "That did not work", message: error.message, store_name: storeName(ctx) }), error.status);
   }

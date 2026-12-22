@@ -1,6 +1,6 @@
 # @endpaper/worker
 
-The Endpaper server: one Cloudflare Worker for any number of bookstores, with one SQLite Durable Object per store. It holds the EDI control plane, the setup wizard and the operator API. The pages come from [`@endpaper/admin`](../../apps/admin/README.md).
+The Endpaper server: one Cloudflare Worker for any number of bookstores, with one SQLite Durable Object per store. It holds the EDI control plane, the setup wizard, the catalogue and its stock, the till's server side, the online store and the operator API. The admin pages come from [`@endpaper/admin`](../../apps/admin/README.md) and the shop's from [`@endpaper/storefront`](../storefront/README.md).
 
 A bookstore that hosts itself runs the same Worker with one store in it.
 
@@ -37,7 +37,7 @@ npm run deploy
 
 Set the optional ones the same way, as secrets.
 
-To roll back, deploy the previous version. Database changes only add to the schema, and each store applies them the next time it wakes.
+To roll back, deploy the previous version, unless the newer one added a database migration (`src/db/migrations.ts`). Each store applies migrations the next time it wakes, and older code refuses to open a store that already has a newer schema. In that case deploy a fix instead.
 
 ## Stores
 
@@ -126,17 +126,56 @@ export default worker;
 
 Until then, an SFTP supplier's files stay queued and say why. Store owners choose the server address, so the connector must refuse private network addresses.
 
+## Importing a catalogue
+
+Two calls, both with the owner key. The first shows what would change and writes nothing; the second applies exactly what was shown.
+
+```bash
+curl https://books.example.com/api/import/preview -H "authorization: Bearer $OWNER_KEY" \
+  -F profile=bookmanager -F catalogue=@titles.csv -F inventory=@stock.csv -F customers=@customers.csv -F store_credit=@credit.csv
+
+curl https://books.example.com/api/import/apply -H "authorization: Bearer $OWNER_KEY" \
+  -H "content-type: application/json" -d '{"plan_id": "…from the preview…"}'
+```
+
+- Any of the four files may be left out. Together they may be up to 8 MB; send a larger catalogue in parts.
+- Other preview fields: `locale`, `date_order`, `delimiter`, `allow_existing_balances`, and `map.<file>.<field>` to choose a column, where `<file>` is `catalogue`, `inventory`, `customers` or `store_credit`. They mean what they do in [`@endpaper/migration`](../migration/README.md).
+- Rows with errors stop the import. Fix them, or add `"skip_bad_rows": true` to the second call.
+- Repeating the second call changes nothing. If it is interrupted, repeat it and it finishes.
+- If anything changed since the preview, a till sale included, the import is refused and nothing sold is overwritten. Preview again.
+- Only the latest preview is kept, and only one preview or import runs at a time.
+
+Some items cannot be given a tax class from the file, such as audiobooks. Neither the till nor the shop offers them until someone decides: `GET /api/catalogue/review` lists them, and `POST /api/catalogue/tax-class` with `{"key": "…", "tax_class": "book"}` (or `standard`, `zero`) settles one.
+
+## Till
+
+`GET /api/pos/catalogue` and `POST /api/pos/sales` follow the contract in [`@endpaper/pos`](../pos/README.md). The till signs in as the owner does. The catalogue needs the store's profile and GST/HST number, because both are printed on receipts.
+
+- A sale is stored once for its `Idempotency-Key`, with the exact bytes the till sent, and its copies leave the shelf in the same transaction.
+- The server works out the tax and the 5-cent cash rounding again. A sale that does not add up is refused, and the till keeps it for a person.
+- A sale is never refused because a price has changed, a title is unknown or stock has run out. The customer already has the book, so stock may go below zero. An item whose stock was never counted stays uncounted.
+
+This Worker does not serve the till app itself. It has to be on the same origin as these two addresses.
+
+## Online store
+
+Publishing in the setup wizard opens the shop at `/`, in English and French. Before that, visitors see a closed page. It lists every item with an ISBN and a settled tax class. Items with none in stock are shown as special orders.
+
+There is no payment adapter yet, so orders are for pickup and paid at the till. They appear under **Online orders** in the admin, or `GET /api/shop/orders`; `POST /api/shop/orders/:id/close` with `{"outcome": "collected"}` or `"cancelled"` closes one. An order does not reserve stock, and nobody is emailed. Anyone can place one, so put a rate limit in front of `/checkout`. Limit `/search` and `/sitemap.xml` too: a search visits every match, and the sitemap up to 5,000 titles. The first two also exist under `/fr`.
+
+Categories, events, gift cards, shipping, cover images and opening hours are not stored yet, so the shop leaves them out.
+
 ## Setup wizard
 
 Eight steps: store profile, sales tax, brand, catalogue, services, suppliers, bookkeeping and publish. Tax examples come from `@endpaper/domain`, for all 13 provinces and territories. Service settings are checked against `@endpaper/contracts`, and secrets are sealed and never shown again.
 
 Changing the province asks for the tax confirmation again. It does not close a store that is already published.
 
-The wizard saves the choices. The adapters that take payments, send email, ship parcels, import a catalogue and export to BorealBooks are separate packages.
+The wizard saves the choices. The adapters that take payments, send email, ship parcels and export to BorealBooks are not part of this package.
 
 ## What it costs to run
 
-Durable Objects bill each SQLite row visited. Lists read one page from an index, the work queue reads only open items, and a store with nothing due has no alarm. Every response carries `x-endpaper-rows-read`, and the tests fail a query that scans a table that grows.
+Durable Objects bill each SQLite row visited. Lists and most shop pages read one page from an index, a shop search visits its matches, the work queue reads only open items, and a store with nothing due has no alarm. An import preview, an import and a till catalogue download each read the whole catalogue. Every response carries `x-endpaper-rows-read`, and the tests fail a query that scans a table that grows.
 
 ## Tests
 

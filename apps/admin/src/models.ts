@@ -319,6 +319,23 @@ export interface EdiOverview {
   recent_inbound: EdiFileSummary[];
 }
 
+// --- Online store orders -----------------------------------------------------------------------
+
+export type ShopOrderStatus = "open" | "collected" | "cancelled";
+/** An order from the online store: collected and paid for at the till. */
+export interface ShopOrder {
+  id: string;
+  /** What the shopper was given, such as W-12. */
+  reference: string;
+  status: ShopOrderStatus;
+  created_at: string;
+  closed_at: string | null;
+  customer: { name: string; email: string; phone?: string };
+  lines: { isbn13: string; title: string; quantity: number; unit_price_cents: number; amount_cents: number }[];
+  tax_cents: number;
+  total_cents: number;
+}
+
 // --- Raw X12 inspector -------------------------------------------------------------------------
 
 export interface InspectorElement {
@@ -376,6 +393,11 @@ export interface StoreProfile {
   province: string;
   timezone: string;
   contact_email: string;
+  /** Printed on receipts and shown in the online store. Null until entered. */
+  street: string | null;
+  city: string | null;
+  postal_code: string | null;
+  phone: string | null;
 }
 export interface TaxPreviewComponent { kind: string; jurisdiction: string; rate_percent: string; collected_cents: number }
 export interface TaxPreview {

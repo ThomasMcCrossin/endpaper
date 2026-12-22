@@ -136,7 +136,49 @@ const V1 = [
   `CREATE INDEX sandbox_inbox_pending ON sandbox_inbox (partner_id, id) WHERE settled_at IS NULL`,
 ];
 
-export const MIGRATIONS: readonly (readonly string[])[] = [V1];
+const V2 = [
+  // `key` is the importer's: the ISBN-13, or `sku:` and the SKU. It never changes. `on_hand` is the sum of
+  // the item's inventory rows, or null when its stock has never been counted.
+  `CREATE TABLE catalogue_items (
+    id INTEGER PRIMARY KEY, key TEXT NOT NULL UNIQUE, isbn13 TEXT, sku TEXT, title TEXT NOT NULL, contributors TEXT,
+    publisher TEXT, format TEXT, product_type TEXT, price_cents INTEGER NOT NULL, tax_class TEXT NOT NULL,
+    publication_date TEXT, on_hand INTEGER, in_stock INTEGER GENERATED ALWAYS AS (coalesce(on_hand, 0) > 0) VIRTUAL
+  )`,
+  // The online store lists items with an ISBN whose tax class is settled, books on the shelf first.
+  `CREATE INDEX catalogue_listed ON catalogue_items (in_stock DESC, publication_date DESC, id DESC, isbn13) WHERE isbn13 IS NOT NULL AND tax_class <> 'needs_review'`,
+  `CREATE INDEX catalogue_review ON catalogue_items (id) WHERE tax_class = 'needs_review'`,
+  // Listed items only, so its match count is the shopper's result count. rowid is catalogue_items.id.
+  `CREATE VIRTUAL TABLE catalogue_search USING fts5 (title, contributors, publisher, tokenize = 'unicode61 remove_diacritics 2')`,
+  `CREATE TABLE inventory (
+    item TEXT NOT NULL, location TEXT NOT NULL, on_hand INTEGER NOT NULL, unit_cost_cents INTEGER, PRIMARY KEY (item, location)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE customers (
+    source_id TEXT PRIMARY KEY, card_code TEXT, name TEXT, email TEXT, phone TEXT, address TEXT, city TEXT, province TEXT,
+    postal_code TEXT, marketing_consent INTEGER
+  ) WITHOUT ROWID`,
+  `CREATE TABLE store_credit (customer TEXT PRIMARY KEY, balance_cents INTEGER NOT NULL) WITHOUT ROWID`,
+
+  // A previewed import. The plan itself is in blob_chunks until it is applied or replaced.
+  `CREATE TABLE import_plans (
+    id TEXT PRIMARY KEY, status TEXT NOT NULL, created_at TEXT NOT NULL, applied_at TEXT, result TEXT
+  ) WITHOUT ROWID`,
+  `CREATE INDEX import_plans_open ON import_plans (id) WHERE status = 'planned'`,
+  `CREATE TABLE import_batches (plan_id TEXT NOT NULL, idempotency_key TEXT NOT NULL, PRIMARY KEY (plan_id, idempotency_key)) WITHOUT ROWID`,
+
+  // One row per till sale, keyed by the till's own sale id. `body` is the exact document it sent.
+  `CREATE TABLE sales (
+    command_id TEXT PRIMARY KEY, register_id TEXT NOT NULL, receipt_number TEXT NOT NULL, sold_at TEXT NOT NULL,
+    business_date TEXT NOT NULL, tax_cents INTEGER NOT NULL, total_cents INTEGER NOT NULL, body TEXT NOT NULL, received_at TEXT NOT NULL
+  )`,
+  // Orders placed in the online store. `command_id` is the checkout form's key.
+  `CREATE TABLE shop_orders (
+    id TEXT PRIMARY KEY, command_id TEXT NOT NULL UNIQUE, reference TEXT NOT NULL, status TEXT NOT NULL,
+    body TEXT NOT NULL, created_at TEXT NOT NULL, closed_at TEXT
+  )`,
+  `CREATE INDEX shop_orders_open ON shop_orders (id) WHERE status = 'open'`,
+];
+
+export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2];
 
 export function migrate(sql: Sql): void {
   sql.run("CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");

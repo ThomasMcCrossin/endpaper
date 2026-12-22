@@ -47,14 +47,16 @@ ${store.locales.length > 1 ? html`<li><a href="${page.href(doc.switchPath ?? doc
 function footer(page: Page): SafeHtml {
   const { t, store } = page;
   const { address } = store;
+  // Any part of the profile but the province and email may still be blank.
+  const locality = [address.city, [address.province, address.postal_code].filter(Boolean).join(" ")].filter(Boolean).join(", ");
   return html`<footer class="site-footer"><div class="wrap">
-<div class="flow"><h2>${t.visit}</h2><address>${address.street}<br>${address.city}, ${address.province} ${address.postal_code}
-<a href="tel:${store.phone.replace(/[^+\d]/g, "")}">${store.phone}</a><a href="mailto:${store.email}">${store.email}</a></address></div>
-<div class="flow"><h2>${t.hours}</h2><dl class="hours">${WEEKDAYS.flatMap((day) =>
+<div class="flow"><h2>${t.visit}</h2><address>${address.street ? html`${address.street}<br>` : null}${locality}
+${store.phone ? html`<a href="tel:${store.phone.replace(/[^+\d]/g, "")}">${store.phone}</a>` : null}<a href="mailto:${store.email}">${store.email}</a></address></div>
+${store.hours.length > 0 ? html`<div class="flow"><h2>${t.hours}</h2><dl class="hours">${WEEKDAYS.flatMap((day) =>
     store.hours
       .filter((h) => h.day === day)
       .map((h) => html`<dt>${t.days[day]}</dt><dd>${t.timeRange(h.opens, h.closes)}</dd>`),
-  )}</dl></div>
+  )}</dl></div>` : null}
 </div></footer>`;
 }
 

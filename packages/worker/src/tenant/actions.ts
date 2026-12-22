@@ -1,5 +1,7 @@
 // Every change to the control plane, once. The JSON API and the admin forms both call these.
 import { x12ToCents } from "@endpaper/edi";
+import { applyImport } from "../catalogue/import.ts";
+import { setTaxClass } from "../catalogue/items.ts";
 import type { TenantContext } from "../context.ts";
 import { AppError } from "../errors.ts";
 import { formRows, type FormTree, type Params } from "../http.ts";
@@ -9,6 +11,7 @@ import { createOrder, deleteOrder, reopenRejected, updateOrder } from "../edi/or
 import { cancelOutbound, flushOutbound, freezeOrders, markDelivered, queueAck, releaseOutbound, resolveUnknown, retryOutbound } from "../edi/outbound.ts";
 import { activatePartner, confirmSan, createPartner, pausePartner, updatePartner } from "../edi/partners.ts";
 import { publish, saveStep, unpublish } from "../setup/steps.ts";
+import { closeShopOrder } from "../shop/orders.ts";
 import { SETUP_STEPS, type SetupStep } from "@endpaper/admin";
 
 export interface Outcome {
@@ -187,6 +190,10 @@ export const ACTIONS: readonly Action[] = [
   { path: "/edi/transactions/:id/dismiss", run: async (ctx, { id }) => { await dismissTransaction(ctx, id!); return done(null, "/admin/edi/inbound", "The document is set aside."); } },
   { path: "/edi/acks/:id/send", run: async (ctx, { id }) => { const row = await queueAck(ctx, id!); return done(row, `/admin/edi/outbound/${row.id}`, await sendNow(ctx)); } },
   { path: "/edi/acks/:id/waive", run: async (ctx, { id }) => { await waiveObligation(ctx, id!); return done(null, "/admin/edi", "No receipt will be sent."); } },
+
+  { path: "/import/apply", run: async (ctx, _params, input) => done(await applyImport(ctx, input), "/admin/setup/catalogue", "The import is applied.") },
+  { path: "/catalogue/tax-class", run: (ctx, _params, input) => done(setTaxClass(ctx, input), "/admin/setup/catalogue", "The tax class is saved.") },
+  { path: "/shop/orders/:id/close", run: (ctx, { id }, input) => { const order = closeShopOrder(ctx, id!, input.outcome); return done(order, "/admin/shop/orders", `${order.reference} is ${order.status}.`); } },
 
   { path: "/setup/publish", run: async (ctx) => done(await publish(ctx), "/admin/setup/publish", "Your store is published.") },
   { path: "/setup/unpublish", run: async (ctx) => done(await unpublish(ctx), "/admin/setup/publish", "Your store is closed to the public.") },

@@ -64,7 +64,7 @@ The report masks customer details. Check it before you share it, since catalogue
 
 ## Applying
 
-There is no apply command. A program calls `applyPlan(plan, sink, { confirm_plan_id })` with its own `ImportSink`:
+The command cannot apply a plan. [`@endpaper/worker`](../worker/README.md#importing-a-catalogue) can, through its import API. Any other program calls `applyPlan(plan, sink, { confirm_plan_id })` with its own `ImportSink`:
 
 - `readSnapshot()` returns the current data.
 - `appliedKeys(plan_id)` returns the batch keys already written.
@@ -72,12 +72,11 @@ There is no apply command. A program calls `applyPlan(plan, sink, { confirm_plan
 
 Batches hold up to 500 operations by default (at most 1,000). Apply refuses a wrong plan id, an altered plan, data that changed since planning, and a file that could not be read. It refuses bad rows unless you pass `skip_bad_rows`. After an interruption, call it again with the same plan.
 
-Nothing else may write to the store while an apply runs. The snapshot is checked once, at the start.
+Nothing else may write to the store while an apply runs, unless the sink itself refuses an operation whose `before` no longer matches. The snapshot is checked once, at the start.
 
 ## Not covered
 
 - Sales history, orders, suppliers, special orders, gift cards and loyalty points.
 - Excel files. Save them as CSV.
-- A production `ImportSink`.
 - Merging customers who appear under two ids.
 - Undoing an applied import.
