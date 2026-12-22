@@ -204,7 +204,7 @@ Some items cannot be given a tax class from the file, such as audiobooks. Neithe
 
 ## Till
 
-`GET /api/pos/catalogue` and `POST /api/pos/sales` follow the contract in [`@endpaper/pos`](../pos/README.md). Anyone on the staff can sign in to it. The catalogue needs the store's profile and the answer to whether it is registered for GST/HST. A registered store's number is printed on receipts; a store that is not registered is charged no GST or HST. Items waiting for a tax class are listed apart, so the till can say why it will not sell them.
+`GET /api/pos/catalogue` and `POST /api/pos/sales` follow the contract in [`@endpaper/pos`](../pos/README.md). Anyone on the staff can sign in to it. The catalogue needs the store's profile and the answer to whether it is registered for GST/HST. A registered store's number is printed on receipts; a store that is not registered charges no GST or HST. Items waiting for a tax class are listed apart, so the till can say why it will not sell them.
 
 - A sale is stored once for its `Idempotency-Key`, with the exact bytes the till sent, and its copies leave the shelf in the same transaction.
 - The server works out the tax and the 5-cent cash rounding again. A sale that matches only the rates it states itself, as from a till still on the rates from before a correction, is recorded with `flag: "own_rates"`. A sale that does not add up is refused, and the till keeps it for a person.
