@@ -7,8 +7,9 @@
 
 import { MAX_X12_BYTES } from "../x12.ts";
 import { assertOutbound, payloadBytes } from "./outbound.ts";
-import type {
-  EdiPutInput, EdiPutResult, EdiSettleInput, EdiTransport, EdiTransportCapabilities, EdiTransportObject,
+import {
+  type EdiPutInput, type EdiPutResult, type EdiSettleInput, type EdiTransport, type EdiTransportCapabilities, type EdiTransportObject,
+  NotSentError,
 } from "./types.ts";
 
 export interface SftpEntry {
@@ -58,6 +59,8 @@ export interface SftpEdiTransportConfig {
   now?: () => Date;
 }
 
+export const SEND_STOPPED = "The send was stopped before the partner could see the file.";
+
 const FINGERPRINT = /^SHA256:[A-Za-z0-9+/]{43}=?$/;
 
 function stripPadding(fingerprint: string): string {
@@ -70,6 +73,13 @@ function safeFilename(name: string): boolean {
 
 function deliverableName(name: string): boolean {
   return safeFilename(name) && !name.endsWith(".partial");
+}
+
+/** Why a regular file is left in the inbox, or null for one that is collected or is unfinished or hidden. */
+function skipReason(name: string): string | null {
+  if (deliverableName(name) || name.startsWith(".") || name.endsWith(".partial")) return null;
+  const problem = name.length > 200 ? "is longer than 200 characters" : "has characters that cannot be collected, such as accents or a backslash";
+  return `Its name ${problem}. Ask the partner to send it again under a shorter, plain name using letters, digits, '-', '_' and '.'.`;
 }
 
 function joinPath(directory: string, name: string): string {
@@ -138,8 +148,12 @@ export class SftpEdiTransport implements EdiTransport {
     this.clock = config.now ?? (() => new Date());
   }
 
-  async list(): Promise<EdiTransportObject[]> {
+  async list(skipped?: (filename: string, reason: string) => void): Promise<EdiTransportObject[]> {
     const entries = await this.session((client) => client.list(this.folders.inbound));
+    for (const entry of entries) {
+      const reason = entry.type === "file" ? skipReason(entry.filename) : null;
+      if (reason) skipped?.(entry.filename, reason);
+    }
     return entries
       .filter((entry) => entry.type === "file" && deliverableName(entry.filename))
       .sort((a, b) => {
@@ -157,34 +171,54 @@ export class SftpEdiTransport implements EdiTransport {
   }
 
   async put(input: EdiPutInput): Promise<EdiPutResult> {
-    const bytes = payloadBytes(input.payload);
-    assertOutbound(bytes, this.capabilities);
-    const finalName = this.prefix && !input.filename.startsWith(this.prefix) ? this.prefix + input.filename : input.filename;
-    if (!deliverableName(input.filename) || !deliverableName(finalName)) throw new Error(`Unsafe SFTP filename '${finalName}'.`);
-    // Read the clock first: nothing may throw once the partner can see the file.
-    const acceptedAt = this.now().toISOString();
-    const dir = this.folders.outbound;
-    const finalPath = joinPath(dir, finalName);
-    // Unique per attempt, so two sends never share a half-written file. A failed send may leave its
-    // .partial behind; the partner and list() both ignore it.
-    const partialPath = `${finalPath}.${crypto.randomUUID()}.partial`;
-    await this.session(async (client) => {
-      if (await client.exists(finalPath)) throw new Error(`Outbound file '${finalName}' already exists.`);
-      await client.write(partialPath, bytes);
-      await client.rename(partialPath, finalPath);
-    });
-    return {
-      id: `out:${finalName}`,
-      filename: finalName,
-      byte_length: bytes.length,
-      accepted_at: acceptedAt,
-    };
+    // Only the rename shows the partner the file, so a failure before it means nothing was sent.
+    let renaming = false;
+    try {
+      const bytes = payloadBytes(input.payload);
+      assertOutbound(bytes, this.capabilities);
+      const finalName = this.prefix && !input.filename.startsWith(this.prefix) ? this.prefix + input.filename : input.filename;
+      if (!deliverableName(input.filename) || !deliverableName(finalName)) throw new Error(`Unsafe SFTP filename '${finalName}'.`);
+      // Read the clock first: nothing may throw once the partner can see the file.
+      const acceptedAt = this.now().toISOString();
+      const dir = this.folders.outbound;
+      const finalPath = joinPath(dir, finalName);
+      // Unique per attempt, so two sends never share a half-written file. A failed send may leave its
+      // .partial behind; the partner and list() both ignore it.
+      const partialPath = `${finalPath}.${crypto.randomUUID()}.partial`;
+      const stopIfTold = () => {
+        if (input.mayGo?.() === false) throw new NotSentError(SEND_STOPPED);
+      };
+      await this.session(async (client) => {
+        stopIfTold();
+        if (await client.exists(finalPath)) throw new Error(`Outbound file '${finalName}' already exists.`);
+        await client.write(partialPath, bytes);
+        stopIfTold();
+        renaming = true;
+        await client.rename(partialPath, finalPath);
+      });
+      return {
+        id: `out:${finalName}`,
+        filename: finalName,
+        byte_length: bytes.length,
+        accepted_at: acceptedAt,
+      };
+    } catch (error) {
+      if (renaming || error instanceof NotSentError) throw error;
+      throw new NotSentError(error instanceof Error ? error.message : String(error));
+    }
   }
 
   async get(id: string): Promise<Uint8Array> {
     const filename = inboundFilename(id);
-    const bytes = await this.session((client) => client.read(joinPath(this.folders.inbound, filename)));
-    if (bytes.length > MAX_X12_BYTES) throw new Error(`Inbound file '${filename}' exceeds ${MAX_X12_BYTES} bytes.`);
+    const tooLarge = `Inbound file '${filename}' exceeds ${MAX_X12_BYTES} bytes.`;
+    const bytes = await this.session(async (client) => {
+      // Ask the size first, so an oversized file is never read into memory.
+      const listed = (await client.list(this.folders.inbound)).find((entry) => entry.filename === filename);
+      if (listed && listed.byte_length > MAX_X12_BYTES) throw new Error(tooLarge);
+      return client.read(joinPath(this.folders.inbound, filename));
+    });
+    // A server can understate the size, and a file can grow.
+    if (bytes.length > MAX_X12_BYTES) throw new Error(tooLarge);
     return new Uint8Array(bytes);
   }
 

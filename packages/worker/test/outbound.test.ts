@@ -37,11 +37,14 @@ function server() {
       read: async () => new Uint8Array(),
       exists: async (path) => state.files.has(path),
       write: async (path, bytes) => {
-        if (state.mode === "drop") throw new Error("socket closed");
         if (state.mode === "hang") await stalled;
         state.files.set(path, bytes);
       },
-      rename: async (from, to) => { state.files.set(to, state.files.get(from)!); state.files.delete(from); },
+      rename: async (from, to) => {
+        // Dropped here, the partner may or may not have the file.
+        if (state.mode === "drop") throw new Error("socket closed");
+        state.files.set(to, state.files.get(from)!); state.files.delete(from);
+      },
       close: async () => undefined,
     };
   };

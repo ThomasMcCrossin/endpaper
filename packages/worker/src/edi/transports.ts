@@ -3,7 +3,7 @@
 import type { Partner } from "@endpaper/admin";
 import {
   assertOutbound, type EdiPutInput, type EdiTransport, type EdiTransportCapabilities, type EdiTransportObject, NotSentError, parseX12,
-  payloadBytes, SftpEdiTransport, type SftpConnect, VirtualPartnerTransport,
+  payloadBytes, SEND_STOPPED, SftpEdiTransport, type SftpConnect, VirtualPartnerTransport,
 } from "@endpaper/edi";
 import { type TenantContext, nowIso } from "../context.ts";
 import { putBytes, raiseCounter, readBytes, sandboxCounter } from "../db/store.ts";
@@ -65,7 +65,7 @@ async function openSftp(ctx: TenantContext, partner: Partner): Promise<EdiTransp
   return {
     name: transport.name,
     capabilities,
-    list: () => transport.list(),
+    list: (skipped) => transport.list(skipped),
     get: (id) => transport.get(id),
     settle: (id, input) => transport.settle(id, input),
     put: async (input) => {
@@ -109,6 +109,8 @@ function openVirtual(ctx: TenantContext, partner: Partner): EdiTransport {
           const last = lastSequence();
           const { sent, replies } = await answer(input, last);
           const stored = ctx.sql.tx(() => {
+            // Asked with the replies' own transaction, so a stopped send stores nothing.
+            if (input.mayGo?.() === false) throw new NotSentError(SEND_STOPPED);
             // Another send ran while this one was being answered; number again after it.
             if (lastSequence() !== last) return false;
             let highest = last;
