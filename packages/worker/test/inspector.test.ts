@@ -135,4 +135,69 @@ describe("inspectX12", () => {
     expect(view.file_findings.map((f) => f.code)).toContain("VIEW_TRUNCATED");
     expect(performance.now() - started).toBeLessThan(10_000);
   });
+
+  const jsonBytes = (view: unknown) => bytes(JSON.stringify(view)).length;
+  const envelopeHead = () => file().split("ST*")[0]!; // ISA and GS
+
+  it("lists only the envelope tree the page touches, and visits everything by paging", () => {
+    const second = file(undefined, 3).replaceAll("000000007", "000000008");
+    const data = bytes(file(undefined, 3) + second);
+    const whole = inspectX12(data, { limit: 500 });
+    const seen = new Set<number>();
+    const transactions = new Map<string, unknown>();
+    for (let offset: number | null = 0; offset !== null; ) {
+      const view: ReturnType<typeof inspectX12> = inspectX12(data, { offset, limit: 4 });
+      for (const segment of view.segments) seen.add(segment.index);
+      expect(view.envelopes[0]!.isa13).toBe("000000007");
+      for (const envelope of view.envelopes) for (const group of envelope.groups) for (const tx of group.transactions) {
+        expect(tx.first_segment).toBeLessThanOrEqual(offset + 4);
+        expect(tx.first_segment + tx.segment_count - 1).toBeGreaterThan(offset);
+        transactions.set(`${envelope.isa13}/${tx.st02}`, tx);
+      }
+      expect(view.segment_total).toBe(whole.segment_total);
+      offset = view.next_offset;
+    }
+    expect(seen.size).toBe(whole.segment_total);
+    expect([...transactions.values()]).toEqual(whole.envelopes.flatMap((e) => e.groups.flatMap((g) => g.transactions)));
+
+    // A page holding only the last trailers still names their envelope and group.
+    const trailers = inspectX12(data, { offset: whole.segment_total - 2, limit: 2 });
+    expect(trailers.segments.map((s) => s.id)).toEqual(["GE", "IEA"]);
+    expect(trailers.envelopes.map((e) => [e.isa13, e.groups.map((g) => g.transactions.length)])).toEqual([["000000007", []], ["000000008", [0]]]);
+  });
+
+  it("stays under 2 MB whatever the elements and headers hold", () => {
+    const wide = "*".repeat(4_000);
+    const junk = "\x01".repeat(4_000);
+    for (const body of [wide, `*${junk}`]) {
+      const data = bytes(envelopeHead() + Array.from({ length: 250 }, () => `ST*${body.slice(0, 4_000)}\nREF${body.slice(0, 4_000)}\n`).join(""));
+      const view = inspectX12(data, { limit: 500 });
+      expect(view.segments).toHaveLength(500);
+      expect(jsonBytes(view)).toBeLessThan(2_000_000);
+      expect(view.file_findings.map((f) => f.code)).toContain("TEXT_SHORTENED");
+      expect(view.segments.every((s) => s.elements.length > 0)).toBe(true);
+    }
+  });
+
+  it("keeps a long segment whole when the page has room for it", () => {
+    const note = "x".repeat(4_000);
+    const view = inspectX12(bytes(file().replace("PO-1001", note)), { limit: 500 });
+    expect(view.segments.find((s) => s.id === "BEG")!.elements[2]!.value).toBe(note);
+    expect(view.file_findings.map((f) => f.code)).not.toContain("TEXT_SHORTENED");
+  });
+
+  it("caps findings and says how many are left out", () => {
+    const data = bytes(envelopeHead() + Array.from({ length: 350 }, (_, i) => `ST*850*${i}\nSE*99*x${i}\n`).join(""));
+    const view = inspectX12(data, { limit: 500 });
+    const onSegments = view.segments.reduce((sum, s) => sum + s.findings.length, 0);
+    expect(onSegments).toBeLessThanOrEqual(500);
+    expect(view.file_findings.length).toBeLessThanOrEqual(202);
+    const note = view.file_findings.find((f) => f.code === "FINDINGS_NOT_SHOWN")!;
+    expect(note).toMatchObject({ severity: "warning" });
+    expect(note.message).toMatch(/^\d+ more findings/);
+    // A segment with a problem keeps at least one, so it is still marked.
+    expect(view.segments.filter((s) => s.id === "SE").every((s) => s.findings.length > 0)).toBe(true);
+    expect(view.envelopes[0]!.groups[0]!.transactions.every((tx) => !tx.ok)).toBe(true);
+    expect(jsonBytes(view)).toBeLessThan(2_000_000);
+  });
 });
