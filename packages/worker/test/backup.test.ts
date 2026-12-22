@@ -165,8 +165,8 @@ describe("restore", () => {
 
   it("restores an older version and migrates it", async () => {
     const { ctx, order } = await store();
-    const parsed = batches(textOf((await exportBackup(ctx)).chunks)).filter(([name]) => !["staff", "journal_filings", "journal_notices"].includes(name)).map(([name, columns, rows]) => {
-      const keep = columns.map((column) => column !== "actor_id" && column !== "actor_name");
+    const parsed = batches(textOf((await exportBackup(ctx)).chunks)).filter(([name]) => !["staff", "journal_filings", "journal_notices", "order_commands"].includes(name)).map(([name, columns, rows]) => {
+      const keep = columns.map((column) => !/^(actor_id|actor_name|flag|voided_.*)$/.test(column));
       return JSON.stringify([name, columns.filter((_, i) => keep[i]), rows.map((row) => row.filter((_, i) => keep[i]))]);
     });
     const other = testTenant();

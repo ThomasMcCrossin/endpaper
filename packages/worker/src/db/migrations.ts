@@ -5,7 +5,7 @@ import type { Sql } from "./sql.ts";
 const V1 = [
   // Small singleton documents: store profile, setup steps, send hold.
   `CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL) WITHOUT ROWID`,
-  // AES-GCM sealed credentials. See secrets.ts.
+  // AES-GCM sealed credentials. See vault.ts.
   `CREATE TABLE credentials (name TEXT PRIMARY KEY, iv BLOB NOT NULL, ciphertext BLOB NOT NULL, updated_at TEXT NOT NULL) WITHOUT ROWID`,
   `CREATE TABLE sessions (token_hash TEXT PRIMARY KEY, created_at TEXT NOT NULL, expires_at TEXT NOT NULL) WITHOUT ROWID`,
   `CREATE INDEX sessions_expiry ON sessions (expires_at)`,
@@ -223,7 +223,20 @@ const V5 = [
   ...["orders", "receipts", "sales"].flatMap((table) => [`ALTER TABLE ${table} ADD COLUMN actor_id TEXT`, `ALTER TABLE ${table} ADD COLUMN actor_name TEXT`]),
 ];
 
-export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5];
+const V6 = [
+  // Why a till sale was accepted but needs a look, or null. `own_rates`: it adds up, but not at this version's tax rates.
+  `ALTER TABLE sales ADD COLUMN flag TEXT`,
+  `CREATE INDEX sales_flagged ON sales (received_at) WHERE flag IS NOT NULL`,
+  // A count taken back. The receipt stays as it was recorded.
+  ...["voided_at", "voided_by_id", "voided_by_name"].map((column) => `ALTER TABLE receipts ADD COLUMN ${column} TEXT`),
+  `CREATE INDEX receipts_order ON receipts (order_id, id) WHERE order_id IS NOT NULL`,
+  // One row per order made with a `command_id`, so sending it again makes no second order. `body` is the command as understood.
+  `CREATE TABLE order_commands (command_id TEXT PRIMARY KEY, order_id TEXT NOT NULL, body TEXT NOT NULL) WITHOUT ROWID`,
+  // Finds a book imported with its ISBN as the SKU, however that was punctuated. Queries repeat this expression exactly.
+  `CREATE INDEX catalogue_bare_sku ON catalogue_items (replace(replace(upper(sku), '-', ''), ' ', '')) WHERE isbn13 IS NULL AND sku IS NOT NULL`,
+];
+
+export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6];
 
 export function migrate(sql: Sql): void {
   sql.run("CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");
