@@ -1,0 +1,159 @@
+import { describe, expect, it } from "vitest";
+import { createStorefront } from "../src/index.ts";
+import type { RejectionReason } from "../src/types.ts";
+import { createOrders, createSource, isbn, titles } from "./fixtures.ts";
+import { hidden, setup } from "./helpers.ts";
+
+const cookie = `ep_cart=${isbn(1)}:1`;
+const person = { name: "Pat Sample", email: "pat@example.com", phone: "", intent: "order" };
+
+async function open(shop: ReturnType<typeof setup>, path = "/checkout") {
+  const page = await (await shop.get(path, { cookie })).text();
+  return { page, fields: { ...person, key: hidden(page, "key"), total: hidden(page, "total"), fulfilment: "pickup" } };
+}
+
+describe("checkout", () => {
+  it("sends an empty cart back to the cart", async () => {
+    const response = await setup().get("/checkout");
+    expect(response.status).toBe(303);
+    expect(response.headers.get("location")).toBe("/cart");
+  });
+
+  it("submits a server-priced order, clears the cart and redirects", async () => {
+    const shop = setup();
+    const { fields } = await open(shop);
+    const response = await shop.post("/checkout", { ...fields, price_cents: "1" }, { cookie });
+    expect(response.status).toBe(303);
+    expect(response.headers.get("location")).toBe("/order-received?ref=NL-1001");
+    expect(response.headers.get("set-cookie")).toContain("Max-Age=0");
+    expect(shop.orders.submitted).toHaveLength(1);
+    expect(shop.orders.submitted[0]).toMatchObject({
+      idempotency_key: fields.key,
+      fulfilment: { method: "pickup" },
+      total_cents: 2100,
+      lines: [{ kind: "book", isbn13: isbn(1), quantity: 1, unit_price_cents: 2000, amount_cents: 2000 }],
+    });
+    expect(await (await shop.get("/order-received?ref=NL-1001")).text()).toContain("NL-1001");
+    expect(await (await shop.get("/order-received?ref=Call+555-0100")).text()).not.toContain("555-0100");
+  });
+
+  it("re-renders with 422, linked errors, kept values and the same key", async () => {
+    const shop = setup();
+    const path = "/checkout?fulfilment=shipping&province=ON";
+    const { fields } = await open(shop, path);
+    const bad = { ...fields, fulfilment: "shipping", province: "ON", name: "Pat <Sample>", email: "nope", street: "", city: "Sampleton", postal_code: "12345" };
+    const response = await shop.post("/checkout", bad, { cookie });
+    const page = await response.text();
+    expect(response.status).toBe(422);
+    for (const field of ["email", "street", "postal_code"]) {
+      expect(page).toContain(`href="#${field}"`);
+      expect(page).toContain(`aria-invalid="true" aria-describedby="${field}-error"`);
+      expect(page).toContain(`id="${field}-error"`);
+    }
+    expect(page).not.toContain('href="#city"');
+    expect(page).toContain('value="Pat &lt;Sample&gt;"');
+    expect(page).toContain('value="Sampleton"');
+    expect(hidden(page, "key")).toBe(fields.key);
+    expect(shop.orders.submitted).toHaveLength(0);
+  });
+
+  it("shows a new total instead of submitting when the province changes it", async () => {
+    const shop = setup();
+    const { fields } = await open(shop);
+    const shipping = { ...fields, fulfilment: "shipping", province: "ON", street: "1 Test Street", city: "Sampleton", postal_code: "k1a0b1" };
+    const first = await shop.post("/checkout", shipping, { cookie });
+    const page = await first.text();
+    expect(first.status).toBe(200);
+    expect(page).toContain("The total is now $");
+    expect(shop.orders.submitted).toHaveLength(0);
+    const second = await shop.post("/checkout", { ...shipping, total: hidden(page, "total") }, { cookie });
+    expect(second.status).toBe(303);
+    expect(shop.orders.submitted[0]!.fulfilment).toEqual({
+      method: "shipping",
+      address: { street: "1 Test Street", city: "Sampleton", province: "ON", postal_code: "K1A 0B1" },
+    });
+    expect(shop.orders.submitted[0]!.idempotency_key).toBe(fields.key);
+  });
+
+  it("shows a new total instead of submitting when the price changed", async () => {
+    const shop = setup();
+    const { fields } = await open(shop);
+    const dearer = createSource({ titles: titles.map((t) => ({ ...t, price_cents: t.price_cents + 500 })) });
+    shop.source.getTitles = dearer.getTitles;
+    const response = await shop.post("/checkout", fields, { cookie });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("The total is now $26.25");
+    expect(shop.orders.submitted).toHaveLength(0);
+  });
+
+  it("updates the total without validating or ordering", async () => {
+    const shop = setup();
+    const { fields } = await open(shop);
+    const response = await shop.post("/checkout", { ...fields, name: "", intent: "update" }, { cookie });
+    expect(response.status).toBe(200);
+    expect(await response.text()).not.toContain('class="errors"');
+    expect(shop.orders.submitted).toHaveLength(0);
+  });
+
+  it("links to a hosted payment page without redirecting and keeps the cart", async () => {
+    const shop = setup({ result: { status: "redirect", url: "https://pay.example.com/s/abc?x=1&y=2" } });
+    const { fields } = await open(shop);
+    const response = await shop.post("/checkout", fields, { cookie });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("location")).toBeNull();
+    expect(response.headers.get("set-cookie")).toBeNull();
+    expect(await response.text()).toContain('href="https://pay.example.com/s/abc?x=1&amp;y=2"');
+  });
+
+  it("never links a payment address that is not https", async () => {
+    for (const url of ["javascript:alert(1)", "http://pay.example.com/", "/relative", "//pay.example.com"]) {
+      const shop = setup({ result: { status: "redirect", url } });
+      const { fields } = await open(shop);
+      const response = await shop.post("/checkout", fields, { cookie });
+      expect(response.status, url).toBe(502);
+      expect(await response.text(), url).not.toContain("Continue to payment");
+    }
+  });
+
+  it.each<RejectionReason>(["out_of_stock", "price_changed", "address_not_serviceable", "payment_unavailable", "other"])(
+    "explains a %s rejection and issues a new key",
+    async (reason) => {
+      const shop = setup({ result: { status: "rejected", reason } });
+      const { fields } = await open(shop);
+      const response = await shop.post("/checkout", fields, { cookie });
+      const page = await response.text();
+      expect(response.status).toBe(409);
+      expect(page).toContain('class="notice" role="alert"');
+      expect(hidden(page, "key")).not.toBe(fields.key);
+      expect(response.headers.get("set-cookie")).toBeNull();
+    },
+  );
+
+  it("keeps the key when the order port throws, so a retry cannot duplicate", async () => {
+    const shop = setup();
+    const { fields } = await open(shop);
+    shop.orders.port.submit = async () => Promise.reject(new Error("timeout"));
+    const response = await shop.post("/checkout", fields, { cookie });
+    expect(response.status).toBe(502);
+    expect(hidden(await response.text(), "key")).toBe(fields.key);
+  });
+
+  it("uses the store's calendar date for the tax rule", async () => {
+    // 2025-04-01 01:00 UTC is still March 31 in Halifax, when HST was 15%.
+    const storefront = createStorefront({
+      source: createSource(),
+      orders: createOrders().port,
+      now: () => new Date("2025-04-01T01:00:00Z"),
+    });
+    const response = await storefront.fetch(new Request("https://books.example.com/cart", { headers: { cookie } }));
+    expect(await response.text()).toContain("15% less 10% book rebate");
+  });
+});
+
+describe("checkout form", () => {
+  it("places the order, not just updates the total, when Enter submits it", async () => {
+    const { page } = await open(setup());
+    const first = /<button[^>]*type="submit"[^>]*name="intent" value="(\w+)"/.exec(page);
+    expect(first?.[1]).toBe("order");
+  });
+});

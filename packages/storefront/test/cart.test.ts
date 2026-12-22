@@ -1,0 +1,133 @@
+import { describe, expect, it } from "vitest";
+import { isbn, titles } from "./fixtures.ts";
+import { cookieOf, ORIGIN, setup } from "./helpers.ts";
+
+const add = (item: string, quantity = "1") => ({ action: "add", item, quantity });
+
+describe("cart", () => {
+  it("adds, updates and removes with 303 and a locked-down cookie", async () => {
+    const { get, post } = setup();
+    const added = await post("/cart", add(isbn(1), "2"));
+    expect(added.status).toBe(303);
+    expect(added.headers.get("location")).toBe("/cart?notice=added");
+    expect(added.headers.get("set-cookie")).toMatch(
+      new RegExp(`^ep_cart=${isbn(1)}:2; Path=/; Max-Age=\\d+; HttpOnly; SameSite=Lax; Secure$`),
+    );
+    const updated = await post("/cart", { action: "update", item: isbn(1), quantity: "3" }, { cookie: cookieOf(added) });
+    expect(cookieOf(updated)).toBe(`ep_cart=${isbn(1)}:3`);
+    expect(await (await get("/cart", { cookie: cookieOf(updated) })).text()).toContain("$60.00");
+    const removed = await post("/cart", { action: "remove", item: isbn(1) }, { cookie: cookieOf(updated) });
+    expect(removed.headers.get("set-cookie")).toContain("ep_cart=; Path=/; Max-Age=0");
+  });
+
+  it("caps a quantity at stock and says so", async () => {
+    const { get, post } = setup();
+    const added = await post("/fr/cart", add(isbn(2), "50"));
+    expect(added.headers.get("location")).toBe("/fr/cart?notice=capped");
+    expect(cookieOf(added)).toBe(`ep_cart=${isbn(2)}:2`);
+    const stale = await get("/cart", { cookie: `ep_cart=${isbn(2)}:9` });
+    expect(await stale.text()).toContain("We lowered a quantity");
+    expect(cookieOf(stale)).toBe(`ep_cart=${isbn(2)}:2`);
+  });
+
+  it("refuses unavailable books and gift cards the store does not sell", async () => {
+    const { post } = setup();
+    for (const item of [isbn(8), isbn(999), "g123"]) {
+      const response = await post("/cart", add(item));
+      expect(response.headers.get("location")).toBe("/cart?notice=unavailable");
+      expect(cookieOf(response)).toBe("ep_cart=");
+    }
+  });
+
+  it("turns a tampered or oversized cookie into an empty or trimmed cart", async () => {
+    const { get } = setup();
+    for (const cookie of [
+      "ep_cart=%%%<script>",
+      `ep_cart=${isbn(1)}:0`,
+      `ep_cart=${isbn(1)}:-4`,
+      "ep_cart=" + `${isbn(1)}:1.`.repeat(200),
+    ]) {
+      const response = await get("/cart", { cookie });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("Your cart is empty.");
+    }
+    const mixed = await get("/cart", { cookie: `ep_cart=junk.${isbn(1)}:1.g999:1.${isbn(999)}:2` });
+    expect(await mixed.text()).toContain("$20.00");
+    expect(cookieOf(mixed)).toBe(`ep_cart=${isbn(1)}:1`);
+  });
+
+  it("holds at most 30 different items", async () => {
+    const many = Array.from({ length: 31 }, (_, i) => ({ ...titles[0]!, isbn13: isbn(100 + i) }));
+    const { post } = setup({ titles: many });
+    const cookie = `ep_cart=${many.slice(0, 30).map((t) => `${t.isbn13}:1`).join(".")}`;
+    const response = await post("/cart", add(many[30]!.isbn13), { cookie });
+    expect(response.headers.get("location")).toBe("/cart?notice=full");
+  });
+
+  it("rejects cross-site, non-form and oversized posts", async () => {
+    const { storefront } = setup();
+    const send = (headers: Record<string, string>, body = `action=add&item=${isbn(1)}`) =>
+      storefront.fetch(new Request(`${ORIGIN}/cart`, { method: "POST", headers, body }));
+    const form = { "content-type": "application/x-www-form-urlencoded" };
+    const cases: [Record<string, string>, number][] = [
+      [{ ...form, "sec-fetch-site": "cross-site" }, 403],
+      [{ ...form, "sec-fetch-site": "same-site" }, 403],
+      [{ ...form, origin: "https://evil.example.com" }, 403],
+      [{ ...form, origin: "null" }, 403],
+      [form, 403],
+      [{ ...form, origin: ORIGIN }, 303],
+      [{ "content-type": "application/json", origin: ORIGIN }, 415],
+    ];
+    for (const [headers, status] of cases) {
+      const response = await send(headers);
+      expect(response.status, JSON.stringify(headers)).toBe(status);
+      if (status !== 303) expect(response.headers.get("set-cookie")).toBeNull();
+    }
+    expect((await send({ ...form, origin: ORIGIN }, "a=" + "x".repeat(9000))).status).toBe(413);
+  });
+});
+
+describe("tax on the cart", () => {
+  const text = async (path: string, cookie: string, store = {}) =>
+    (await (await setup({ store }).get(path, { cookie })).text())
+      .replace(/<[^>]+>/g, " ")
+      .replace(/[ \n]+/g, " ");
+  const one = `ep_cart=${isbn(1)}:1`;
+
+  it("shows the net rebated rate for books", async () => {
+    const body = await text("/cart", one);
+    expect(body).toContain("HST 5% 14% less 9% book rebate $1.00");
+    expect(body).toContain("Total $21.00");
+  });
+
+  it("recomputes for a shipping province and names Quebec taxes in French", async () => {
+    const body = await text("/fr/cart?fulfilment=shipping&province=QC", one);
+    expect(body).toContain("TPS 5\u00a0%");
+    expect(body).not.toContain("TVQ");
+    expect(body).toMatch(/Total 33,60/);
+    const card = await text("/fr/cart?fulfilment=shipping&province=QC", `${one}.g2500:1`);
+    expect(card).toContain("TVQ 9,975\u00a0%");
+  });
+
+  it("taxes shipping as standard goods when a gift card is in the cart", async () => {
+    const path = "/cart?fulfilment=shipping&province=ON";
+    expect(await text(path, one)).not.toContain("HST 13%");
+    const mixed = await text(path, `${one}.g2500:1`);
+    expect(mixed).toContain("HST 13% $1.56");
+    expect(mixed).toContain("HST 5% 13% less 8% book rebate $1.00");
+    expect(mixed).toContain("Total $59.56");
+  });
+
+  it("ignores a shipping request when the store does not ship", async () => {
+    const body = await text("/cart?fulfilment=shipping&province=ON", one, {
+      features: { gift_cards: true, events: true, shipping: false },
+    });
+    expect(body).toContain("Total $21.00");
+    expect(body).not.toContain("Ship to me");
+  });
+
+  it("shows a plus-tax note with the store's province on list and product pages", async () => {
+    expect(await text("/", "")).toContain("$20.00 plus tax (NS)");
+    expect(await text(`/fr/books/${isbn(1)}`, "")).toContain("taxes en sus (NS)");
+  });
+});
