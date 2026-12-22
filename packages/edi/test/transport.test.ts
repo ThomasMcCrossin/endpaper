@@ -28,9 +28,9 @@ function onlyTransaction(bytes: Uint8Array | string): X12Transaction {
   expect(parsed.findings.filter((f) => f.severity === "error")).toEqual([]);
   expect(parsed.ok).toBe(true);
   expect(parsed.interchanges).toHaveLength(1);
-  expect(parsed.interchanges[0].groups).toHaveLength(1);
-  expect(parsed.interchanges[0].groups[0].transactions).toHaveLength(1);
-  return parsed.interchanges[0].groups[0].transactions[0];
+  expect(parsed.interchanges[0]!.groups).toHaveLength(1);
+  expect(parsed.interchanges[0]!.groups[0]!.transactions).toHaveLength(1);
+  return parsed.interchanges[0]!.groups[0]!.transactions[0]!;
 }
 
 function renderDemo850(): string {
@@ -150,7 +150,7 @@ describe("VirtualPartnerTransport", () => {
     expect(x12_855.interchanges).toHaveLength(1);
     const poa = parse855(onlyTransaction(bytes855));
     expect(poa.findings.filter((f) => f.severity === "error")).toEqual([]);
-    expect(check855Envelope(x12_855.interchanges[0], { mailbox_id: "S1000012", environment: "sandbox" })).toEqual([]);
+    expect(check855Envelope(x12_855.interchanges[0]!, { mailbox_id: "S1000012", environment: "sandbox" })).toEqual([]);
     expect(check855Parties(poa, { san: "1000012" })).toEqual([]);
     const summary = summarize855(poa, x12_855.findings);
     expect(summary.issues.filter((issue) => issue.severity === "error")).toEqual([]);
@@ -171,7 +171,7 @@ describe("VirtualPartnerTransport", () => {
     expect(asn.findings).toEqual([]);
     expect(asn.complete).toBe(true);
     expect(asn.packs).toHaveLength(1);
-    expect(asn.packs[0].kind).toBe("carton");
+    expect(asn.packs[0]!.kind).toBe("carton");
     expect(asn.nodes).toHaveLength(6);
     expect(asn.items).toHaveLength(3);
     expect(asn.items.reduce((sum, item) => sum + (item.announced_qty ?? 0), 0)).toBe(8);
@@ -189,7 +189,7 @@ describe("VirtualPartnerTransport", () => {
     expect(invoice.lines).toHaveLength(3);
     expect(invoice.lines.map((line) => line.rounded_extension_cents)).toEqual(["6000", "3900", "2160"]);
     expect(invoice.sacs).toHaveLength(1);
-    expect(invoice.sacs[0].amount_cents).toBe("1250");
+    expect(invoice.sacs[0]!.amount_cents).toBe("1250");
     expect(invoice.taxes).toHaveLength(2);
     const arithmetic = invoice810Arithmetic(invoice, [
       {
@@ -233,7 +233,7 @@ describe("VirtualPartnerTransport", () => {
     const transport = createTransport();
     const put = await transport.put({ filename: `850-${PO_NUMBER}.edi`, payload: renderDemo850() });
     const inbound = await transport.list();
-    const first = inbound[0];
+    const first = inbound[0]!;
 
     await transport.settle(first.id, { outcome: "accepted" });
     await expect(transport.settle(first.id, { outcome: "accepted" })).rejects.toThrow(/already settled/);

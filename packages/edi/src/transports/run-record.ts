@@ -61,8 +61,8 @@ function clean(text: string): string {
 
 /** Pad every column to its widest cell. */
 function table(rows: string[][]): string[] {
-  const widths = rows[0].map((_, column) => Math.max(...rows.map((row) => row[column].length)));
-  return rows.map((row) => `  ${row.map((cell, column) => cell.padEnd(widths[column])).join("  ")}`);
+  const widths = rows[0]!.map((_, column) => Math.max(...rows.map((row) => row[column]!.length)));
+  return rows.map((row) => `  ${row.map((cell, column) => cell.padEnd(widths[column]!)).join("  ")}`);
 }
 
 function interchangeLines(interchanges: VirtualPartnerRunInterchange[]): string[] {
@@ -75,8 +75,8 @@ function interchangeLines(interchanges: VirtualPartnerRunInterchange[]): string[
     ]),
   ]);
   const indent = " ".repeat(Math.max(1, String(interchanges.length).length) + 4);
-  return [header, ...rows.flatMap((row, index) => {
-    const { po_numbers, invoice_numbers, note } = interchanges[index];
+  return [header!, ...rows.flatMap((row, index) => {
+    const { po_numbers, invoice_numbers, note } = interchanges[index]!;
     const lines = [row];
     if (po_numbers.length) lines.push(`${indent}PO: ${po_numbers.map(clean).join(", ")}`);
     if (invoice_numbers.length) lines.push(`${indent}Invoice: ${invoice_numbers.map(clean).join(", ")}`);

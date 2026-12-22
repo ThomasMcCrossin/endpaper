@@ -114,7 +114,7 @@ export function normalizeDistributorName(name: string): string {
     .replace(/[^a-z0-9]+/g, " ")
     .trim()
     .split(" ");
-  while (words.length > 1 && /^(?:inc|incorporated|ltd|limited|corp|corporation|company|llc|ulc)$/.test(words[words.length - 1])) words.pop();
+  while (words.length > 1 && /^(?:inc|incorporated|ltd|limited|corp|corporation|company|llc|ulc)$/.test(words.at(-1)!)) words.pop();
   return words.join(" ");
 }
 

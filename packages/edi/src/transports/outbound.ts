@@ -23,7 +23,7 @@ export function assertOutbound(bytes: Uint8Array, capabilities: EdiTransportCapa
   if (parsed.interchanges.length !== 1) {
     throw new Error(`Expected one outbound interchange per file, found ${parsed.interchanges.length}.`);
   }
-  const [interchange] = parsed.interchanges;
+  const interchange = parsed.interchanges[0]!;
   const usage = capabilities.environment === "production" ? "P" : "T";
   if (interchange.usage !== usage) {
     throw new Error(`ISA15 is '${interchange.usage}', but the ${capabilities.environment} environment sends '${usage}'.`);

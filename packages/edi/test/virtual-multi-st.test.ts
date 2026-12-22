@@ -68,8 +68,8 @@ function renderTwoGroups(orders: Edi850Order[], isa13: number): string {
       functional_id: "PO",
       transactions: [{ st01: "850", st02: "0001", body: build850Body(order) }],
     });
-  const linesA = renderGroup(orders[0], 1).trimEnd().split("\n");
-  const linesB = renderGroup(orders[1], 2).trimEnd().split("\n");
+  const linesA = renderGroup(orders[0]!, 1).trimEnd().split("\n");
+  const linesB = renderGroup(orders[1]!, 2).trimEnd().split("\n");
   const groups = [...linesA.slice(1, -1), ...linesB.slice(1, -1)];
   return [linesA[0], ...groups, `IEA*2*${String(isa13).padStart(9, "0")}`].join("\n") + "\n";
 }
@@ -79,8 +79,8 @@ function singleGroupTransactions(bytes: Uint8Array): X12Transaction[] {
   expect(parsed.findings.filter((finding) => finding.severity === "error")).toEqual([]);
   expect(parsed.ok).toBe(true);
   expect(parsed.interchanges).toHaveLength(1);
-  expect(parsed.interchanges[0].groups).toHaveLength(1);
-  return parsed.interchanges[0].groups[0].transactions;
+  expect(parsed.interchanges[0]!.groups).toHaveLength(1);
+  return parsed.interchanges[0]!.groups[0]!.transactions;
 }
 
 function createTransport(): VirtualPartnerTransport {
@@ -125,7 +125,7 @@ describe("VirtualPartnerTransport multi-ST", () => {
     const doc997 = byType.get("997")!;
     const txs997 = singleGroupTransactions(await transport.get(doc997.id));
     expect(txs997.map((tx) => tx.st02)).toEqual(["0001"]);
-    const fa = parse997(txs997[0]);
+    const fa = parse997(txs997[0]!);
     expect(fa.findings).toEqual([]);
     expect(fa.status).toBe("accepted");
     expect(fa.group_code).toBe("PO");
@@ -143,8 +143,8 @@ describe("VirtualPartnerTransport multi-ST", () => {
     const poas = txs855.map((tx) => parse855(tx));
     for (const poa of poas) expect(poa.findings.filter((f) => f.severity === "error")).toEqual([]);
     expect(poas.map((poa) => poa.po_number)).toEqual(["PO-2026-2001", "PO-2026-2002"]);
-    expect(summarize855(poas[0]).counts).toMatchObject({ ordered: 7, shipping: 6, backordered: 1 });
-    expect(summarize855(poas[1]).counts).toMatchObject({ ordered: 2, shipping: 2, backordered: 0 });
+    expect(summarize855(poas[0]!).counts).toMatchObject({ ordered: 7, shipping: 6, backordered: 1 });
+    expect(summarize855(poas[1]!).counts).toMatchObject({ ordered: 2, shipping: 2, backordered: 0 });
 
     // 856: one ST and carton per PO, each with its own SSCC.
     const doc856 = byType.get("856")!;
@@ -157,11 +157,11 @@ describe("VirtualPartnerTransport multi-ST", () => {
       expect(asn.findings).toEqual([]);
       expect(asn.complete).toBe(true);
       expect(asn.packs).toHaveLength(1);
-      expect(asn.packs[0].kind).toBe("carton");
+      expect(asn.packs[0]!.kind).toBe("carton");
       const alias = asn.nodes.flatMap((node) => node.aliases).find((a) => a.interpretation === "sscc");
       expect(alias?.sscc_valid).toBe(true);
       ssccs.push(alias!.value);
-      poByAsn.push(asn.items[0].po_number ?? "");
+      poByAsn.push(asn.items[0]!.po_number ?? "");
     }
     expect(poByAsn).toEqual(["PO-2026-2001", "PO-2026-2002"]);
     expect(new Set(ssccs).size).toBe(2);
@@ -180,7 +180,7 @@ describe("VirtualPartnerTransport multi-ST", () => {
       "INV-PO-2026-2002",
     ]);
     expect(new Set(invoices.map((invoice) => invoice.invoice_number)).size).toBe(2);
-    expect(invoices.every((invoice) => invoice.sacs.length === 1 && invoice.sacs[0].amount_cents === "1250")).toBe(
+    expect(invoices.every((invoice) => invoice.sacs.length === 1 && invoice.sacs[0]!.amount_cents === "1250")).toBe(
       true,
     );
     expect(doc810.metadata?.invoice_number).toBe("INV-PO-2026-2001,INV-PO-2026-2002");
@@ -223,7 +223,7 @@ describe("VirtualPartnerTransport multi-ST", () => {
 
     const txs997 = singleGroupTransactions(await transport.get(byType.get("997")!.id));
     expect(txs997.map((tx) => tx.st02)).toEqual(["0001"]);
-    const fa = parse997(txs997[0]);
+    const fa = parse997(txs997[0]!);
     expect(fa.findings).toEqual([]);
     expect(fa.counts).toEqual({ included: 3, received: 3, accepted: 3 });
     expect(fa.transactions.map((tx) => [tx.st01, tx.st02])).toEqual([
@@ -243,7 +243,7 @@ describe("VirtualPartnerTransport multi-ST", () => {
     expect(txs856.map((tx) => tx.st02)).toEqual(["0001", "0002", "0003"]);
     const asns = txs856.map((tx) => parse856(tx));
     for (const asn of asns) expect(asn.findings).toEqual([]);
-    expect(asns.map((asn) => asn.items[0].po_number)).toEqual(poList);
+    expect(asns.map((asn) => asn.items[0]!.po_number)).toEqual(poList);
     const ssccs = asns.map((asn) =>
       asn.nodes.flatMap((node) => node.aliases).find((alias) => alias.interpretation === "sscc")!.value,
     );

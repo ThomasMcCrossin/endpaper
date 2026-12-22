@@ -162,10 +162,10 @@ function onlyTransaction(bytes: Uint8Array, label: string): X12Transaction {
   const parsed = parseX12(bytes);
   must(parsed.ok, `${label}: X12 framing has error findings.`);
   must(parsed.interchanges.length === 1, `${label}: expected one interchange.`);
-  const groups = parsed.interchanges[0].groups;
+  const groups = parsed.interchanges[0]!.groups;
   must(groups.length === 1, `${label}: expected one functional group.`);
-  must(groups[0].transactions.length === 1, `${label}: expected one transaction.`);
-  return groups[0].transactions[0];
+  must(groups[0]!.transactions.length === 1, `${label}: expected one transaction.`);
+  return groups[0]!.transactions[0]!;
 }
 
 function errorFindings(findings: { severity: string }[]): number {
@@ -275,7 +275,7 @@ export async function runEdiDemo(options: { silent?: boolean } = {}): Promise<Ed
   const parsed855 = parseX12(bytes855);
   must(parsed855.ok, "855 X12 framing has error findings.");
   must(parsed855.interchanges.length === 1, "855 expected one interchange.");
-  const ic855 = parsed855.interchanges[0];
+  const ic855 = parsed855.interchanges[0]!;
   const tx855 = onlyTransaction(bytes855, "855");
   const envelopeErrors = check855Envelope(ic855, { mailbox_id: BOOKSTORE.mailbox, environment: "sandbox" });
   const poa = parse855(tx855);
@@ -294,7 +294,7 @@ export async function runEdiDemo(options: { silent?: boolean } = {}): Promise<Ed
   const tx856 = onlyTransaction(bytes856, "856");
   const asn = parse856(tx856);
   must(asn.findings.length === 0, `856 findings: ${asn.findings.map((f) => f.message).join("; ")}`);
-  must(asn.packs.length === 1 && asn.packs[0].kind === "carton", "856 should have one carton pack.");
+  must(asn.packs.length === 1 && asn.packs[0]!.kind === "carton", "856 should have one carton pack.");
   const ssccAlias = asn.nodes.flatMap((node) => node.aliases).find((alias) => alias.interpretation === "sscc");
   must(ssccAlias, "856 has no SSCC-18 alias.");
   must(ssccAlias.sscc_valid === true && isValidSscc(ssccAlias.value), `856 SSCC '${ssccAlias.value}' is invalid.`);
@@ -540,12 +540,12 @@ export async function runMultiStDemo(options: { silent?: boolean } = {}): Promis
           const correlation = correlate997(tx, group.group, sent);
           must(correlation.matched && correlation.issues.length === 0, `997 does not match what was sent: ${correlation.issues.join("; ")}`);
           for (const [index, status] of correlation.transactions.entries()) {
-            orders.push({ st02: status.st02, po_number: BATCH_ORDERS[index].po_number, status: status.status });
+            orders.push({ st02: status.st02, po_number: BATCH_ORDERS[index]!.po_number, status: status.status });
           }
         } else {
           must(tx.document.value && errorFindings(tx.document.value.findings) === 0, `${file.filename} ${tx.st02} has error findings.`);
           must(tx.po_references.length === 1, `${file.filename} ${tx.st02} does not name exactly one order.`);
-          received.push({ document_type: tx.st01, group_control: tx.group_control, st02: tx.st02, po_number: tx.po_references[0] });
+          received.push({ document_type: tx.st01, group_control: tx.group_control, st02: tx.st02, po_number: tx.po_references[0]! });
         }
       }
       // 3. One 997 per group answers for each transaction set by its own control number.
@@ -556,10 +556,10 @@ export async function runMultiStDemo(options: { silent?: boolean } = {}): Promis
         acknowledged.push({ group_code: ack.group_code, result: ack.result, accepted: ack.counts.accepted, received: ack.counts.received });
       }
     }
-    if (staged.transactions[0].st01 === "855") {
+    if (staged.transactions[0]!.st01 === "855") {
       // A wrong segment count in the second SE rejects that transaction and leaves the first alone.
       const text = new TextDecoder().decode(bytes).replace(/SE\*\d+\*0002/, "SE*99*0002");
-      damaged = acknowledgeGroup(stageInterchanges(new TextEncoder().encode(text)).groups[0]);
+      damaged = acknowledgeGroup(stageInterchanges(new TextEncoder().encode(text)).groups[0]!);
     }
     await transport.settle(file.id, { outcome: "accepted" });
   }
@@ -626,9 +626,9 @@ export async function runFaultDemo(options: { silent?: boolean } = {}): Promise<
   for (const file of await transport.list()) {
     const staged = stageInterchanges(await transport.get(file.id));
     must(staged.ok, `${file.filename}: X12 framing has error findings.`);
-    const { usage } = staged.groups[0].interchange;
+    const { usage } = staged.groups[0]!.interchange;
     must(inboundUsageAccepted("sandbox", usage), `${file.filename}: ISA15 ${usage} is not accepted.`);
-    const [{ document }] = staged.transactions;
+    const { document } = staged.transactions[0]!;
     if (document.type === "810") {
       const replaced = invoices.get(document.value.invoice_number);
       invoices.set(document.value.invoice_number, file.id);
