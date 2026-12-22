@@ -1,0 +1,14 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "types": [
+      "node"
+    ],
+    "exactOptionalPropertyTypes": true,
+    "noUnusedLocals": true
+  },
+  "include": [
+    "src",
+    "test"
+  ]
+}

@@ -1,0 +1,248 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(oklch(0.975 0.004 90), oklch(0.17 0.006 260));
+  --surface: light-dark(oklch(1 0 none), oklch(0.215 0.008 260));
+  --ink: light-dark(oklch(0.2 0.01 260), oklch(0.95 0.004 90));
+  --muted: light-dark(oklch(0.45 0.015 260), oklch(0.74 0.012 260));
+  --line: light-dark(oklch(0.85 0.008 90), oklch(0.36 0.01 260));
+  --accent: light-dark(oklch(0.43 0.12 160), oklch(0.8 0.12 160));
+  --on-accent: light-dark(oklch(1 0 none), oklch(0.18 0.03 160));
+  --danger: light-dark(oklch(0.48 0.19 27), oklch(0.76 0.14 27));
+  --tap: 3rem;
+  font: 1.0625rem/1.4 system-ui, sans-serif;
+  overflow-wrap: break-word;
+  text-wrap: pretty;
+  -webkit-text-size-adjust: 100%;
+  -webkit-tap-highlight-color: transparent;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+}
+
+[hidden] { display: none !important; }
+
+h1, h2, h3 { margin: 0; font-size: 1.125rem; text-wrap: balance; }
+p { margin: 0; }
+ol, ul { margin: 0; padding: 0; list-style: none; }
+dl, dd { margin: 0; }
+
+input, select, button, textarea {
+  font: inherit;
+  font-size: max(16px, 1rem);
+  color: inherit;
+}
+
+input, select {
+  min-block-size: var(--tap);
+  inline-size: 100%;
+  padding-inline: 0.75rem;
+  background: var(--surface);
+  border: 1px solid var(--muted);
+  border-radius: 0.375rem;
+}
+
+button {
+  flex: none;
+  min-block-size: var(--tap);
+  min-inline-size: var(--tap);
+  padding: 0.5rem 1rem;
+  background: var(--surface);
+  border: 1px solid var(--muted);
+  border-radius: 0.375rem;
+  cursor: pointer;
+  touch-action: manipulation;
+  user-select: none;
+}
+
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+  font-weight: 650;
+}
+
+button:disabled { opacity: 0.45; cursor: default; }
+button:active:not(:disabled) { transform: scale(0.97); }
+
+@media (hover: hover) and (pointer: fine) {
+  button:hover:not(:disabled) { background: color-mix(in oklch, var(--surface), var(--ink) 8%); }
+  button.primary:hover:not(:disabled) { background: color-mix(in oklch, var(--accent), var(--ink) 15%); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  button { transition: transform 120ms ease-out; }
+}
+
+:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+#app {
+  display: flex;
+  flex-direction: column;
+  min-block-size: 100dvh;
+}
+
+.bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.25rem 1rem;
+  padding: 0.5rem 0.75rem;
+  padding-block-start: max(0.5rem, env(safe-area-inset-top, 0px));
+  border-block-end: 1px solid var(--line);
+}
+
+#status { flex: 1 1 14rem; font-weight: 600; }
+.bar-actions { display: flex; gap: 0.5rem; margin-inline-start: auto; }
+.bar-actions > a {
+  display: flex;
+  align-items: center;
+  min-block-size: var(--tap);
+  padding-inline: 1rem;
+  background: var(--surface);
+  border: 1px solid var(--muted);
+  border-radius: 0.375rem;
+  color: inherit;
+}
+
+#alert, #clock {
+  padding: 0.75rem;
+  border-block-end: 3px solid var(--danger);
+  color: var(--danger);
+  font-weight: 650;
+}
+
+main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  flex: 1;
+}
+
+.sale, .side { padding: 0.75rem; }
+.sale { display: flex; flex-direction: column; gap: 0.5rem; }
+.side { border-block-end: 1px solid var(--line); }
+
+/* Stacked: the total and Pay stay on screen while the lines scroll past. */
+@media (width < 48rem) {
+  .sum { position: sticky; inset-block-end: 0; background: var(--bg); }
+}
+
+/* Two regions side by side from tablet width; the lines and the finder scroll on their own. */
+@media (width >= 48rem) {
+  #app { block-size: 100dvh; min-block-size: 0; }
+  main { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); min-block-size: 0; }
+  /* The finder comes first in reading order; the sale sits on the left. */
+  .sale { grid-area: 1 / 1; min-block-size: 0; }
+  .side { grid-area: 1 / 2; border-block-end: 0; border-inline-start: 1px solid var(--line); }
+  .scroll { overflow-y: auto; overscroll-behavior: contain; }
+  .sale .scroll { flex: 1; min-block-size: 4rem; }
+}
+
+#lines > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.375rem 0.75rem;
+  padding-block: 0.625rem;
+  border-block-end: 1px solid var(--line);
+}
+
+#lines > li.empty { display: block; color: var(--muted); }
+.line-title { font-weight: 650; }
+.line-meta { color: var(--muted); }
+.amount { flex: none; text-align: end; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.line-controls { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.line-controls > button { padding-inline: 0.75rem; }
+.qty { min-inline-size: 2.5ch; text-align: center; font-variant-numeric: tabular-nums; }
+
+.line-edit { grid-column: 1 / -1; }
+
+.form {
+  display: grid;
+  gap: 0.75rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  align-items: end;
+}
+
+.form > label { display: grid; gap: 0.25rem; }
+.form > .wide, .form > .actions { grid-column: 1 / -1; }
+.actions, .sum-actions, .find-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+
+.sum {
+  display: grid;
+  gap: 0.5rem;
+  padding-block: 0.5rem env(safe-area-inset-bottom, 0px);
+  border-block-start: 1px solid var(--line);
+}
+
+#sums { display: grid; grid-template-columns: 1fr auto; gap: 0 1rem; color: var(--muted); }
+#sums dd { text-align: end; font-variant-numeric: tabular-nums; }
+
+.total {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0 1rem;
+  font-size: clamp(2.75rem, 1.5rem + 5vw, 5rem);
+  font-weight: 750;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+  border-block-start: 3px solid var(--ink);
+}
+
+.total > span { font-size: 0.4em; }
+.total > output { margin-inline-start: auto; }
+.sum-actions > .primary { flex: 1; font-size: 1.375rem; min-block-size: 4rem; }
+
+.side, #find, #more, #panel, #scan-form { display: flex; flex-direction: column; gap: 0.75rem; }
+#scan-form { gap: 0.25rem; }
+.field-row { display: flex; gap: 0.5rem; }
+#scan { min-block-size: 3.5rem; font-size: 1.25rem; }
+#announce { font-weight: 600; }
+/* Still rendered when empty or off the finder, so screen readers do not miss what is put in it. */
+#announce:empty { margin-block-start: -0.75rem; }
+#find[hidden] ~ #announce { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
+
+.rows > li, #results > li {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  border-block-end: 1px solid var(--line);
+  padding-block: 0.5rem;
+}
+
+.rows .grow, #results .grow { flex: 1; }
+#results button { flex: 1; display: flex; justify-content: space-between; gap: 0.75rem; text-align: start; }
+
+.due { font-size: 1.75rem; font-weight: 700; font-variant-numeric: tabular-nums; }
+.quick { display: grid; gap: 0.5rem; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); }
+.quick > button { padding-inline: 0.5rem; overflow-wrap: normal; min-block-size: 4rem; font-size: 1.25rem; font-variant-numeric: tabular-nums; }
+.notice { border-inline-start: 4px solid var(--danger); padding-inline-start: 0.75rem; }
+
+#print { display: none; }
+
+@media print {
+  @page { size: 80mm auto; margin: 0; }
+  :root { color-scheme: light; }
+  body { background: none; color: black; }
+  #app { display: none; }
+  #print { display: block; }
+  .receipt { inline-size: 72mm; margin-inline: auto; padding-block: 3mm; font: 11px/1.35 ui-monospace, monospace; }
+  .receipt header { text-align: center; }
+  .receipt .r-row { display: flex; justify-content: space-between; gap: 2mm; }
+  .receipt .r-row > span:last-child { flex: none; }
+  .receipt .r-total { font-size: 15px; font-weight: 700; }
+  .receipt .r-offline { border: 1px solid black; padding: 1mm; }
+}

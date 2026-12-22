@@ -1,0 +1,57 @@
+// What every tenant service receives. Built once per request by the Durable Object, and by
+// test/support/tenant.ts in tests.
+import type { Role } from "@endpaper/admin";
+import type { EmailProvider, EmailProviderConfig } from "@endpaper/contracts";
+import type { SftpConnect } from "@endpaper/edi";
+import type { SnapshotStore } from "./backup.ts";
+import type { Sql } from "./db/sql.ts";
+
+export interface SftpIdentity {
+  tenant_id: string;
+  partner_id: string;
+  /** The partner's stored credential, already unsealed. */
+  credential: string;
+}
+
+/** Who is making a request. The owner key acts as `OWNER`; everyone else is a row in `staff`. */
+export interface Actor { readonly id: string; readonly name: string; readonly role: Role }
+export const OWNER: Actor = { id: "owner", name: "Owner", role: "owner" };
+
+export interface TenantContext {
+  readonly tenant_id: string;
+  /** Null when nobody is signed in: the alarm, the public shop and the operator API. */
+  readonly actor: Actor | null;
+  /** Looks the actor up again: access may have been taken away while a request was still arriving. */
+  readonly current?: () => Actor | null;
+  readonly sql: Sql;
+  now(): Date;
+  /** A unique id that sorts by creation time, e.g. `po_0mbx...`. */
+  id(prefix: string): string;
+  /** Names of long jobs running in this object now. In memory only, so a restart clears it. */
+  readonly running: Set<string>;
+  /** Seals credentials. Null when the deployment has no key, and then none can be stored. */
+  readonly vault: Vault | null;
+  /** Opens SFTP sessions for one partner. Null when this deployment has no SFTP connector. */
+  readonly sftp: ((identity: SftpIdentity) => SftpConnect) | null;
+  /** Outgoing HTTP. Tests replace it, so no test uses the network. */
+  readonly fetch: (url: string, init: RequestInit) => Promise<Response>;
+  /** Builds the sender for the store's email settings. Null when this deployment has none for that kind. */
+  readonly email: (config: EmailProviderConfig) => EmailProvider | null;
+  /** Takes the scheduled backups. Null when this deployment keeps none. */
+  readonly snapshots: SnapshotStore | null;
+}
+
+export interface Vault {
+  seal(name: string, plaintext: string): Promise<{ iv: Uint8Array; ciphertext: Uint8Array }>;
+  open(name: string, sealed: { iv: Uint8Array; ciphertext: Uint8Array }): Promise<string>;
+}
+
+export const nowIso = (ctx: TenantContext): string => ctx.now().toISOString();
+
+let last = 0;
+/** Time-ordered ids: milliseconds, bumped so ids made in one millisecond still sort, then random. */
+export function timeOrderedId(prefix: string, at: number): string {
+  last = Math.max(at, last + 1);
+  const random = crypto.getRandomValues(new Uint8Array(10));
+  return `${prefix}_${last.toString(36).padStart(9, "0")}${[...random].map((b) => (b % 36).toString(36)).join("")}`;
+}

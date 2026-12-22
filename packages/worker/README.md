@@ -1,0 +1,331 @@
+# @endpaper/worker
+
+The Endpaper server: one Cloudflare Worker for any number of bookstores, with one SQLite Durable Object per store. It holds the EDI control plane, the setup wizard, the catalogue and its stock, the till's server side, the online store and the operator API. The admin pages come from [`@endpaper/admin`](../../apps/admin/README.md) and the shop's from [`@endpaper/storefront`](../storefront/README.md).
+
+A bookstore that hosts itself runs the same Worker with one store in it.
+
+## Run it locally
+
+Needs Node.js 22.19 or newer.
+
+```bash
+cd packages/worker
+cat > .env <<EOF
+PLATFORM_ADMIN_TOKEN=$(openssl rand -hex 32)
+CREDENTIAL_KEY=$(openssl rand -base64 32)
+EOF
+npm run dev
+```
+
+Then create a store with the operator API, as below, using `localhost` as its hostname.
+
+## Deploy
+
+The first deploy creates the Worker, and must bring both secrets with it in a file. `.env.deploy` is ignored by git.
+
+```bash
+cd packages/worker
+(umask 077; cat > .env.deploy <<EOF
+PLATFORM_ADMIN_TOKEN=$(openssl rand -hex 32)
+CREDENTIAL_KEY=$(openssl rand -base64 32)
+EOF
+)
+npm run check     # builds and stops before uploading
+npm run deploy -- --secrets-file .env.deploy
+```
+
+Keep the values somewhere safe. A `$` in this kind of file is expanded, and a variable of the same name set in your shell wins over the file; the values generated above have no `$`. Later deploys are `npm run deploy`, and keep the secrets. To change one:
+
+```bash
+npx cf workers secrets update PLATFORM_ADMIN_TOKEN --worker endpaper --type secret_text
+```
+
+| Setting | Needed | What it does |
+|---|---|---|
+| `PLATFORM_ADMIN_TOKEN` | to create stores | Bearer token for `/platform/*`. The operator API is off without it. |
+| `CREDENTIAL_KEY` | to store passwords and API keys | 32 random bytes in base64. Seals each store's credentials with a key of its own. Keep a copy: without it the stored credentials cannot be read. A value in any other shape is logged and treated as missing. |
+| `PLATFORM_HOSTNAME` | recommended | Serves `/platform/*` on this hostname only. |
+| `SAAS_ZONE_ID`, `SAAS_API_TOKEN` | for stores with their own domains | Registers hostnames through Cloudflare for SaaS. Without them, route each hostname to the Worker yourself. |
+
+Set the optional ones as secrets with `cf workers secrets update`, after the first deploy.
+
+To roll back, deploy the previous version, unless the newer one added a database migration (`src/db/migrations.ts`). Each store applies migrations the next time it wakes, and older code refuses to open a store that already has a newer schema. In that case deploy a fix instead.
+
+## Stores
+
+Creating a store is one request. The store starts empty; nothing is seeded.
+
+```bash
+curl https://platform.example.com/platform/tenants \
+  -H "authorization: Bearer $PLATFORM_ADMIN_TOKEN" -H "content-type: application/json" \
+  -d '{"name": "Northern Leaf Books", "hostname": "books.example.com"}'
+```
+
+The answer holds the store's owner key, shown once. The owner signs in with it at `https://books.example.com/admin`.
+
+Use HTTPS. Except on localhost, a plain HTTP read is redirected to HTTPS and anything else is refused (the health check at `/healthz` answers either way), and HTTPS answers send `strict-transport-security`.
+
+| Request | What it does |
+|---|---|
+| `GET /platform/tenants`, `GET /platform/tenants/:id` | List stores, or read one |
+| `POST /platform/tenants/:id/suspend`, `/resume`, `/close` | Change its state. A store that is not active serves nothing and sends nothing. |
+| `POST /platform/tenants/:id/rotate-owner-key` | Issue a new owner key and sign everyone out |
+| `POST /platform/tenants/:id/hostnames` | Add a hostname |
+| `POST /platform/tenants/:id/hostnames/:host/refresh` | Ask Cloudflare whether a pending hostname is ready |
+| `DELETE /platform/tenants/:id/hostnames/:host` | Remove a hostname |
+| `DELETE /platform/tenants/:id` | Delete a closed store and all its data. The body must repeat its name: `{"confirm": "Northern Leaf Books"}`. |
+
+Once a delete has begun, reading the store shows `"deleting": true`, and resuming, suspending or adding a hostname answers 409 `tenant_deleting`. If the delete fails part way, send it again to finish.
+
+The Worker looks up the hostname, then passes the request to that store's object. The object checks that it is the store the Worker named, and has no way to address another. The Worker remembers a hostname for up to a minute, so allow that long after moving one between stores.
+
+## Staff
+
+The owner adds people under **Staff** in the admin. Each gets a personal sign-in key, shown once, for `/admin/login` and the till. Only its hash is stored.
+
+| Role | May |
+|---|---|
+| `associate` | Read orders, files, deliveries and supplier settings, never passwords; write draft orders; count deliveries and read past counts; use the till; close online orders; stop all sending |
+| `manager` | Also prepare, release, retry and cancel files, start sending again, deal with held files and receipts owed, settle tax classes, cancel delivery counts, list till sales |
+| `owner` | Also staff, adding and changing suppliers, setup, imports, bookkeeping, backups, and releasing the hold after a restore |
+
+A request beyond someone's role answers 403. A route that names no role is the owner's alone. The key from the operator API always works as an owner, and issuing a new one signs everyone out.
+
+| Request | What it does |
+|---|---|
+| `POST /api/auth/sign-in` | Takes `{"key": "…"}`, sets the session cookie and returns who signed in |
+| `GET /api/staff`, `POST /api/staff` | List people, or add one with `name`, `email` and `role`. Adding returns `sign_in_key`. |
+| `POST /api/staff/:id` | Change a name, email or role |
+| `POST /api/staff/:id/{reset-key,deactivate,activate}` | Issue a new key, or end and restore access. Someone reactivated needs a new key. |
+
+A role change or deactivation applies to the person's next request. People are deactivated, never deleted.
+
+Every purchase order, delivery count and till sale stores `actor_id` and `actor_name`: who made it, with their name at the time. They are returned with orders and count receipts, and by `GET /api/pos/sales`. They are null on records from before staff sign-in. A till sale carries whoever was signed in when it reached the server, so on a shared till that was offline this can be someone other than the cashier.
+
+## Backups
+
+`GET /api/admin/backup/export`, or **Backups** in the admin, downloads the whole store as one JSON file. The same data always gives the same bytes. The last line holds the SHA-256 of everything before it, also sent as `x-endpaper-sha256`.
+
+Supplier passwords, API keys and everyone's sign-in keys are left out. The file does hold customers' details and sales, so keep it somewhere private. One file may be up to 64 MB. A larger store gets an error and no file, never part of one.
+
+```bash
+curl "https://books.example.com/api/admin/backup/restore?confirm=Northern%20Leaf%20Books" \
+  -H "authorization: Bearer $OWNER_KEY" --data-binary @endpaper-backup-2026-12-22.json
+```
+
+- Restoring replaces everything in the store, so `confirm` must be the store's name. The admin page takes files up to 20 MB.
+- A backup says which store its records are from. For another store's, as when a lost store is set up again under a new one, `confirm` must be `<store name> from another store`; the name alone is refused with 409 `other_store`. A backup from before this was recorded needs `<store name> from this store` or `<store name> from another store`, or is refused with 409 `store_unknown`. After another store's backup is restored, the records count as that store's, so its later backups need only the name.
+- The file is checked before anything changes, and it is all restored or none of it is. A backup from an older version is brought up to date; one from a newer version is refused.
+- All sending stops in the same step. See [After restoring a backup](#after-restoring-a-backup).
+- Current sign-in keys, control numbers, used PO numbers and, for this store's own backup, [filed journals](#books) are kept. An order sent since the backup comes back as sent, without its file. Where that is not certain, it comes back as a draft that will not go out until you have asked the supplier and given it a new PO number. So are stored passwords and API keys, except where the backup changes the server or service they are for; enter those again. People found only in the backup come back deactivated, so an old backup never restores access that was taken away.
+- In a new store, enter supplier passwords and API keys again and issue new staff keys.
+
+To keep copies automatically, subclass the store object and say where they go. A store in use is copied about once a day, and an idle one not at all. Without this, no copies are kept.
+
+```ts
+export class BusinessDO extends Base {
+  protected override snapshots: SnapshotStore = async ({ tenant_id, created_at, filename, chunks }) => {
+    await this.env.BACKUPS.put(`${tenant_id}/${created_at}-${filename}`, new Blob(chunks as BlobPart[]));
+  };
+}
+```
+
+A copy that fails is tried again an hour later, and the Backups page shows why. A store too large for one file is tried again only after it changes, at most once a day.
+
+## EDI control plane
+
+The admin pages and the JSON API under `/api` run the same actions. The API takes the owner key, or a [staff key](#staff), as a bearer token.
+
+| Area | Endpoints |
+|---|---|
+| Overview and queue of work for a person | `GET /api/edi/overview` |
+| Suppliers | `/api/edi/partners`, `/api/edi/directory`; `POST /api/edi/partners/:id/{confirm-san,activate,pause,poll}` |
+| Orders | `/api/edi/orders`; `POST /api/edi/orders/freeze` turns drafts into an 850 file |
+| Entering orders | `GET /api/edi/lookup/:isbn`; `POST /api/edi/orders/preview` with `{text, currency?}` reads a pasted list and writes nothing |
+| Sending | `/api/edi/outbound`; `POST /api/edi/outbound/:id/{release,cancel,retry,delivered,resolve}`; `POST /api/edi/flush` |
+| Receiving files | `POST /api/edi/inbound?filename=` with the raw file; `GET /api/edi/inbound` |
+| Reading a file | `GET /api/edi/files/:id`, `/raw`, and `/inspect?offset=&limit=` for its segments |
+| Held files and documents | `POST /api/edi/files/:id/{reprocess,dismiss}`, `POST /api/edi/transactions/:id/{apply,dismiss}` |
+| Receipts owed (997) | `POST /api/edi/acks/:id/{send,waive}` |
+| Shipments and invoices | `/api/edi/shipments`, `/api/edi/sscc/:sscc`, `/api/edi/invoices` |
+| Stop and restart sending | `POST /api/edi/hold`, `POST /api/edi/hold/release`; after a restore, `POST /api/edi/restore-hold/release` |
+
+A new order may leave `po_number` out or blank: the last number used is counted on by one (`NL-2001`, then `NL-2002`). It answers 201. Give it a `command_id` (the same rule as a count's) and sending the same order again answers 200 with the order already made, as it is now; a different order under the same id is refused (409 `idempotency_conflict`), and so is one whose order was since deleted (409 `order_deleted`). The order screens also take a pasted list, one ISBN per line with the number of copies, and fill in titles and Canadian list prices from the catalogue.
+
+### Sending never guesses
+
+- Freezing fixes the file's bytes and control numbers. A cancelled file's numbers are not used again.
+- Nothing leaves until a person releases it.
+- A failure before the upload starts is retried, with longer waits each time. If the connection drops once an upload has started, the file may have arrived, so it is marked `unknown` and waits for a person. It is never sent again by itself.
+- A partner's reply to an order proves the order arrived.
+- An `unknown` file that is sent again may already be with the supplier from the first try. It shows `may_have_arrived`. Cancelling it then needs `{"confirm_not_received": true}`: ask the supplier first. Without it the answer is 409 `may_have_arrived`.
+- A send that has no answer after two minutes becomes `unknown`, and the files behind it wait for the next wake.
+
+### After restoring a backup
+
+A restored store has old control numbers, and may believe that orders it already sent are still waiting. So [restoring a backup](#backups) stops all sending until an owner releases it. If you put data back some other way, place the same hold yourself:
+
+```bash
+curl https://books.example.com/api/edi/hold -H "authorization: Bearer $OWNER_KEY" \
+  -H "content-type: application/json" -d '{"reason": "restore", "note": "Restored from Tuesday"}'
+```
+
+Ask each supplier for the last interchange control number (ISA13) they received from you. `POST /api/edi/restore-hold/release` asks for those numbers, as `{"last_control_numbers": {"<supplier id>": 1042}}`, for every supplier, with 0 for one that has received nothing, and continues after them. The overview page has the same form. Until then nobody can download a file for a supplier, or cancel one, either. Any unsent file with a number the supplier has already seen becomes `unknown`. If you added a supplier after the backup was taken, add and activate it again before you release the hold, so that it is asked about too.
+
+A supplier who names a higher number than the store knows has files the backup does not. Any order the backup has as a draft, prepared, sent or rejected may be in one of them, so it shows `may_have_been_sent`, and preparing it answers 409 `may_have_been_sent`. Ask the supplier, then delete it, or add `"confirm_not_received": true` to `POST /api/edi/orders/freeze`. Sending an `unknown` file again asks the same about its orders.
+
+### What gets held
+
+A file is stored before it is read. It is held, with the reason, when the sender is unknown, it is addressed to another store, or its envelope is damaged or cut short. Inside a good file, a damaged transaction is rejected in the 997 and its siblings are still filed. Credit memos and documents that name no known order also wait for a person.
+
+A document is dropped as a repeat only when its content is the same. These also wait for a person:
+
+- a different document under a control number already used
+- a shipping notice that replaces or cancels an earlier one
+- an acknowledgement whose envelope or addresses do not fit the store and supplier, or that comes in a file with several groups
+- a file from one supplier in another's mailbox, until its own supplier's mailbox, or an upload, brings it
+- a receipt that could answer both a live and a practice file. Processing it again files it under the live one
+- an older invoice, shipping notice or receipt, once a later one is filed. If it was already waiting, accepting it asks once more
+
+Tax printed under an 810's freight charge is read as part of the invoice's tax of the same type, not as an extra amount. Check it against the supplier's paper invoice before you rely on the total.
+
+### Transports
+
+| Kind | Use |
+|---|---|
+| `virtual` | A practice supplier that answers orders with an 855, 856, 810 and 997. Nothing leaves the store. |
+| `manual` | You download the file and upload it to the supplier yourself, and upload what they send back. |
+| `sftp` | Scheduled exchange with the supplier's server. Needs a connector, below. |
+
+The Worker bundles no SSH client. To use SFTP, wrap one, subclass the store object and deploy your own entry point:
+
+```ts
+import worker, { BusinessDO as Base, TenantRegistry, type SftpIdentity } from "@endpaper/worker";
+
+export class BusinessDO extends Base {
+  protected override sftp = (identity: SftpIdentity) => connectFor(identity); // returns an SftpConnect
+}
+export { TenantRegistry };
+export default worker;
+```
+
+Until then, an SFTP supplier's files stay queued and say why. Store owners choose the server address, so the connector must refuse private network addresses. It must also give up on a server that stops answering: a restore waits for every send to finish.
+
+## Importing a catalogue
+
+Two calls, both for the owner. The first shows what would change and writes nothing; the second applies exactly what was shown.
+
+```bash
+curl https://books.example.com/api/import/preview -H "authorization: Bearer $OWNER_KEY" \
+  -F profile=bookmanager -F catalogue=@titles.csv -F inventory=@stock.csv -F customers=@customers.csv -F store_credit=@credit.csv
+
+curl https://books.example.com/api/import/apply -H "authorization: Bearer $OWNER_KEY" \
+  -H "content-type: application/json" -d '{"plan_id": "…from the preview…"}'
+```
+
+- Any of the four files may be left out. One import may be up to 4 MB and 25,000 lines, not counting headings. Send a larger catalogue in parts: titles before their stock, customers before their credit, and all of one title's stock lines in the same part.
+- Other preview fields: `locale`, `date_order`, `delimiter`, `allow_existing_balances`, and `map.<file>.<field>` to choose a column, where `<file>` is `catalogue`, `inventory`, `customers` or `store_credit`. They mean what they do in [`@endpaper/migration`](../migration/README.md).
+- Rows with errors stop the import. Fix them, or add `"skip_bad_rows": true` to the second call.
+- Repeating the second call changes nothing. If it is interrupted, repeat it and it finishes.
+- If anything the files touch changed since the preview, a till sale included, the import is refused and nothing sold is overwritten. Preview again. That includes stock of an imported title at a location the files do not name, so a count made meanwhile is not added twice.
+- Only the latest preview is kept, and only one preview or import runs at a time.
+
+Some items cannot be given a tax class from the file, such as audiobooks. Neither the till nor the shop offers them until someone decides: `GET /api/catalogue/review` lists them, and `POST /api/catalogue/tax-class` with `{"key": "…", "tax_class": "book"}` (or `standard`, `zero`) settles one. In the admin, a manager or the owner does this at `/admin/catalogue/tax-review`, reached from the overview and from a count's receipt.
+
+## Till
+
+`GET /api/pos/catalogue` and `POST /api/pos/sales` follow the contract in [`@endpaper/pos`](../pos/README.md). Anyone on the staff can sign in to it. The catalogue needs the store's profile and the answer to whether it is registered for GST/HST. A registered store's number is printed on receipts; a store that is not registered charges no GST or HST. Items waiting for a tax class are listed apart, so the till can say why it will not sell them.
+
+- A sale is stored once for its `Idempotency-Key`, with the exact bytes the till sent, and its copies leave the shelf in the same transaction.
+- The server works out the tax and the 5-cent cash rounding again. A sale that matches only the rates it states itself, as from a till still on the rates from before a correction, is recorded with `flag: "own_rates"`. If it carries a GST/HST number, its books and standard goods must still bear at least the lowest GST or HST that any rule puts on them. A sale that does not add up is refused, and the till keeps it for a person.
+- A sale that adds up is recorded with `flag: "store_settings"` if it names another province than the store's, has no number while the store is not recorded as unregistered, or has one while it is, as from a till that has not refreshed its catalogue. This takes the place of `own_rates`.
+- A sale dated more than an hour after the server's time, as from a till whose clock is ahead, is recorded with `flag: "future_dated"`. This takes the place of the other two flags. It is booked to the day it says, so it is in no journal until that day.
+- A sale is never refused because a price has changed, a title is unknown or stock has run out. The customer already has the book, so stock may go below zero. An item whose stock was never counted stays uncounted.
+
+The Worker serves the till app at `/pos/`; there is nothing else to host. The page opens without a sign-in, because it holds no store data and must load after a session has expired. When the server asks for one, the till links to `/admin/login?next=till`, which comes back to `/pos/`. The catalogue and the sales waiting to be sent stay on the device.
+
+The app is embedded in `src/pos-app.generated.ts`, which is committed. After changing anything it is built from (`packages/pos`, or what that imports), run `npm run build:till --workspace @endpaper/worker` and commit the result; a test fails until you do. `npm run dev`, `check` and `deploy` run it first.
+
+## Receiving deliveries
+
+Stock goes up only when someone counts the books. A supplier's shipping notice (856) shows what should be in the box; it never changes stock.
+
+| Request | What it does |
+|---|---|
+| `GET /api/receiving/open?limit=&cursor=` | Sent orders with copies still to count, newest first |
+| `GET /api/receiving/open/:id` | One order, book by book: ordered, expected from shipping notices, counted and outstanding |
+| `POST /api/receiving` | Add a count to stock |
+| `GET /api/receiving/receipts?order_id=&limit=&cursor=` | Past counts, newest first, for one order or all. Also **Past counts** in the admin |
+| `GET /api/receiving/receipts/:id` | What one count added |
+| `POST /api/receiving/receipts/:id/void` | Cancel a count. A manager or the owner |
+
+```bash
+curl https://books.example.com/api/receiving -H "authorization: Bearer $OWNER_KEY" -H "content-type: application/json" \
+  -d '{"command_id": "count-0001", "order_id": "…", "reference": "Packing slip 12", "lines": [{"isbn13": "9780000000019", "quantity": 2}]}'
+```
+
+- A practice (`sandbox`) supplier sends no books, so its orders are not listed here and cannot be counted (409 `practice_order`).
+- `command_id` names one count. It answers 201 when recorded. Sending the same count again answers 200 with the same receipt and adds nothing; a different count under the same id is refused.
+- Leave out `order_id` for a delivery with no purchase order, including extra copies for a finished order.
+- Books that are not on the order, such as extras and substitutes, can be counted against it.
+- More copies of an ordered book than are due is a difference on the order (`COUNTED_OVER_ORDER`). It keeps the order from completing unless the supplier's shipping notices (856) say that many shipped.
+- Cancelling a count takes its copies off stock and off the order, which may then need counting again. It happens once; a repeat answers 200 and changes nothing. If a stock file was imported since the count, the request must say `"stock": "take"` (take the copies off) or `"stock": "keep"` (leave stock as the import set it), or it is refused with 409 `stock_imported`; otherwise `stock` may be left out and means `take`. Stock goes below zero if copies were sold since, and a book the count added stays in the catalogue. Its `command_id` stays used.
+- A book already in the catalogue keeps its details. A `price_cents` or `tax_class` that differs from the item's is refused; leave it out. A manager or the owner can give a `tax_class` to an item that is waiting for one. A different `title` is ignored, since supplier and store titles rarely match.
+- An item with no ISBN whose SKU is the counted ISBN, in its 10 or 13 digit form, is that book: the count gives it the ISBN and keeps its SKU. If two items share it, nothing is added until the catalogue is fixed.
+- Copies go to the location that holds the most. An item that was never counted becomes counted.
+- A book missing from the catalogue is added to it. Its title and price come from the line (`title`, `price_cents`), or from the order when it has a description and a Canadian list price. Without a `tax_class` (`book`, `standard` or `zero`), the till and shop leave it out until you [settle one](#importing-a-catalogue).
+- One problem in any line means nothing is added.
+
+## Online store
+
+Publishing in the setup wizard opens the shop at `/`, in English and French. Before that, visitors see a closed page. It lists every item with an ISBN and a settled tax class. Items with none in stock are shown as special orders. A store that is not registered for GST/HST charges neither. While the sales tax step is unanswered, a published shop is closed and says so. Sending a checkout again returns the first order, or says it was already placed if the customer or the items differ or that order is already collected or cancelled.
+
+There is no payment adapter yet, so orders are for pickup and paid at the till. They appear under **Online orders** in the admin, or `GET /api/shop/orders`; `POST /api/shop/orders/:id/close` with `{"outcome": "collected"}` or `"cancelled"` closes one. An order does not reserve stock, and nobody is emailed about it. Anyone can place one, so put a rate limit in front of `/checkout`. Limit `/search` and `/sitemap.xml` too: a search visits every match, and the sitemap up to 5,000 titles. The first two also exist under `/fr`, and a Quebec store, which opens in French, has them under `/en` as well.
+
+Categories, events, gift cards, shipping, cover images and opening hours are not stored yet, so the shop leaves them out.
+
+## Books
+
+With the BorealBooks export turned on in the setup wizard, each day's till sales become one balanced `books.posting_batch/1` journal. The owner checks and files it under **Books** in the admin, and BorealBooks collects it with the owner key, or the key of someone with the owner role.
+
+| Request | What it does |
+|---|---|
+| `GET /api/books/journal?date=YYYY-MM-DD` | The latest filed revision, or 404 when nothing is filed |
+| `…&revision=N` | One filed revision |
+| `…&draft=1` | What filing now would contain |
+| `…&format=csv` or `&format=envelope` | As a spreadsheet, or as `{status, revision, filed_at, reason, payload_sha256, batch}` |
+| `GET /api/books/journal/revisions?date=` | Every filing of that day, newest first |
+| `POST /api/books/journal/file` | File a day: `{"date", "reason", "command_id"}`. Add the draft's `payload_sha256` as `"draft_sha256"` to file only what you looked at. |
+| `POST /api/books/journal/notify` | Send the notice for `{"date", "revision"}` again |
+| `POST /api/books/webhook` | `{"url", "secret"}` for signed `journal.filed` notices. A blank `url` turns them off. |
+
+- The plain answer is the contract's batch and nothing else, because a reader checks its hash and refuses unknown fields. Its `final` field is true only when filed. The `x-journal-status`, `x-journal-revision` and `x-journal-payload-sha256` headers say the same, and `format=envelope` puts the status in the JSON in words.
+- A filed revision never changes. If a till that was offline sends a sale later, the page says so, and filing again adds the next revision.
+- A filed day cannot be filed again under a different store identifier or legal entity, because BorealBooks would count it twice.
+- Repeating a filing with the same `command_id` returns the first answer. Filing before the day is over needs `"confirm_provisional": true`.
+- Lines name what the money is, such as `till_cash` or `tax_component`. BorealBooks decides which accounts they go to.
+- Tax that the current rules do not reproduce is not split by class. It is listed as `mixed`, on a separate line for each rate, with a rule such as `NS@15%`.
+- Online orders are paid at the till, so their money is in the till sales. They are not posted a second time.
+- A notice is sent once when a day is filed. If it fails, the filing stands, and the page offers to send the notice again.
+
+## Daily email
+
+At 8:00 store time, a store with something waiting gets one email at its contact address: held files, orders with no reply after three days, items that need a tax class, and the rest of the overview's list. On a clear day nothing is sent.
+
+It uses the email service chosen in the setup wizard, and the contact address is also the sender, so the service must be allowed to send from it. Resend and Postmark are built in. For SES or SMTP, override `email` in your own `BusinessDO`, as for SFTP. An email that is refused shows up in the overview. One that may have arrived is not sent again unless the service removes duplicates, as Resend does.
+
+## Setup wizard
+
+Eight steps: store profile, sales tax, brand, catalogue, services, suppliers, bookkeeping and publish. Tax examples come from `@endpaper/domain`, for all 13 provinces and territories. Service settings are checked against `@endpaper/contracts`, and secrets are sealed and never shown again.
+
+The sales tax step asks whether the store is registered for GST/HST. Changing the province asks that step again. The store stays published, but the shop is closed until the step is saved.
+
+The wizard saves the choices. The adapters that take payments and ship parcels are not part of this package.
+
+## What it costs to run
+
+Durable Objects bill each SQLite row visited. Lists and most shop pages read one page from an index, the list of orders to count also reads each listed order's lines, a shop search visits its matches, the work queue reads only open items, a journal reads one day's sales, and a store with nothing due has no alarm. One with an email service wakes at least once a day. An import preview, an import and a till catalogue download each read the whole catalogue. Answers from an active store carry `x-endpaper-rows-read`; the health check, the operator API, redirects to HTTPS and answers for an unknown, suspended or closed store do not. The tests fail a query that scans a table that grows.
+
+## Tests
+
+`npm test` runs the services on Node's SQLite, and the bundled Worker in the Workers runtime through Miniflare. Neither uses the network.

@@ -1,0 +1,53 @@
+{
+  "name": "@endpaper/worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "description": "Multi-tenant Cloudflare Worker with one SQLite Durable Object per bookstore, the EDI control plane and the setup wizard",
+  "author": "Endpaper contributors",
+  "homepage": "https://github.com/ThomasMcCrossin/endpaper/tree/main/packages/worker#readme",
+  "bugs": "https://github.com/ThomasMcCrossin/endpaper/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ThomasMcCrossin/endpaper.git",
+    "directory": "packages/worker"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build:till": "node ../pos/build.mjs --module src/pos-app.generated.ts",
+    "predev": "npm run build:till",
+    "dev": "cf dev",
+    "precheck": "npm run build:till",
+    "check": "cf deploy --dry-run",
+    "predeploy": "npm run build:till",
+    "deploy": "cf deploy"
+  },
+  "dependencies": {
+    "@endpaper/admin": "0.1.0",
+    "@endpaper/contracts": "0.1.0",
+    "@endpaper/domain": "0.1.0",
+    "@endpaper/edi": "0.1.0",
+    "@endpaper/migration": "0.1.0",
+    "@endpaper/pos": "0.1.0",
+    "@endpaper/storefront": "0.1.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^5.20261217.1",
+    "@types/node": "^22.0.0",
+    "cf": "^1.3.0",
+    "esbuild": "^0.28.1",
+    "miniflare": "^5.20261217.1",
+    "typescript": "^5.9.0",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.176.2"
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "name": "@endpaper/storefront",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "description": "Server-rendered bookstore storefront that works without JavaScript",
+  "author": "Endpaper contributors",
+  "homepage": "https://github.com/ThomasMcCrossin/endpaper/tree/main/packages/storefront#readme",
+  "bugs": "https://github.com/ThomasMcCrossin/endpaper/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ThomasMcCrossin/endpaper.git",
+    "directory": "packages/storefront"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "dev": "tsx dev/server.ts"
+  },
+  "dependencies": {
+    "@endpaper/domain": "0.1.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0",
+    "vitest": "^5.1.2",
+    "@types/node": "^22.0.0"
+  }
+}

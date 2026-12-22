@@ -1,0 +1,34 @@
+{
+  "name": "endpaper",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "description": "Open-source, EDI-first bookstore operating system for independent Canadian bookstores",
+  "author": "Endpaper contributors",
+  "homepage": "https://github.com/ThomasMcCrossin/endpaper#readme",
+  "bugs": "https://github.com/ThomasMcCrossin/endpaper/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ThomasMcCrossin/endpaper.git"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "vitest run",
+    "edi:demo": "tsx packages/edi/src/demo.ts",
+    "check:oss": "node scripts/check-oss-hygiene.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.9.0",
+    "vitest": "^5.1.2"
+  }
+}

@@ -1,0 +1,75 @@
+{
+  "schema": "books.posting_batch/1",
+  "plan_version": 6,
+  "batch_id": "ed8c0fe5-77f3-56f0-aba3-6b6fd19ac92b",
+  "source": {
+    "system": "endpaper",
+    "tenant": "example-books"
+  },
+  "legal_entity_ref": "le_example",
+  "business_date": "2026-01-15",
+  "timezone": "America/Halifax",
+  "kind": "daily_journal",
+  "final": true,
+  "lines": [
+    {
+      "key": "7d3eed97-1d70-5e19-9dc8-41c26e773772",
+      "role": "till_cash",
+      "side": "debit",
+      "amount": "21.00",
+      "memo": "Cash tendered, net of cash refunds"
+    },
+    {
+      "key": "1540a4df-0f90-56f0-a621-7cd021cddc50",
+      "role": "tax_component",
+      "side": "credit",
+      "amount": "2.80",
+      "category": "book",
+      "memo": "HST charged",
+      "tax": {
+        "tax_kind": "HST",
+        "jurisdiction": "NS",
+        "rule": "NS@2025-04-01",
+        "tax_class": "book",
+        "base": "20.00",
+        "gross": "2.80",
+        "rebate": "1.80",
+        "collected": "1.00"
+      }
+    },
+    {
+      "key": "bc377459-7bc8-563e-a7df-b04d7bda83b4",
+      "role": "pos_rebate",
+      "side": "debit",
+      "amount": "1.80",
+      "category": "book",
+      "memo": "Point-of-sale rebate on printed books",
+      "tax": {
+        "tax_kind": "HST",
+        "jurisdiction": "NS",
+        "rule": "NS@2025-04-01",
+        "tax_class": "book",
+        "base": "20.00",
+        "gross": "2.80",
+        "rebate": "1.80",
+        "collected": "1.00"
+      }
+    },
+    {
+      "key": "3d0df418-6bc4-5bc5-a1c5-3eca40d14c85",
+      "role": "revenue",
+      "side": "credit",
+      "amount": "20.00",
+      "category": "book",
+      "memo": "Sales: book"
+    }
+  ],
+  "totals": {
+    "debits": "22.80",
+    "credits": "22.80",
+    "balanced": true,
+    "difference": "0.00",
+    "lines": 4
+  },
+  "payload_sha256": "0642c5e2d522231f8ca0d3ed4b3856d2fde3d657285c36daaf0918a10fa3d8d2"
+}
