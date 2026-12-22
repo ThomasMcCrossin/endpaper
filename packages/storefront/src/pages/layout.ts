@@ -60,10 +60,10 @@ function footer(page: Page): SafeHtml {
 
 export function layout(page: Page, doc: Document): string {
   const { store } = page;
-  const canonical = doc.path === undefined ? null : absoluteUrl(page, page.href(doc.path));
+  const canonical = doc.path === undefined || doc.noindex ? null : absoluteUrl(page, page.href(doc.path));
   const image = safeUrl(doc.image);
   const alternates =
-    doc.path !== undefined && store.locales.length > 1
+    canonical !== null && store.locales.length > 1
       ? [
           ...store.locales.map((locale) => ({ lang: locale as string, locale })),
           { lang: "x-default", locale: store.default_locale },

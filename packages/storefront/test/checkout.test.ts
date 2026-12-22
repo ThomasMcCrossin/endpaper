@@ -9,7 +9,7 @@ const person = { name: "Pat Sample", email: "pat@example.com", phone: "", intent
 
 async function open(shop: ReturnType<typeof setup>, path = "/checkout") {
   const page = await (await shop.get(path, { cookie })).text();
-  return { page, fields: { ...person, key: hidden(page, "key"), total: hidden(page, "total"), fulfilment: "pickup" } };
+  return { page, fields: { ...person, key: hidden(page, "key"), total: hidden(page, "total"), cart: hidden(page, "cart"), fulfilment: "pickup" } };
 }
 
 describe("checkout", () => {
@@ -155,5 +155,34 @@ describe("checkout form", () => {
     const { page } = await open(setup());
     const first = /<button[^>]*type="submit"[^>]*name="intent" value="(\w+)"/.exec(page);
     expect(first?.[1]).toBe("order");
+  });
+});
+
+describe("found in review", () => {
+  it("does not order different items that happen to cost the same", async () => {
+    const same = titles.slice(0, 3).map((t) => ({ ...t, price_cents: 2000, tax_class: "book" as const, availability: { status: "in_stock" as const, quantity: 5 } }));
+    const shop = setup({ titles: same });
+    const { fields } = await open(shop);
+    const swapped = { cookie: `ep_cart=${isbn(3)}:1` };
+    const response = await shop.post("/checkout", fields, swapped);
+    const page = await response.text();
+    expect(response.status).toBe(200);
+    expect(page).toContain("Your cart changed");
+    expect(shop.orders.submitted).toHaveLength(0);
+    const again = await shop.post("/checkout", { ...fields, cart: hidden(page, "cart") }, swapped);
+    expect(again.status).toBe(303);
+    expect(shop.orders.submitted[0]!.lines).toMatchObject([{ isbn13: isbn(3) }]);
+  });
+
+  it("accepts a lower-case province", async () => {
+    const shop = setup();
+    const { fields } = await open(shop, "/checkout?fulfilment=shipping&province=ON");
+    const response = await shop.post("/checkout", { ...fields, fulfilment: "shipping", province: "on", street: "1 Test Street", city: "Sampleton", postal_code: "K1A 0B1" }, { cookie });
+    expect(response.status).toBe(303);
+  });
+
+  it("keeps the shipping choice when the language changes", async () => {
+    const { page } = await open(setup(), "/checkout?fulfilment=shipping&province=ON");
+    expect(page).toContain('href="/fr/checkout?fulfilment=shipping&amp;province=ON"');
   });
 });

@@ -176,7 +176,10 @@ export type OrderResult =
   | { status: "rejected"; reason: RejectionReason };
 
 export interface OrderPort {
-  /** Takes a server-priced order; repeating an idempotency key must not create a second order. */
+  /**
+   * Takes a server-priced order. Repeating an idempotency key must not create a second order: return
+   * the first result for the same order, and `rejected` if the order differs from the first.
+   */
   submit(order: OrderSubmission): Promise<OrderResult>;
 }
 

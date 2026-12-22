@@ -69,6 +69,11 @@ export async function priceCart(
   return result;
 }
 
+/** What the shopper was shown, so checkout can tell when the order is no longer the one on screen. */
+export function cartSnapshot(lines: readonly PricedLine[]): string {
+  return lines.map((line) => `${line.key}:${line.quantity}:${line.amount_cents}`).join(".");
+}
+
 export interface TaxRow {
   kind: TaxKind;
   /** Rate the shopper actually pays. */

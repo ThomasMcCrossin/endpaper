@@ -7,7 +7,7 @@ import * as catalogue from "./pages/catalogue.ts";
 import { createPage, rootLocale, type Page } from "./pages/context.ts";
 import { layout, type Document } from "./pages/layout.ts";
 import * as shop from "./pages/shop.ts";
-import { computeTotals, maxQuantity, orderLines, priceCart, type PricedCart } from "./pricing.ts";
+import { cartSnapshot, computeTotals, maxQuantity, orderLines, priceCart, type PricedCart } from "./pricing.ts";
 import type { Locale, Storefront, StorefrontOptions, StoreProfile } from "./types.ts";
 
 const PAGE_SIZE = 24;
@@ -197,12 +197,19 @@ export function createStorefront(options: StorefrontOptions): Storefront {
     const cart: Cart = parseCart(request.headers.get("cookie"));
     const action = form.get("action");
     const item = form.get("item") ?? "";
-    const done = (notice?: string) =>
-      redirect(303, page.href(`/cart${notice ? `?notice=${notice}` : ""}`), {
+    const done = (notice?: string) => {
+      const query = new URLSearchParams(notice ? { notice } : {});
+      if (fulfilmentOr(form.get("fulfilment"), page.store) === "shipping") {
+        query.set("fulfilment", "shipping");
+        query.set("province", provinceOr(form.get("province"), page.store));
+      }
+      return redirect(303, page.href(`/cart${query.size > 0 ? `?${query}` : ""}`), {
         "set-cookie": cartCookie(cart, page.url),
       });
+    };
     if (!isCartKey(item) || (action !== "add" && action !== "update" && action !== "remove")) return done();
-    const quantity = Math.trunc(Number(form.get("quantity") ?? 1));
+    const typed = (form.get("quantity") ?? "1").trim();
+    const quantity = typed === "" ? Number.NaN : Math.trunc(Number(typed));
     if (action === "remove" || (action === "update" && quantity === 0)) {
       cart.delete(item);
       return done("removed");
@@ -308,8 +315,14 @@ export function createStorefront(options: StorefrontOptions): Storefront {
     const stockNotices = priced.capped ? [t.noticeCapped] : priced.dropped ? [t.noticeDropped] : [];
 
     if (!form) return view(200, stockNotices);
-    const changed = form.get("total") !== String(totals.tax.total_cents);
-    const changedNotices = changed ? [...stockNotices, t.totalChanged(page.money(totals.tax.total_cents))] : stockNotices;
+    const newTotal = form.get("total") !== String(totals.tax.total_cents);
+    const newLines = form.get("cart") !== cartSnapshot(priced.lines);
+    const changed = newTotal || newLines;
+    const changedNotices = [
+      ...stockNotices,
+      ...(newLines ? [t.orderChanged] : []),
+      ...(newTotal ? [t.totalChanged(page.money(totals.tax.total_cents))] : []),
+    ];
     if (form.get("intent") === "update") return view(200, changedNotices);
     if (Object.keys(errors).length > 0) return view(422, changedNotices, errors);
     if (changed) return view(200, changedNotices);
@@ -344,7 +357,7 @@ export function createStorefront(options: StorefrontOptions): Storefront {
       case "redirect": {
         const url = safeUrl(result.url);
         // A link, not a 303: browsers apply form-action 'self' to redirects that follow a form post.
-        if (url?.startsWith("https://")) return privateHtml(page, shop.paymentPage(page, url));
+        if (url?.startsWith("https://")) return privateHtml(page, shop.paymentPage(page, url), 200, setCart);
         return view(502, [t.rejected.payment_unavailable]);
       }
       case "rejected":

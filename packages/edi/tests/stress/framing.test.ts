@@ -157,16 +157,16 @@ describe("limits", () => {
     expect(errorCodes(parseX12(sample().slice(0, ISA_LENGTH - 1)))).toEqual(["SHORT_ISA"]);
   });
 
-  it("handles large hostile inputs quickly", () => {
-    const isa = sample().slice(0, ISA_LENGTH);
-    const inputs = [
-      " ".repeat(MAX_X12_BYTES),
-      "I".repeat(MAX_X12_BYTES),
-      isa + "A".repeat(MAX_X12_BYTES - ISA_LENGTH),
-      isa + "\n".repeat(MAX_X12_BYTES - ISA_LENGTH),
-      sample().repeat(Math.floor(MAX_X12_BYTES / 2 / sample().length)),
-      renderX12Group({ ...envelope(), functional_id: "PO", transactions: [{ st01: "850", st02: st02(0), body: Array.from({ length: 100_000 }, () => ["PID", "F", "x".repeat(20)]) }] }),
-    ];
-    for (const input of inputs) expect(elapsed(() => stageInterchanges(latin1(input)))).toBeLessThan(5_000);
-  });
+  const isa = sample().slice(0, ISA_LENGTH);
+  it.each<[string, () => string]>([
+    ["only spaces", () => " ".repeat(MAX_X12_BYTES)],
+    ["only the letter I", () => "I".repeat(MAX_X12_BYTES)],
+    ["one endless segment", () => isa + "A".repeat(MAX_X12_BYTES - ISA_LENGTH)],
+    ["only terminators", () => isa + "\n".repeat(MAX_X12_BYTES - ISA_LENGTH)],
+    ["thousands of interchanges", () => sample().repeat(Math.floor(MAX_X12_BYTES / 2 / sample().length))],
+    ["one transaction of 100,000 segments", () => renderX12Group({ ...envelope(), functional_id: "PO", transactions: [{ st01: "850", st02: st02(0), body: Array.from({ length: 100_000 }, () => ["PID", "F", "x".repeat(20)]) }] })],
+  ])("stages a large file of %s quickly", (_, input) => {
+    const bytes = latin1(input());
+    expect(elapsed(() => stageInterchanges(bytes))).toBeLessThan(5_000);
+  }, 30_000);
 });

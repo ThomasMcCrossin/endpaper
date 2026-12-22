@@ -1,7 +1,7 @@
 import { PROVINCES, type Province } from "@endpaper/domain";
 import type { CheckoutValues, Errors, FieldName } from "../form.ts";
 import { html, type Renderable, type SafeHtml } from "../html.ts";
-import { maxQuantity, type PricedLine, type Totals } from "../pricing.ts";
+import { cartSnapshot, maxQuantity, type PricedLine, type Totals } from "../pricing.ts";
 import type { Page } from "./context.ts";
 import type { Document } from "./layout.ts";
 
@@ -57,15 +57,18 @@ export function cartPage(page: Page, view: CartView): Document {
   }
   const query = checkout.size > 0 ? `?${checkout}` : "";
 
+  const estimate = view.fulfilment === "shipping"
+    ? html`<input type="hidden" name="fulfilment" value="shipping"><input type="hidden" name="province" value="${view.province}">`
+    : null;
   const line = (item: PricedLine) => {
     const name = lineName(page, item);
     const max = item.kind === "book" ? maxQuantity(item.title) : 99;
     return html`<li class="line">
 <div class="what">${item.kind === "book" ? html`<a href="${page.href(`/books/${item.key}`)}">${name}</a>` : html`<span>${name}</span>`}</div>
-<form method="post" action="${action}"><input type="hidden" name="action" value="update"><input type="hidden" name="item" value="${item.key}">
+<form method="post" action="${action}"><input type="hidden" name="action" value="update">${estimate}<input type="hidden" name="item" value="${item.key}">
 <label class="field">${t.quantity}<input type="number" name="quantity" value="${item.quantity}" min="0" max="${max}" aria-label="${t.quantityFor(name)}" data-autosubmit></label>
 <button class="secondary" type="submit">${t.update}</button></form>
-<form method="post" action="${action}"><input type="hidden" name="action" value="remove"><input type="hidden" name="item" value="${item.key}">
+<form method="post" action="${action}"><input type="hidden" name="action" value="remove">${estimate}<input type="hidden" name="item" value="${item.key}">
 <button class="secondary" type="submit" aria-label="${t.removeItem(name)}">${t.remove}</button></form>
 <p class="price">${page.money(item.amount_cents)}</p></li>`;
   };
@@ -83,7 +86,7 @@ ${view.totals === null ? html`<p>${t.emptyCart}</p><p><a class="tap" href="${pag
 <div class="aside stack">
 ${store.features.shipping ? html`<form class="flow" method="get" action="${action}">
 <fieldset><legend>${t.delivery}</legend>${fulfilmentRadios(page, view.fulfilment)}
-<label class="field">${t.province}<select name="province" data-autosubmit>${provinceOptions(page, view.province)}</select></label></fieldset>
+<label class="field address">${t.province}<select name="province" data-autosubmit>${provinceOptions(page, view.province)}</select></label></fieldset>
 <button class="secondary start" type="submit">${t.updateEstimate}</button></form>` : null}
 <section class="flow" aria-labelledby="summary"><h2 id="summary">${t.summary}</h2>${totalsList(page, view.totals)}
 <a class="button" href="${page.href(`/checkout${query}`)}">${t.goToCheckout}</a></section>
@@ -120,14 +123,17 @@ export function checkoutPage(page: Page, view: CheckoutView): Document {
     description: page.text(store.description),
     noindex: true,
     path: "/checkout",
+    switchPath:
+      values.fulfilment === "shipping" ? `/checkout?fulfilment=shipping&province=${values.province}` : "/checkout",
     body: html`<h1>${t.checkout}</h1>
 ${errorFields.length > 0 ? html`<div class="errors" role="alert" tabindex="-1" autofocus><h2>${t.errorHeading}</h2><ul>${errorFields.map(
       (name) => html`<li><a href="#${name}">${t[errors[name]!]}</a></li>`,
     )}</ul></div>` : null}
 ${view.notices.map((notice) => html`<p class="notice" role="alert">${notice}</p>`)}
-<div class="columns">
+<div class="columns summary-first">
 <form class="primary stack" method="post" action="${page.href("/checkout")}">
 <input type="hidden" name="key" value="${view.idempotency_key}">
+<input type="hidden" name="cart" value="${cartSnapshot(view.lines)}">
 <input type="hidden" name="total" value="${view.totals.tax.total_cents}">
 <fieldset><legend>${t.yourDetails}</legend>
 ${input("name", t.name, "text", "name", true)}

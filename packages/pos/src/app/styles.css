@@ -172,7 +172,8 @@ main {
 .sum {
   display: grid;
   gap: 0.5rem;
-  padding-block-end: env(safe-area-inset-bottom, 0px);
+  padding-block: 0.5rem env(safe-area-inset-bottom, 0px);
+  border-block-start: 1px solid var(--line);
 }
 
 #sums { display: grid; grid-template-columns: 1fr auto; gap: 0 1rem; color: var(--muted); }

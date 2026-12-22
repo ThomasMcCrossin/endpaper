@@ -102,7 +102,7 @@ export function receiptHtml(receipt: Receipt): string {
   const row = (r: ReceiptRow, cls = "") =>
     `<div class="r-row ${cls}"><span>${escape(r.label)}</span><span>${escape(r.amount)}</span></div>`;
   return [
-    `<div class="receipt" lang="${receipt.locale}">`,
+    `<div class="receipt" lang="${escape(receipt.locale)}">`,
     `<header>${receipt.header.map((l) => `<div>${escape(l)}</div>`).join("")}</header>`,
     `<div>${escape(receipt.number)}</div><div>${escape(receipt.date)}</div><hr>`,
     ...receipt.lines.map(

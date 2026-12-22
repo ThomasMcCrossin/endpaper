@@ -56,7 +56,7 @@ Headers: `Content-Type: application/json`, `Idempotency-Key: <sale_id>`. The bod
 
 ## Money
 
-Tax comes from `computeCartTax` for the store's province on the store's local date. Cash is rounded to 5 cents only on what is left after card payments, and only when cash is taken. The rounding is its own field; tax is not rounded to match.
+Tax comes from `computeCartTax` for the store's province on the store's local date. Cash is rounded to 5 cents only on what is left after card payments, and only when cash is taken. The rounding is its own field; tax is not rounded to match. Cash is accepted only in multiples of 5 cents.
 
 Card payments are taken on a separate terminal and the till records the approval code. `CardTerminal` in `src/card.ts` is the port for a connected terminal. No adapter ships, and the built app does not load one: a host calls `start({ terminal })` from `src/app/main.ts`. An unknown outcome blocks the sale until it is checked or resolved by hand. The till never sends a second charge for it.
 

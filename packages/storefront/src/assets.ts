@@ -86,6 +86,7 @@ a{color:var(--accent-text);text-underline-offset:0.2em;touch-action:manipulation
 .search{display:flex;gap:0.5rem;flex:1 1 18rem;order:3}
 .search input{flex:1}
 .site-nav ul{display:flex;flex-wrap:wrap;gap:0 1rem;list-style:none;padding:0}
+.site-nav a{justify-content:center}
 .site-nav a,.link-list a,.crumbs a{display:inline-flex;align-items:center;min-block-size:44px;min-inline-size:44px}
 @media (width >= 40rem){.site-nav{margin-inline-start:auto}}
 @media (width >= 64rem){.search{order:0;max-inline-size:34rem}}
@@ -151,6 +152,7 @@ button:hover,.button:hover{filter:brightness(1.1)}
 .columns{display:flex;flex-wrap:wrap;align-items:flex-start;gap:var(--space)}
 .columns>.primary{flex:999 1 24rem}
 .columns>.aside{flex:1 1 18rem}
+@media (width < 48rem){.summary-first>.aside{order:-1}}
 .lines{list-style:none;padding:0}
 .line{display:flex;flex-wrap:wrap;align-items:flex-end;gap:0.75rem 1rem;padding-block:1rem;border-block-end:1px solid var(--line)}
 .line>.what{flex:1 1 14rem}

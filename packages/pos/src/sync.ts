@@ -49,6 +49,8 @@ export function httpTransport(options: HttpTransportOptions = {}): SaleTransport
         return { kind: "retry", message: "The server could not be reached.", server_wide: true };
       }
       const { status } = response;
+      // An expired session is often a redirect to a sign-in page, which browsers report as status 0.
+      if (response.type === "opaqueredirect" || (status >= 300 && status < 400)) return { kind: "sign_in" };
       const said = typeof reply.message === "string" ? reply.message : `The server answered ${status}.`;
       if (status >= 200 && status < 300) {
         // A captive portal also answers 200, so the reply must name this sale.
@@ -153,7 +155,7 @@ export function createSync(options: SyncOptions) {
       if (outcome.kind === "retry") {
         failures += 1;
         const hold = outcome.retry_after_ms === undefined ? 0 : now() + outcome.retry_after_ms;
-        if (outcome.server_wide || failures >= 3) {
+        if (outcome.server_wide || outcome.retry_after_ms !== undefined || failures >= 3) {
           await store.setSyncState({ hold_until: hold, blocked: "unreachable" });
           return;
         }

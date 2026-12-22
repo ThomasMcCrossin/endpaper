@@ -241,3 +241,27 @@ describe("outcomes", () => {
     expect(timers).toEqual([]);
   });
 });
+
+describe("found in review", () => {
+  it.each([
+    ["a browser's opaque redirect", { type: "opaqueredirect", status: 0 }],
+    ["a visible redirect", { type: "default", status: 302 }],
+  ])("asks for sign-in on %s", async (_, answer) => {
+    const reply = { ...answer, headers: new Headers(), json: () => Promise.reject(new SyntaxError()) } as unknown as Response;
+    const transport = httpTransport({ fetch: async () => reply });
+    expect(await transport.send({ sale_id: "a", body: "{}" })).toEqual({ kind: "sign_in" });
+  });
+
+  it("holds the whole queue for Retry-After", async () => {
+    const { store } = await newTill();
+    await ring(store);
+    await ring(store);
+    const { transport, sent } = wired(async () => new Response("{}", { status: 500, headers: { "Retry-After": "60" } }));
+    const { sync, clock } = harness(store, transport);
+    await sync.drain();
+    expect(sent).toHaveLength(1);
+    clock.now += 59_000;
+    await sync.drain({ ignoreBackoff: true });
+    expect(sent).toHaveLength(1);
+  });
+});

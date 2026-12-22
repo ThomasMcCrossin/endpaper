@@ -116,6 +116,7 @@ export const fr: Messages = {
   errorCity: "Entrez une ville.",
   errorProvince: "Choisissez une province ou un territoire.",
   errorPostal: "Entrez un code postal canadien, par exemple A1A 1A1.",
+  orderChanged: "Votre panier a changé. Vérifiez la commande ci-dessous, puis confirmez-la.",
   totalChanged: (total) =>
     `Le total est maintenant de ${total}. Vérifiez le sommaire, puis passez la commande.`,
   rejected: {

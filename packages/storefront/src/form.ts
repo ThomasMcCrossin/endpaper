@@ -55,7 +55,7 @@ export function readCheckout(
   if (values.fulfilment === "shipping") {
     if (values.street === "" || values.street.length > 200) errors.street = "errorStreet";
     if (values.city === "" || values.city.length > 100) errors.city = "errorCity";
-    if (!(PROVINCES as readonly string[]).includes(field("province"))) errors.province = "errorProvince";
+    if (!(PROVINCES as readonly string[]).includes(field("province").toUpperCase())) errors.province = "errorProvince";
     if (!POSTAL.test(values.postal_code)) errors.postal_code = "errorPostal";
     else values.postal_code = values.postal_code.replace(/^(.{3}) ?/, "$1 ");
   }

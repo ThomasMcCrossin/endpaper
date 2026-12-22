@@ -131,3 +131,29 @@ describe("tax on the cart", () => {
     expect(await text(`/fr/books/${isbn(1)}`, "")).toContain("taxes en sus (NS)");
   });
 });
+
+describe("cart, found in review", () => {
+  const cookie = `ep_cart=${isbn(1)}:2`;
+
+  it("keeps the shipping estimate after a line changes", async () => {
+    const { get, post } = setup();
+    const page = await (await get("/cart?fulfilment=shipping&province=BC", { cookie })).text();
+    expect(page).toContain('name="province" value="BC"');
+    const response = await post("/cart", { action: "remove", item: isbn(1), fulfilment: "shipping", province: "BC" }, { cookie });
+    expect(response.headers.get("location")).toBe("/cart?notice=removed&fulfilment=shipping&province=BC");
+  });
+
+  it("leaves the line alone when the quantity is blank", async () => {
+    const response = await setup().post("/cart", { action: "update", item: isbn(1), quantity: "" }, { cookie });
+    expect(cookieOf(response)).toBe(cookie);
+  });
+
+  it("gives pages that must not be indexed no canonical or language alternates", async () => {
+    const { get } = setup();
+    for (const path of ["/cart", "/search?q=lantern&page=2"]) {
+      const page = await (await get(path)).text();
+      expect(page).toContain('content="noindex"');
+      expect(page).not.toMatch(/rel="(canonical|alternate)"|og:url/);
+    }
+  });
+});

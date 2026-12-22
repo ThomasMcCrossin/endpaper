@@ -95,7 +95,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   }
 
   function addCatalogueItem(item: CatalogueItem): void {
-    act((cart) =>
+    const saved = change((cart) =>
       sale.addItem(cart, {
         sku: item.sku,
         isbn: item.isbn ?? null,
@@ -105,11 +105,13 @@ export async function start(options: AppOptions = {}): Promise<void> {
         tax_class: item.tax_class,
       }),
     );
-    byId("results").replaceChildren();
-    byId("manual").replaceChildren();
-    scanInput.value = "";
-    announce(`Added ${item.title}, ${money(item.price_cents)}.`);
-    focusScan();
+    void saved.then(() => {
+      byId("results").replaceChildren();
+      byId("manual").replaceChildren();
+      scanInput.value = "";
+      announce(`Added ${item.title}, ${money(item.price_cents)}.`);
+      focusScan();
+    }, () => announce("Not added."));
   }
 
   function resultList(items: CatalogueItem[]): void {
@@ -163,7 +165,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
         alertUser("Enter a description and a price such as 12.99.");
         return;
       }
-      act((cart) =>
+      const saved = change((cart) =>
         sale.addItem(cart, {
           sku: null,
           ...codes,
@@ -172,9 +174,11 @@ export async function start(options: AppOptions = {}): Promise<void> {
           tax_class: tax.value as TaxClass,
         }),
       );
-      byId("manual").replaceChildren();
-      announce(`Added ${title.value.trim()}.`);
-      scanInput.focus();
+      void saved.then(() => {
+        byId("manual").replaceChildren();
+        announce(`Added ${title.value.trim()}.`);
+        scanInput.focus();
+      }, () => announce("Not added."));
     };
     byId("manual").replaceChildren(form);
   }
@@ -320,7 +324,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
       : [];
     sums.replaceChildren(...rows.flatMap(([label, cents]) => [h("dt", {}, label), h("dd", {}, money(cents))]));
     byId("total").textContent = money(t?.total_cents ?? 0);
-    byId<HTMLButtonElement>("pay").disabled = sale.isEmptyCart(open.cart);
+    byId<HTMLButtonElement>("pay").disabled = panel.kind === "pay" || sale.isEmptyCart(open.cart);
     byId<HTMLButtonElement>("clear").disabled = sale.isEmptyCart(open.cart);
     offerUpdate();
   }
@@ -549,11 +553,16 @@ export async function start(options: AppOptions = {}): Promise<void> {
   }
 
   let drawn = 0;
+  let payDrawn = "";
   function renderPanel(): void {
     const box = byId("panel");
     byId("find").hidden = panel.kind !== "find";
     box.hidden = panel.kind === "find";
     const turn = ++drawn;
+    // A background refresh must not wipe an amount or approval code being typed.
+    const payKey = panel.kind === "pay" ? `${open.rev}/${totals().total_cents}` : "";
+    if (payKey !== "" && payKey === payDrawn) return;
+    payDrawn = payKey;
     if (panel.kind === "find") return box.replaceChildren();
     if (panel.kind === "pay") return box.replaceChildren(...payPanel());
     const work = panel.kind === "done" ? donePanel(panel.sale_id) : salesPanel();
@@ -649,6 +658,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   };
 
   const collect = createScanCollector({ now: () => performance.now() });
+  let before: { field: HTMLInputElement; value: string } | null = null;
   document.addEventListener("keydown", (event) => {
     const target = event.target as HTMLElement;
     const field = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
@@ -659,13 +669,12 @@ export async function start(options: AppOptions = {}): Promise<void> {
       metaKey: event.metaKey,
       target: field ? "text-field" : "other",
     });
+    if (outcome.starts) before = target instanceof HTMLInputElement ? { field: target, value: target.value } : null;
     if (outcome.consume) event.preventDefault();
     if (!outcome.scan) return;
     const { code, typedIntoField } = outcome.scan;
     // The scanner typed into whatever had focus; take its text back out.
-    if (typedIntoField && target instanceof HTMLInputElement && target.value.includes(code)) {
-      target.value = target.value.replace(code, "");
-    }
+    if (typedIntoField && before?.field === target) before.field.value = before.value;
     void lookUp(code, true);
   }, true);
 

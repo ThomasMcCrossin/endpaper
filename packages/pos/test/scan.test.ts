@@ -100,3 +100,9 @@ describe("scan collector", () => {
     expect(press(handle, "Enter", 8).scan?.code).toBe("NL-10");
   });
 });
+
+describe("found in review", () => {
+  it("reads an ISBN-10 ending in X with a two-digit add-on", () => {
+    expect(parseScan("000000006X12")).toEqual({ kind: "isbn", isbn: "9780000000064" });
+  });
+});

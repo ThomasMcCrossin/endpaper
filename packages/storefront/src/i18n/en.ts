@@ -114,6 +114,7 @@ export const en = {
   errorCity: "Enter a city.",
   errorProvince: "Choose a province or territory.",
   errorPostal: "Enter a Canadian postal code, such as A1A 1A1.",
+  orderChanged: "Your cart changed. Check the order below, then place it.",
   totalChanged: (total: string) =>
     `The total is now ${total}. Check the summary, then place your order.`,
   rejected: {

@@ -44,7 +44,7 @@ export function parseScan(raw: string): ScanResult {
       return isbn(compact) ?? unreadable("bad_check_digit");
     // UPC-A. Checked before ISBN-10 with a two-digit add-on, which has the same length.
     case 12:
-      return /^\d+$/.test(compact) ? ean(`0${compact}`) : unreadable("bad_check_digit");
+      return /^\d+$/.test(compact) ? ean(`0${compact}`) : (isbn(compact.slice(0, 10)) ?? unreadable("bad_check_digit"));
     case 13:
       return /^\d+$/.test(compact) ? ean(compact) : unreadable("bad_check_digit");
     // Two-digit add-on after EAN-13, or five digits after ISBN-10.
@@ -74,7 +74,9 @@ export interface KeyInput {
 export interface KeyOutcome {
   /** True when the caller should preventDefault. Characters are never consumed. */
   consume: boolean;
-  /** Set when a scanner burst just ended. `typedIntoField` means the caller must remove it from the field. */
+  /** This key may begin a burst: remember the field as it is now, in case it has to be put back. */
+  starts?: true;
+  /** Set when a scanner burst just ended. `typedIntoField` means the caller must put the field back as it was at `starts`. */
   scan?: { code: string; typedIntoField: boolean };
 }
 
@@ -120,6 +122,6 @@ export function createScanCollector(options: ScanCollectorOptions) {
     }
     buffer += input.key;
     last = at;
-    return pass;
+    return buffer.length === 1 ? { consume: false, starts: true } : pass;
   };
 }

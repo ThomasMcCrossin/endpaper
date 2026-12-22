@@ -248,6 +248,8 @@ export function settle(total_cents: number, tenders: readonly Tender[]): Settlem
 
 export function addCashTender(cart: Cart, tendered_cents: number): Cart {
   assertPrice(tendered_cents, "cash");
+  // No pennies: any other amount leaves a balance or change that coins cannot settle.
+  if (tendered_cents % 5 !== 0) throw new RangeError("Cash must be a multiple of 5 cents.");
   return { ...cart, tenders: [...cart.tenders, { kind: "cash", tendered_cents }] };
 }
 

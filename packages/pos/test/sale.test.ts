@@ -192,3 +192,15 @@ describe("integrated card terminal", () => {
     expect(sale.resolveCardByHand(stuck.cart(), "a", { approved: false }).card).toBeNull();
   });
 });
+
+describe("cash without pennies", () => {
+  it("refuses cash that coins cannot make, so a split cash sale can always be finished", () => {
+    const cart = cartOf(item(1002, "zero"));
+    expect(() => sale.addCashTender(cart, 503)).toThrow(/5 cents/);
+    for (let first = 5; first < 1000; first += 5) {
+      const { remaining_cents } = sale.settle(1002, sale.addCashTender(cart, first).tenders);
+      const paid = sale.settle(1002, sale.addCashTender(sale.addCashTender(cart, first), sale.quickCashAmounts(remaining_cents)[0]!).tenders);
+      expect([paid.remaining_cents, paid.change_cents]).toEqual([0, 0]);
+    }
+  });
+});
