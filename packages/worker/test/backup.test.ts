@@ -5,6 +5,7 @@ import {
 } from "../src/backup.ts";
 import { listedCount, putItem, putStock } from "../src/catalogue/items.ts";
 import { OWNER } from "../src/context.ts";
+import { MIGRATIONS } from "../src/db/migrations.ts";
 import { deleteSetting, putBytes, raiseCounter, readBytes, readSetting, takeNumbers, writeSetting } from "../src/db/store.ts";
 import { getSendHold, releaseSendHold } from "../src/edi/holds.ts";
 import { createOrder, getOrder } from "../src/edi/orders.ts";
@@ -163,14 +164,14 @@ describe("restore", () => {
 
   it("restores an older version and migrates it", async () => {
     const { ctx, order } = await store();
-    const parsed = batches(textOf((await exportBackup(ctx)).chunks)).filter(([name]) => name !== "staff").map(([name, columns, rows]) => {
+    const parsed = batches(textOf((await exportBackup(ctx)).chunks)).filter(([name]) => !["staff", "journal_filings", "journal_notices"].includes(name)).map(([name, columns, rows]) => {
       const keep = columns.map((column) => column !== "actor_id" && column !== "actor_name");
       return JSON.stringify([name, columns.filter((_, i) => keep[i]), rows.map((row) => row.filter((_, i) => keep[i]))]);
     });
     const other = testTenant();
     await restoreBackup(other, resign(`{"format":"endpaper-backup/1","schema_version":3,"tables":[\n${parsed.join(",\n")}\n],"sha256":""}\n`), confirm);
     expect(getOrder(other, order.id)).toMatchObject({ po_number: "PO-1", actor_id: null });
-    expect(other.sql.get("SELECT version FROM schema_version WHERE id = 1")).toEqual({ version: 4 });
+    expect(other.sql.get("SELECT version FROM schema_version WHERE id = 1")).toEqual({ version: MIGRATIONS.length });
   });
 
   it("keeps sign-in, taken-away access and numbers partners have seen", async () => {
@@ -207,6 +208,39 @@ describe("restore", () => {
     expect(other.sql.all("SELECT name, value FROM counters ORDER BY name")).toEqual([
       { name: "catalogue:listed", value: 1 }, { name: "gs06:p1", value: 90 }, { name: "isa13:p1", value: 40 }, { name: "restores_settled", value: 3 },
     ]);
+  });
+
+  it("keeps days filed since the backup, and secrets only for the server they were given for", async () => {
+    const { ctx } = await store();
+    const sftp = (host: string) => JSON.stringify({ kind: "sftp", host, port: 22, username: "northernleaf", known_host_fingerprint: "SHA256:synthetic", folders: { inbound: "/out" } });
+    const setup = (host: string, email: string, url: string) => {
+      ctx.sql.run("UPDATE partners SET transport = ?", sftp(host));
+      writeSetting(ctx, "setup.providers", { email: { kind: email }, payments: { kind: "stripe" } });
+      writeSetting(ctx, "books.webhook", { url });
+    };
+    const file = (revision: number, body: string) => ctx.sql.run(
+      "INSERT INTO journal_filings (business_date, revision, command_id, batch_id, payload_sha256, reason, filed_at, body) VALUES ('2026-12-20', ?, ?, 'b', 'p', 'Day done', 'x', ?)", revision, `file-${revision}`, body,
+    );
+    const { id } = ctx.sql.get<{ id: string }>("SELECT id FROM partners")!;
+    const names = [`partner:${id}`, "provider:email", "provider:payments", "books.webhook"];
+    const saveSecrets = () => { for (const name of names) ctx.sql.run("INSERT OR REPLACE INTO credentials (name, iv, ciphertext, updated_at) VALUES (?, x'01', x'02', 'x')", name); };
+    const saved = () => ctx.sql.all<{ name: string }>("SELECT name FROM credentials").map((row) => row.name).sort();
+
+    setup("old.example.test", "postmark", "https://old.example.test/hook");
+    file(1, "first");
+    const backup = await buildBackup(ctx);
+    saveSecrets();
+    file(2, "second");
+    ctx.sql.run("INSERT INTO journal_notices (business_date, revision, status, at) VALUES ('2026-12-20', 2, 'sent', 'x')");
+    await restoreBackup(ctx, backup.chunks, { confirm: "Northern Leaf Books" });
+    expect(saved()).toEqual([...names].sort());
+    expect(ctx.sql.all("SELECT revision, body FROM journal_filings /* every row */")).toEqual([{ revision: 1, body: "first" }, { revision: 2, body: "second" }]);
+    expect(ctx.sql.all("SELECT revision, status FROM journal_notices /* every row */")).toEqual([{ revision: 2, status: "sent" }]);
+    expect(() => ctx.sql.run("UPDATE journal_filings SET body = 'x' WHERE business_date = '2026-12-20' AND revision = 1")).toThrow("never changes");
+
+    setup("new.example.test", "resend", "https://new.example.test/hook");
+    await restoreBackup(ctx, backup.chunks, { confirm: "Northern Leaf Books" });
+    expect(saved()).toEqual(["provider:payments"]);
   });
 
   it("waits for work in progress, but not for an abandoned send", async () => {

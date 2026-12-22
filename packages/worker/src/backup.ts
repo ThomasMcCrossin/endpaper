@@ -7,6 +7,7 @@ import { MIGRATIONS, migrate } from "./db/migrations.ts";
 import type { Sql, SqlRow, SqlValue } from "./db/sql.ts";
 import { deleteSetting, raiseCounter, readSetting, sha256, writeSetting } from "./db/store.ts";
 import { placeSendHold } from "./edi/holds.ts";
+import { credentialName } from "./edi/partners.ts";
 import { AppError, conflict } from "./errors.ts";
 
 export const MAX_BACKUP_BYTES = 64_000_000;
@@ -277,6 +278,22 @@ function storeName(ctx: TenantContext): string {
   return readSetting<StoreProfile>(ctx.sql, "setup.profile")?.store_name ?? readSetting<{ name: string }>(ctx.sql, "tenant")?.name ?? "Endpaper";
 }
 
+/**
+ * What each stored credential opens, by its name. A password or signing secret given for one server must
+ * never be sent to another, so one whose use is different after a restore is not kept.
+ */
+function credentialUses(sql: Sql): Map<string, string> {
+  const uses = new Map<string, string>();
+  for (const { id, transport } of sql.all<{ id: string; transport: string }>("SELECT id, transport FROM partners")) {
+    const { kind, host, port, username, known_host_fingerprint } = JSON.parse(transport) as Record<string, unknown>;
+    uses.set(credentialName(id), JSON.stringify([kind, host, port, username, known_host_fingerprint]));
+  }
+  for (const [area, settings] of Object.entries(readSetting<Record<string, unknown>>(sql, "setup.providers") ?? {})) uses.set(`provider:${area}`, JSON.stringify(settings));
+  const webhook = readSetting<{ url: string }>(sql, "books.webhook");
+  if (webhook) uses.set("books.webhook", new URL(webhook.url).origin);
+  return uses;
+}
+
 export async function restoreBackup(ctx: TenantContext, chunks: Uint8Array[], input: { confirm: unknown }): Promise<{ sha256: string; hold: SendHold }> {
   requireRole(ctx, "owner");
   const name = storeName(ctx);
@@ -292,7 +309,10 @@ export async function restoreBackup(ctx: TenantContext, chunks: Uint8Array[], in
     const { sql } = ctx;
     const settings = sql.all(`SELECT * FROM settings WHERE ${EXCLUDED_SETTINGS}`);
     const credentials = sql.all("SELECT * FROM credentials");
+    const usesBefore = credentialUses(sql);
     const sessions = sql.all("SELECT * FROM sessions /* every row */");
+    const filings = sql.all("SELECT * FROM journal_filings /* every row */");
+    const notices = sql.all("SELECT * FROM journal_notices /* every row */");
     const staff = sql.all("SELECT * FROM staff");
     const counters = sql.all<{ name: string; value: number }>("SELECT name, value FROM counters").filter((row) => isKeptCounter(row.name));
 
@@ -304,7 +324,8 @@ export async function restoreBackup(ctx: TenantContext, chunks: Uint8Array[], in
 
     sql.run(`DELETE FROM settings WHERE ${EXCLUDED_SETTINGS}`);
     for (const row of settings) put(sql, "settings", row);
-    for (const row of credentials) put(sql, "credentials", row);
+    const uses = credentialUses(sql);
+    for (const row of credentials) if (uses.get(row.name as string) === usesBefore.get(row.name as string)) put(sql, "credentials", row);
     for (const row of sessions) put(sql, "sessions", row);
     // An old backup must never bring back access that was taken away.
     const restored = sql.all("SELECT * FROM staff ORDER BY id");
@@ -312,6 +333,14 @@ export async function restoreBackup(ctx: TenantContext, chunks: Uint8Array[], in
     for (const row of staff) put(sql, "staff", row);
     for (const row of restored) put(sql, "staff", { ...row, active: 0, key_hash: null }, "ON CONFLICT DO NOTHING");
     for (const { name: counter, value } of counters) raiseCounter(sql, counter, value);
+
+    // A day filed since the backup is already in the accounting system, and its revision number is taken.
+    for (const [table, rows] of [["journal_filings", filings], ["journal_notices", notices]] as const) {
+      for (const row of rows) {
+        sql.run(`DELETE FROM ${table} WHERE business_date = ? AND revision = ?`, row.business_date!, row.revision!);
+        put(sql, table, row);
+      }
+    }
 
     // Stops all sending: the partners have seen files and numbers this backup knows nothing about.
     deleteSetting(sql, "send_hold");

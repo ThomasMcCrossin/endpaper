@@ -6,8 +6,9 @@ import { applyImport } from "../catalogue/import.ts";
 import { setTaxClass } from "../catalogue/items.ts";
 import type { TenantContext } from "../context.ts";
 import { AppError } from "../errors.ts";
+import { createStaff, resetStaffKey, setStaffActive, updateStaff } from "../staff.ts";
 import { formRows, type FormTree, type Params } from "../http.ts";
-import { getSendHold, placeSendHold, releaseSendHold } from "../edi/holds.ts";
+import { getSendHold, placeSendHold, releaseRestoreHold, releaseSendHold } from "../edi/holds.ts";
 import { applyHeld, dismissFile, dismissTransaction, pollPartner, reprocessFile, waiveObligation } from "../edi/inbound.ts";
 import { type PreparedForm, prepareOrderForm, previewOrder } from "../edi/order-entry.ts";
 import { createOrder, deleteOrder, reopenRejected, updateOrder } from "../edi/orders.ts";
@@ -16,7 +17,7 @@ import { activatePartner, confirmSan, createPartner, pausePartner, updatePartner
 import { receiveCount } from "../receiving.ts";
 import { publish, saveStep, unpublish } from "../setup/steps.ts";
 import { closeShopOrder } from "../shop/orders.ts";
-import { EXTRA_ROWS_FROM, SETUP_STEPS, type SetupStep } from "@endpaper/admin";
+import { EXTRA_ROWS_FROM, type Role, SETUP_STEPS, type SetupStep, type Shell, staffKeyPage, type StaffWithKey } from "@endpaper/admin";
 
 export interface Outcome {
   /** What the API returns. */
@@ -26,10 +27,14 @@ export interface Outcome {
   notice: string;
   /** The API's status, when not 200. */
   status?: number;
+  /** Shown in place of `next`, for something that may be seen only once. */
+  page?: (shell: Shell) => string;
 }
 type Input = Record<string, unknown>;
 export interface Action {
   path: string;
+  /** The least role that may do this. Left out, only the owner may, so a new action is never open by accident. */
+  access?: Role;
   run(ctx: TenantContext, params: Params, input: Input): Promise<Outcome> | Outcome;
   /** Work on an admin form before it is read, saving nothing. */
   prepare?: (ctx: TenantContext, values: Record<string, string>) => PreparedForm;
@@ -150,26 +155,35 @@ function setupStep(params: Params): SetupStep {
   return step;
 }
 
+/** The key is on this one page and in no cookie, address or log. */
+const withKey = (made: StaffWithKey, status: number): Outcome =>
+  ({ ...done(made, `/admin/staff/${made.staff.id}`, `${made.staff.name} has a new sign-in key.`), status, page: (shell) => staffKeyPage(shell, made) });
+
+const lastNumbers = (tree: FormTree): Input => ({
+  last_control_numbers: Object.fromEntries(Object.entries(typeof tree.last_control === "object" && !Array.isArray(tree.last_control) ? tree.last_control : {})
+    .map(([id, value]) => [id, number(value)])),
+});
+async function sendAgain(ctx: TenantContext): Promise<Outcome> {
+  const notice = await sendNow(ctx);
+  return done({ hold: null, message: notice }, "/admin/edi", `The hold is released. ${notice}`);
+}
+
 export const ACTIONS: readonly Action[] = [
-  { path: "/edi/flush", run: async (ctx) => { const notice = await sendNow(ctx); return done({ message: notice }, "/admin/edi", notice); } },
+  { path: "/edi/flush", access: "manager", run: async (ctx) => { const notice = await sendNow(ctx); return done({ message: notice }, "/admin/edi", notice); } },
   {
-    path: "/edi/hold", run: (ctx, _params, input) => {
+    path: "/edi/hold", access: "associate", run: (ctx, _params, input) => {
       placeSendHold(ctx, { reason: input.reason === "restore" ? "restore" : "operator", note: text(input.note) });
       return done(getSendHold(ctx), "/admin/edi", "Sending is on hold.");
     },
   },
-  {
-    path: "/edi/hold/release",
-    form: (tree) => ({
-      last_control_numbers: Object.fromEntries(Object.entries(typeof tree.last_control === "object" && !Array.isArray(tree.last_control) ? tree.last_control : {})
-        .map(([id, value]) => [id, number(value)])),
-    }),
-    run: async (ctx, _params, input) => {
-      releaseSendHold(ctx, input);
-      const notice = await sendNow(ctx);
-      return done({ hold: null, message: notice }, "/admin/edi", `The hold is released. ${notice}`);
-    },
-  },
+  { path: "/edi/hold/release", access: "manager", form: lastNumbers, run: (ctx, _params, input) => { releaseSendHold(ctx, input); return sendAgain(ctx); } },
+  { path: "/edi/restore-hold/release", form: lastNumbers, run: (ctx, _params, input) => { releaseRestoreHold(ctx, input); return sendAgain(ctx); } },
+
+  { path: "/staff", run: async (ctx, _params, input) => withKey(await createStaff(ctx, input), 201) },
+  { path: "/staff/:id", run: (ctx, { id }, input) => done(updateStaff(ctx, id!, input), `/admin/staff/${id}`, "Saved.") },
+  { path: "/staff/:id/reset-key", run: async (ctx, { id }) => withKey(await resetStaffKey(ctx, id!), 200) },
+  { path: "/staff/:id/deactivate", run: async (ctx, { id }) => { const saved = await setStaffActive(ctx, id!, false); return done(saved, `/admin/staff/${id}`, `${saved.name} is signed out and can no longer sign in.`); } },
+  { path: "/staff/:id/activate", run: async (ctx, { id }) => { const saved = await setStaffActive(ctx, id!, true); return done(saved, `/admin/staff/${id}`, `${saved.name} is active again. Issue a new key so they can sign in.`); } },
 
   { path: "/edi/partners/new", form: partnerInput, run: async (ctx, _params, input) => { const made = await createPartner(ctx, input); return done(made, `/admin/edi/partners/${made.id}`, `${made.name} is saved. Activate it when you are ready to send.`); } },
   { path: "/edi/partners/:id", form: partnerInput, run: async (ctx, { id }, input) => { const saved = await updatePartner(ctx, id!, input); return done(saved, `/admin/edi/partners/${id}`, "Saved."); } },
@@ -177,7 +191,7 @@ export const ACTIONS: readonly Action[] = [
   { path: "/edi/partners/:id/activate", run: async (ctx, { id }) => done(await activatePartner(ctx, id!), `/admin/edi/partners/${id}`, "This supplier is active.") },
   { path: "/edi/partners/:id/pause", run: async (ctx, { id }) => done(await pausePartner(ctx, id!), `/admin/edi/partners/${id}`, "This supplier is paused. Nothing will be sent to it.") },
   {
-    path: "/edi/partners/:id/poll", run: async (ctx, { id }) => {
+    path: "/edi/partners/:id/poll", access: "manager", run: async (ctx, { id }) => {
       const result = await pollPartner(ctx, id!);
       const problems = result.errors.length ? ` ${plural(result.errors.length, "problem", "problems")}: ${result.errors[0]}` : "";
       const sent = getSendHold(ctx) ? "" : await flushOutbound(ctx).then(() => "");
@@ -185,46 +199,46 @@ export const ACTIONS: readonly Action[] = [
     },
   },
 
-  { path: "/edi/orders/new", prepare: prepareOrderForm, form: orderInput, formErrors: orderErrors, run: (ctx, _params, input) => { const order = createOrder(ctx, input); return done(order, `/admin/edi/orders/${order.id}`, `${order.po_number} is saved as a draft.`); } },
-  { path: "/edi/orders/preview", run: (ctx, _params, input) => done(previewOrder(ctx, input), "/admin/edi/orders/new", "Nothing was saved.") },
+  { path: "/edi/orders/new", access: "associate", prepare: prepareOrderForm, form: orderInput, formErrors: orderErrors, run: (ctx, _params, input) => { const order = createOrder(ctx, input); return done(order, `/admin/edi/orders/${order.id}`, `${order.po_number} is saved as a draft.`); } },
+  { path: "/edi/orders/preview", access: "associate", run: (ctx, _params, input) => done(previewOrder(ctx, input), "/admin/edi/orders/new", "Nothing was saved.") },
   {
-    path: "/edi/orders/freeze", form: (tree) => ({ partner_id: tree.partner_id, order_ids: list(tree.order_ids) }),
+    path: "/edi/orders/freeze", access: "manager", form: (tree) => ({ partner_id: tree.partner_id, order_ids: list(tree.order_ids) }),
     run: async (ctx, _params, input) => {
       const made = await freezeOrders(ctx, { partner_id: text(input.partner_id), order_ids: list(input.order_ids) });
       return done({ items: made }, made.length === 1 ? `/admin/edi/outbound/${made[0]!.id}` : "/admin/edi/outbound", "Ready to send. Check it, then release it.");
     },
   },
-  { path: "/edi/orders/:id/edit", prepare: prepareOrderForm, form: orderInput, formErrors: orderErrors, run: (ctx, { id }, input) => done(updateOrder(ctx, id!, input), `/admin/edi/orders/${id}`, "Saved.") },
-  { path: "/edi/orders/:id/delete", run: (ctx, { id }) => { deleteOrder(ctx, id!); return done(null, "/admin/edi/orders", "The draft is deleted."); } },
-  { path: "/edi/orders/:id/reopen", run: (ctx, { id }) => done(reopenRejected(ctx, id!), `/admin/edi/orders/${id}`, "The order is a draft again.") },
+  { path: "/edi/orders/:id/edit", access: "associate", prepare: prepareOrderForm, form: orderInput, formErrors: orderErrors, run: (ctx, { id }, input) => done(updateOrder(ctx, id!, input), `/admin/edi/orders/${id}`, "Saved.") },
+  { path: "/edi/orders/:id/delete", access: "associate", run: (ctx, { id }) => { deleteOrder(ctx, id!); return done(null, "/admin/edi/orders", "The draft is deleted."); } },
+  { path: "/edi/orders/:id/reopen", access: "manager", run: (ctx, { id }) => done(reopenRejected(ctx, id!), `/admin/edi/orders/${id}`, "The order is a draft again.") },
 
   {
-    path: "/edi/outbound/:id/release", run: async (ctx, { id }) => {
+    path: "/edi/outbound/:id/release", access: "manager", run: async (ctx, { id }) => {
       const released = await releaseOutbound(ctx, id!);
       const notice = released.status === "manual" ? "Download the file, upload it to the supplier, then mark it delivered." : await sendNow(ctx);
       return done(released, `/admin/edi/outbound/${id}`, notice);
     },
   },
-  { path: "/edi/outbound/:id/cancel", run: async (ctx, { id }) => done(await cancelOutbound(ctx, id!), `/admin/edi/outbound/${id}`, "Cancelled. Its orders are drafts again.") },
-  { path: "/edi/outbound/:id/retry", run: async (ctx, { id }) => { const row = await retryOutbound(ctx, id!); return done(row, `/admin/edi/outbound/${id}`, await sendNow(ctx)); } },
-  { path: "/edi/outbound/:id/delivered", run: async (ctx, { id }) => done(await markDelivered(ctx, id!), `/admin/edi/outbound/${id}`, "Marked as delivered.") },
+  { path: "/edi/outbound/:id/cancel", access: "manager", run: async (ctx, { id }) => done(await cancelOutbound(ctx, id!), `/admin/edi/outbound/${id}`, "Cancelled. Its orders are drafts again.") },
+  { path: "/edi/outbound/:id/retry", access: "manager", run: async (ctx, { id }) => { const row = await retryOutbound(ctx, id!); return done(row, `/admin/edi/outbound/${id}`, await sendNow(ctx)); } },
+  { path: "/edi/outbound/:id/delivered", access: "manager", run: async (ctx, { id }) => done(await markDelivered(ctx, id!), `/admin/edi/outbound/${id}`, "Marked as delivered.") },
   {
-    path: "/edi/outbound/:id/resolve", run: async (ctx, { id }, input) => {
+    path: "/edi/outbound/:id/resolve", access: "manager", run: async (ctx, { id }, input) => {
       if (input.outcome !== "delivered" && input.outcome !== "resend") throw new AppError(400, "bad_outcome", "Choose whether the supplier has the file or it should be sent again.");
       const row = await resolveUnknown(ctx, id!, input.outcome);
       return done(row, `/admin/edi/outbound/${id}`, input.outcome === "resend" ? await sendNow(ctx) : "Marked as delivered.");
     },
   },
 
-  { path: "/edi/files/:id/reprocess", run: async (ctx, { id }) => done(await reprocessFile(ctx, id!), `/admin/edi/files/${id}`, "The file was read again.") },
-  { path: "/edi/files/:id/dismiss", run: async (ctx, { id }) => { await dismissFile(ctx, id!); return done(null, `/admin/edi/files/${id}`, "The file is set aside."); } },
-  { path: "/edi/transactions/:id/apply", run: async (ctx, { id }) => { await applyHeld(ctx, id!); return done(null, "/admin/edi/inbound", "The document is applied."); } },
-  { path: "/edi/transactions/:id/dismiss", run: async (ctx, { id }) => { await dismissTransaction(ctx, id!); return done(null, "/admin/edi/inbound", "The document is set aside."); } },
-  { path: "/edi/acks/:id/send", run: async (ctx, { id }) => { const row = await queueAck(ctx, id!); return done(row, `/admin/edi/outbound/${row.id}`, await sendNow(ctx)); } },
-  { path: "/edi/acks/:id/waive", run: async (ctx, { id }) => { await waiveObligation(ctx, id!); return done(null, "/admin/edi", "No receipt will be sent."); } },
+  { path: "/edi/files/:id/reprocess", access: "manager", run: async (ctx, { id }) => done(await reprocessFile(ctx, id!), `/admin/edi/files/${id}`, "The file was read again.") },
+  { path: "/edi/files/:id/dismiss", access: "manager", run: async (ctx, { id }) => { await dismissFile(ctx, id!); return done(null, `/admin/edi/files/${id}`, "The file is set aside."); } },
+  { path: "/edi/transactions/:id/apply", access: "manager", run: async (ctx, { id }) => { await applyHeld(ctx, id!); return done(null, "/admin/edi/inbound", "The document is applied."); } },
+  { path: "/edi/transactions/:id/dismiss", access: "manager", run: async (ctx, { id }) => { await dismissTransaction(ctx, id!); return done(null, "/admin/edi/inbound", "The document is set aside."); } },
+  { path: "/edi/acks/:id/send", access: "manager", run: async (ctx, { id }) => { const row = await queueAck(ctx, id!); return done(row, `/admin/edi/outbound/${row.id}`, await sendNow(ctx)); } },
+  { path: "/edi/acks/:id/waive", access: "manager", run: async (ctx, { id }) => { await waiveObligation(ctx, id!); return done(null, "/admin/edi", "No receipt will be sent."); } },
 
   {
-    path: "/receiving", form: countInput, formErrors: countErrors, onConflict: "/admin/receiving",
+    path: "/receiving", access: "associate", form: countInput, formErrors: countErrors, onConflict: "/admin/receiving",
     run: (ctx, _params, input) => {
       const result = receiveCount(ctx, input);
       const { id, unit_count } = result.receipt;
@@ -235,8 +249,8 @@ export const ACTIONS: readonly Action[] = [
   },
 
   { path: "/import/apply", run: async (ctx, _params, input) => done(await applyImport(ctx, input), "/admin/setup/catalogue", "The import is applied.") },
-  { path: "/catalogue/tax-class", run: (ctx, _params, input) => done(setTaxClass(ctx, input), "/admin/setup/catalogue", "The tax class is saved.") },
-  { path: "/shop/orders/:id/close", run: (ctx, { id }, input) => { const order = closeShopOrder(ctx, id!, input.outcome); return done(order, "/admin/shop/orders", `${order.reference} is ${order.status}.`); } },
+  { path: "/catalogue/tax-class", access: "manager", run: (ctx, _params, input) => done(setTaxClass(ctx, input), "/admin/setup/catalogue", "The tax class is saved.") },
+  { path: "/shop/orders/:id/close", access: "associate", run: (ctx, { id }, input) => { const order = closeShopOrder(ctx, id!, input.outcome); return done(order, "/admin/shop/orders", `${order.reference} is ${order.status}.`); } },
 
   {
     path: "/books/journal/file",

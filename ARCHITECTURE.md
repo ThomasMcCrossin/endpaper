@@ -49,7 +49,7 @@ One file can carry several transaction sets under a single ISA/GS envelope. `sta
 
 ## Sending and receiving EDI
 
-An order becomes a file once: freezing fixes its bytes and control numbers, and a person releases it. A send that may have arrived is never repeated without a person, because a repeated 850 is a second order. A hold stops all sending, and one placed after restoring a backup is released only with the last control number each partner saw.
+An order becomes a file once: freezing fixes its bytes and control numbers, and a person releases it. A send that may have arrived is never repeated without a person, because a repeated 850 is a second order. A hold stops all sending, and restoring a backup places one that only an owner can release, with the last control number each partner saw.
 
 Every inbound file is stored before it is parsed. Each transaction is then filed against its order, or held with a reason. The worker keeps ordered, confirmed, shipped and billed quantities per line and lists where they differ.
 
