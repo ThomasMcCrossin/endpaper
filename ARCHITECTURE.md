@@ -21,6 +21,9 @@ The build is not locked to the runtime: every domain package is plain TypeScript
 - `packages/contracts` (`@endpaper/contracts`) — interfaces and schemas for payments, email, shipping, catalogue feeds, optional AI and accounting export. Depends only on `zod`.
 - `packages/worker` (`@endpaper/worker`) — the Cloudflare Worker: hostname routing, the operator API, `BusinessDO` with its schema, the EDI control plane and the setup wizard.
 - `apps/admin` (`@endpaper/admin`) — the admin screens as pure functions from data to HTML, and the types they share with the worker's JSON API.
+- `packages/storefront` (`@endpaper/storefront`) — a `fetch(request)` handler that renders the public shop. Store data and order submission come through the `StorefrontSource` and `OrderPort` interfaces. Depends on `domain`.
+- `packages/pos` (`@endpaper/pos`) — the browser till: IndexedDB sale queue, service worker and sync. Its README defines the two server endpoints and the idempotency rules they must follow. Depends on `domain` and the ISBN helpers in `edi`.
+- `packages/migration` (`@endpaper/migration`) — CSV parsing, validation and import planning. Writing goes through an `ImportSink` that the runtime supplies. Depends on `domain` and the ISBN helpers in `edi`.
 - Future: `packages/onix` (ONIX 3.x metadata ingestion).
 
 Packages depend on pure shared primitives rather than on each other's internals or on a web framework.

@@ -1,0 +1,27 @@
+{
+  "name": "@endpaper/pos",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "description": "Offline-first point of sale: scanner input, cash rounding, durable sale queue and idempotent sync",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "node build.mjs",
+    "dev": "tsx dev/server.ts"
+  },
+  "dependencies": {
+    "@endpaper/domain": "0.1.0",
+    "@endpaper/edi": "0.1.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0",
+    "vitest": "^3.2.0",
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.28.0",
+    "fake-indexeddb": "^6.2.0"
+  }
+}

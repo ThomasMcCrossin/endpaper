@@ -1,0 +1,361 @@
+import { parseCatalogue, searchWords, type CatalogueItem, type CatalogueSnapshot } from "./catalogue.ts";
+import {
+  buildSale,
+  emptyCart,
+  type Cart,
+  type SaleDocument,
+  type SaleError,
+  type StoreProfile,
+} from "./sale.ts";
+import type { ScanResult } from "./scan.ts";
+
+export const DB_NAME = "endpaper-pos";
+
+export type Migration = (db: IDBDatabase, tx: IDBTransaction) => void;
+
+/** One entry per schema version, applied in order. Append only. */
+export const MIGRATIONS: readonly Migration[] = [
+  (db) => {
+    db.createObjectStore("meta");
+    db.createObjectStore("cart");
+    db.createObjectStore("sales", { keyPath: "sale_id" });
+    const outbox = db.createObjectStore("outbox", { keyPath: "sale_id" });
+    outbox.createIndex("state_seq", ["state", "seq"]);
+    outbox.createIndex("seq", "seq");
+    const items = db.createObjectStore("items", { keyPath: "sku" });
+    items.createIndex("isbn", "isbn");
+    items.createIndex("barcode", "barcode");
+    items.createIndex("words", "words", { multiEntry: true });
+  },
+];
+
+export interface OutboxEntry {
+  sale_id: string;
+  seq: number;
+  receipt_number: string;
+  state: "pending" | "parked" | "synced";
+  attempts: number;
+  next_attempt_at: number;
+  synced_at: number | null;
+  /** Why the last try failed or why the sale is parked. */
+  problem: string | null;
+}
+
+export interface StoredSale extends OutboxEntry {
+  /** The exact bytes to send. Never rebuilt. */
+  body: string;
+}
+
+export interface SyncState {
+  /** No request before this time, from a Retry-After. */
+  hold_until: number;
+  blocked: "sign_in" | "unreachable" | null;
+}
+
+export type CompleteResult =
+  | { ok: true; sale: SaleDocument }
+  | { ok: false; error: SaleError | { kind: "cart_changed" | "no_catalogue" } | { kind: "not_saved"; reason: string } };
+
+export interface OpenCart {
+  cart: Cart;
+  /** Goes up with every saved change, so a stale tab cannot complete a sale it is not showing. */
+  rev: number;
+}
+
+export interface StoreOptions {
+  factory?: IDBFactory;
+  name?: string;
+  migrations?: readonly Migration[];
+  /** Runs after a sale's writes are queued and before commit. Tests use it to force failures. */
+  beforeSaleCommit?: (tx: IDBTransaction) => void;
+}
+
+function request<T>(req: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function finished(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error ?? new DOMException("The transaction was aborted", "AbortError"));
+  });
+}
+
+function open(options: StoreOptions): Promise<IDBDatabase> {
+  const factory = options.factory ?? indexedDB;
+  const migrations = options.migrations ?? MIGRATIONS;
+  return new Promise((resolve, reject) => {
+    const req = factory.open(options.name ?? DB_NAME, migrations.length);
+    req.onupgradeneeded = (event) => {
+      for (const migrate of migrations.slice(event.oldVersion)) migrate(req.result, req.transaction!);
+    };
+    req.onsuccess = () => {
+      // Let a newer tab upgrade instead of blocking it.
+      req.result.onversionchange = () => req.result.close();
+      resolve(req.result);
+    };
+    req.onerror = () => reject(req.error);
+  });
+}
+
+function newRegisterId(): string {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  return Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) => alphabet[b % alphabet.length]).join("");
+}
+
+export async function requestPersistence(storage: StorageManager | undefined): Promise<boolean> {
+  try {
+    return (await storage?.persist?.()) === true;
+  } catch {
+    return false;
+  }
+}
+
+export async function openStore(options: StoreOptions = {}) {
+  const db = await open(options);
+
+  /** Runs `work` in one transaction and resolves only after it has committed. */
+  async function transact<T>(
+    stores: string[],
+    mode: IDBTransactionMode,
+    work: (tx: IDBTransaction) => Promise<T>,
+  ): Promise<T> {
+    const tx = db.transaction(stores, mode, mode === "readwrite" ? { durability: "strict" } : {});
+    const done = finished(tx);
+    done.catch(() => {});
+    let value: T;
+    try {
+      value = await work(tx);
+    } catch (error) {
+      try {
+        tx.abort();
+      } catch {
+        // Already aborted by the failing request.
+      }
+      throw error;
+    }
+    await done;
+    return value;
+  }
+
+  const readCart = async (tx: IDBTransaction): Promise<OpenCart> =>
+    ((await request(tx.objectStore("cart").get("open"))) as OpenCart | undefined) ?? {
+      cart: emptyCart(),
+      rev: 0,
+    };
+
+  const getMeta = <T>(tx: IDBTransaction, key: string) =>
+    request(tx.objectStore("meta").get(key)) as Promise<T | undefined>;
+
+  return {
+    close: () => db.close(),
+
+    loadCart: () => transact(["cart"], "readonly", readCart),
+
+    updateCart(change: (cart: Cart) => Cart): Promise<OpenCart> {
+      return transact(["cart"], "readwrite", async (tx) => {
+        const current = await readCart(tx);
+        const next = { cart: change(current.cart), rev: current.rev + 1 };
+        tx.objectStore("cart").put(next, "open");
+        return next;
+      });
+    },
+
+    /** Writes the sale, its outbox entry, the receipt number and the cleared cart together. */
+    async completeSale(input: { rev: number; sale_id: string; sold_at: Date }): Promise<CompleteResult> {
+      try {
+        return await transact(
+          ["cart", "sales", "outbox", "meta"],
+          "readwrite",
+          async (tx): Promise<CompleteResult> => {
+            const current = await readCart(tx);
+            if (current.rev !== input.rev) return { ok: false, error: { kind: "cart_changed" } };
+            const profile = await getMeta<StoreProfile>(tx, "profile");
+            if (!profile) return { ok: false, error: { kind: "no_catalogue" } };
+            const register = (await getMeta<string>(tx, "register")) ?? newRegisterId();
+            const seq = ((await getMeta<number>(tx, "seq")) ?? 0) + 1;
+            const built = buildSale(current.cart, {
+              sale_id: input.sale_id,
+              register_id: register,
+              receipt_number: `${register}-${String(seq).padStart(6, "0")}`,
+              sold_at: input.sold_at,
+              store: profile,
+            });
+            if (!built.ok) return built;
+            const entry: OutboxEntry = {
+              sale_id: input.sale_id,
+              seq,
+              receipt_number: built.sale.receipt_number,
+              state: "pending",
+              attempts: 0,
+              next_attempt_at: 0,
+              synced_at: null,
+              problem: null,
+            };
+            tx.objectStore("sales").add({ sale_id: input.sale_id, body: JSON.stringify(built.sale) });
+            tx.objectStore("outbox").add(entry);
+            tx.objectStore("meta").put(register, "register");
+            tx.objectStore("meta").put(seq, "seq");
+            tx.objectStore("cart").put({ cart: emptyCart(), rev: current.rev + 1 }, "open");
+            options.beforeSaleCommit?.(tx);
+            return { ok: true, sale: built.sale };
+          },
+        );
+      } catch (error) {
+        const name = error instanceof Error || error instanceof DOMException ? error.name : "";
+        const reason = name === "QuotaExceededError" ? "The device is out of storage." : "The device could not write it.";
+        return { ok: false, error: { kind: "not_saved", reason } };
+      }
+    },
+
+    /** Oldest first. */
+    outbox(state: OutboxEntry["state"]): Promise<OutboxEntry[]> {
+      return transact(["outbox"], "readonly", (tx) =>
+        request(
+          tx.objectStore("outbox").index("state_seq").getAll(IDBKeyRange.bound([state, 0], [state, Infinity])),
+        ),
+      );
+    },
+
+    getSale(sale_id: string): Promise<StoredSale | undefined> {
+      return transact(["sales", "outbox"], "readonly", async (tx) => {
+        const entry: OutboxEntry | undefined = await request(tx.objectStore("outbox").get(sale_id));
+        const sale: { body: string } | undefined = await request(tx.objectStore("sales").get(sale_id));
+        return entry && sale ? { ...entry, body: sale.body } : undefined;
+      });
+    },
+
+    /** Newest first, for reprints. */
+    recentSales(limit: number): Promise<OutboxEntry[]> {
+      return transact(["outbox"], "readonly", (tx) => {
+        const found: OutboxEntry[] = [];
+        const cursor = tx.objectStore("outbox").index("seq").openCursor(null, "prev");
+        return new Promise((resolve, reject) => {
+          cursor.onerror = () => reject(cursor.error);
+          cursor.onsuccess = () => {
+            const at = cursor.result;
+            if (!at || found.length >= limit) return resolve(found);
+            found.push(at.value as OutboxEntry);
+            at.continue();
+          };
+        });
+      });
+    },
+
+    /** Changes an entry only while it is still pending, so a late failure cannot undo an acknowledgement. */
+    updatePending(sale_id: string, change: Partial<OutboxEntry>): Promise<void> {
+      return transact(["outbox"], "readwrite", async (tx) => {
+        const entry: OutboxEntry | undefined = await request(tx.objectStore("outbox").get(sale_id));
+        if (entry?.state === "pending") tx.objectStore("outbox").put({ ...entry, ...change });
+      });
+    },
+
+    /** An acknowledgement wins over a park made by another tab. */
+    markSynced(sale_id: string, at: number): Promise<void> {
+      return transact(["outbox"], "readwrite", async (tx) => {
+        const entry: OutboxEntry | undefined = await request(tx.objectStore("outbox").get(sale_id));
+        if (entry && entry.state !== "synced") {
+          tx.objectStore("outbox").put({ ...entry, state: "synced", synced_at: at, problem: null });
+        }
+      });
+    },
+
+    /** Puts a parked sale back in the queue, with the same bytes and key. */
+    requeue(sale_id: string): Promise<void> {
+      return transact(["outbox"], "readwrite", async (tx) => {
+        const entry: OutboxEntry | undefined = await request(tx.objectStore("outbox").get(sale_id));
+        if (entry?.state === "parked") {
+          tx.objectStore("outbox").put({ ...entry, state: "pending", attempts: 0, next_attempt_at: 0 });
+        }
+      });
+    },
+
+    /** Removes acknowledged sales synced before `before`. Nothing else is ever deleted. */
+    prune(before: number): Promise<number> {
+      return transact(["outbox", "sales"], "readwrite", async (tx) => {
+        const synced: OutboxEntry[] = await request(
+          tx.objectStore("outbox").index("state_seq").getAll(IDBKeyRange.bound(["synced", 0], ["synced", Infinity])),
+        );
+        const old = synced.filter((entry) => entry.synced_at !== null && entry.synced_at < before);
+        for (const entry of old) {
+          tx.objectStore("outbox").delete(entry.sale_id);
+          tx.objectStore("sales").delete(entry.sale_id);
+        }
+        return old.length;
+      });
+    },
+
+    syncState(): Promise<SyncState> {
+      return transact(["meta"], "readonly", async (tx) =>
+        (await getMeta<SyncState>(tx, "sync")) ?? { hold_until: 0, blocked: null },
+      );
+    },
+
+    setSyncState(state: SyncState): Promise<void> {
+      return transact(["meta"], "readwrite", async (tx) => {
+        tx.objectStore("meta").put(state, "sync");
+      });
+    },
+
+    /** All or nothing: any failure leaves the previous catalogue as it was. */
+    async replaceCatalogue(download: CatalogueSnapshot): Promise<void> {
+      // Validates and normalizes codes, so lookups match what parseScan returns.
+      const snapshot = parseCatalogue(download);
+      return transact(["items", "meta"], "readwrite", async (tx) => {
+        const items = tx.objectStore("items");
+        items.clear();
+        for (const item of snapshot.items) {
+          items.add({ ...item, words: searchWords(`${item.title} ${item.author ?? ""}`) });
+        }
+        tx.objectStore("meta").put(snapshot.store, "profile");
+        tx.objectStore("meta").put(snapshot.generated_at, "catalogue_at");
+      });
+    },
+
+    profile: () => transact(["meta"], "readonly", (tx) => getMeta<StoreProfile>(tx, "profile")),
+
+    findByCode(scan: ScanResult): Promise<CatalogueItem[]> {
+      return transact(["items"], "readonly", async (tx) => {
+        const items = tx.objectStore("items");
+        if (scan.kind === "isbn") return request(items.index("isbn").getAll(scan.isbn, 10));
+        if (scan.kind === "ean") return request(items.index("barcode").getAll(scan.ean, 10));
+        if (scan.kind === "sku") return request(items.getAll(scan.sku, 1));
+        return [];
+      });
+    },
+
+    /** Every query word must start a title or author word. Reads at most `scan` index rows. */
+    search(query: string, limit = 20, scan = 2000): Promise<CatalogueItem[]> {
+      const words = searchWords(query);
+      // The longest word is the most selective one to walk.
+      const lead = [...words].sort((a, b) => b.length - a.length)[0];
+      if (lead === undefined) return Promise.resolve([]);
+      return transact(["items"], "readonly", (tx) => {
+        const found = new Map<string, CatalogueItem>();
+        let read = 0;
+        const cursor = tx
+          .objectStore("items")
+          .index("words")
+          .openCursor(IDBKeyRange.bound(lead, `${lead}\uffff`));
+        return new Promise<CatalogueItem[]>((resolve, reject) => {
+          cursor.onerror = () => reject(cursor.error);
+          cursor.onsuccess = () => {
+            const at = cursor.result;
+            if (!at || found.size >= limit || read >= scan) return resolve([...found.values()]);
+            read += 1;
+            const item = at.value as CatalogueItem & { words: string[] };
+            if (words.every((word) => item.words.some((have) => have.startsWith(word)))) {
+              found.set(item.sku, item);
+            }
+            at.continue();
+          };
+        });
+      });
+    },
+  };
+}
+
+export type PosStore = Awaited<ReturnType<typeof openStore>>;

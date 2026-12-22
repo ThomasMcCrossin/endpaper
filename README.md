@@ -21,6 +21,9 @@ The Canadian book trade runs on standards, not proprietary APIs. Endpaper treats
 - `packages/edi` (`@endpaper/edi`): the EDI foundation described below, a pure TypeScript package with no runtime dependencies
 - [`packages/worker`](./packages/worker/README.md) (`@endpaper/worker`): the server, a Cloudflare Worker with one private database per bookstore, the EDI control plane and the setup wizard
 - [`apps/admin`](./apps/admin/README.md) (`@endpaper/admin`): the admin screens
+- [`packages/storefront`](./packages/storefront/README.md) (`@endpaper/storefront`): server-rendered shop in English and French that works without JavaScript
+- [`packages/pos`](./packages/pos/README.md) (`@endpaper/pos`): installable till that keeps selling offline and sends each sale once
+- [`packages/migration`](./packages/migration/README.md) (`@endpaper/migration`): dry-run importer for catalogue, stock, customer and store-credit CSV files
 
 ## `@endpaper/edi`
 

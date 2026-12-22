@@ -90,10 +90,24 @@ function poReferences(document: StagedDocument): string[] {
   return [...new Set(named.filter((value) => value !== ""))];
 }
 
-function groupSyntaxErrors(findings: readonly X12Finding[], group: X12Group): string[] {
+type LocatedFinding = X12Finding & { offset: number };
+
+/** The findings inside [start, end), by binary search so a damaged file is not scanned once per span. */
+function findingsWithin(sorted: readonly LocatedFinding[], start: number, end: number): LocatedFinding[] {
+  let low = 0, high = sorted.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (sorted[mid].offset < start) low = mid + 1;
+    else high = mid;
+  }
+  const found: LocatedFinding[] = [];
+  for (let i = low; i < sorted.length && sorted[i].offset < end; i++) found.push(sorted[i]);
+  return found;
+}
+
+function groupSyntaxErrors(findings: readonly LocatedFinding[]): string[] {
   const codes: string[] = [];
   for (const finding of findings) {
-    if (finding.offset === null || finding.offset < group.start || finding.offset >= group.end) continue;
     const code = finding.code === "GE02" ? "4"
       : finding.code === "GE01" ? "5"
       : finding.code === "GS06" || finding.code === "DUPLICATE_GS06" ? "6" : null;
@@ -124,23 +138,24 @@ export function stageInterchanges(bytes: Uint8Array): StagedFile {
 
   const groups: StagedGroup[] = [];
   const transactions: StagedTransaction[] = [];
+  const located = parsed.findings.filter((f): f is LocatedFinding => f.offset !== null).sort((a, b) => a.offset - b.offset);
   for (const interchange of parsed.interchanges) {
+    const controlUses = new Map<string, number>();
+    for (const group of interchange.groups) controlUses.set(group.gs06, (controlUses.get(group.gs06) ?? 0) + 1);
     for (const group of interchange.groups) {
-      const groupErrors = groupSyntaxErrors(parsed.findings, group);
+      const inGroup = findingsWithin(located, group.start, group.end);
+      const groupErrors = groupSyntaxErrors(inGroup);
       // The parser reports only the repeat, but a 997 could not say which of the two it answers.
-      if (interchange.groups.some((other) => other !== group && other.gs06 === group.gs06) && !groupErrors.includes("6")) groupErrors.push("6");
+      if (controlUses.get(group.gs06)! > 1 && !groupErrors.includes("6")) groupErrors.push("6");
       const duplicateSt02 = new Set<string>();
-      for (const finding of parsed.findings) {
-        if (finding.code !== "DUPLICATE_ST02" || finding.offset === null || finding.offset < group.start || finding.offset >= group.end) continue;
-        const repeated = group.transactions.find((tx) => finding.offset! >= tx.start && finding.offset! < tx.end);
-        if (repeated) duplicateSt02.add(repeated.st02);
+      for (const tx of group.transactions) {
+        if (findingsWithin(inGroup, tx.start, tx.end).some((finding) => finding.code === "DUPLICATE_ST02")) duplicateSt02.add(tx.st02);
       }
       const stagedTransactions: StagedTransaction[] = [];
       for (const tx of group.transactions) {
         const codes: string[] = [];
         const add = (code: string) => { if (!codes.includes(code)) codes.push(code); };
-        for (const finding of parsed.findings) {
-          if (finding.offset === null || finding.offset < tx.start || finding.offset >= tx.end) continue;
+        for (const finding of findingsWithin(inGroup, tx.start, tx.end)) {
           if (finding.code === "SE02") add("3");
           else if (finding.code === "SE01") add("4");
           else if (finding.code === "ST02") add("7");
@@ -209,6 +224,12 @@ export function acknowledgeGroup(
   }
 
   const seen = new Set<string>();
+  const byControl = new Map<string, StagedTransaction[]>();
+  for (const tx of staged.transactions) {
+    const same = byControl.get(tx.st02);
+    if (same) same.push(tx);
+    else byControl.set(tx.st02, [tx]);
+  }
   const transactions: AckTransaction[] = [];
   let accepted = 0;
   for (const tx of staged.transactions) {
@@ -216,7 +237,7 @@ export function acknowledgeGroup(
     if (!/^\d{4,9}$/.test(tx.st02) || !/^\d{3}$/.test(tx.st01)) continue;
     if (seen.has(tx.st02)) continue;
     seen.add(tx.st02);
-    const same = staged.transactions.filter((other) => other.st02 === tx.st02);
+    const same = byControl.get(tx.st02)!;
     const rejection = rejections?.get(tx.st02);
     const syntax_errors = [...new Set([
       ...same.flatMap((other) => other.syntax_errors),
@@ -327,8 +348,10 @@ export function correlate997(
   if (value.counts && !complete)
     issues.push(`AK9 included count ${value.counts.included} and received count ${value.counts.received} do not fit the ${count} sent transactions.`);
   const details = new Map<string, AckTransaction>();
+  const sentByControl = new Map<string, SentGroup["transactions"][number]>();
+  for (const tx of matched.transactions) if (!sentByControl.has(tx.st02)) sentByControl.set(tx.st02, tx);
   for (const detail of value.transactions) {
-    const target = matched.transactions.find((tx) => tx.st02 === detail.st02);
+    const target = sentByControl.get(detail.st02);
     if (!target) {
       issues.push(`AK2 names transaction ${detail.st01} ${detail.st02}, which was not sent.`);
       continue;
@@ -340,6 +363,7 @@ export function correlate997(
     details.set(detail.st02, detail);
   }
   const groupSpeaksForAll = complete && details.size === value.transactions.length;
+  const someDetailErrs = [...details.values()].some((detail) => detail.result === "E");
   const transactions = matched.transactions.map((tx) => {
     const detail = details.get(tx.st02);
     let status: SentStatus;
@@ -350,7 +374,7 @@ export function correlate997(
     } else if (!groupSpeaksForAll) status = "unreported";
     else if (value.result === "A") status = "accepted";
     // E accepts every transaction; the errors belong to the ones it names, or else to all of them.
-    else if (value.result === "E") status = !value.syntax_errors.length && [...details.values()].some((detail) => detail.result === "E") ? "accepted" : "errors";
+    else if (value.result === "E") status = !value.syntax_errors.length && someDetailErrs ? "accepted" : "errors";
     else if (value.status === "rejected") status = "rejected";
     else status = "unreported";
     return { st01: tx.st01, st02: tx.st02, status, syntax_errors: detail?.syntax_errors ?? [] };
