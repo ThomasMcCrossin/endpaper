@@ -1,0 +1,259 @@
+// One store's HTTP surface: sign-in, the JSON API and the admin pages. Runs inside the store's own
+// Durable Object, so nothing here can name another store.
+import {
+  ADMIN_CSS, ADMIN_JS, brandCss, closedStorePage, errorPage, filePage, type FormState, inboundPage, invoicesPage, loginPage,
+  orderFormPage, orderPage, ordersPage, outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage,
+  SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage,
+} from "@endpaper/admin";
+import { assertSameOrigin, authenticate, clearedCookie, sessionCookie, sessionToken, signIn, signOut } from "../auth.ts";
+import { MAX_X12_BYTES } from "@endpaper/edi";
+import type { TenantContext } from "../context.ts";
+import { MAX_PAGE, type PageRequest, readSetting } from "../db/store.ts";
+import { attention, overview } from "../edi/attention.ts";
+import { fileBytes, getFile, ingestFile, listFiles } from "../edi/inbound.ts";
+import { inspectX12 } from "../edi/inspector.ts";
+import { getOrder, listOrders } from "../edi/orders.ts";
+import { flushOutbound, getOutbound, listOutbound } from "../edi/outbound.ts";
+import { directory, getPartner, listPartners } from "../edi/partners.ts";
+import { findBySscc, getShipment, listInvoices, listShipments } from "../edi/receiving.ts";
+import { getSendHold } from "../edi/holds.ts";
+import { AppError, notFound } from "../errors.ts";
+import { errorJson, formTree, formValues, json, matchPath, MAX_UPLOAD_BYTES, page, type Params, readBody, readForm, readJson, seeOther } from "../http.ts";
+import { getSetup } from "../setup/steps.ts";
+import { ACTIONS, type Action, setupInput } from "./actions.ts";
+
+type Reader = (ctx: TenantContext, params: Params, url: URL) => unknown;
+
+function paging(url: URL): PageRequest {
+  const limit = url.searchParams.get("limit");
+  return { cursor: url.searchParams.get("cursor"), ...(limit ? { limit: /^\d{1,3}$/.test(limit) ? Number(limit) : MAX_PAGE + 1 } : {}) };
+}
+function orderFilter(url: URL) {
+  const pick = (name: string) => url.searchParams.get(name) || undefined;
+  return { partner_id: pick("partner_id"), status: pick("status"), exceptions: url.searchParams.has("exceptions") || undefined };
+}
+function inspect(ctx: TenantContext, fileId: string, url: URL) {
+  const read = (name: string, fallback: number) => { const v = url.searchParams.get(name); return v && /^\d{1,7}$/.test(v) ? Number(v) : fallback; };
+  return inspectX12(fileBytes(ctx, fileId).bytes, { offset: read("offset", 0), limit: Math.min(500, Math.max(1, read("limit", 200))) });
+}
+function rawFile(ctx: TenantContext, fileId: string): Response {
+  const { filename, bytes } = fileBytes(ctx, fileId);
+  const name = filename.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "interchange.edi";
+  return new Response(bytes as Uint8Array<ArrayBuffer>, { headers: { "content-type": "application/octet-stream", "content-disposition": `attachment; filename="${name}"` } });
+}
+
+const READS: readonly [string, Reader][] = [
+  ["/edi/overview", (ctx) => overview(ctx)],
+  ["/edi/partners", (ctx) => ({ items: listPartners(ctx) })],
+  ["/edi/directory", (ctx) => ({ items: directory(ctx) })],
+  ["/edi/partners/:id", (ctx, { id }) => getPartner(ctx, id!)],
+  ["/edi/orders", (ctx, _params, url) => listOrders(ctx, { ...orderFilter(url), ...paging(url) } as Parameters<typeof listOrders>[1])],
+  ["/edi/orders/:id", (ctx, { id }) => getOrder(ctx, id!)],
+  ["/edi/outbound", (ctx, _params, url) => listOutbound(ctx, paging(url))],
+  ["/edi/outbound/:id", (ctx, { id }) => getOutbound(ctx, id!)],
+  ["/edi/inbound", (ctx, _params, url) => listFiles(ctx, { direction: "inbound", ...paging(url) })],
+  ["/edi/files/:id", (ctx, { id }) => getFile(ctx, id!)],
+  ["/edi/files/:id/raw", (ctx, { id }) => rawFile(ctx, id!)],
+  ["/edi/files/:id/inspect", (ctx, { id }, url) => inspect(ctx, id!, url)],
+  ["/edi/shipments", (ctx, _params, url) => listShipments(ctx, paging(url))],
+  ["/edi/shipments/:id", (ctx, { id }) => getShipment(ctx, id!)],
+  ["/edi/sscc/:sscc", (ctx, { sscc }) => ({ items: findBySscc(ctx, sscc!) })],
+  ["/edi/invoices", (ctx, _params, url) => listInvoices(ctx, paging(url))],
+  ["/setup", (ctx) => getSetup(ctx)],
+];
+
+const NO_FORM: FormState = { values: {}, errors: {} };
+type Screen = (ctx: TenantContext, shell: Shell, params: Params, url: URL, form: FormState) => string | Response;
+const SCREENS: readonly [string, Screen][] = [
+  ["/edi", (ctx, shell) => overviewPage(shell, overview(ctx))],
+  ["/edi/partners", (ctx, shell) => partnersPage(shell, listPartners(ctx), directory(ctx))],
+  ["/edi/partners/new", (ctx, shell, _params, url, form) => {
+    const entry = form === NO_FORM ? directory(ctx).find(({ id }) => id === url.searchParams.get("distributor_id")) : undefined;
+    return partnerFormPage(shell, {
+      partner: null, directory: directory(ctx),
+      form: entry ? { values: { distributor_id: entry.id, name: entry.name, san: entry.san ?? "" }, errors: {} } : form,
+    });
+  }],
+  ["/edi/partners/:id", (ctx, shell, { id }, _url, form) => partnerFormPage(shell, { partner: getPartner(ctx, id!), directory: directory(ctx), form })],
+  ["/edi/orders", (ctx, shell, _params, url) => {
+    const filter = orderFilter(url);
+    return ordersPage(shell, listOrders(ctx, { ...filter, ...paging(url) } as Parameters<typeof listOrders>[1]), filter, listPartners(ctx));
+  }],
+  ["/edi/orders/new", (ctx, shell, _params, _url, form) => orderFormPage(shell, { order: null, partners: listPartners(ctx), form })],
+  ["/edi/orders/:id", (ctx, shell, { id }) => orderPage(shell, getOrder(ctx, id!))],
+  ["/edi/orders/:id/edit", (ctx, shell, { id }, _url, form) => orderFormPage(shell, { order: getOrder(ctx, id!), partners: listPartners(ctx), form })],
+  ["/edi/outbound", (ctx, shell, _params, url) => outboundPage(shell, listOutbound(ctx, paging(url)))],
+  ["/edi/outbound/:id", (ctx, shell, { id }, url) => { const row = getOutbound(ctx, id!); return outboundDetailPage(shell, row, inspect(ctx, row.file_id, url)); }],
+  ["/edi/inbound", (ctx, shell, _params, url) => inboundPage(shell, listFiles(ctx, { direction: "inbound", ...paging(url) }))],
+  ["/edi/files/:id", (ctx, shell, { id }, url) => filePage(shell, getFile(ctx, id!), inspect(ctx, id!, url))],
+  ["/edi/files/:id/raw", (ctx, _shell, { id }) => rawFile(ctx, id!)],
+  ["/edi/shipments", (ctx, shell, _params, url) => shipmentsPage(shell, listShipments(ctx, paging(url)))],
+  ["/edi/shipments/:id", (ctx, shell, { id }) => shipmentPage(shell, getShipment(ctx, id!))],
+  ["/edi/invoices", (ctx, shell, _params, url) => invoicesPage(shell, listInvoices(ctx, paging(url)))],
+  ["/setup/:step", (ctx, shell, { step }, _url, form) => {
+    if (!SETUP_STEPS.includes(step as SetupStep)) throw notFound("That setup step");
+    return setupPage(shell, getSetup(ctx), step as SetupStep, form);
+  }],
+];
+
+function find<T>(table: readonly (readonly [string, T])[], path: string): { value: T; params: Params; pattern: string } | null {
+  // Literal paths win over `:id`, so `/orders/new` is never read as an order.
+  let match: { value: T; params: Params; pattern: string } | null = null;
+  for (const [pattern, value] of table) {
+    const params = matchPath(pattern, path);
+    if (params && (!match || Object.keys(params).length < Object.keys(match.params).length)) match = { value, params, pattern };
+  }
+  return match;
+}
+const ACTION_TABLE: readonly (readonly [string, Action])[] = ACTIONS.map((action) => [action.path, action] as const);
+
+const NOTICE = "__Host-endpaper-notice";
+function noticeCookie(kind: "ok" | "error", message: string): string {
+  const value = encodeURIComponent(JSON.stringify({ kind, text: message.slice(0, 600) }));
+  return `${NOTICE}=${value}; Path=/; Max-Age=60; HttpOnly; Secure; SameSite=Strict`;
+}
+function readNotice(request: Request): Shell["notice"] {
+  const raw = new RegExp(`(?:^|;\\s*)${NOTICE}=([^;]+)`).exec(request.headers.get("cookie") ?? "")?.[1];
+  if (!raw) return undefined;
+  try {
+    const value = JSON.parse(decodeURIComponent(raw)) as { kind?: unknown; text?: unknown };
+    return typeof value.text === "string" ? { kind: value.kind === "error" ? "error" : "ok", text: value.text } : undefined;
+  } catch { return undefined; }
+}
+function redirect(location: string, kind: "ok" | "error", message: string): Response {
+  const response = seeOther(location);
+  response.headers.append("set-cookie", noticeCookie(kind, message));
+  return response;
+}
+
+const storeName = (ctx: TenantContext): string =>
+  readSetting<{ store_name: string }>(ctx.sql, "setup.profile")?.store_name ?? readSetting<{ name: string }>(ctx.sql, "tenant")?.name ?? "Endpaper";
+
+function shell(ctx: TenantContext, request: Request, path: string): Shell {
+  const notice = readNotice(request);
+  return {
+    store_name: storeName(ctx), path, published: readSetting(ctx.sql, "setup.published_at") !== null,
+    attention_count: attention(ctx).items.length, ...(notice ? { notice } : {}),
+  };
+}
+
+async function api(ctx: TenantContext, request: Request, url: URL): Promise<Response> {
+  const path = url.pathname.slice("/api".length);
+  if (request.method === "GET") {
+    const found = find(READS, path);
+    if (!found) throw notFound("That address");
+    const result = await found.value(ctx, found.params, url);
+    return result instanceof Response ? result : json(result);
+  }
+  if (request.method !== "POST") throw new AppError(400, "method", "Use GET or POST.");
+  if (path === "/edi/inbound") {
+    const result = await receive(ctx, await readBody(request, MAX_X12_BYTES), url.searchParams.get("filename"));
+    return json(result, result.duplicate ? 200 : 201);
+  }
+  const found = find(ACTION_TABLE, path);
+  if (!found) throw notFound("That address");
+  const input = await readJson(request);
+  if (typeof input !== "object" || input === null || Array.isArray(input)) throw new AppError(400, "bad_json", "Send a JSON object.");
+  return json((await found.value.run(ctx, found.params, input as Record<string, unknown>)).result);
+}
+
+async function receive(ctx: TenantContext, bytes: Uint8Array, filename: string | null) {
+  const result = await ingestFile(ctx, { bytes, filename: (filename || "upload.edi").replace(/[^\x20-\x7e]|[\\/]/g, "_").slice(0, 200), source: "upload" });
+  if (!getSendHold(ctx)) await flushOutbound(ctx); // the 997 it just queued
+  return result;
+}
+
+async function submit(ctx: TenantContext, request: Request, url: URL, path: string): Promise<Response> {
+  if (path === "/edi/inbound") {
+    const file = (await readForm(request, MAX_UPLOAD_BYTES)).get("file");
+    if (file === null || typeof file === "string" || !file.size) return redirect("/admin/edi/inbound", "error", "Choose a file to upload.");
+    const result = await receive(ctx, new Uint8Array(await file.arrayBuffer()), file.name);
+    return redirect(`/admin/edi/files/${result.file_id}`, result.status === "held" ? "error" : "ok",
+      result.duplicate ? "This exact file was already here, so nothing changed." : result.status === "held" ? "The file is stored but was not processed. See why below." : "The file is processed.");
+  }
+  const found = find(ACTION_TABLE, path);
+  if (!found) throw notFound("That page");
+  const form = await readForm(request);
+  const tree = formTree(form);
+  try {
+    const step = found.pattern === "/setup/:step" ? found.params.step as SetupStep : null;
+    const input = step ? setupInput(step, tree) : found.value.form ? found.value.form(tree, ctx) : tree;
+    const outcome = await found.value.run(ctx, found.params, input as Record<string, unknown>);
+    return redirect(outcome.next, "ok", outcome.notice);
+  } catch (error) {
+    if (!(error instanceof AppError)) throw error;
+    // A path that is also a screen is a form: show it again with what was typed. Others are buttons.
+    const screen = find(SCREENS, path);
+    if (!screen || error.status === 404) return redirect(path.startsWith("/setup") ? "/admin/setup/publish" : backTo(path), "error", error.message);
+    const values = formValues(form);
+    delete values.credential;
+    const body = await screen.value(ctx, shell(ctx, request, url.pathname), screen.params, url, { values, errors: error.fields, message: error.message });
+    return body instanceof Response ? body : page(body, error.status);
+  }
+}
+/** Where a failed button came from: `/edi/outbound/x/release` -> its detail page. */
+function backTo(path: string): string {
+  const parent = path.split("/").slice(0, -1).join("/");
+  return find(SCREENS, parent) ? `/admin${parent}` : parent.startsWith("/edi/orders") ? "/admin/edi/orders" : parent.startsWith("/edi/transactions") ? "/admin/edi/inbound" : "/admin/edi";
+}
+
+async function admin(ctx: TenantContext, request: Request, url: URL): Promise<Response> {
+  const path = url.pathname.slice("/admin".length);
+  if (path === "" || path === "/") return seeOther(getSetup(ctx).published_at ? "/admin/edi" : `/admin/setup/${getSetup(ctx).current}`);
+  if (path === "/setup") return seeOther(`/admin/setup/${getSetup(ctx).current}`);
+  if (request.method === "POST") return submit(ctx, request, url, path);
+  if (request.method !== "GET" && request.method !== "HEAD") throw new AppError(400, "method", "Use GET or POST.");
+  const found = find(SCREENS, path);
+  if (!found) throw notFound("That page");
+  const body = await found.value(ctx, shell(ctx, request, url.pathname), found.params, url, NO_FORM);
+  if (body instanceof Response) return body;
+  const response = page(body);
+  if (readNotice(request)) response.headers.append("set-cookie", `${NOTICE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict`);
+  return response;
+}
+
+const asset = (body: string, type: string): Response => new Response(body, { headers: { "content-type": `${type}; charset=utf-8`, "cache-control": "private, max-age=300" } });
+
+export async function handleTenant(ctx: TenantContext, request: Request): Promise<Response> {
+  const url = new URL(request.url);
+  const isApi = url.pathname.startsWith("/api/");
+  try {
+    if (url.pathname === "/admin/app.css") return asset(`${ADMIN_CSS}\n${brandCss(readSetting<{ accent: string }>(ctx.sql, "setup.brand")?.accent ?? "#1f4b3f")}`, "text/css");
+    if (url.pathname === "/admin/app.js") return asset(ADMIN_JS, "text/javascript");
+    if (!isApi && url.pathname !== "/admin" && !url.pathname.startsWith("/admin/"))
+      return page(closedStorePage(storeName(ctx)), url.pathname === "/" ? 200 : 404); // the storefront package will serve these
+
+    const who = await authenticate(ctx, request);
+    if (who !== "key") assertSameOrigin(request);
+    if (url.pathname === "/admin/login") return await login(ctx, request, who !== null);
+    if (!who) {
+      if (isApi) throw new AppError(401, "unauthorized", "Sign in, or send the owner key as a bearer token.");
+      return seeOther("/admin/login");
+    }
+    if (url.pathname === "/admin/logout" && request.method === "POST") {
+      await signOut(ctx, sessionToken(request) ?? "");
+      const response = seeOther("/admin/login");
+      response.headers.append("set-cookie", clearedCookie());
+      return response;
+    }
+    return await (isApi ? api(ctx, request, url) : admin(ctx, request, url));
+  } catch (error) {
+    if (!(error instanceof AppError)) throw error;
+    if (isApi) return errorJson(error);
+    return page(errorPage({ status: error.status, title: error.status === 404 ? "Page not found" : "That did not work", message: error.message, store_name: storeName(ctx) }), error.status);
+  }
+}
+
+async function login(ctx: TenantContext, request: Request, signedIn: boolean): Promise<Response> {
+  if (request.method !== "POST") return signedIn ? seeOther("/admin") : page(loginPage({ store_name: storeName(ctx) }));
+  const key = (await readForm(request)).get("key");
+  try {
+    const { token, expires_at } = await signIn(ctx, typeof key === "string" ? key.trim() : "");
+    const response = seeOther("/admin");
+    response.headers.append("set-cookie", sessionCookie(token, expires_at));
+    return response;
+  } catch (error) {
+    if (!(error instanceof AppError)) throw error;
+    return page(loginPage({ store_name: storeName(ctx), error: error.message }), error.status);
+  }
+}
