@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { EmailProviderConfig, PaymentProviderConfig, ShippingProviderConfig } from "@endpaper/contracts";
 import { PROVINCES, type Province } from "@endpaper/domain";
-import { readSetting } from "../src/db/store.ts";
+import { readSetting, writeSetting } from "../src/db/store.ts";
 import { AppError } from "../src/errors.ts";
 import { PROVIDER_OPTIONS } from "../src/setup/providers.ts";
 import { getSetup, publish, saveStep, unpublish } from "../src/setup/steps.ts";
@@ -93,15 +93,45 @@ describe("profile and tax", () => {
     const bad = await failure(saveStep(ctx, "tax", { gst_hst_number: "123456789RT0001", provincial_tax_number: "x".repeat(31) }));
     expect(Object.keys(bad.fields).sort()).toEqual(["confirmed", "gst_hst_number", "provincial_tax_number"]);
     const state = await saveStep(ctx, "tax", { gst_hst_number: "123456782 rt 0001", provincial_tax_number: "", confirmed: true });
-    expect(state.tax).toEqual({ gst_hst_number: "123456782RT0001", provincial_tax_number: null, confirmed_at: "2026-12-21T15:00:00.000Z" });
+    expect(state.tax).toEqual({ gst_hst_registered: true, gst_hst_number: "123456782RT0001", provincial_tax_number: null, confirmed_at: "2026-12-21T15:00:00.000Z" });
   });
 
   it("clears the tax confirmation when the province changes, and not otherwise", async () => {
     const ctx = testTenant();
     await saveStep(ctx, "profile", PROFILE);
-    await saveStep(ctx, "tax", { confirmed: true });
+    await saveStep(ctx, "tax", { gst_hst_registered: false, confirmed: true });
     expect((await saveStep(ctx, "profile", { ...PROFILE, store_name: "Northern Leaf" })).tax).not.toBeNull();
     expect((await saveStep(ctx, "profile", { ...PROFILE, province: "QC" })).tax).toBeNull();
+  });
+
+  it("asks whether the store is registered, and never guesses between an answer and a number", async () => {
+    const ctx = testTenant();
+    await saveStep(ctx, "profile", PROFILE);
+    const number = "123456782RT0001";
+    for (const input of [{}, { gst_hst_number: "  " }, { gst_hst_registered: null }, { gst_hst_registered: true }, { gst_hst_registered: false, gst_hst_number: number }]) {
+      const error = await failure(saveStep(ctx, "tax", { ...input, confirmed: true }));
+      expect([error.status, Object.keys(error.fields)], JSON.stringify(input)).toEqual([422, ["gst_hst_number"]]);
+    }
+    for (const gst_hst_registered of ["false", 0, {}]) {
+      expect((await failure(saveStep(ctx, "tax", { gst_hst_registered, confirmed: true }))).fields).toHaveProperty("gst_hst_registered");
+    }
+    expect(getSetup(ctx).tax).toBeNull();
+    expect((await saveStep(ctx, "tax", { gst_hst_registered: false, gst_hst_number: "", confirmed: true })).tax).toMatchObject({ gst_hst_registered: false, gst_hst_number: null });
+    expect(complete(ctx, "tax")).toBe(true);
+    expect((await saveStep(ctx, "tax", { gst_hst_number: number, confirmed: true })).tax).toMatchObject({ gst_hst_registered: true, gst_hst_number: number });
+  });
+
+  it("does not count an older save without a number as answered", async () => {
+    const ctx = testTenant();
+    await saveStep(ctx, "profile", PROFILE);
+    await saveStep(ctx, "brand", BRAND);
+    await saveStep(ctx, "suppliers", { partners: [SUPPLIER] });
+    const older = (gst_hst_number: string | null) => writeSetting(ctx, "setup.tax", { gst_hst_number, provincial_tax_number: null, confirmed_at: "2026-12-01T00:00:00.000Z" });
+    older(null);
+    expect(complete(ctx, "tax")).toBe(false);
+    expect(() => publish(ctx)).toThrowError("Finish these steps before publishing: Sales tax.");
+    older("123456782RT0001");
+    expect(publish(ctx).published_at).not.toBeNull();
   });
 
   it("fixes the SAN and mailbox once a file has been prepared", async () => {
@@ -297,7 +327,7 @@ describe("publishing", () => {
     const ctx = testTenant();
     await saveStep(ctx, "profile", PROFILE);
     expect(() => publish(ctx)).toThrowError("Finish these steps before publishing: Sales tax, Brand, Suppliers.");
-    await saveStep(ctx, "tax", { confirmed: true });
+    await saveStep(ctx, "tax", { gst_hst_registered: false, confirmed: true });
     await saveStep(ctx, "brand", BRAND);
     await saveStep(ctx, "suppliers", { partners: [SUPPLIER] });
     expect(getSetup(ctx).current).toBe("publish");

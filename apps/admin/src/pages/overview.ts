@@ -39,7 +39,7 @@ function attentionAction(shell: Shell, item: AttentionItem): SafeHtml | null {
     case "digest_failed":
       return canSee(shell, "owner") ? linkButton("/admin/setup/providers", "Check email settings") : null;
     case "tax_review":
-      return null;
+      return canSee(shell, "manager") ? linkButton("/admin/catalogue/tax-review", "Set sales tax") : html`<p class="muted">A manager can set it.</p>`;
   }
 }
 

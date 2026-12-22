@@ -60,7 +60,8 @@ describe("import, till and online store in the Workers runtime", () => {
       store_name: "Northern Leaf Books", legal_name: "Northern Leaf Books Ltd.", san: "1000012", province: "NS", timezone: "America/Halifax",
       contact_email: "owner@northern-leaf.test", street: "12 Example Lane", city: "Halifax", postal_code: "b3h1a1",
     }));
-    ok(await store.post("/setup/tax", { confirmed: true }));
+    const unanswered = await store.post("/setup/tax", { confirmed: true });
+    expect(unanswered.status).toBe(422);
     const missing = await store.get("/pos/catalogue");
     expect(missing.status).toBe(409);
     expect(missing.body).toMatchObject({ error: "tax_number_missing", message: expect.stringContaining("GST/HST") });

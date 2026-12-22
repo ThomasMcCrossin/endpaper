@@ -2,7 +2,7 @@ import { html, raw, url, type SafeHtml } from "../html.ts";
 import { dollars, formatDate, money, plural, when } from "../format.ts";
 import type { Invoice, OpenOrder, OpenOrderLine, Page, Receipt, ReceivingPack, Shipment, ShipmentDetail } from "../models.ts";
 import {
-  emptyState, facts, formBlock, layout, linkButton, mark, orderLink, pageHead, pager, section, selectField, table, textField, type FormState, type Shell,
+  canSee, emptyState, facts, formBlock, layout, linkButton, mark, orderLink, pageHead, pager, section, selectField, table, textField, type FormState, type Shell,
 } from "../ui.ts";
 import { matchStatusMark, orderStatusMark } from "../status.ts";
 
@@ -121,7 +121,7 @@ export function receiptPage(shell: Shell, receipt: Receipt): string {
       ["Packing slip or note", receipt.reference ?? "None"],
       ["Counted by", receipt.actor_name ?? "Not recorded"],
     ]),
-    review ? html`<p class="banner">Books marked “Tax not set” are in stock, but the till and online store will not offer them until their tax class is set.</p>` : "",
+    review ? html`<p class="banner">Books marked “Tax not set” are in stock, but the till and online store will not offer them until their tax class is set. ${canSee(shell, "manager") ? html`<a href="/admin/catalogue/tax-review">Set their sales tax</a>` : "A manager can set it."}</p>` : "",
     table(
       "Books counted",
       [{ label: "Book" }, { label: "Added", numeric: true }, { label: "In stock after", numeric: true }, { label: "Notes" }],

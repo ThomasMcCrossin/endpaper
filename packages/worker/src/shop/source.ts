@@ -1,11 +1,14 @@
 // The online store's read side of one tenant: the profile from setup and the listed part of the catalogue.
-import type { BrandSettings, StoreProfile as Setup } from "@endpaper/admin";
+import type { BrandSettings, StoreProfile as Setup, TaxSettings } from "@endpaper/admin";
 import type { Province, TaxClass } from "@endpaper/domain";
-import type { BookFormat, StorefrontSource, StoreProfile, Title } from "@endpaper/storefront";
+import {
+  type BookFormat, createStorefront as storefront, type Storefront, type StorefrontOptions, type StorefrontSource, type StoreProfile, type Title,
+} from "@endpaper/storefront";
 import { type CatalogueItem, LISTED, listedCount, selectItems } from "../catalogue/items.ts";
 import type { TenantContext } from "../context.ts";
 import { readSetting } from "../db/store.ts";
 import { AppError } from "../errors.ts";
+import { gstRegistered } from "../setup/steps.ts";
 
 const DEFAULT_ACCENT = "#1f4e5f";
 const MAX_TITLES = 100;
@@ -46,6 +49,10 @@ export const listedItem = (ctx: TenantContext, isbn13: string): CatalogueItem | 
 function profile(ctx: TenantContext, origin: string): StoreProfile {
   const setup = readSetting<Setup>(ctx.sql, "setup.profile");
   if (!setup) throw new AppError(409, "store_not_set_up", "Save the store profile before opening the online store.");
+  const registered = gstRegistered(readSetting<TaxSettings>(ctx.sql, "setup.tax"));
+  if (registered === null) {
+    throw new AppError(409, "tax_not_set", "Our online store is closed while we check our sales tax settings. Please visit us in person. / Notre boutique en ligne est fermée pour le moment. Venez nous voir en magasin.");
+  }
   const brand = readSetting<BrandSettings>(ctx.sql, "setup.brand");
   const name = brand?.display_name || setup.store_name;
   const tagline = brand?.tagline ?? "";
@@ -63,6 +70,7 @@ function profile(ctx: TenantContext, origin: string): StoreProfile {
     locales: ["en-CA", "fr-CA"],
     brand: { accent: brand?.accent ?? DEFAULT_ACCENT },
     features: { gift_cards: false, events: false, shipping: false },
+    gst_hst_registered: registered,
     gift_card_denominations_cents: [],
     shipping_rate_cents: 0,
   };
@@ -111,5 +119,19 @@ export function storefrontSource(ctx: TenantContext, origin: string): Storefront
       isbn13: ctx.sql.all<{ isbn13: string }>(`SELECT isbn13 FROM catalogue_items WHERE ${LISTED} ${SHELF_ORDER} LIMIT ?`, limit).map((row) => row.isbn13),
       event_slugs: [],
     }),
+  };
+}
+
+/**
+ * The storefront answers its own failures with "try again". A store whose setup cannot price an order says so
+ * instead, before any page quotes a tax.
+ */
+export function createStorefront(options: StorefrontOptions): Storefront {
+  const shop = storefront(options);
+  return {
+    async fetch(request) {
+      await options.source.getStore();
+      return shop.fetch(request);
+    },
   };
 }

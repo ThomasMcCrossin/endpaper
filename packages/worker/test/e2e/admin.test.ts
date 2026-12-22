@@ -34,6 +34,9 @@ describe("the admin screens in the Workers runtime", () => {
     expect(browser.path).toBe("/admin/setup/tax");
     expect(browser.html).toContain("HST");
     await browser.submit("/admin/setup/tax", { confirmed: true });
+    expect(browser.status).toBe(422);
+    expect(browser.errorFor("gst_hst_number")).toBeTruthy();
+    await browser.submit("/admin/setup/tax", { gst_hst_registered: "false", confirmed: true });
     expect(browser.path).toBe("/admin/setup/brand");
     await browser.submit("/admin/setup/brand", { tagline: "Books by the harbour" });
     await browser.submit("/admin/setup/catalogue", { source: "csv" });
@@ -136,6 +139,35 @@ describe("the admin screens in the Workers runtime", () => {
     expect(browser.html).not.toMatch(/<img|<script>/);
     await browser.visit("/admin/edi");
     expect(browser.html).not.toMatch(/<img|<script>/);
+  });
+
+  it("settles a tax class from the overview, and says why a save was refused", async () => {
+    for (const n of [1, 2]) await app.sql(store, "INSERT INTO catalogue_items (key, sku, title, price_cents, tax_class) VALUES (?, ?, ?, 1500, 'needs_review')", `sku:NL-${n}`, `NL-${n}`, `Invented Almanac ${n}`);
+    await browser.visit("/admin/edi");
+    expect(browser.html).toContain('href="/admin/catalogue/tax-review"');
+    await browser.visit("/admin/catalogue/tax-review");
+    await browser.submit("/admin/catalogue/tax-class", { tax_class: "standard" });
+    expect(browser.path).toBe("/admin/catalogue/tax-review");
+    expect(browser.html).toContain("Done: The tax class is saved.");
+    expect(browser.html).not.toContain("Invented Almanac 1");
+
+    const post = (body: string) => app.fetch(`${store.origin}/admin/catalogue/tax-class`, {
+      method: "POST", body, headers: { authorization: `Bearer ${store.owner_key}`, "content-type": "application/x-www-form-urlencoded" },
+    });
+    const refused = await post("key=sku%3ANL-2&tax_class=%3Cb%3E");
+    expect(refused.status).toBe(422);
+    expect(refused.text).toContain("Choose a tax class.");
+    expect(refused.text).toContain("Invented Almanac 2");
+    // A missing item still shows the list, not the overview.
+    await browser.visit("/admin/catalogue/tax-review");
+    await browser.submit("/admin/catalogue/tax-class", { key: "sku:gone", tax_class: "book" });
+    expect(browser.status).toBe(404);
+    expect(browser.html).toContain("The item was not found.");
+    expect(browser.html).toContain("Invented Almanac 2");
+
+    expect((await browser.visit("/admin/catalogue/tax-review?cursor=abc")).status).toBe(400);
+    const bad = await store.get("/catalogue/review?cursor=abc");
+    expect([bad.status, bad.body.error.code]).toEqual([400, "bad_cursor"]);
   });
 
   it("stops and restarts sending", async () => {

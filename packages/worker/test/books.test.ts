@@ -35,7 +35,7 @@ function store(options: Parameters<typeof testTenant>[0] = {}): TestTenant {
 
 let serial = 0;
 /** A book at $20.00 and a tote at $10.01, rung up by the till's own code. */
-function ring(province: Province, tender: (cart: sale.Cart) => sale.Cart, classes: TaxClass[] = ["book", "standard"]): sale.SaleDocument {
+function ring(province: Province, tender: (cart: sale.Cart) => sale.Cart, classes: TaxClass[] = ["book", "standard"], gst_hst_number: string | null = "123456782RT0001"): sale.SaleDocument {
   const cart = classes.reduce((c, tax_class) => sale.addItem(c, {
     sku: null, isbn: tax_class === "book" ? "9780000000019" : null, barcode: null, title: "Typed by a cashier",
     unit_cents: tax_class === "book" ? 2000 : 1001, tax_class,
@@ -43,7 +43,7 @@ function ring(province: Province, tender: (cart: sale.Cart) => sale.Cart, classe
   serial += 1;
   const built = sale.buildSale(tender(cart), {
     sale_id: `sale-${serial}`, register_id: "TEST", receipt_number: `TEST-${serial}`, sold_at: new Date("2026-12-21T19:00:00.000Z"),
-    store: { name: "Northern Leaf Books", address: [], gst_hst_number: "123456782RT0001", province, time_zone: "America/Vancouver" },
+    store: { name: "Northern Leaf Books", address: [], gst_hst_number, province, time_zone: "America/Vancouver" },
   });
   if (!built.ok) throw new Error(built.error.kind);
   return built.sale;
@@ -148,6 +148,37 @@ describe("daily journal", () => {
       "tax_component credit 4.50 mixed HST NS NS@2025-04-01 mixed 30.01 4.50 2.00 2.50",
     ]);
     expect(batch.totals.balanced).toBe(true);
+  });
+
+  it("keeps the split for a store that is not registered for GST/HST", async () => {
+    const ctx = store();
+    record(ctx, ring("QC", (c) => sale.addCashTender(c, 4000), ["book", "standard"], null), ring("BC", (c) => sale.addCashTender(c, 4000), ["standard"], null));
+    const { batch } = await buildJournal(ctx, DATE, true);
+    expect(rows(batch).filter((row) => row.startsWith("tax_component"))).toEqual([
+      "tax_component credit 0.70 standard PST BC BC@2013-04-01 standard 10.01 0.70 0.00 0.70",
+      "tax_component credit 1.00 standard QST QC QC@2013-01-01 standard 10.01 1.00 0.00 1.00",
+    ]);
+    expect(batch.totals.balanced).toBe(true);
+  });
+
+  it("balances a day with a sale flagged for its old rates", async () => {
+    const ctx = store();
+    const doc = ns();
+    // As a till still on 15% would have written it.
+    record(ctx, bc(), {
+      ...doc,
+      lines: doc.lines.map((line) => ({ ...line, tax_cents: line.tax_class === "book" ? 100 : 150 })),
+      tenders: [{ kind: "card", amount_cents: 3251, approval_ref: "OK3", terminal: "standalone" }],
+      totals: {
+        ...doc.totals, tax_cents: 250, total_cents: 3251,
+        tax_components: [{ kind: "HST", jurisdiction: "NS", rate_tenths_bp: 15000, base_cents: 3001, gross_cents: 450, rebate_cents: 200, collected_cents: 250 }],
+      },
+    });
+    expect(ctx.sql.get<{ flag: string }>("SELECT flag FROM sales WHERE command_id = ?", doc.sale_id)!.flag).toBe("own_rates");
+    const { batch } = await buildJournal(ctx, DATE, true);
+    expect(rows(batch)).toContain("tax_component credit 4.50 mixed HST NS NS@2025-04-01 mixed 30.01 4.50 2.00 2.50");
+    expect(batch.totals.balanced).toBe(true);
+    expect((await verifyPostingBatch(batch)).ok).toBe(true);
   });
 
   it("counts online orders collected that day without posting them a second time", async () => {

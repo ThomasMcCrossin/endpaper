@@ -3,7 +3,7 @@
 import type { CatalogueRecord, InventoryEntry } from "@endpaper/migration";
 import type { TenantContext } from "../context.ts";
 import type { Sql } from "../db/sql.ts";
-import { takeNumbers } from "../db/store.ts";
+import { type PageRequest, pageLimit, takeNumbers } from "../db/store.ts";
 import { AppError, notFound } from "../errors.ts";
 
 interface ItemRow extends Omit<CatalogueRecord, "contributors"> { id: number; key: string; contributors: string | null; on_hand: number | null }
@@ -107,7 +107,10 @@ export function addStock(sql: Sql, key: string, quantity: number): void {
 const TAX_CLASSES = ["book", "standard", "zero"] as const;
 
 /** Neither the till nor the online store offers these until someone decides. */
-export function listNeedsReview(ctx: TenantContext, after: number, limit: number): { items: CatalogueItem[]; next_cursor: string | null } {
+export function listNeedsReview(ctx: TenantContext, page: PageRequest = {}): { items: CatalogueItem[]; next_cursor: string | null } {
+  const limit = pageLimit(page);
+  if (page.cursor && !/^\d{1,15}$/.test(page.cursor)) throw new AppError(400, "bad_cursor", "This page of items could not be found. Start again from the first page.");
+  const after = Number(page.cursor ?? 0);
   const rows = selectItems(ctx.sql, "WHERE tax_class = 'needs_review' AND id > ? ORDER BY id LIMIT ?", after, limit + 1);
   const items = rows.slice(0, limit);
   return { items, next_cursor: rows.length > limit ? String(items[items.length - 1]!.id) : null };

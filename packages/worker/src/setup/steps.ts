@@ -5,12 +5,12 @@ import {
   type SetupState, type SetupStep, type StoreProfile, type TaxSettings,
 } from "@endpaper/admin";
 import { Identifier, IsoDate, isIanaTimezone, postingBatchId } from "@endpaper/contracts";
-import { PROVINCES, isProvince } from "@endpaper/domain";
+import { PROVINCES, isProvince, type TaxKind } from "@endpaper/domain";
 import { isValidSan } from "@endpaper/edi";
 import { z } from "zod";
 import { type TenantContext, nowIso } from "../context.ts";
 import { deleteSetting, readSetting, writeSetting } from "../db/store.ts";
-import { directory, findPartnerByMailbox, listPartners, parseInput, type PreparedPartner, preparePartner } from "../edi/partners.ts";
+import { directory, findPartnerByMailbox, invalid, listPartners, parseInput, type PreparedPartner, preparePartner } from "../edi/partners.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { deleteCredential, hasCredential, readCredential, sealCredential } from "../vault.ts";
 import {
@@ -32,6 +32,13 @@ const STEPS: Record<SetupStep, { title: string; required: boolean }> = {
 type StoredProviders = Record<ProviderArea, Omit<ProviderChoice, "has_credential">>;
 const credentialName = (area: ProviderArea): string => `provider:${area}`;
 
+/** Whether the store charges GST/HST, or null while the owner has not said. Older saves have only the number. */
+export const gstRegistered = (tax: TaxSettings | null): boolean | null =>
+  tax?.gst_hst_registered ?? (tax?.gst_hst_number ? true : null);
+
+/** What a store that is not registered for GST/HST does not collect. */
+export const NOT_REGISTERED: readonly TaxKind[] = ["GST", "HST"];
+
 export function getSetup(ctx: TenantContext): SetupState {
   const read = <T>(key: string) => readSetting<T>(ctx.sql, `setup.${key}`);
   const profile = read<StoreProfile>("profile");
@@ -44,7 +51,7 @@ export function getSetup(ctx: TenantContext): SetupState {
   const partners = listPartners(ctx);
 
   const done: Record<SetupStep, boolean> = {
-    profile: !!profile, tax: !!tax, brand: !!brand, catalogue: !!catalogue, providers: !!stored,
+    profile: !!profile, tax: gstRegistered(tax) !== null, brand: !!brand, catalogue: !!catalogue, providers: !!stored,
     suppliers: partners.length > 0, accounting: !!accounting, publish: !!published_at,
   };
   const choice = (area: ProviderArea): ProviderChoice => ({ ...stored![area], has_credential: hasCredential(ctx, credentialName(area)) });
@@ -155,6 +162,7 @@ function luhn(digits: string): boolean {
 }
 
 const taxSchema = z.object({
+  gst_hst_registered: z.boolean({ error: "Choose whether the store is registered for GST/HST." }).nullish(),
   gst_hst_number: z.string().transform((v) => v.replace(/\s/g, "").toUpperCase())
     .refine((v) => v === "" || (/^\d{9}RT\d{4}$/.test(v) && luhn(v.slice(0, 9))), "Check the GST/HST number. It looks like 123456782RT0001.")
     .nullish(),
@@ -166,8 +174,14 @@ const taxSchema = z.object({
 function saveTax(ctx: TenantContext, input: unknown): void {
   const data = parseInput(taxSchema, input);
   if (!readSetting(ctx.sql, "setup.profile")) throw conflict("store_not_set_up", "Save the store profile first, so the tax for your province can be shown.");
+  const number = data.gst_hst_number || null;
+  // A number with no choice still means registered. Saying both "not registered" and a number is never guessed at.
+  const registered = data.gst_hst_registered ?? (number ? true : null);
+  if (registered === null || (registered && !number)) throw invalid("gst_hst_number", "Enter your GST/HST number, or choose Not registered.");
+  if (!registered && number) throw invalid("gst_hst_number", "Clear this number, or choose Registered for GST/HST.");
   writeSetting(ctx, "setup.tax", {
-    gst_hst_number: data.gst_hst_number || null,
+    gst_hst_registered: registered,
+    gst_hst_number: number,
     provincial_tax_number: data.provincial_tax_number || null,
     confirmed_at: nowIso(ctx),
   } satisfies TaxSettings);

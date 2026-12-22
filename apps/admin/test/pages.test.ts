@@ -385,26 +385,54 @@ describe("setup wizard for a brand-new store", () => {
     expect(list).toMatch(/Done<\/span><a href="\/admin\/setup\/tax"/);
   });
 
-  it("requires a GST/HST number and says what an unregistered store cannot do", () => {
+  it("asks whether the store is registered and keeps the answer", () => {
     const page = setupPage(shell, setup(), "tax", noForm);
-    expect(page).toMatch(/name="gst_hst_number"[^>]* required/);
-    expect(page).toContain("cannot use the till or online store yet, because both would charge the tax");
-    expect(page).not.toContain("Leave empty if you are not registered");
+    expect(page).toContain("Registered for GST/HST");
+    expect(page).toContain("Not registered: charge no GST or HST");
+    expect(page).not.toMatch(/name="gst_hst_registered"[^>]* checked/);
+    expect(page).not.toMatch(/name="gst_hst_number"[^>]* required/);
+    const saved = setupPage(shell, setup({ tax: { gst_hst_registered: false, gst_hst_number: null, provincial_tax_number: null, confirmed_at: "2026-12-14T15:00:00.000Z" } }), "tax", noForm);
+    expect(saved).toMatch(/name="gst_hst_registered" value="false" checked/);
     // The attribute does nothing on a form marked novalidate.
     expect(page).not.toContain("novalidate");
     expect(setupPage(shell, setup(), "profile", noForm)).toContain("novalidate");
   });
 
-  it("does not call sales tax done when an older save has no GST/HST number", () => {
-    const list = (gst_hst_number: string | null) => {
-      const state = setup({ tax: { gst_hst_number, provincial_tax_number: null, confirmed_at: "2026-12-14T15:00:00.000Z" } });
-      for (const s of state.steps) s.complete = s.step !== "publish";
+  it("shows what an unregistered store would charge", () => {
+    const part = (kind: string, collected_cents: number) => ({ kind, jurisdiction: "QC", rate_percent: "5", collected_cents });
+    const item = { price_cents: 2000, tax_cents: 300, components: [part("GST", 100), part("QST", 200)] };
+    const page = setupPage(shell, setup({ tax_preview: { province: "QC", date: "2026-12-21", book: { ...item, rebate_cents: 0 }, merchandise: item } }), "tax", noForm);
+    const [registered, not] = page.split("If your store is not registered for GST/HST");
+    expect(registered).toContain("GST 5%");
+    expect(not).toContain("QST 5%");
+    expect(not).not.toContain("GST 5%");
+    expect(not).toContain("$2.00");
+    expect(not).not.toContain("$3.00");
+  });
+
+  it("does not call sales tax done, or the store open, while registration is unanswered", () => {
+    const list = (done: boolean, published_at: string | null = null) => {
+      const state = setup({ published_at, tax: { gst_hst_number: null, provincial_tax_number: null, confirmed_at: "2026-12-14T15:00:00.000Z" } });
+      for (const s of state.steps) s.complete = s.step !== "publish" && (done || s.step !== "tax");
       return setupPage(shell, state, "publish", noForm);
     };
-    expect(list(null)).toMatch(/No GST\/HST number<\/span><a href="\/admin\/setup\/tax"/);
-    expect(list(null)).toContain("your online store still charges the tax");
-    expect(list("123456782RT0001")).toMatch(/Done<\/span><a href="\/admin\/setup\/tax"/);
-    expect(list("123456782RT0001")).not.toContain("still charges the tax");
+    expect(list(false)).toMatch(/Still needed<\/span><a href="\/admin\/setup\/tax"/);
+    expect(list(false)).toContain("Say whether your store is registered");
+    expect(list(false, "2026-12-14T15:00:00.000Z")).toContain("Your online store is closed");
+    expect(list(true, "2026-12-14T15:00:00.000Z")).toContain("Your online store is open");
+    expect(list(true)).not.toContain("Say whether your store is registered");
+  });
+
+  it("sends a manager to set tax classes, and tells an associate who can", () => {
+    const held = receipt({ lines: [{ ...receipt().lines[0]!, needs_review: true }] });
+    const queue = overview({ attention: [{ kind: "tax_review", title: "1 item needs a tax class", detail: "", ref_id: "", partner_name: null, since: "2026-12-21T15:00:00.000Z" }] });
+    for (const role of ["manager", "associate"] as const) {
+      const as = { ...shell, actor: { name: "Sam Example", role } };
+      for (const page of [receiptPage(as, held), overviewPage(as, queue)]) {
+        expect(page.includes('href="/admin/catalogue/tax-review"'), role).toBe(role === "manager");
+        expect(page.includes("A manager can set it."), role).toBe(role === "associate");
+      }
+    }
   });
 
   it("lists directory suppliers plus one blank row", () => {

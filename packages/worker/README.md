@@ -200,14 +200,14 @@ curl https://books.example.com/api/import/apply -H "authorization: Bearer $OWNER
 - If anything changed since the preview, a till sale included, the import is refused and nothing sold is overwritten. Preview again.
 - Only the latest preview is kept, and only one preview or import runs at a time.
 
-Some items cannot be given a tax class from the file, such as audiobooks. Neither the till nor the shop offers them until someone decides: `GET /api/catalogue/review` lists them, and `POST /api/catalogue/tax-class` with `{"key": "…", "tax_class": "book"}` (or `standard`, `zero`) settles one.
+Some items cannot be given a tax class from the file, such as audiobooks. Neither the till nor the shop offers them until someone decides: `GET /api/catalogue/review` lists them, and `POST /api/catalogue/tax-class` with `{"key": "…", "tax_class": "book"}` (or `standard`, `zero`) settles one. In the admin, a manager or the owner does this at `/admin/catalogue/tax-review`, reached from the overview and from a count's receipt.
 
 ## Till
 
-`GET /api/pos/catalogue` and `POST /api/pos/sales` follow the contract in [`@endpaper/pos`](../pos/README.md). Anyone on the staff can sign in to it. The catalogue needs the store's profile and GST/HST number, because both are printed on receipts.
+`GET /api/pos/catalogue` and `POST /api/pos/sales` follow the contract in [`@endpaper/pos`](../pos/README.md). Anyone on the staff can sign in to it. The catalogue needs the store's profile and the answer to whether it is registered for GST/HST. A registered store's number is printed on receipts; a store that is not registered is charged no GST or HST. Items waiting for a tax class are listed apart, so the till can say why it will not sell them.
 
 - A sale is stored once for its `Idempotency-Key`, with the exact bytes the till sent, and its copies leave the shelf in the same transaction.
-- The server works out the tax and the 5-cent cash rounding again. A sale that does not add up is refused, and the till keeps it for a person.
+- The server works out the tax and the 5-cent cash rounding again. A sale that matches only the rates it states itself, as from a till still on the rates from before a correction, is recorded with `flag: "own_rates"`. A sale that does not add up is refused, and the till keeps it for a person.
 - A sale is never refused because a price has changed, a title is unknown or stock has run out. The customer already has the book, so stock may go below zero. An item whose stock was never counted stays uncounted.
 
 The Worker serves the till app at `/pos/`; there is nothing else to host. The page opens without a sign-in, because it holds no store data and must load after a session has expired. When the server asks for one, the till links to `/admin/login?next=till`, which comes back to `/pos/`. The catalogue and the sales waiting to be sent stay on the device.
@@ -239,7 +239,7 @@ curl https://books.example.com/api/receiving -H "authorization: Bearer $OWNER_KE
 
 ## Online store
 
-Publishing in the setup wizard opens the shop at `/`, in English and French. Before that, visitors see a closed page. It lists every item with an ISBN and a settled tax class. Items with none in stock are shown as special orders.
+Publishing in the setup wizard opens the shop at `/`, in English and French. Before that, visitors see a closed page. It lists every item with an ISBN and a settled tax class. Items with none in stock are shown as special orders. A store that is not registered for GST/HST charges neither. While the sales tax step is unanswered, a published shop is closed and says so. Sending a checkout again returns the first order, or says it was already placed if the customer or the items differ.
 
 There is no payment adapter yet, so orders are for pickup and paid at the till. They appear under **Online orders** in the admin, or `GET /api/shop/orders`; `POST /api/shop/orders/:id/close` with `{"outcome": "collected"}` or `"cancelled"` closes one. An order does not reserve stock, and nobody is emailed about it. Anyone can place one, so put a rate limit in front of `/checkout`. Limit `/search` and `/sitemap.xml` too: a search visits every match, and the sitemap up to 5,000 titles. The first two also exist under `/fr`, and a Quebec store, which opens in French, has them under `/en` as well.
 
@@ -278,7 +278,7 @@ It uses the email service chosen in the setup wizard, and the contact address is
 
 Eight steps: store profile, sales tax, brand, catalogue, services, suppliers, bookkeeping and publish. Tax examples come from `@endpaper/domain`, for all 13 provinces and territories. Service settings are checked against `@endpaper/contracts`, and secrets are sealed and never shown again.
 
-Changing the province asks for the tax confirmation again. It does not close a store that is already published.
+The sales tax step asks whether the store is registered for GST/HST. Changing the province asks that step again. The store stays published, but the shop is closed until the step is saved.
 
 The wizard saves the choices. The adapters that take payments and ship parcels are not part of this package.
 

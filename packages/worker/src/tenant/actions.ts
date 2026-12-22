@@ -140,7 +140,11 @@ const countErrors = (tree: FormTree, fields: Record<string, string>): Record<str
 const chosenSuppliers = (tree: FormTree) => formRows(tree.partners).filter(({ row }) => isOn(row.selected) || (!row.distributor_id && row.name));
 
 export function setupInput(step: SetupStep, tree: FormTree): Input {
-  if (step === "tax") return { ...tree, confirmed: isOn(tree.confirmed) };
+  if (step === "tax") {
+    // The radios send text. Anything else is left for the service to refuse.
+    const chosen = tree.gst_hst_registered;
+    return { ...tree, ...(chosen === "true" || chosen === "false" ? { gst_hst_registered: chosen === "true" } : {}), confirmed: isOn(tree.confirmed) };
+  }
   if (step === "suppliers") {
     return { partners: chosenSuppliers(tree).map(({ row }) => {
       const { selected: _selected, ...partner } = row;
@@ -252,7 +256,7 @@ export const ACTIONS: readonly Action[] = [
   },
 
   { path: "/import/apply", run: async (ctx, _params, input) => done(await applyImport(ctx, input), "/admin/setup/catalogue", "The import is applied.") },
-  { path: "/catalogue/tax-class", access: "manager", run: (ctx, _params, input) => done(setTaxClass(ctx, input), "/admin/setup/catalogue", "The tax class is saved.") },
+  { path: "/catalogue/tax-class", access: "manager", run: (ctx, _params, input) => done(setTaxClass(ctx, input), "/admin/catalogue/tax-review", "The tax class is saved.") },
   { path: "/shop/orders/:id/close", access: "associate", run: (ctx, { id }, input) => { const order = closeShopOrder(ctx, id!, input.outcome); return done(order, "/admin/shop/orders", `${order.reference} is ${order.status}.`); } },
 
   {

@@ -3,18 +3,17 @@
 import {
   ADMIN_CSS, ADMIN_JS, backupsPage, booksPage, type BooksView, brandCss, closedStorePage, countPage, errorPage, filePage, type FormState, inboundPage, invoicesPage, loginPage,
   openOrdersPage, orderFormPage, orderPage, ordersPage, outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, receiptPage,
-  type Role, SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrdersPage, staffMemberPage, staffPage,
+  type Role, SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrdersPage, staffMemberPage, staffPage, taxReviewPage,
 } from "@endpaper/admin";
 import { assertSameOrigin, authenticate, clearedCookie, requireRole, sessionCookie, sessionToken, signIn, signOut } from "../auth.ts";
 import { backupStatus, exportBackup, MAX_BACKUP_BYTES, restoreBackup } from "../backup.ts";
 import { MAX_X12_BYTES, normalizeIsbn } from "@endpaper/edi";
-import { createStorefront } from "@endpaper/storefront";
 import { journalDay, journalResponse, revisionsResponse } from "../books/filing.ts";
 import { webhookUrl } from "../books/notice.ts";
 import { previewImport } from "../catalogue/import.ts";
 import { listNeedsReview } from "../catalogue/items.ts";
 import type { TenantContext } from "../context.ts";
-import { MAX_PAGE, pageLimit, type PageRequest, readSetting } from "../db/store.ts";
+import { MAX_PAGE, type PageRequest, readSetting } from "../db/store.ts";
 import { attention, overview } from "../edi/attention.ts";
 import { fileBytes, getFile, ingestFile, listFiles } from "../edi/inbound.ts";
 import { inspectX12 } from "../edi/inspector.ts";
@@ -33,7 +32,7 @@ import { listSales, recordSale } from "../pos/sales.ts";
 import { getSetup } from "../setup/steps.ts";
 import { localDate } from "../setup/tax-preview.ts";
 import { listShopOrders, orderPort } from "../shop/orders.ts";
-import { storefrontSource } from "../shop/source.ts";
+import { createStorefront, storefrontSource } from "../shop/source.ts";
 import { getStaff, listStaff } from "../staff.ts";
 import { ACTIONS, type Action } from "./actions.ts";
 
@@ -117,10 +116,7 @@ const READS: readonly Row<Reader>[] = [
   ["/receiving/receipts/:id", (ctx, { id }) => getReceipt(ctx, id!), "associate"],
   ["/pos/catalogue", (ctx) => posCatalogue(ctx), "associate"],
   ["/pos/sales", (ctx, _params, url) => listSales(ctx, paging(url)), "manager"],
-  ["/catalogue/review", (ctx, _params, url) => {
-    const { cursor, limit } = paging(url);
-    return listNeedsReview(ctx, /^\d{1,15}$/.test(cursor ?? "") ? Number(cursor) : 0, pageLimit(limit === undefined ? {} : { limit }));
-  }, "manager"],
+  ["/catalogue/review", (ctx, _params, url) => listNeedsReview(ctx, paging(url)), "manager"],
   ["/shop/orders", (ctx, _params, url) => listShopOrders(ctx, shopFilter(url)), "associate"],
   // The owner alone, like every row that names no role.
   ["/books/journal", (ctx, _params, url) => journalResponse(ctx, url)],
@@ -138,6 +134,7 @@ const booksScreen: Screen = async (ctx, shell, _params, url, form) =>
   booksPage(shell, await books(ctx, url, form.values.date), { command_id: form.values.command_id || ctx.id("file") }, form);
 const backups = (ctx: TenantContext, shell: Shell, form: FormState): string =>
   backupsPage(shell, { status: backupStatus(ctx, ctx.snapshots !== null), store_name: storeName(ctx), hold: getSendHold(ctx), form });
+const taxReview: Screen = (ctx, shell, _params, url, form) => taxReviewPage(shell, listNeedsReview(ctx, paging(url)), form);
 const SCREENS: readonly Row<Screen>[] = [
   ["/edi", (ctx, shell) => overviewPage(shell, overview(ctx)), "associate"],
   ["/edi/partners", (ctx, shell) => partnersPage(shell, listPartners(ctx), directory(ctx))],
@@ -175,6 +172,9 @@ const SCREENS: readonly Row<Screen>[] = [
   ["/staff", (ctx, shell, _params, _url, form) => staffPage(shell, listStaff(ctx), form)],
   ["/staff/:id", (ctx, shell, { id }, _url, form) => staffMemberPage(shell, getStaff(ctx, id!), form)],
   ["/backups", (ctx, shell, _params, _url, form) => backups(ctx, shell, form)],
+  ["/catalogue/tax-review", taxReview, "manager"],
+  // The tax class forms post here, so a refused one is shown again.
+  ["/catalogue/tax-class", taxReview, "manager"],
   ["/books", booksScreen],
   // These forms post to their own addresses, so a refused one is shown again from what was typed.
   ["/books/journal/file", booksScreen],
@@ -322,7 +322,7 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
     if (!(error instanceof AppError)) throw error;
     if (error.status === 409 && found.value.onConflict) return redirect(found.value.onConflict, "error", error.message);
     // Actions without a form of their own are buttons.
-    if (!screen || error.status === 404) return redirect(path.startsWith("/setup") ? "/admin/setup/publish" : backTo(path), "error", error.message);
+    if (!screen || (error.status === 404 && path !== "/catalogue/tax-class")) return redirect(path.startsWith("/setup") ? "/admin/setup/publish" : backTo(path), "error", error.message);
     const errors = found.value.formErrors?.(tree, error.fields, found.params) ?? error.fields;
     return show({ values, errors: { ...errors, ...prepared?.errors }, message: error.message, ...(prepared ? { notes: prepared.notes } : {}) }, error.status);
   }
