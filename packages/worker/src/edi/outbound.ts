@@ -2,20 +2,23 @@
 // send that may have arrived is never repeated without a person saying so.
 import type { AckStatus, Environment, OutboundInterchange, OutboundStatus, Page, Partner, StoreProfile } from "@endpaper/admin";
 import {
-  assertOutbound, build850Body, type FunctionalAckBody, render997, renderX12Group, sentGroups, x12DateTime,
+  assertOutbound, build850Body, type FunctionalAckBody, NotSentError, render997, renderX12Group, sentGroups, x12DateTime,
 } from "@endpaper/edi";
 import { z } from "zod";
 import { type TenantContext, nowIso } from "../context.ts";
-import { cursorId, groupCounter, isaCounter, type PageRequest, pageLimit, putBytes, readBytes, readSetting, sha256, takeNumbers, toPage } from "../db/store.ts";
+import { cursorId, deleteSetting, groupCounter, isaCounter, type PageRequest, pageLimit, putBytes, readBytes, readSetting, sha256, takeNumbers, toPage, writeSetting } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
-import { getSendHold, restoresSettled } from "./holds.ts";
+import { getSendHold, refuseIfMayHaveBeenSent, restoresSettled, settleMayHaveBeenSent } from "./holds.ts";
 import { edi850Order, orderLines, type PreparedBefore, preparedBefore, readOrderRow } from "./orders.ts";
 import { getPartner, parseInput, storeIdentity } from "./partners.ts";
-import { NotSentError, openTransport } from "./transports.ts";
+import { CALL_MS, openTransport, TimedOut, within } from "./transports.ts";
 
 const MAX_ORDERS = 50;
 const BACKOFF_MINUTES = [1, 5, 15, 60, 240];
 const SENDING_TIMEOUT_MS = 5 * 60_000;
+/** A send connects, checks, writes and renames, so it gets longer than one call. Must stay below SENDING_TIMEOUT_MS. */
+const PUT_MS = 2 * 60_000;
+const LATE = "The supplier's server did not answer in time.";
 
 export interface OutboundRow {
   id: string; partner_id: string; kind: "850" | "997"; environment: Environment; file_id: string; filename: string;
@@ -26,14 +29,14 @@ export interface OutboundRow {
 type NamedRow = OutboundRow & { partner_name: string };
 const NAMED = "SELECT *, (SELECT name FROM partners WHERE partners.id = outbound.partner_id) AS partner_name FROM outbound";
 
-export function mapOutbound(row: OutboundRow, partnerName: string): OutboundInterchange {
+function mapOutbound(ctx: TenantContext, row: NamedRow): OutboundInterchange {
   return {
-    id: row.id, partner_id: row.partner_id, partner_name: partnerName, kind: row.kind, environment: row.environment,
+    id: row.id, partner_id: row.partner_id, partner_name: row.partner_name, kind: row.kind, environment: row.environment,
     file_id: row.file_id, filename: row.filename, byte_length: row.byte_length, sha256: row.sha256, isa13: row.isa13,
     gs06: row.gs06, references: JSON.parse(row.refs) as string[], status: row.status, attempts: row.attempts,
     next_attempt_at: row.next_attempt_at, last_error: row.last_error, ack_status: row.ack_status,
     ack_issues: JSON.parse(row.ack_issues) as string[], created_at: row.created_at, sent_at: row.sent_at,
-    acknowledged_at: row.acknowledged_at,
+    acknowledged_at: row.acknowledged_at, may_have_arrived: row.status === "unknown" || mayHaveReached(ctx, row.id),
   };
 }
 
@@ -44,14 +47,13 @@ function readRow(ctx: TenantContext, id: string): NamedRow {
 }
 
 export function getOutbound(ctx: TenantContext, id: string): OutboundInterchange {
-  const row = readRow(ctx, id);
-  return mapOutbound(row, row.partner_name);
+  return mapOutbound(ctx, readRow(ctx, id));
 }
 
 export function listOutbound(ctx: TenantContext, page: PageRequest): Page<OutboundInterchange> {
   const limit = pageLimit(page);
   const rows = ctx.sql.all<NamedRow>(`${NAMED} WHERE id < ? ORDER BY id DESC LIMIT ?`, cursorId(page), limit + 1);
-  return toPage(rows, limit, (row) => mapOutbound(row, row.partner_name));
+  return toPage(rows, limit, (row) => mapOutbound(ctx, row));
 }
 
 // --- Freezing ----------------------------------------------------------------------------------
@@ -121,7 +123,7 @@ function insert(
   const group = sentGroups(bytes)[0]!;
   const isa = String(item.isa13).padStart(9, "0");
   // The environment letter keeps sandbox and production names apart on a shared server.
-  const filename = `${item.kind}-${group.sender_id}-${partner.environment === "production" ? "P" : "T"}${isa}.edi`;
+  const filename = `${item.kind}-${group.sender_id}-${group.receiver_id}-${partner.environment === "production" ? "P" : "T"}${isa}.edi`;
   ctx.sql.run(
     `INSERT INTO files (id, direction, partner_id, filename, byte_length, sha256, source, status, sender_id, receiver_id, isa13, findings, received_at)
      VALUES (?, 'outbound', ?, ?, ?, ?, 'generated', 'outbound', ?, ?, ?, '[]', ?)`,
@@ -142,6 +144,7 @@ const freezeSchema = z.object({
   order_ids: z.array(z.string(), { error: "Choose the orders to send." })
     .min(1, "Choose the orders to send.").max(MAX_ORDERS, `Choose at most ${MAX_ORDERS} orders at a time.`)
     .refine((ids) => new Set(ids).size === ids.length, "An order is listed twice."),
+  confirm_not_received: z.boolean({ error: "Choose yes or no." }).default(false),
 });
 
 function draftsOf(ctx: TenantContext, partnerId: string, ids: string[]) {
@@ -157,9 +160,10 @@ function draftsOf(ctx: TenantContext, partnerId: string, ids: string[]) {
 }
 
 export async function freezeOrders(ctx: TenantContext, input: unknown): Promise<OutboundInterchange[]> {
-  const { partner_id, order_ids } = parseInput(freezeSchema, input);
+  const { partner_id, order_ids, confirm_not_received } = parseInput(freezeSchema, input);
   const epoch = requireTrustedNumbers(ctx);
-  draftsOf(ctx, partner_id, order_ids);
+  const chosen = draftsOf(ctx, partner_id, order_ids);
+  if (!confirm_not_received) refuseIfMayHaveBeenSent(ctx, chosen);
   storeIdentity(ctx);
   const multi = getPartner(ctx, partner_id).supports_multi_st;
   const batches = multi ? [order_ids] : order_ids.map((id) => [id]);
@@ -199,6 +203,8 @@ export async function freezeOrders(ctx: TenantContext, input: unknown): Promise<
     requireSameNumbers(ctx, epoch);
     const { partner, items } = build();
     if (items.some((item, i) => item.text !== prepared.items[i]!.text)) throw changed();
+    if (!confirm_not_received) refuseIfMayHaveBeenSent(ctx, draftsOf(ctx, partner_id, order_ids));
+    settleMayHaveBeenSent(ctx, order_ids);
     return items.map((item, i) => {
       assertFits(files[i]!.bytes, partner);
       const id = insert(ctx, partner, item, files[i]!.bytes, files[i]!.hash, "frozen");
@@ -259,6 +265,12 @@ export async function queueAck(ctx: TenantContext, obligationId: string): Promis
 
 // --- What a person does with a queued file -----------------------------------------------------
 
+/** Set while an earlier try of this file may have reached the partner, whatever its status is now. */
+const doubtKey = (id: string): string => `edi.may_have_arrived:${id}`;
+export const mayHaveReached = (ctx: TenantContext, id: string): boolean => readSetting(ctx.sql, doubtKey(id)) !== null;
+export const noteMayHaveReached = (ctx: TenantContext, id: string): void => writeSetting(ctx, doubtKey(id), true);
+const settleDoubt = (ctx: TenantContext, id: string): void => deleteSetting(ctx.sql, doubtKey(id));
+
 function requireActive(partner: Partner): void {
   if (partner.status !== "active") throw conflict("partner_not_active", `${partner.name} is not active. Activate the partner, then send.`);
 }
@@ -305,26 +317,42 @@ export function retryOutbound(ctx: TenantContext, id: string): OutboundInterchan
   });
 }
 
-export function resolveUnknown(ctx: TenantContext, id: string, resolution: unknown): OutboundInterchange {
+export function resolveUnknown(ctx: TenantContext, id: string, resolution: unknown, input: unknown = {}): OutboundInterchange {
   const choice = parseInput(z.enum(["delivered", "resend"], { error: "Choose delivered or send again." }), resolution);
+  const { confirm_not_received } = parseInput(confirmSchema, input);
   return change(ctx, id, (row) => {
     requireStatus(row, ["unknown"], "resolved");
     if (choice === "delivered") markSent(ctx, id);
-    else enqueue(ctx, row); // same bytes, same control numbers
+    else {
+      // After a restore its orders may also have gone in a file this store has lost.
+      const orders = ctx.sql.all<{ id: string; po_number: string }>("SELECT id, po_number FROM orders WHERE outbound_id = ?", id);
+      if (confirm_not_received) settleMayHaveBeenSent(ctx, orders.map((order) => order.id));
+      else refuseIfMayHaveBeenSent(ctx, orders);
+      noteMayHaveReached(ctx, id); // sending again does not say the earlier copy never arrived
+      enqueue(ctx, row); // same bytes, same control numbers
+    }
   });
 }
 
 export function markDelivered(ctx: TenantContext, id: string): OutboundInterchange {
   return change(ctx, id, (row) => {
-    requireStatus(row, ["manual"], "marked delivered");
+    // A file waiting to go again may turn out to be with them already.
+    requireStatus(row, mayHaveReached(ctx, id) ? ["manual", "queued"] : ["manual"], "marked delivered");
     requireNoRestore(ctx);
     markSent(ctx, id);
   });
 }
 
-export function cancelOutbound(ctx: TenantContext, id: string): OutboundInterchange {
+const confirmSchema = z.object({ confirm_not_received: z.boolean({ error: "Choose yes or no." }).default(false) });
+
+export function cancelOutbound(ctx: TenantContext, id: string, input: unknown = {}): OutboundInterchange {
+  const { confirm_not_received } = parseInput(confirmSchema, input);
   return change(ctx, id, (row) => {
     requireStatus(row, ["frozen", "queued", "manual", "failed"], "cancelled");
+    requireNoRestore(ctx); // it may have gone after the backup, and a cancelled file is never asked about
+    if (mayHaveReached(ctx, id) && !confirm_not_received) throw conflict("may_have_arrived",
+      `${row.partner_name} may already have this file. Ask them. If they have it, mark it delivered. If they do not, cancel it again and confirm they have not received it.`);
+    settleDoubt(ctx, id);
     ctx.sql.run("UPDATE outbound SET status = 'cancelled', next_attempt_at = NULL WHERE id = ?", id);
     ctx.sql.run(
       "UPDATE orders SET status = 'draft', outbound_id = NULL, st02 = NULL, ack_result = NULL, updated_at = ? WHERE outbound_id = ?",
@@ -337,6 +365,7 @@ export function cancelOutbound(ctx: TenantContext, id: string): OutboundIntercha
 /** The partner has it. Call inside a transaction. */
 function markSent(ctx: TenantContext, id: string): void {
   const at = nowIso(ctx);
+  settleDoubt(ctx, id);
   ctx.sql.run("UPDATE outbound SET status = 'sent', sent_at = ?, next_attempt_at = NULL, last_error = NULL WHERE id = ?", at, id);
   ctx.sql.run("UPDATE orders SET status = 'sent', updated_at = ? WHERE outbound_id = ? AND status = 'frozen'", at, id);
   ctx.sql.run("UPDATE ack_obligations SET status = 'sent' WHERE outbound_id = ? AND status = 'queued'", id);
@@ -361,12 +390,16 @@ const mayHaveArrived = (reason: string): string =>
 /** Rows stuck in `sending` were interrupted between the send and recording its result. */
 function sweepInterrupted(ctx: TenantContext): number {
   const before = new Date(ctx.now().getTime() - SENDING_TIMEOUT_MS).toISOString();
-  // The IN list repeats the partial index's WHERE, so only open rows are read.
-  return ctx.sql.all(
-    `UPDATE outbound SET status = 'unknown', next_attempt_at = NULL, last_error = ?
-     WHERE status IN ('frozen', 'sending', 'manual', 'failed', 'unknown') AND status = 'sending' AND next_attempt_at <= ? RETURNING id`,
-    mayHaveArrived("The send was interrupted."), before,
-  ).length;
+  return ctx.sql.tx(() => {
+    // The IN list repeats the partial index's WHERE, so only open rows are read.
+    const swept = ctx.sql.all<{ id: string }>(
+      `UPDATE outbound SET status = 'unknown', next_attempt_at = NULL, last_error = ?
+       WHERE status IN ('frozen', 'sending', 'manual', 'failed', 'unknown') AND status = 'sending' AND next_attempt_at <= ? RETURNING id`,
+      mayHaveArrived("The send was interrupted."), before,
+    );
+    for (const { id } of swept) noteMayHaveReached(ctx, id);
+    return swept.length;
+  });
 }
 
 /** A hold, or a store that is suspended or closed, stops every send. */
@@ -425,12 +458,26 @@ async function transmit(ctx: TenantContext, row: NamedRow): Promise<boolean> {
   let payload;
   try {
     payload = readBytes(ctx.sql, row.file_id);
-    transport = await openTransport(ctx, partner);
+    transport = await within(CALL_MS, () => openTransport(ctx, partner), LATE);
   } catch (error) {
     throw new NotSentError(reasonOf(error));
   }
-  if (!mayStillGo(ctx, row, partner)) return false;
-  await transport.put({ filename: row.filename, payload });
+  // mayStillGo puts the file back when it says no, so it is never asked again after that.
+  let stopped = false;
+  const mayGo = (): boolean => !stopped && !(stopped = !mayStillGo(ctx, row, partner));
+  if (!mayGo()) return false;
+  try {
+    // Once this gives up the claim is settled, so mayGo stops a late send that has not finished.
+    await within(PUT_MS, () => {
+      // It may still arrive after that, so a restore goes on waiting for it.
+      const job = ctx.id("put");
+      ctx.running.add(job);
+      return transport.put({ filename: row.filename, payload, mayGo }).finally(() => ctx.running.delete(job));
+    }, LATE);
+  } catch (error) {
+    if (stopped) return false;
+    throw error;
+  }
   return true;
 }
 
@@ -445,6 +492,7 @@ function record(ctx: TenantContext, claimed: NamedRow, outcome: { error: unknown
     // Something else settled this claim while the send was running; leave its answer.
     if (!sameClaim(row, claimed)) return null;
     if (!(outcome.error instanceof NotSentError)) {
+      noteMayHaveReached(ctx, row.id);
       ctx.sql.run(
         "UPDATE outbound SET status = 'unknown', next_attempt_at = NULL, last_error = ? WHERE id = ?",
         mayHaveArrived(`The send failed: ${reasonOf(outcome.error)}`), row.id,
@@ -458,20 +506,22 @@ function record(ctx: TenantContext, claimed: NamedRow, outcome: { error: unknown
     }
     const wait = BACKOFF_MINUTES[row.attempts - 1];
     const active = partner.status === "active";
+    // "failed" says it certainly did not arrive, which an earlier try may have.
+    const spent = mayHaveReached(ctx, row.id) ? "unknown" : "failed";
     ctx.sql.run(
       "UPDATE outbound SET status = ?, next_attempt_at = ?, last_error = ? WHERE id = ?",
-      wait === undefined ? "failed" : "queued",
+      wait === undefined ? spent : "queued",
       wait === undefined || !active ? null : new Date(ctx.now().getTime() + wait * 60_000).toISOString(),
-      reasonOf(outcome.error), row.id,
+      wait === undefined && spent === "unknown" ? mayHaveArrived(reasonOf(outcome.error)) : reasonOf(outcome.error), row.id,
     );
-    return wait === undefined ? "failed" : "retried";
+    return wait === undefined ? spent : "retried";
   });
 }
 
 export async function flushOutbound(ctx: TenantContext, limit = 10): Promise<FlushResult> {
   const result: FlushResult = { sent: 0, retried: 0, failed: 0, unknown: 0 };
+  result.unknown = sweepInterrupted(ctx); // sends nothing, so a hold does not stop it
   if (sendingStopped(ctx)) return result;
-  result.unknown = sweepInterrupted(ctx);
   for (let i = 0; i < limit; i += 1) {
     const row = claim(ctx);
     if (!row) break;
@@ -488,6 +538,8 @@ export async function flushOutbound(ctx: TenantContext, limit = 10): Promise<Flu
       }
       const kind = record(ctx, row, outcome);
       if (kind) result[kind] += 1;
+      // The rest are still due, and the next wake is a fresh start for them.
+      if (outcome?.error instanceof TimedOut) break;
     } finally {
       ctx.running.delete(job);
     }
@@ -498,18 +550,22 @@ export async function flushOutbound(ctx: TenantContext, limit = 10): Promise<Flu
 /** When the object next needs to wake: a due send, a stuck send to give up on, or a mailbox check. */
 export function nextWake(ctx: TenantContext): string | null {
   const times: string[] = [];
-  // Under a hold neither runs, so waking for them would only loop.
+  // Under a hold nothing queued is sent, so waking for it would only loop.
   if (!getSendHold(ctx)) {
     const queued = ctx.sql.get<{ at: string }>(
       "SELECT next_attempt_at AS at FROM outbound WHERE status = 'queued' AND next_attempt_at IS NOT NULL ORDER BY next_attempt_at LIMIT 1",
     );
     if (queued) times.push(queued.at);
-    const sending = ctx.sql.get<{ at: string | null }>(
-      "SELECT min(next_attempt_at) AS at FROM outbound WHERE status IN ('frozen', 'sending', 'manual', 'failed', 'unknown') AND status = 'sending'",
-    );
-    if (sending?.at) times.push(new Date(Date.parse(sending.at) + SENDING_TIMEOUT_MS).toISOString());
   }
-  const poll = ctx.sql.get<{ at: string }>("SELECT next_poll_at AS at FROM partners WHERE next_poll_at IS NOT NULL ORDER BY next_poll_at LIMIT 1");
+  // Swept even under a hold, and no longer "sending" afterwards, so this wakes once.
+  const sending = ctx.sql.get<{ at: string | null }>(
+    "SELECT min(next_attempt_at) AS at FROM outbound WHERE status IN ('frozen', 'sending', 'manual', 'failed', 'unknown') AND status = 'sending'",
+  );
+  if (sending?.at) times.push(new Date(Date.parse(sending.at) + SENDING_TIMEOUT_MS).toISOString());
+  // Files moved by hand are never collected, so their check times are no reason to wake.
+  const poll = ctx.sql.get<{ at: string }>(
+    "SELECT next_poll_at AS at FROM partners WHERE next_poll_at IS NOT NULL AND json_extract(transport, '$.kind') <> 'manual' ORDER BY next_poll_at LIMIT 1",
+  );
   if (poll) times.push(poll.at);
   return times.sort()[0] ?? null;
 }

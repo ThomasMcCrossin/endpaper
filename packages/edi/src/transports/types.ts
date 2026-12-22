@@ -1,4 +1,4 @@
-// The transport contract every EDI mailbox implementation maps onto. Types only; no I/O.
+// The transport contract every EDI mailbox implementation maps onto. No I/O.
 
 /** X12 transaction sets a bookstore exchanges with a distributor. */
 export type EdiDocumentType = "850" | "855" | "856" | "810" | "997";
@@ -32,6 +32,16 @@ export interface EdiPutInput {
   filename: string;
   payload: Uint8Array | string;
   metadata?: Record<string, string>;
+  /** Asked once connected and again just before the partner can see the file. False stops the send. */
+  mayGo?: () => boolean;
+}
+
+/** The file certainly did not reach the partner. Any other failure of `put` may have come after it did. */
+export class NotSentError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "NotSentError";
+  }
 }
 
 export interface EdiPutResult {
@@ -49,11 +59,11 @@ export interface EdiSettleInput {
 export interface EdiTransport {
   readonly name: string;
   readonly capabilities: EdiTransportCapabilities;
-  /** Inbound files waiting to be settled. */
-  list(): Promise<EdiTransportObject[]>;
+  /** Inbound files waiting to be settled. `skipped` is told of each file that cannot be collected, and why. */
+  list(skipped?: (filename: string, reason: string) => void): Promise<EdiTransportObject[]>;
   /**
-   * Deliver one file. Rejects before anything is sent when the file breaks the capabilities. After
-   * a connection failure the outcome is unknown: check with the partner before sending again.
+   * Deliver one file. Throws `NotSentError` when the partner certainly has nothing. After any other
+   * failure the outcome is unknown: check with the partner before sending again.
    */
   put(input: EdiPutInput): Promise<EdiPutResult>;
   /** The exact bytes received. Reading never settles. */

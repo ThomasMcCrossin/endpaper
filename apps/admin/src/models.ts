@@ -126,6 +126,8 @@ export interface OrderSummary extends Stamp {
   outbound_id: string | null;
   created_at: string;
   updated_at: string;
+  /** A draft that a restored backup shows as waiting, but that the supplier may already have. */
+  may_have_been_sent: boolean;
 }
 
 /** Copies at each step, taken from the documents that name this order. */
@@ -215,6 +217,8 @@ export interface OutboundInterchange {
   created_at: string;
   sent_at: string | null;
   acknowledged_at: string | null;
+  /** This file, or an earlier try of it, may be with the supplier, so cancelling it needs their word that it is not. */
+  may_have_arrived: boolean;
 }
 
 // --- Inbound files -----------------------------------------------------------------------------
@@ -297,6 +301,7 @@ export interface Shipment {
   transaction_id: string;
   partner_id: string;
   partner_name: string;
+  environment: Environment;
   shipment_id: string;
   ship_date: string | null;
   carton_count: number;
@@ -311,6 +316,7 @@ export interface Invoice {
   transaction_id: string;
   partner_id: string;
   partner_name: string;
+  environment: Environment;
   invoice_number: string;
   invoice_date: string;
   currency: string | null;

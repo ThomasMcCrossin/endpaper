@@ -4,7 +4,7 @@ import { cursorId, pageLimit, type PageRequest, toPage } from "../db/store.ts";
 import type { TenantContext } from "../context.ts";
 import { notFound } from "../errors.ts";
 
-const SHIPMENT = `SELECT s.transaction_id, s.partner_id, COALESCE(p.name, '') AS partner_name, s.shipment_id, s.ship_date, s.carton_count, s.unit_count, s.received_at
+const SHIPMENT = `SELECT s.transaction_id, s.partner_id, COALESCE(p.name, '') AS partner_name, p.environment, s.shipment_id, s.ship_date, s.carton_count, s.unit_count, s.received_at
   FROM shipments s LEFT JOIN partners p ON p.id = s.partner_id`;
 
 export function listShipments(ctx: TenantContext, request: PageRequest = {}): Page<Shipment> {
@@ -44,7 +44,7 @@ export function findBySscc(ctx: TenantContext, sscc: string): Shipment[] {
 export function listInvoices(ctx: TenantContext, request: PageRequest = {}): Page<Invoice> {
   const limit = pageLimit(request);
   const rows = ctx.sql.all<Omit<Invoice, "po_numbers"> & { po_numbers: string }>(
-    `SELECT i.transaction_id, i.partner_id, COALESCE(p.name, '') AS partner_name, i.invoice_number, i.invoice_date, i.currency, i.po_numbers,
+    `SELECT i.transaction_id, i.partner_id, COALESCE(p.name, '') AS partner_name, p.environment, i.invoice_number, i.invoice_date, i.currency, i.po_numbers,
        i.total_cents, i.residual_cents, i.match, i.received_at
      FROM invoices i LEFT JOIN partners p ON p.id = i.partner_id WHERE i.transaction_id < ? ORDER BY i.transaction_id DESC LIMIT ?`,
     cursorId(request), limit + 1,

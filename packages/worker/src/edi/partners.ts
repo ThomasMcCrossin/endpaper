@@ -183,6 +183,10 @@ export async function createPartner(ctx: TenantContext, input: unknown): Promise
   return getPartner(ctx, ctx.sql.tx(() => partner.insert()));
 }
 
+/** Who a stored password or key may be offered to. Folders, and a fingerprint's "=" padding, do not count. */
+const server = (t: TransportSettings): string =>
+  t.kind === "sftp" ? JSON.stringify([t.host, t.port, t.username, t.known_host_fingerprint.replace(/=+$/, "")]) : t.kind;
+
 /** Merge the changes over what is stored and check the result as a whole. */
 function planUpdate(ctx: TenantContext, id: string, input: unknown) {
   const row = readRow(ctx, id);
@@ -203,6 +207,8 @@ function planUpdate(ctx: TenantContext, id: string, input: unknown) {
     throw conflict("partner_fixed", "Files have already been prepared for this partner, so its mailbox, qualifier and environment cannot change. Add a new partner instead.");
   assertMailboxFree(ctx, mailbox, data.environment, id);
   const sanChanged = data.san !== current.san;
+  if (data.transport.kind === "sftp" && data.credential === undefined && current.has_credential && server(data.transport) !== server(current.transport))
+    throw invalid("credential", "The server, port, user name or fingerprint changed. Enter the password or private key again.");
   if (current.status !== "setup" && data.transport.kind === "sftp" && data.credential === undefined && !current.has_credential)
     throw invalid("credential", "Enter the password or private key for this connection.");
   return { row, data, mailbox, sanChanged };
@@ -223,12 +229,16 @@ export async function updatePartner(ctx: TenantContext, id: string, input: unkno
     );
     if (sanChanged) ctx.sql.run("UPDATE partners SET san_confirmed_at = NULL WHERE id = ?", id);
     // Nothing waits on a send for a partner whose files a person now moves.
-    if (next.transport.kind === "manual")
+    const manual = next.transport.kind === "manual";
+    if (manual) {
       ctx.sql.run("UPDATE outbound SET status = 'manual', next_attempt_at = NULL WHERE status = 'queued' AND partner_id = ?", id);
+      // Nor is there a mailbox to check.
+      ctx.sql.run("UPDATE partners SET next_poll_at = NULL WHERE id = ?", id);
+    }
     if (row.status !== "active") return;
     // A live partner may not go on sending to a SAN nobody has confirmed.
     if (next.environment === "production" && (sanChanged || !row.san_confirmed_at)) pausePartner(ctx, id);
-    else if (next.poll_minutes === null || next.transport.kind === "manual") ctx.sql.run("UPDATE partners SET next_poll_at = NULL WHERE id = ?", id);
+    else if (next.poll_minutes === null || manual) ctx.sql.run("UPDATE partners SET next_poll_at = NULL WHERE id = ?", id);
     else if (next.poll_minutes !== row.poll_minutes || row.next_poll_at === null) ctx.sql.run("UPDATE partners SET next_poll_at = ? WHERE id = ?", at, id);
   });
   return getPartner(ctx, id);
@@ -251,7 +261,7 @@ export function activatePartner(ctx: TenantContext, id: string): Partner {
     const at = nowIso(ctx);
     ctx.sql.run(
       "UPDATE partners SET status = 'active', next_poll_at = ?, updated_at = ? WHERE id = ?",
-      partner.poll_minutes === null || partner.transport.kind === "manual" ? null : at, at, id,
+      partner.transport.kind === "manual" || partner.poll_minutes === null ? null : at, at, id,
     );
     ctx.sql.run("UPDATE outbound SET next_attempt_at = ? WHERE status = 'queued' AND partner_id = ?", at, id);
   });

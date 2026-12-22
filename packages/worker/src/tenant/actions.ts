@@ -52,6 +52,9 @@ const plural = (count: number, one: string, many: string): string => `${count} $
 const text = (value: unknown): string => (typeof value === "string" ? value : "");
 const list = (value: unknown): string[] => (Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : typeof value === "string" ? [value] : []);
 const isOn = (value: unknown): boolean => value === "on" || value === "true" || value === "1" || value === "yes";
+/** A ticked box on a form. The API's own values are left for the action to check. */
+const notReceived = (input: { confirm_not_received?: unknown }): Input =>
+  input.confirm_not_received === undefined ? {} : { confirm_not_received: typeof input.confirm_not_received === "string" ? isOn(input.confirm_not_received) : input.confirm_not_received };
 const number = (value: unknown): unknown => (typeof value === "string" && /^\d{1,12}$/.test(value) ? Number(value) : value);
 
 /** Send what a person just released, so the page they land on shows the result and not "queued". */
@@ -216,9 +219,9 @@ export const ACTIONS: readonly Action[] = [
   { path: "/edi/orders/new", access: "associate", prepare: prepareOrderForm, form: orderInput, formErrors: orderErrors, run: (ctx, _params, input) => { const order = createOrder(ctx, input); return done(order, `/admin/edi/orders/${order.id}`, `${order.po_number} is saved as a draft.`); } },
   { path: "/edi/orders/preview", access: "associate", run: (ctx, _params, input) => done(previewOrder(ctx, input), "/admin/edi/orders/new", "Nothing was saved.") },
   {
-    path: "/edi/orders/freeze", access: "manager", form: (tree) => ({ partner_id: tree.partner_id, order_ids: list(tree.order_ids) }),
+    path: "/edi/orders/freeze", access: "manager", form: (tree) => ({ partner_id: tree.partner_id, order_ids: list(tree.order_ids), ...notReceived(tree) }),
     run: async (ctx, _params, input) => {
-      const made = await freezeOrders(ctx, { partner_id: text(input.partner_id), order_ids: list(input.order_ids) });
+      const made = await freezeOrders(ctx, { partner_id: text(input.partner_id), order_ids: list(input.order_ids), ...notReceived(input) });
       return done({ items: made }, made.length === 1 ? `/admin/edi/outbound/${made[0]!.id}` : "/admin/edi/outbound", "Ready to send. Check it, then release it.");
     },
   },
@@ -233,13 +236,13 @@ export const ACTIONS: readonly Action[] = [
       return done(released, `/admin/edi/outbound/${id}`, notice);
     },
   },
-  { path: "/edi/outbound/:id/cancel", access: "manager", run: async (ctx, { id }) => done(await cancelOutbound(ctx, id!), `/admin/edi/outbound/${id}`, "Cancelled. Its orders are drafts again.") },
+  { path: "/edi/outbound/:id/cancel", access: "manager", run: async (ctx, { id }, input) => done(await cancelOutbound(ctx, id!, notReceived(input)), `/admin/edi/outbound/${id}`, "Cancelled. Its orders are drafts again.") },
   { path: "/edi/outbound/:id/retry", access: "manager", run: async (ctx, { id }) => { const row = await retryOutbound(ctx, id!); return done(row, `/admin/edi/outbound/${id}`, await sendNow(ctx)); } },
   { path: "/edi/outbound/:id/delivered", access: "manager", run: async (ctx, { id }) => done(await markDelivered(ctx, id!), `/admin/edi/outbound/${id}`, "Marked as delivered.") },
   {
     path: "/edi/outbound/:id/resolve", access: "manager", run: async (ctx, { id }, input) => {
       if (input.outcome !== "delivered" && input.outcome !== "resend") throw new AppError(400, "bad_outcome", "Choose whether the supplier has the file or it should be sent again.");
-      const row = await resolveUnknown(ctx, id!, input.outcome);
+      const row = await resolveUnknown(ctx, id!, input.outcome, notReceived(input));
       return done(row, `/admin/edi/outbound/${id}`, input.outcome === "resend" ? await sendNow(ctx) : "Marked as delivered.");
     },
   },

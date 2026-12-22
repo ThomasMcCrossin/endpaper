@@ -2,8 +2,8 @@
 // may have arrived and must not be repeated without a person.
 import type { Partner } from "@endpaper/admin";
 import {
-  assertOutbound, type EdiPutInput, type EdiTransport, type EdiTransportCapabilities, type EdiTransportObject, parseX12,
-  payloadBytes, SftpEdiTransport, type SftpConnect, VirtualPartnerTransport,
+  assertOutbound, type EdiPutInput, type EdiTransport, type EdiTransportCapabilities, type EdiTransportObject, NotSentError, parseX12,
+  payloadBytes, SEND_STOPPED, SftpEdiTransport, type SftpConnect, VirtualPartnerTransport,
 } from "@endpaper/edi";
 import { type TenantContext, nowIso } from "../context.ts";
 import { putBytes, raiseCounter, readBytes, sandboxCounter } from "../db/store.ts";
@@ -11,15 +11,22 @@ import { AppError, conflict } from "../errors.ts";
 import { readCredential } from "../vault.ts";
 import { credentialName, storeIdentity } from "./partners.ts";
 
-/** The file certainly did not leave. */
-export class NotSentError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "NotSentError";
+const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
+
+/** How long to wait for a partner's server to answer one call. */
+export const CALL_MS = 30_000;
+export class TimedOut extends Error {}
+
+/** No transport call may hang the store. A result that comes after its deadline is never looked at. */
+export async function within<T>(ms: number, call: () => Promise<T>, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new TimedOut(message)), Math.max(0, ms)); });
+  try {
+    return await Promise.race([call(), late]);
+  } finally {
+    clearTimeout(timer);
   }
 }
-
-const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
 function capabilitiesOf(partner: Partner): EdiTransportCapabilities {
   return { supportsMultiSt: partner.supports_multi_st, supportedDocuments: partner.documents, environment: partner.environment };
@@ -73,7 +80,7 @@ async function openSftp(ctx: TenantContext, partner: Partner): Promise<EdiTransp
   return {
     name: transport.name,
     capabilities,
-    list: () => transport.list(),
+    list: (skipped) => transport.list(skipped),
     get: (id) => transport.get(id),
     settle: (id, input) => transport.settle(id, input),
     put: async (input) => {
@@ -116,6 +123,8 @@ function openVirtual(ctx: TenantContext, partner: Partner): EdiTransport {
         for (;;) {
           const last = lastSequence();
           const { sent, replies } = await answer(input, last);
+          // Outside the transaction, which would undo what mayGo records, but with no wait before it.
+          if (input.mayGo?.() === false) throw new NotSentError(SEND_STOPPED);
           const stored = ctx.sql.tx(() => {
             // Another send ran while this one was being answered; number again after it.
             if (lastSequence() !== last) return false;

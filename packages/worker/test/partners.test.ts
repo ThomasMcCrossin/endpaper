@@ -138,4 +138,69 @@ describe("trading partners", () => {
     expect(entries.find((entry) => entry.id === "nimbus")?.partner_id).toBe(partner.id);
     expect(entries.find((entry) => entry.id === "litdistco")?.partner_id).toBeNull();
   });
+
+  it("never schedules mailbox checks for a partner whose files are moved by hand", async () => {
+    const ctx = await tenant();
+    const due = (id: string) => ctx.sql.get<{ at: string | null }>("SELECT next_poll_at AS at FROM partners WHERE id = ?", id)!.at;
+    const { id } = await createPartner(ctx, { ...MAPLE, transport: { kind: "manual" }, poll_minutes: 30 });
+    activatePartner(ctx, id);
+    expect(due(id)).toBeNull();
+    expect((await updatePartner(ctx, id, { poll_minutes: 60 })).poll_minutes).toBe(60);
+    expect(due(id)).toBeNull();
+
+    await updatePartner(ctx, id, { transport: { kind: "virtual" } });
+    const started = due(id);
+    expect(started).not.toBeNull();
+    ctx.sql.run("UPDATE partners SET next_poll_at = '2027-01-01T00:00:00.000Z' WHERE id = ?", id);
+    await updatePartner(ctx, id, { name: "Renamed" });
+    expect(due(id)).toBe("2027-01-01T00:00:00.000Z");
+    await updatePartner(ctx, id, { transport: { kind: "manual" } });
+    expect(due(id)).toBeNull();
+  });
+
+  it("does not start checks for a mailbox partner that is not active or has no interval", async () => {
+    const ctx = await tenant();
+    const due = (id: string) => ctx.sql.get<{ at: string | null }>("SELECT next_poll_at AS at FROM partners WHERE id = ?", id)!.at;
+    const { id } = await createPartner(ctx, { ...MAPLE, transport: { kind: "manual" }, poll_minutes: 30 });
+    await updatePartner(ctx, id, { transport: { kind: "virtual" } });
+    expect(due(id)).toBeNull();
+    await updatePartner(ctx, id, { transport: { kind: "manual" }, poll_minutes: null });
+    activatePartner(ctx, id);
+    await updatePartner(ctx, id, { transport: { kind: "virtual" } });
+    expect(due(id)).toBeNull();
+  });
+
+  it("asks for the password again before it could go to another server or user, in any status", async () => {
+    const ctx = await tenant();
+    const { id } = await createPartner(ctx, { ...MAPLE, transport: SFTP, credential: "first" });
+    const changes = [
+      { host: "sftp.elsewhere.example.com" }, { port: 2222 }, { username: "someone" }, { known_host_fingerprint: `SHA256:${"B".repeat(43)}` },
+    ];
+    const refused = async () => {
+      for (const change of changes)
+        await rejects(updatePartner(ctx, id, { transport: { ...SFTP, ...change } }), { status: 422, fields: { credential: expect.any(String) } });
+    };
+    await refused();
+    activatePartner(ctx, id);
+    await refused();
+    pausePartner(ctx, id);
+    await refused();
+    expect(getPartner(ctx, id).transport).toMatchObject({ host: "sftp.example.com", port: 22, username: "northern" });
+
+    // The same server written another way, or other folders, keeps it.
+    await updatePartner(ctx, id, {
+      transport: { ...SFTP, host: " SFTP.Example.com ", known_host_fingerprint: `${SFTP.known_host_fingerprint}=`, folders: { ...SFTP.folders, inbound: "/new" } },
+    });
+    expect(await readCredential(ctx, `partner:${id}`)).toBe("first");
+    await updatePartner(ctx, id, { transport: { ...SFTP, username: "someone" }, credential: "second" });
+    expect(await readCredential(ctx, `partner:${id}`)).toBe("second");
+  });
+
+  it("does not bring an old password back after a spell of moving files by hand", async () => {
+    const ctx = await tenant();
+    const { id } = await createPartner(ctx, { ...MAPLE, transport: SFTP, credential: "first" });
+    await updatePartner(ctx, id, { transport: { kind: "manual" } });
+    expect((await updatePartner(ctx, id, { transport: SFTP })).has_credential).toBe(false);
+    expect(await readCredential(ctx, `partner:${id}`)).toBeNull();
+  });
 });

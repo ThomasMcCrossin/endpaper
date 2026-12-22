@@ -143,7 +143,8 @@ describe("EDI control plane in the Workers runtime", () => {
     // The supplier has seen this number, so it may already have the order: a person decides.
     expect(ok(await store.get(`/edi/outbound/${row.id}`)).status).toBe("unknown");
     expect(ok(await store.get("/edi/overview")).attention).toEqual([expect.objectContaining({ kind: "send_unknown", ref_id: row.id })]);
-    ok(await store.post(`/edi/outbound/${row.id}/resolve`, { outcome: "resend" }));
+    expect((await store.post(`/edi/outbound/${row.id}/resolve`, { outcome: "resend" })).body.error.code).toBe("may_have_been_sent");
+    ok(await store.post(`/edi/outbound/${row.id}/resolve`, { outcome: "resend", confirm_not_received: true }));
     expect(ok(await store.get(`/edi/outbound/${row.id}`)).status).toBe("sent");
     const next = ok(await store.post("/edi/orders/new", { partner_id: partner, po_number: "NL-1004", lines: LINES })).id;
     expect(ok(await store.post("/edi/orders/freeze", { partner_id: partner, order_ids: [next] })).items[0].isa13).toBeGreaterThan(500);

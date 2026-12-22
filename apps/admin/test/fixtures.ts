@@ -17,12 +17,12 @@ export const partner = (over: Partial<Partner> = {}): Partner => ({
 export const outbound = (over: Partial<OutboundInterchange> = {}): OutboundInterchange => ({
   id: "o1", partner_id: "p1", partner_name: "Maple Book Distribution", kind: "850", environment: "production", file_id: "f1",
   filename: "po-NL-1042.x12", byte_length: 912, sha256: "ab".repeat(32), isa13: 42, gs06: 42, references: ["NL-1042"], status: "frozen",
-  attempts: 0, next_attempt_at: null, last_error: null, ack_status: "none", ack_issues: [], created_at: AT, sent_at: null, acknowledged_at: null, ...over,
+  attempts: 0, next_attempt_at: null, last_error: null, ack_status: "none", ack_issues: [], created_at: AT, sent_at: null, acknowledged_at: null, may_have_arrived: false, ...over,
 });
 
 export const order = (over: Partial<OrderDetail> = {}): OrderDetail => ({
   id: "r1", partner_id: "p1", partner_name: "Maple Book Distribution", po_number: "NL-1042", order_date: "2026-12-14", currency: "CAD",
-  actor_id: "st1", actor_name: "Robin Example", status: "shipping", line_count: 3, unit_count: 12, exception_count: 2, outbound_id: "o1", created_at: AT, updated_at: AT,
+  actor_id: "st1", actor_name: "Robin Example", status: "shipping", line_count: 3, unit_count: 12, exception_count: 2, outbound_id: "o1", created_at: AT, updated_at: AT, may_have_been_sent: false,
   backorder: "O", promo_code: null, cancel_after: "2027-01-15",
   lines: [
     { line_no: 1, isbn13: "9780000000019", description: "The Lighthouse Keeper's Almanac", price_basis: "SR", unit_price_cents: 2499, ordered: 6, acknowledged: 6, backordered: 0, cancelled: 0, substituted: 0, shipped: 6, invoiced: 6, received: 0 },

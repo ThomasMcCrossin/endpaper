@@ -29,6 +29,12 @@ export function outboundPage(shell: Shell, page: Page<OutboundInterchange>): str
   ]);
 }
 
+/** Used when an earlier try may have arrived: one that failed or has yet to go says nothing about it. */
+const EXPLAIN_DOUBT: Partial<Record<OutboundStatus, string>> = {
+  queued: "Waiting to be sent again. The supplier may already have it from an earlier try.",
+  manual: "The supplier may already have this file from an earlier try. Ask them before you upload it.",
+  failed: "The last try did not arrive, but the supplier may have this file from an earlier one.",
+};
 const EXPLAIN: Record<OutboundStatus, string> = {
   frozen: "The file is ready and fixed. It will not go anywhere until you release it.",
   queued: "Released and waiting its turn to be sent.",
@@ -44,7 +50,9 @@ function controls(o: OutboundInterchange, manages: boolean): SafeHtml | "" {
   const base = url`/admin/edi/outbound/${o.id}`;
   const download = url`/admin/edi/files/${o.file_id}/raw`;
   const liveOrder = o.kind === "850" && o.environment === "production";
-  const cancel = (label: string) => action(`${base}/cancel`, label, { tone: "danger" });
+  const cancel = (label: string) => o.may_have_arrived
+    ? html`<form method="post" action="${base}/cancel"><label class="check"><input type="checkbox" name="confirm_not_received" value="true" required><span>${o.partner_name} told me they did not receive it</span></label><button class="danger">Cancel this file</button></form>`
+    : action(`${base}/cancel`, label, { tone: "danger" });
   if (!manages) {
     if (o.status === "manual") return html`<div class="actions">${linkButton(download, "Download file", true)}</div><p>A manager or the owner marks it delivered.</p>`;
     return o.status === "frozen" || o.status === "failed" || o.status === "unknown" ? html`<p>A manager or the owner decides what happens next.</p>` : "";
@@ -54,7 +62,7 @@ function controls(o: OutboundInterchange, manages: boolean): SafeHtml | "" {
       return html`${liveOrder ? html`<p class="real"><strong>This is a real order.</strong> Once released, ${o.partner_name} will ship and bill it.</p>` : ""}
 <div class="actions">${action(`${base}/release`, liveOrder ? `Send real order to ${o.partner_name}` : o.kind === "850" ? "Release practice order" : "Release receipt", { tone: "primary" })}${cancel("Cancel, do not send")}</div>`;
     case "queued":
-      return html`<div class="actions">${cancel("Cancel, do not send")}</div>`;
+      return html`<div class="actions">${o.may_have_arrived ? action(`${base}/delivered`, "They have it: mark delivered") : ""}${cancel("Cancel, do not send")}</div>`;
     case "manual":
       return html`<div class="actions">${linkButton(download, "Download file", true)}${action(`${base}/delivered`, "I uploaded it: mark delivered")}${cancel("Cancel (only if not uploaded)")}</div>`;
     case "failed":
@@ -64,7 +72,7 @@ function controls(o: OutboundInterchange, manages: boolean): SafeHtml | "" {
 <p>Quote interchange control number <code>${o.isa13}</code>${o.kind === "850" && o.references.length ? html` and PO ${o.references.join(", ")}` : ""}.</p>
 <div class="choices">
 <form method="post" action="${base}/resolve"><h3>They have it</h3><input type="hidden" name="outcome" value="delivered"><button class="primary">Mark as delivered</button></form>
-<form method="post" action="${base}/resolve"><h3>They do not have it</h3><input type="hidden" name="outcome" value="resend"><label class="check"><input type="checkbox" required><span>${o.partner_name} told me they did not receive it</span></label><button class="danger">Send it again</button></form>
+<form method="post" action="${base}/resolve"><h3>They do not have it</h3><input type="hidden" name="outcome" value="resend"><label class="check"><input type="checkbox" name="confirm_not_received" value="true" required><span>${o.partner_name} told me they did not receive ${o.kind === "850" ? "it, or these orders in any other file" : "it"}</span></label><button class="danger">Send it again</button></form>
 </div></div>`;
     case "sending":
     case "sent":
@@ -76,7 +84,7 @@ function controls(o: OutboundInterchange, manages: boolean): SafeHtml | "" {
 export function outboundDetailPage(shell: Shell, o: OutboundInterchange, view: InspectorView | null): string {
   return layout(shell, `${documentName(o.kind)} to ${o.partner_name}`, [
     pageHead(`${documentName(o.kind)} to ${o.partner_name}`, html`${outboundStatusMark(o.status)} ${environmentMark(o.environment)} ${o.references.join(", ")}`),
-    html`<div class="status-block"><p>${EXPLAIN[o.status]}</p>${o.last_error ? html`<p>${mark("bad", "Last problem")} ${o.last_error}</p>` : ""}${controls(o, canSee(shell, "manager"))}</div>`,
+    html`<div class="status-block"><p>${(o.may_have_arrived && EXPLAIN_DOUBT[o.status]) || EXPLAIN[o.status]}</p>${o.last_error ? html`<p>${mark("bad", "Last problem")} ${o.last_error}</p>` : ""}${controls(o, canSee(shell, "manager"))}</div>`,
     facts([
       ["Supplier's reply", ackStatusMark(o.ack_status)],
       ["Mode", environmentName(o.environment)],

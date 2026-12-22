@@ -14,10 +14,13 @@ export interface OrderFilter {
   exceptions?: boolean;
 }
 
+const ASK_FIRST = mark("doubt", "May have been sent");
+
 export function ordersPage(shell: Shell, page: Page<OrderSummary>, filter: OrderFilter, partners: PartnerChoice[]): string {
   const partner = partners.find((p) => p.id === filter.partner_id);
   const manages = canSee(shell, "manager");
   const selectable = manages && !!partner && page.items.some((o) => o.status === "draft" && o.partner_id === partner.id);
+  const asked = selectable && page.items.some((o) => o.may_have_been_sent);
   const query: Record<string, string> = {};
   if (filter.status) query.status = filter.status;
   if (filter.partner_id) query.partner_id = filter.partner_id;
@@ -40,7 +43,7 @@ export function ordersPage(shell: Shell, page: Page<OrderSummary>, filter: Order
         formatDate(o.order_date),
         o.line_count,
         o.unit_count,
-        orderStatusMark(o.status),
+        html`${orderStatusMark(o.status)}${o.may_have_been_sent ? html` ${ASK_FIRST}` : ""}`,
         o.exception_count ? mark("warn", plural(o.exception_count, "difference")) : html`<span class="muted">None</span>`,
       ],
     })),
@@ -66,6 +69,7 @@ export function ordersPage(shell: Shell, page: Page<OrderSummary>, filter: Order
         : emptyState("No orders yet.", partners.length ? linkButton("/admin/edi/orders/new", "Write your first order") : canSee(shell, "owner") ? linkButton("/admin/edi/partners/new", "Add a supplier first") : "The owner adds suppliers.")
       : selectable
         ? html`<form method="post" action="/admin/edi/orders/freeze"><input type="hidden" name="partner_id" value="${partner!.id}">${rows}
+${asked ? html`<label class="check"><input type="checkbox" name="confirm_not_received" value="true"><span>I asked about each ticked order marked “May have been sent”, and the supplier did not receive it</span></label>` : ""}
 <div class="submit-bar"><button class="primary">Prepare to send</button><p>Builds the order file for ${partner!.name} (${environmentName(partner!.environment)}). Nothing goes out until you release it.</p></div></form>`
         : rows,
     pager("/admin/edi/orders", page.next_cursor, query),
@@ -149,7 +153,7 @@ export function orderPage(shell: Shell, order: OrderDetail): string {
   const manages = canSee(shell, "manager");
   const actions = [
     order.status === "draft" ? linkButton(`${base}/edit`, "Edit order") : null,
-    manages && order.status === "draft" ? action("/admin/edi/orders/freeze", "Prepare to send", { tone: "primary", hidden: { partner_id: order.partner_id, order_ids: order.id } }) : null,
+    manages && order.status === "draft" && !order.may_have_been_sent ? action("/admin/edi/orders/freeze", "Prepare to send", { tone: "primary", hidden: { partner_id: order.partner_id, order_ids: order.id } }) : null,
     order.status === "draft" ? action(`${base}/delete`, "Delete draft", { tone: "danger" }) : null,
     manages && order.status === "rejected" ? action(`${base}/reopen`, "Reopen as draft", { tone: "primary" }) : null,
     order.status === "frozen" && outbound ? linkButton(outbound, manages ? "Review and release" : "See the file waiting to go", manages) : null,
@@ -160,6 +164,9 @@ export function orderPage(shell: Shell, order: OrderDetail): string {
 
   return layout(shell, `Order ${order.po_number}`, [
     pageHead(`Order ${order.po_number}`, html`${orderStatusMark(order.status)} to ${order.partner_name}`, actions.some(Boolean) ? actions : null),
+    order.may_have_been_sent ? html`<div class="real"><p><strong>The supplier may already have this order.</strong> They have files from you that the restored backup does not. Sending it again can mean a double order.</p>
+${manages ? html`<p>Ask about PO ${order.po_number}. If they have it, delete this draft.</p>
+<form method="post" action="/admin/edi/orders/freeze"><input type="hidden" name="partner_id" value="${order.partner_id}"><input type="hidden" name="order_ids" value="${order.id}"><label class="check"><input type="checkbox" name="confirm_not_received" value="true" required><span>The supplier told me they did not receive it</span></label><button class="danger">Prepare to send</button></form>` : html`<p>A manager or the owner decides what happens next.</p>`}</div>` : "",
     facts([
       ["Ordered on", formatDate(order.order_date)],
       ["Created by", order.actor_name ?? "Not recorded"],

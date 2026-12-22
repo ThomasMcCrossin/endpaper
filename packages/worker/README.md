@@ -157,6 +157,8 @@ A new order may leave `po_number` out or blank: the last number used is counted 
 - Nothing leaves until a person releases it.
 - A failure before the upload starts is retried, with longer waits each time. If the connection drops once an upload has started, the file may have arrived, so it is marked `unknown` and waits for a person. It is never sent again by itself.
 - A partner's reply to an order proves the order arrived.
+- An `unknown` file that is sent again may already be with the supplier from the first try. It shows `may_have_arrived`. Cancelling it then needs `{"confirm_not_received": true}`: ask the supplier first. Without it the answer is 409 `may_have_arrived`.
+- A send that has no answer after two minutes becomes `unknown`, and the files behind it wait for the next wake.
 
 ### After restoring a backup
 
@@ -167,11 +169,22 @@ curl https://books.example.com/api/edi/hold -H "authorization: Bearer $OWNER_KEY
   -H "content-type: application/json" -d '{"reason": "restore", "note": "Restored from Tuesday"}'
 ```
 
-Ask each supplier for the last interchange control number (ISA13) they received from you. `POST /api/edi/restore-hold/release` asks for those numbers, as `{"last_control_numbers": {"<supplier id>": 1042}}`, for every supplier, with 0 for one that has received nothing, and continues after them. The overview page has the same form. Until then nobody can download a file for a supplier either. Any unsent file with a number the supplier has already seen becomes `unknown`. If you added a supplier after the backup was taken, add and activate it again before you release the hold, so that it is asked about too.
+Ask each supplier for the last interchange control number (ISA13) they received from you. `POST /api/edi/restore-hold/release` asks for those numbers, as `{"last_control_numbers": {"<supplier id>": 1042}}`, for every supplier, with 0 for one that has received nothing, and continues after them. The overview page has the same form. Until then nobody can download a file for a supplier, or cancel one, either. Any unsent file with a number the supplier has already seen becomes `unknown`. If you added a supplier after the backup was taken, add and activate it again before you release the hold, so that it is asked about too.
+
+A supplier who names a higher number than the store knows has files the backup does not. Any order the backup has as a draft, prepared, sent or rejected may be in one of them, so it shows `may_have_been_sent`, and preparing it answers 409 `may_have_been_sent`. Ask the supplier, then delete it, or add `"confirm_not_received": true` to `POST /api/edi/orders/freeze`. Sending an `unknown` file again asks the same about its orders.
 
 ### What gets held
 
 A file is stored before it is read. It is held, with the reason, when the sender is unknown, it is addressed to another store, or its envelope is damaged or cut short. Inside a good file, a damaged transaction is rejected in the 997 and its siblings are still filed. Credit memos and documents that name no known order also wait for a person.
+
+A document is dropped as a repeat only when its content is the same. These also wait for a person:
+
+- a different document under a control number already used
+- a shipping notice that replaces or cancels an earlier one
+- an acknowledgement whose envelope or addresses do not fit the store and supplier, or that comes in a file with several groups
+- a file from one supplier in another's mailbox, until its own supplier's mailbox, or an upload, brings it
+- a receipt that could answer both a live and a practice file. Processing it again files it under the live one
+- an older invoice, shipping notice or receipt, once a later one is filed. If it was already waiting, accepting it asks once more
 
 Tax printed under an 810's freight charge is read as part of the invoice's tax of the same type, not as an extra amount. Check it against the supplier's paper invoice before you rely on the total.
 
@@ -246,6 +259,7 @@ curl https://books.example.com/api/receiving -H "authorization: Bearer $OWNER_KE
   -d '{"command_id": "count-0001", "order_id": "…", "reference": "Packing slip 12", "lines": [{"isbn13": "9780000000019", "quantity": 2}]}'
 ```
 
+- A practice (`sandbox`) supplier sends no books, so its orders are not listed here and cannot be counted (409 `practice_order`).
 - `command_id` names one count. It answers 201 when recorded. Sending the same count again answers 200 with the same receipt and adds nothing; a different count under the same id is refused.
 - Leave out `order_id` for a delivery with no purchase order, including extra copies for a finished order.
 - Books that are not on the order, such as extras and substitutes, can be counted against it.
