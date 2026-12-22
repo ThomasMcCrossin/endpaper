@@ -12,7 +12,7 @@ export interface OrderRow {
   id: string; partner_id: string; po_number: string; order_date: string; currency: "CAD" | "USD";
   backorder: BackorderRule; promo_code: string | null; cancel_after: string | null; status: OrderStatus;
   line_count: number; unit_count: number; exception_count: number; exceptions: string; outbound_id: string | null;
-  st02: string | null; ack_result: string | null; created_at: string; updated_at: string;
+  st02: string | null; ack_result: string | null; created_at: string; updated_at: string; actor_id: string | null; actor_name: string | null;
 }
 export interface OrderLineRow {
   line_no: number; isbn13: string; description: string; qty: number; price_basis: "SR" | "NT"; unit_price_cents: number;
@@ -117,9 +117,9 @@ function save(ctx: TenantContext, id: string, data: OrderInput, exists: boolean)
     ctx.sql.run("DELETE FROM order_lines WHERE order_id = ?", id);
   } else {
     ctx.sql.run(
-      `INSERT INTO orders (partner_id, po_number, order_date, currency, backorder, promo_code, cancel_after, line_count, unit_count, updated_at, id, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?)`,
-      ...values, id, nowIso(ctx),
+      `INSERT INTO orders (partner_id, po_number, order_date, currency, backorder, promo_code, cancel_after, line_count, unit_count, updated_at, id, status, created_at, actor_id, actor_name)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?)`,
+      ...values, id, nowIso(ctx), ctx.actor?.id ?? null, ctx.actor?.name ?? null,
     );
   }
   data.lines.forEach((line, index) => ctx.sql.run(
@@ -191,7 +191,7 @@ function summary(row: NamedOrderRow): OrderSummary {
   return {
     id: row.id, partner_id: row.partner_id, partner_name: row.partner_name, po_number: row.po_number, order_date: row.order_date,
     currency: row.currency, status: row.status, line_count: row.line_count, unit_count: row.unit_count,
-    exception_count: row.exception_count, outbound_id: row.outbound_id, created_at: row.created_at, updated_at: row.updated_at,
+    exception_count: row.exception_count, outbound_id: row.outbound_id, created_at: row.created_at, updated_at: row.updated_at, actor_id: row.actor_id, actor_name: row.actor_name,
   };
 }
 

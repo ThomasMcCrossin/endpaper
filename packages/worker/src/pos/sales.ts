@@ -1,5 +1,6 @@
 // Takes in the till's finished sales. The till was possibly offline and the customer has gone home, so
 // a sale is checked for adding up, never against today's prices or stock.
+import type { Page, Stamp } from "@endpaper/admin";
 import { PROVINCES } from "@endpaper/domain";
 import {
   assertApprovalRef, buildSale, MAX_QUANTITY, MAX_UNIT_CENTS, SALE_SCHEMA, type Cart, type SaleDocument,
@@ -7,6 +8,7 @@ import {
 import { z } from "zod";
 import { takeStock } from "../catalogue/items.ts";
 import { nowIso, type TenantContext } from "../context.ts";
+import { type PageRequest, pageLimit } from "../db/store.ts";
 import { AppError, conflict } from "../errors.ts";
 import { MAX_TITLE, resolveLine } from "./catalogue.ts";
 
@@ -136,8 +138,8 @@ export function recordSale(
     const raced = replay();
     if (raced) return raced;
     ctx.sql.run(
-      "INSERT INTO sales (command_id, register_id, receipt_number, sold_at, business_date, tax_cents, total_cents, body, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      sale.sale_id, sale.register_id, sale.receipt_number, sale.sold_at, sale.business_date, sale.totals.tax_cents, sale.totals.total_cents, body, nowIso(ctx),
+      "INSERT INTO sales (command_id, register_id, receipt_number, sold_at, business_date, tax_cents, total_cents, body, received_at, actor_id, actor_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      sale.sale_id, sale.register_id, sale.receipt_number, sale.sold_at, sale.business_date, sale.totals.tax_cents, sale.totals.total_cents, body, nowIso(ctx), ctx.actor?.id ?? null, ctx.actor?.name ?? null,
     );
     for (const line of sale.lines) {
       const item = resolveLine(ctx.sql, line);
@@ -145,4 +147,21 @@ export function recordSale(
     }
     return { status: 201 as const, body: { sale_id: sale.sale_id, status: "accepted" as const } };
   });
+}
+
+export interface SaleSummary extends Stamp {
+  id: string; register_id: string; receipt_number: string; sold_at: string; total_cents: number; received_at: string;
+}
+
+/** Newest received first. The cursor is the last rowid of the page before. */
+export function listSales(ctx: TenantContext, page: PageRequest = {}): Page<SaleSummary> {
+  const limit = pageLimit(page);
+  if (page.cursor && !/^\d{1,15}$/.test(page.cursor)) throw new AppError(400, "bad_cursor", "This page of sales could not be found. Start again from the first page.");
+  const rows = ctx.sql.all<SaleSummary & { seq: number }>(
+    `SELECT rowid AS seq, command_id AS id, register_id, receipt_number, sold_at, total_cents, received_at, actor_id, actor_name
+     FROM sales WHERE rowid < ? ORDER BY rowid DESC LIMIT ?`,
+    page.cursor ? Number(page.cursor) : Number.MAX_SAFE_INTEGER, limit + 1,
+  );
+  const items = rows.slice(0, limit);
+  return { items: items.map(({ seq: _seq, ...sale }) => sale), next_cursor: rows.length > limit ? String(items[items.length - 1]!.seq) : null };
 }

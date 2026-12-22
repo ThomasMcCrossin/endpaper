@@ -8,7 +8,7 @@ import { getItem, putItem, putStock } from "../src/catalogue/items.ts";
 import { writeSetting } from "../src/db/store.ts";
 import { AppError } from "../src/errors.ts";
 import { posCatalogue, resolveLine } from "../src/pos/catalogue.ts";
-import { recordSale } from "../src/pos/sales.ts";
+import { listSales, recordSale } from "../src/pos/sales.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
 
 const ISBN = "9780000000019";
@@ -216,5 +216,37 @@ describe("recording sales", () => {
     zero.lines[0]!.quantity = 0;
     expect(failure(() => post(ctx, zero)).message).toContain("lines.0.quantity");
     expect(salesCount(ctx)).toBe(0);
+  });
+});
+
+describe("who sold", () => {
+  const robin = { id: "staff_1", name: "Robin Example", role: "associate" } as const;
+  const sam = { id: "staff_2", name: "Sam Example", role: "manager" } as const;
+  const stamp = { actor_id: "staff_1", actor_name: "Robin Example" };
+  const nobody = { actor_id: null, actor_name: null };
+
+  it("stamps a sale and keeps the first person on a replay", () => {
+    const ctx = stocked();
+    const doc = ring(ctx);
+    post({ ...ctx, actor: robin }, doc);
+    expect(post({ ...ctx, actor: sam }, doc)).toEqual({ status: 200, body: { sale_id: doc.sale_id, status: "already_accepted" } });
+    expect(listSales(ctx).items).toEqual([{
+      id: doc.sale_id, register_id: "TEST", receipt_number: doc.receipt_number, sold_at: doc.sold_at,
+      total_cents: doc.totals.total_cents, received_at: ctx.now().toISOString(), ...stamp,
+    }]);
+    expect(ctx.sql.get<{ body: string }>("SELECT body FROM sales WHERE command_id = ?", doc.sale_id)!.body).toBe(JSON.stringify(doc));
+  });
+
+  it("lists newest first in pages", () => {
+    const ctx = stocked();
+    const docs = [ring(ctx), ring(ctx), ring(ctx)];
+    for (const doc of docs) post({ ...ctx, actor: null }, doc);
+    const first = listSales(ctx, { limit: 2 });
+    expect(first.items.map((item) => item.id)).toEqual([docs[2]!.sale_id, docs[1]!.sale_id]);
+    expect(first.items[0]).toMatchObject(nobody);
+    const rest = listSales(ctx, { limit: 2, cursor: first.next_cursor });
+    expect(rest.items.map((item) => item.id)).toEqual([docs[0]!.sale_id]);
+    expect(rest.next_cursor).toBeNull();
+    expect(failure(() => listSales(ctx, { cursor: "abc" }))).toMatchObject({ status: 400 });
   });
 });

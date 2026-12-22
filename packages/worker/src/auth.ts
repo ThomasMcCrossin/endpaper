@@ -1,12 +1,17 @@
-// Owner sign-in. Keys and sessions live in the store's own database, so neither means anything to
-// another store. Only hashes are stored.
-import { type TenantContext, nowIso } from "./context.ts";
+// Sign-in for the owner and staff. Keys and sessions live in the store's own database, so neither means
+// anything to another store. Only hashes are stored.
+import { ROLES, type Role } from "@endpaper/admin";
+import { type Actor, OWNER, type TenantContext, nowIso } from "./context.ts";
 import { readSetting, sha256, writeSetting } from "./db/store.ts";
 import { AppError } from "./errors.ts";
 
 const COOKIE = "__Host-endpaper";
 const SESSION_MS = 12 * 60 * 60 * 1000;
-const KEY = /^epk_[A-Za-z0-9_-]{43}$/;
+const KEY = /^ep[ks]_[A-Za-z0-9_-]{43}$/;
+
+const randomText = (): string => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
+  .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+export const newStaffKey = (): string => `eps_${randomText()}`;
 
 export const hashKey = (key: string): Promise<string> => sha256(new TextEncoder().encode(key));
 
@@ -29,19 +34,31 @@ function isOwnerHash(ctx: TenantContext, hash: string): boolean {
   return stored !== null && sameHash(hash, stored);
 }
 
-export async function signIn(ctx: TenantContext, key: string): Promise<{ token: string; expires_at: string }> {
-  const token = btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
-    .replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+/** The active person with this id or key hash. Read every time, so a change to them counts at once. */
+function activeStaff(ctx: TenantContext, column: "id" | "key_hash", value: string): Actor | null {
+  return ctx.sql.get<{ id: string; name: string; role: Role }>(`SELECT id, name, role FROM staff WHERE ${column} = ? AND active = 1`, value);
+}
+
+/** Who a key belongs to. The prefix says where to look. */
+function keyActor(ctx: TenantContext, key: string, hash: string): Actor | null {
+  if (key.startsWith("eps_")) return activeStaff(ctx, "key_hash", hash);
+  return isOwnerHash(ctx, hash) ? OWNER : null;
+}
+
+export async function signIn(ctx: TenantContext, key: string): Promise<{ token: string; expires_at: string; actor: Actor }> {
+  const token = randomText();
   const [keyHash, tokenHash] = await Promise.all([hashKey(key), hashKey(token)]);
   // Read the stored hash after the awaits, so a key rotated meanwhile cannot open a session.
   return ctx.sql.tx(() => {
-    if (!KEY.test(key) || !isOwnerHash(ctx, keyHash))
-      throw new AppError(401, "bad_key", "That owner key is not right. Check it and try again.", { key: "Not recognised." });
+    const actor = KEY.test(key) ? keyActor(ctx, key, keyHash) : null;
+    if (!actor) throw new AppError(401, "bad_key", "That sign-in key is not right. Check it and try again.", { key: "Not recognised." });
     const now = nowIso(ctx);
     const expires_at = new Date(ctx.now().getTime() + SESSION_MS).toISOString();
+    const staffId = actor === OWNER ? null : actor.id;
     ctx.sql.run("DELETE FROM sessions WHERE expires_at <= ?", now);
-    ctx.sql.run("INSERT INTO sessions (token_hash, created_at, expires_at) VALUES (?, ?, ?)", tokenHash, now, expires_at);
-    return { token, expires_at };
+    ctx.sql.run("INSERT INTO sessions (token_hash, created_at, expires_at, staff_id) VALUES (?, ?, ?, ?)", tokenHash, now, expires_at, staffId);
+    if (staffId) ctx.sql.run("UPDATE staff SET last_sign_in_at = ? WHERE id = ?", now, staffId);
+    return { token, expires_at, actor };
   });
 }
 
@@ -57,17 +74,28 @@ export function sessionToken(request: Request): string | null {
   return null;
 }
 
-export async function authenticate(ctx: TenantContext, request: Request): Promise<"session" | "key" | null> {
-  const bearer = /^Bearer (epk_\S+)$/.exec(request.headers.get("authorization") ?? "")?.[1];
+export async function authenticate(ctx: TenantContext, request: Request): Promise<{ via: "session" | "key"; actor: Actor } | null> {
+  const bearer = /^Bearer (ep[ks]_\S+)$/.exec(request.headers.get("authorization") ?? "")?.[1];
   if (bearer) {
     const hash = await hashKey(bearer);
-    return isOwnerHash(ctx, hash) ? "key" : null;
+    const actor = keyActor(ctx, bearer, hash);
+    return actor && { via: "key", actor };
   }
   const token = sessionToken(request);
   if (!token) return null;
   const hash = await hashKey(token);
-  const row = ctx.sql.get<{ expires_at: string }>("SELECT expires_at FROM sessions WHERE token_hash = ?", hash);
-  return row && row.expires_at > nowIso(ctx) ? "session" : null;
+  const row = ctx.sql.get<{ expires_at: string; staff_id: string | null }>("SELECT expires_at, staff_id FROM sessions WHERE token_hash = ?", hash);
+  if (!row || row.expires_at <= nowIso(ctx)) return null;
+  const actor = row.staff_id === null ? OWNER : activeStaff(ctx, "id", row.staff_id);
+  return actor && { via: "session", actor };
+}
+
+export const hasRole = (actor: Actor | null, role: Role): boolean => actor !== null && ROLES.indexOf(actor.role) <= ROLES.indexOf(role);
+
+export function requireRole(ctx: TenantContext, role: Role): Actor {
+  if (!hasRole(ctx.actor, role))
+    throw new AppError(403, "forbidden", role === "owner" ? "Only the owner can do this." : "Only a manager or the owner can do this.");
+  return ctx.actor!;
 }
 
 const cookie = (value: string, lifetime: string): string => `${COOKIE}=${value}; Path=/; HttpOnly; Secure; SameSite=Strict; ${lifetime}`;

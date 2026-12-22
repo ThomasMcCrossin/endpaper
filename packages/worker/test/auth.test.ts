@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   assertSameOrigin, authenticate, clearedCookie, hashKey, sessionCookie, setOwnerKeyHash, signIn, signOut,
 } from "../src/auth.ts";
+import { OWNER } from "../src/context.ts";
 import { testTenant } from "./support/tenant.ts";
 
 const key = `epk_${"a".repeat(43)}`;
@@ -18,9 +19,10 @@ describe("owner sign-in", () => {
   it("gives a 12 hour session and stores only its hash", async () => {
     const ctx = await store();
     const session = await signIn(ctx, key);
+    expect(session.actor).toEqual(OWNER);
     expect(session.expires_at).toBe("2026-12-22T03:00:00.000Z");
     expect(ctx.sql.all("SELECT token_hash FROM sessions WHERE expires_at > ?", "")).toEqual([{ token_hash: await hashKey(session.token) }]);
-    expect(await authenticate(ctx, withCookie(session.token))).toBe("session");
+    expect(await authenticate(ctx, withCookie(session.token))).toEqual({ via: "session", actor: OWNER });
     ctx.at(session.expires_at);
     expect(await authenticate(ctx, withCookie(session.token))).toBeNull();
   });
@@ -48,11 +50,11 @@ describe("owner sign-in", () => {
     const second = await signIn(ctx, key);
     await signOut(ctx, first.token);
     expect(await authenticate(ctx, withCookie(first.token))).toBeNull();
-    expect(await authenticate(ctx, withCookie(second.token))).toBe("session");
+    expect(await authenticate(ctx, withCookie(second.token))).toEqual({ via: "session", actor: OWNER });
     setOwnerKeyHash(ctx, await hashKey(other));
     expect(await authenticate(ctx, withCookie(second.token))).toBeNull();
     expect(await authenticate(ctx, request({ authorization: `Bearer ${key}` }))).toBeNull();
-    expect(await authenticate(ctx, request({ authorization: `Bearer ${other}` }))).toBe("key");
+    expect(await authenticate(ctx, request({ authorization: `Bearer ${other}` }))).toEqual({ via: "key", actor: OWNER });
     expect(await authenticate(ctx, request())).toBeNull();
   });
   it("sets and clears a locked-down cookie", () => {
