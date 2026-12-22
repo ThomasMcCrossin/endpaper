@@ -288,7 +288,8 @@ async function saveSuppliers(ctx: TenantContext, input: unknown): Promise<void> 
   ctx.sql.tx(() => prepared.forEach((partner, index) => {
     const existing = findPartnerByMailbox(ctx, partner.mailbox_id, partner.environment);
     // Sending the same form twice adds nothing.
-    if (existing && (existing.distributor_id ?? existing.name) === (partner.distributor_id ?? partner.name)) return;
+    if (existing && existing.san === partner.san && existing.distributor_id === partner.distributor_id
+      && (partner.distributor_id !== null || existing.name === partner.name)) return;
     at(index, () => partner.insert());
   }));
 }

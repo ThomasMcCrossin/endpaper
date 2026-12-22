@@ -151,7 +151,7 @@ const columns = (input: PartnerInput, mailbox: string) => [
   input.supports_multi_st ? 1 : 0, JSON.stringify(input.documents), input.max_po_length, input.auto_997 ? 1 : 0, input.poll_minutes,
 ] as const;
 
-export interface PreparedPartner { name: string; distributor_id: string | null; mailbox_id: string; environment: Environment; insert(): string }
+export interface PreparedPartner { name: string; san: string; distributor_id: string | null; mailbox_id: string; environment: Environment; insert(): string }
 
 /** Check a new partner and seal its credential. `insert` belongs inside a transaction and returns the id. */
 export async function preparePartner(ctx: TenantContext, input: unknown): Promise<PreparedPartner> {
@@ -161,7 +161,7 @@ export async function preparePartner(ctx: TenantContext, input: unknown): Promis
   const id = ctx.id("tp");
   const storeCredential = data.credential === undefined ? null : await sealCredential(ctx, credentialName(id), data.credential);
   return {
-    name: data.name, distributor_id: data.distributor_id, mailbox_id: mailbox, environment: data.environment,
+    name: data.name, san: data.san, distributor_id: data.distributor_id, mailbox_id: mailbox, environment: data.environment,
     insert() {
       if (ctx.sql.all("SELECT id FROM partners").length >= MAX_PARTNERS)
         throw conflict("too_many_partners", `A store can have at most ${MAX_PARTNERS} trading partners.`);

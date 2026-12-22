@@ -319,6 +319,16 @@ describe("sending", () => {
     expect(getOutbound(ctx, id)).toMatchObject({ status, attempts: status === "sent" ? 1 : 0 });
   });
 
+  it("checks a claimed file against settings that changed while the connection opened", async () => {
+    const { ctx, partner, remote, queue } = await setup();
+    const { id } = await queue();
+    const flushing = flushOutbound(ctx);
+    await updatePartner(ctx, partner.id, { documents: ["855"] });
+    expect(await flushing).toMatchObject({ sent: 0 });
+    expect(remote.state.files.size).toBe(0);
+    expect(getOutbound(ctx, id).last_error).toContain("850");
+  });
+
   it("hands a claimed file to a person when the partner becomes manual meanwhile", async () => {
     const { ctx, partner, remote, queue } = await setup();
     const { id } = await queue();

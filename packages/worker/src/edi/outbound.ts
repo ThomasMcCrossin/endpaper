@@ -386,6 +386,9 @@ function claim(ctx: TenantContext): NamedRow | null {
 const sameClaim = (row: NamedRow, claimed: NamedRow): boolean =>
   row.status === "sending" && row.attempts === claimed.attempts && row.next_attempt_at === claimed.next_attempt_at;
 
+/** The settings a transport is opened with. */
+const exchange = (partner: Partner): string => JSON.stringify([partner.transport, partner.documents, partner.supports_multi_st]);
+
 /**
  * Opening a transport waits, and a hold, a pause or an edit may have come in meanwhile. Unless the
  * file may still go exactly as claimed, put it back without using up an attempt.
@@ -395,7 +398,7 @@ function mayStillGo(ctx: TenantContext, claimed: NamedRow, partner: Partner): bo
     if (!sameClaim(readRow(ctx, claimed.id), claimed)) return false;
     const current = getPartner(ctx, claimed.partner_id);
     const active = current.status === "active", manual = current.transport.kind === "manual";
-    if (active && !sendingStopped(ctx) && JSON.stringify(current.transport) === JSON.stringify(partner.transport)) return true;
+    if (active && !sendingStopped(ctx) && exchange(current) === exchange(partner)) return true;
     ctx.sql.run(
       "UPDATE outbound SET status = ?, next_attempt_at = ?, attempts = attempts - 1 WHERE id = ?",
       manual ? "manual" : "queued", manual || !active ? null : nowIso(ctx), claimed.id,

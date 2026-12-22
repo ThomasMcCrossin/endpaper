@@ -32,7 +32,7 @@ export default {
           ? cloudflareCustomHostnames({ zone_id: env.SAAS_ZONE_ID, api_token: env.SAAS_API_TOKEN, fetch: (input, init) => fetch(input, init) }) : null,
         now: () => new Date(),
       });
-      if (request.method !== "GET") hosts.clear(); // a hostname may have moved
+      if (request.method !== "GET" && (answer.ok || answer.status >= 500)) hosts.clear(); // a hostname may have moved
       return secure(answer);
     }
     const found = host ? await hosts.resolve(host, (name) => directory.resolveHost(name)) : null;
