@@ -14,6 +14,8 @@ export interface FormState {
   values: Record<string, string>;
   errors: Record<string, string>;
   message?: string;
+  /** What was done to the form before it was shown again. Nothing has been saved. */
+  notes?: string[];
 }
 
 export const emptyForm = (): FormState => ({ values: {}, errors: {} });
@@ -29,6 +31,7 @@ const NAV: [string, string][] = [
   ["/admin/edi/invoices", "Invoices"],
   ["/admin/receiving", "Receive stock"],
   ["/admin/edi/partners", "Suppliers"],
+  ["/pos/", "Till"],
   ["/admin/shop/orders", "Online orders"],
   ["/admin/setup/profile", "Store setup"],
 ];
@@ -196,6 +199,13 @@ export function textField(form: FormState, name: string, label: string, options:
   }${options.required ? raw(" required") : ""}${attrs}>${after}</div>`;
 }
 
+export function textArea(form: FormState, name: string, label: string, options: { hint?: Child; rows?: number } = {}): SafeHtml {
+  const { attrs, after } = describe(form, name, options.hint);
+  // A browser drops the first newline inside a textarea, so one is added for it to drop.
+  return html`<div class="field">${labelFor(name, label)}<textarea id="${fieldId(name)}" name="${name}" rows="${options.rows ?? 5}" autocomplete="off" spellcheck="false"${attrs}>
+${form.values[name] ?? ""}</textarea>${after}</div>`;
+}
+
 export function selectField(form: FormState, name: string, label: string, choices: [string, string][], options: FieldOptions = {}): SafeHtml {
   const value = form.values[name] ?? options.value ?? "";
   const { attrs, after } = describe(form, name, options.hint);
@@ -228,7 +238,7 @@ export function radios(form: FormState, name: string, legend: string, choices: [
 }
 
 /** Wraps a form with its error summary; summary entries link to the fields actually on the page. */
-export function formBlock(form: FormState, target: string, body: Child, options: { guard?: boolean; className?: string } = {}): SafeHtml {
+export function formBlock(form: FormState, target: string, body: Child, options: { guard?: boolean; unsaved?: boolean; className?: string } = {}): SafeHtml {
   const content = html`${body}`;
   const markup = content.toString();
   const errors = Object.entries(form.errors);
@@ -241,5 +251,5 @@ export function formBlock(form: FormState, target: string, body: Child, options:
           : ""
       }</div>`
     : "";
-  return html`<form method="post" action="${target}" class="${options.className ?? "form"}" novalidate${options.guard ? raw(" data-guard") : ""}>${summary}${content}</form>`;
+  return html`<form method="post" action="${target}" class="${options.className ?? "form"}" novalidate${options.guard ? raw(" data-guard") : ""}${options.unsaved ? raw(" data-unsaved") : ""}>${summary}${content}</form>`;
 }

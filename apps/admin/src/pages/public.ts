@@ -1,12 +1,13 @@
 import { html } from "../html.ts";
 import { documentFrame, formBlock, textField, type FormState } from "../ui.ts";
 
-export function loginPage(data: { store_name: string; error?: string }): string {
+export function loginPage(data: { store_name: string; error?: string; next?: "till" }): string {
   const form: FormState = { values: {}, errors: {} };
   if (data.error) form.errors.key = data.error;
   return documentFrame(
     `Sign in · ${data.store_name}`,
     html`<main class="solo"><p class="store">${data.store_name}</p><h1>Sign in</h1>${formBlock(form, "/admin/login", [
+      data.next ? html`<input type="hidden" name="next" value="${data.next}">` : "",
       textField(form, "key", "Admin key", { type: "password", autocomplete: "current-password", required: true }),
       html`<button class="primary">Sign in</button>`,
     ])}</main>`,

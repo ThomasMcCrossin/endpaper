@@ -132,6 +132,7 @@ li.flag-doubt { box-shadow: inset 4px 0 var(--doubt); }
 label { font-weight: 600; font-size: 0.875rem; }
 label.compact { position: absolute; width: 1px; height: 1px; overflow: clip; clip-path: inset(50%); white-space: nowrap; }
 input, select { font: max(16px, 1rem)/1.3 var(--sans); color: inherit; background: var(--sheet); border: 1px solid var(--edge); border-radius: 2px; padding: 0.45rem 0.55rem; width: 100%; }
+textarea { font: max(16px, 0.9375rem)/1.4 var(--mono); color: inherit; background: var(--sheet); border: 1px solid var(--edge); border-radius: 2px; padding: 0.45rem 0.55rem; width: 100%; resize: vertical; }
 input[type="checkbox"], input[type="radio"] { width: 1.1rem; height: 1.1rem; flex: none; margin: 0.15rem 0 0; accent-color: var(--brand); padding: 0; }
 input[type="color"] { height: 2.6rem; padding: 0.2rem; }
 [aria-invalid="true"] { border-color: var(--bad); border-width: 2px; }

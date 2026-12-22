@@ -72,6 +72,7 @@ The admin pages and the JSON API under `/api` run the same actions. The API take
 | Overview and queue of work for a person | `GET /api/edi/overview` |
 | Suppliers | `/api/edi/partners`, `/api/edi/directory`; `POST /api/edi/partners/:id/{confirm-san,activate,pause,poll}` |
 | Orders | `/api/edi/orders`; `POST /api/edi/orders/freeze` turns drafts into an 850 file |
+| Entering orders | `GET /api/edi/lookup/:isbn`; `POST /api/edi/orders/preview` with `{text, currency?}` reads a pasted list and writes nothing |
 | Sending | `/api/edi/outbound`; `POST /api/edi/outbound/:id/{release,cancel,retry,delivered,resolve}`; `POST /api/edi/flush` |
 | Receiving files | `POST /api/edi/inbound?filename=` with the raw file; `GET /api/edi/inbound` |
 | Reading a file | `GET /api/edi/files/:id`, `/raw`, and `/inspect?offset=&limit=` for its segments |
@@ -79,6 +80,8 @@ The admin pages and the JSON API under `/api` run the same actions. The API take
 | Receipts owed (997) | `POST /api/edi/acks/:id/{send,waive}` |
 | Shipments and invoices | `/api/edi/shipments`, `/api/edi/sscc/:sscc`, `/api/edi/invoices` |
 | Stop and restart sending | `POST /api/edi/hold`, `POST /api/edi/hold/release` |
+
+A new order may leave `po_number` out or blank: the last number used is counted on by one (`NL-2001`, then `NL-2002`). The order screens also take a pasted list, one ISBN per line with the number of copies, and fill in titles and Canadian list prices from the catalogue.
 
 ### Sending never guesses
 
@@ -155,7 +158,9 @@ Some items cannot be given a tax class from the file, such as audiobooks. Neithe
 - The server works out the tax and the 5-cent cash rounding again. A sale that does not add up is refused, and the till keeps it for a person.
 - A sale is never refused because a price has changed, a title is unknown or stock has run out. The customer already has the book, so stock may go below zero. An item whose stock was never counted stays uncounted.
 
-This Worker does not serve the till app itself. It has to be on the same origin as these two addresses.
+The Worker serves the till app at `/pos/`; there is nothing else to host. The page opens without a sign-in, because it holds no store data and must load after a session has expired. When the server asks for one, the till links to `/admin/login?next=till`, which comes back to `/pos/`. The catalogue and the sales waiting to be sent stay on the device.
+
+The app is embedded in `src/pos-app.generated.ts`, which is committed. After changing anything it is built from (`packages/pos`, or what that imports), run `npm run build:till --workspace @endpaper/worker` and commit the result; a test fails until you do. `npm run dev`, `check` and `deploy` run it first.
 
 ## Receiving deliveries
 

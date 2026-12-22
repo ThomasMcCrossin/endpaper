@@ -9,7 +9,7 @@ npm run dev --workspace @endpaper/pos     # builds, serves a synthetic store, pr
 npm run build --workspace @endpaper/pos   # writes packages/pos/dist/
 ```
 
-`PORT` sets the dev server port. Serve `dist/` over HTTPS (or localhost), at any path, from the same origin as `/api/pos/`. Connect once so the till can download the catalogue.
+`PORT` sets the dev server port. [`@endpaper/worker`](../worker/README.md#till) serves this build at `/pos/`, so there is nothing to host separately. For another server, serve `dist/` over HTTPS (or localhost), at any path, from the same origin as `/api/pos/`. Connect once so the till can download the catalogue.
 
 ## Server contract
 
@@ -42,7 +42,7 @@ Headers: `Content-Type: application/json`, `Idempotency-Key: <sale_id>`. The bod
 
 - Check and store in one transaction, so two requests with one key make one sale.
 - A 2xx counts only if it names the `sale_id` and one of the two statuses.
-- `401` or `403`: the till stops sending, keeps everything, and asks for sign-in.
+- `401` or `403`: the till stops sending, keeps everything, and links to `/admin/login?next=till` on the same origin. The server should return to the till after sign-in.
 - `408`, `425`, `429`, other `409`, `5xx`: retried with backoff. `Retry-After` is honoured.
 - Any other `4xx`: the sale is parked for a person, with `message` shown. Later sales still go.
 
@@ -73,6 +73,6 @@ A new version waits. The Update button appears when the cart is empty. If every 
 - Cash drawer control, cash counts, end-of-day reports
 - Direct receipt printer commands (receipts use browser print, 80 mm)
 - A French user interface (only receipts are in French)
-- Sign-in itself; the server owns it
+- Sign-in itself; the server owns it (the till only links to it)
 
 The tests run in Node with `fake-indexeddb`. They do not cover real browsers, scanners, terminals or printers.

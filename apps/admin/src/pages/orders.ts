@@ -2,7 +2,7 @@ import { html, raw, url, type SafeHtml } from "../html.ts";
 import { documentName, dollars, environmentName, formatDate, money, plural, when } from "../format.ts";
 import type { ExceptionCode, OrderDetail, OrderLine, OrderSummary, Page, Partner } from "../models.ts";
 import {
-  action, emptyState, facts, formBlock, layout, linkButton, mark, orderLink, pageHead, pager, section, selectField, table, textField,
+  action, emptyState, facts, formBlock, layout, linkButton, mark, orderLink, pageHead, pager, section, selectField, table, textArea, textField,
   type FormState, type Shell,
 } from "../ui.ts";
 import { ORDER_STATUS, orderStatusMark, transactionStatusMark } from "../status.ts";
@@ -75,8 +75,8 @@ export function ordersPage(shell: Shell, page: Page<OrderSummary>, filter: Order
 
 export const BLANK_ORDER_ROWS = 8;
 
-export function orderFormPage(shell: Shell, data: { order: OrderDetail | null; partners: PartnerChoice[]; form: FormState }): string {
-  const { order, partners, form } = data;
+export function orderFormPage(shell: Shell, data: { order: OrderDetail | null; partners: PartnerChoice[]; form: FormState; next_po?: string | undefined }): string {
+  const { order, partners, form, next_po } = data;
   const typed = Object.keys(form.values).flatMap((k) => /^lines\.(\d+)\./.exec(k)?.[1] ?? []).map(Number);
   const rejected = Object.keys(form.values).length > 0;
   const count = rejected ? Math.max(BLANK_ORDER_ROWS, ...typed.map((n) => n + 1)) : (order?.lines.length ?? 0) + BLANK_ORDER_ROWS;
@@ -102,9 +102,10 @@ export function orderFormPage(shell: Shell, data: { order: OrderDetail | null; p
   return layout(shell, order ? `Edit ${order.po_number}` : "New order", [
     pageHead(order ? `Edit order ${order.po_number}` : "New order", "Saved as a draft. Nothing is sent from this screen."),
     formBlock(form, target, [
+      form.notes?.length ? html`<div class="notice ok" role="status">${form.notes.map((note) => html`<p>${note}</p>`)}</div>` : "",
       html`<div class="row">`,
       selectField(form, "partner_id", "Supplier", [["", "Choose a supplier"], ...partners.map((p): [string, string] => [p.id, `${p.name} (${environmentName(p.environment)})`])], { value: order?.partner_id ?? "" }),
-      textField(form, "po_number", "PO number", { value: order?.po_number ?? "", hint: "Your own reference. Use each one once." }),
+      textField(form, "po_number", "PO number", { value: order?.po_number ?? "", hint: next_po ? `Leave blank to use ${next_po}, or enter your own.` : "Your own reference. Use each one once." }),
       textField(form, "order_date", "Order date", { value: order?.order_date ?? "", type: "date" }),
       selectField(form, "currency", "Currency", [["CAD", "Canadian dollars"], ["USD", "US dollars"]], { value: order?.currency ?? "CAD" }),
       html`</div><div class="row">`,
@@ -112,11 +113,13 @@ export function orderFormPage(shell: Shell, data: { order: OrderDetail | null; p
       textField(form, "promo_code", "Promotion code (optional)", { value: order?.promo_code ?? "" }),
       textField(form, "cancel_after", "Cancel if not shipped by (optional)", { value: order?.cancel_after ?? "", type: "date" }),
       html`</div>`,
+      textArea(form, "paste", "Paste a list", { hint: "One title per line: the ISBN, then the copies if more than one, such as 9780000000019, 3. A tab, a semicolon, a space or x3 works too." }),
+      html`<p class="actions"><button name="step" value="check">Check titles</button></p>`,
       html`<fieldset id="f-lines" tabindex="-1" class="lines"><legend>Titles</legend>${form.errors.lines ? html`<p class="field-error">${form.errors.lines}</p>` : ""}
 <div class="line line-head" aria-hidden="true"><span>ISBN-13</span><span>Title</span><span>Copies</span><span>Price type</span><span>Price each</span></div>
 <div data-lines>${Array.from({ length: count }, (_, n) => line(n))}</div></fieldset>`,
       html`<p class="actions"><button class="primary">Save draft</button> <a href="${order ? url`/admin/edi/orders/${order.id}` : "/admin/edi/orders"}">Cancel</a></p>`,
-    ], { guard: true }),
+    ], { guard: true, unsaved: !!form.notes }),
   ]);
 }
 
