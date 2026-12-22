@@ -225,6 +225,45 @@ describe("receiving deliveries in the Workers runtime", () => {
     expect(await stock()).toEqual({ ...before, [A]: (before[A] as number) + 1, [B]: (before[B] as number) + 2 });
   });
 
+  it("lets a manager cancel a count in a browser, once, and lists it", async () => {
+    const order = await draft(manual, "NL-3007", [line(A, "Tides of Fundy", 2)]);
+    await send(manual, order);
+    const before = (await stock())[A] as number;
+    const made = ok(await store.post("/receiving", { command_id: "count-0007", order_id: order, lines: [{ isbn13: A, quantity: 20 }] })).receipt;
+    expect(ok(await store.get(`/edi/orders/${order}`)).exceptions).toMatchObject([{ code: "COUNTED_OVER_ORDER" }]);
+
+    const robin = ok(await store.post("/staff", { name: "Robin Example", email: "robin@example.com", role: "associate" })).sign_in_key;
+    const refused = await app.fetch(`${store.origin}/api/receiving/receipts/${made.id}/void`, { method: "POST", headers: { authorization: `Bearer ${robin}`, "content-type": "application/json" }, body: "{}" });
+    expect(refused.status).toBe(403);
+
+    const browser = new Browser(app, store.origin);
+    await browser.visit("/admin/login");
+    await browser.submit("/admin/login", { key: store.owner_key });
+    await browser.visit(`/admin/receiving/receipts/${made.id}`);
+    await browser.submit(`/admin/receiving/receipts/${made.id}/void`, {});
+    expect(browser.html).toContain("Tick the box to confirm");
+    expect((await stock())[A]).toBe(before + 20);
+    await browser.submit(`/admin/receiving/receipts/${made.id}/void`, { confirm: true });
+    expect(browser.path).toBe(`/admin/receiving/receipts/${made.id}`);
+    expect(browser.html).toContain("This count was cancelled");
+    expect((await stock())[A]).toBe(before);
+
+    const again = await store.post(`/receiving/receipts/${made.id}/void`, {});
+    expect([again.status, again.body.status]).toEqual([200, "already_voided"]);
+    expect((await stock())[A]).toBe(before);
+    expect(ok(await store.get(`/receiving/receipts?order_id=${order}`)).items).toMatchObject([{ id: made.id, voided_at: expect.any(String) }]);
+    expect((await store.get("/receiving/receipts?cursor=%27")).status).toBe(400);
+    await browser.visit(`/admin/receiving/receipts?order_id=${order}`);
+    expect(browser.status).toBe(200);
+    expect(browser.html).toContain("Past counts");
+    expect(browser.html).toContain(`/admin/receiving/receipts/${made.id}`);
+    expect((await other.get(`/receiving/receipts?order_id=${order}`)).body.items).toEqual([]);
+    expect((await other.post(`/receiving/receipts/${made.id}/void`, {})).status).toBe(404);
+    await browser.visit(`/admin/receiving/receipts?order_id=${order}`);
+    expect(browser.html).toContain(`href="/admin/receiving/receipts/${made.id}"`);
+    ok(await store.post("/receiving", { command_id: "count-0008", order_id: order, lines: [{ isbn13: A, quantity: 2 }] }));
+  });
+
   it("reads few rows for the open orders however many are complete", async () => {
     await app.sql(store, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1500)
       INSERT INTO orders (id, partner_id, po_number, order_date, currency, backorder, status, line_count, unit_count, created_at, updated_at)
@@ -234,5 +273,42 @@ describe("receiving deliveries in the Workers runtime", () => {
     expect(ok(reply).items).toMatchObject([{ po_number: "NL-3005", outstanding: 1 }]);
     expect(reply.rowsRead).toBeGreaterThan(0);
     expect(reply.rowsRead).toBeLessThan(60);
+  });
+
+  // Last: an import that writes stock makes every earlier count of the store ask before it is cancelled.
+  it("asks in the browser what happens to stock after an import, and answers a cancelled count sent again", async () => {
+    const browser = new Browser(app, store.origin);
+    await browser.visit("/admin/login");
+    await browser.submit("/admin/login", { key: store.owner_key });
+    await browser.visit("/admin/receiving/new");
+    const filled = browser.html;
+    await browser.submit("/admin/receiving", { "lines.0.isbn13": A, "lines.0.quantity": "20" });
+    const receipt = browser.path, voidPath = `${receipt}/void`;
+    const data = new FormData();
+    data.set("inventory", new File([`isbn,on hand\n${A},2\n`], "inventory.csv", { type: "text/csv" }));
+    data.set("allow_existing_balances", "true");
+    const encoded = new Response(data);
+    const report = ok(await app.fetch(`${store.origin}/api/import/preview`, {
+      method: "POST", headers: { authorization: `Bearer ${store.owner_key}`, "content-type": encoded.headers.get("content-type")! }, body: await encoded.arrayBuffer(),
+    }));
+
+    // The page was opened before the import, so it has no question yet: the refusal leads back to one that has.
+    await browser.visit(receipt);
+    expect(browser.html).not.toContain('name="stock"');
+    ok(await store.post("/import/apply", { plan_id: report.plan_id }));
+    const before = await stock();
+    await browser.submit(voidPath, { confirm: true });
+    expect(browser.path).toBe(receipt);
+    expect(browser.html).toContain("Stock was imported after this count, so nothing was changed.");
+    expect(browser.html).toContain('name="stock" value="keep"');
+    await browser.submit(voidPath, { confirm: true, stock: "keep" });
+    expect(browser.html).toContain("The count is cancelled. Stock was left as the import set it.");
+    expect(await stock()).toEqual(before);
+
+    browser.html = filled; // the back button, then the cancelled count again
+    await browser.submit("/admin/receiving", { "lines.0.isbn13": A, "lines.0.quantity": "20" });
+    expect(browser.path).toBe(receipt);
+    expect(browser.html).toContain("This count was cancelled, so nothing was added.");
+    expect(await stock()).toEqual(before);
   });
 });

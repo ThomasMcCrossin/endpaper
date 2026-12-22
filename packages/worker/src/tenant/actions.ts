@@ -12,10 +12,10 @@ import { formRows, type FormTree, type Params } from "../http.ts";
 import { getSendHold, placeSendHold, releaseRestoreHold, releaseSendHold } from "../edi/holds.ts";
 import { applyHeld, dismissFile, dismissTransaction, pollPartner, reprocessFile, waiveObligation } from "../edi/inbound.ts";
 import { type PreparedForm, prepareOrderForm, previewOrder } from "../edi/order-entry.ts";
-import { createOrder, deleteOrder, reopenRejected, updateOrder } from "../edi/orders.ts";
+import { createOrderOnce, deleteOrder, reopenRejected, updateOrder } from "../edi/orders.ts";
 import { cancelOutbound, flushOutbound, freezeOrders, markDelivered, queueAck, releaseOutbound, resolveUnknown, retryOutbound } from "../edi/outbound.ts";
 import { activatePartner, confirmSan, createPartner, pausePartner, updatePartner } from "../edi/partners.ts";
-import { receiveCount } from "../receiving.ts";
+import { receiveCount, voidReceipt } from "../receiving.ts";
 import { publish, saveStep, unpublish } from "../setup/steps.ts";
 import { closeShopOrder } from "../shop/orders.ts";
 import { EXTRA_ROWS_FROM, type Role, SETUP_STEPS, type SetupStep, type Shell, staffKeyPage, type StaffWithKey } from "@endpaper/admin";
@@ -143,7 +143,11 @@ const countErrors = (tree: FormTree, fields: Record<string, string>): Record<str
 const chosenSuppliers = (tree: FormTree) => formRows(tree.partners).filter(({ row }) => isOn(row.selected) || (!row.distributor_id && row.name));
 
 export function setupInput(step: SetupStep, tree: FormTree): Input {
-  if (step === "tax") return { ...tree, confirmed: isOn(tree.confirmed) };
+  if (step === "tax") {
+    // The radios send text. Anything else is left for the service to refuse.
+    const chosen = tree.gst_hst_registered;
+    return { ...tree, ...(chosen === "true" || chosen === "false" ? { gst_hst_registered: chosen === "true" } : {}), confirmed: isOn(tree.confirmed) };
+  }
   if (step === "suppliers") {
     return { partners: chosenSuppliers(tree).map(({ row }) => {
       const { selected: _selected, ...partner } = row;
@@ -176,9 +180,16 @@ export const ACTIONS: readonly Action[] = [
   { path: "/edi/flush", access: "manager", run: async (ctx) => { const notice = await sendNow(ctx); return done({ message: notice }, "/admin/edi", notice); } },
   {
     path: "/edi/hold", access: "associate", run: (ctx, _params, input) => {
+      // A mistyped "restore" must not become an ordinary hold, whose release asks for no control numbers.
+      const given = input.reason ?? "";
+      const reason = typeof given === "string" && !given.trim() ? "operator" : given;
+      if (reason !== "operator" && reason !== "restore") {
+        const message = 'Use "restore" after putting data back, or "operator" (or leave it out) for any other stop.';
+        throw new AppError(422, "invalid", message, { reason: message });
+      }
       // Only the owner can release this one, so only the owner places it.
-      if (input.reason === "restore") requireRole(ctx, "owner");
-      placeSendHold(ctx, { reason: input.reason === "restore" ? "restore" : "operator", note: text(input.note) });
+      if (reason === "restore") requireRole(ctx, "owner");
+      placeSendHold(ctx, { reason, note: text(input.note) });
       return done(getSendHold(ctx), "/admin/edi", "Sending is on hold.");
     },
   },
@@ -205,7 +216,11 @@ export const ACTIONS: readonly Action[] = [
     },
   },
 
-  { path: "/edi/orders/new", access: "associate", prepare: prepareOrderForm, form: orderInput, formErrors: orderErrors, run: (ctx, _params, input) => { const order = createOrder(ctx, input); return done(order, `/admin/edi/orders/${order.id}`, `${order.po_number} is saved as a draft.`); } },
+  { path: "/edi/orders/new", access: "associate", prepare: prepareOrderForm, form: orderInput, formErrors: orderErrors, run: (ctx, _params, input) => {
+    const { order, replayed } = createOrderOnce(ctx, input);
+    const notice = replayed ? `${order.po_number} was already saved, so no second order was made.` : `${order.po_number} is saved as a draft.`;
+    return { ...done(order, `/admin/edi/orders/${order.id}`, notice), status: replayed ? 200 : 201 };
+  } },
   { path: "/edi/orders/preview", access: "associate", run: (ctx, _params, input) => done(previewOrder(ctx, input), "/admin/edi/orders/new", "Nothing was saved.") },
   {
     path: "/edi/orders/freeze", access: "manager", form: (tree) => ({ partner_id: tree.partner_id, order_ids: list(tree.order_ids), ...notReceived(tree) }),
@@ -247,15 +262,30 @@ export const ACTIONS: readonly Action[] = [
     path: "/receiving", access: "associate", form: countInput, formErrors: countErrors, onConflict: "/admin/receiving",
     run: (ctx, _params, input) => {
       const result = receiveCount(ctx, input);
-      const { id, unit_count } = result.receipt;
+      const { id, unit_count, voided_at } = result.receipt;
       const replayed = result.status === "already_recorded";
-      const notice = replayed ? "This count was already recorded, so nothing was added again." : `${plural(unit_count, "copy is", "copies are")} in stock.`;
+      const notice = voided_at ? "This count was cancelled, so nothing was added. To add these books, start a new count."
+        : replayed ? "This count was already recorded, so nothing was added again." : `${plural(unit_count, "copy is", "copies are")} in stock.`;
       return { ...done(result, `/admin/receiving/receipts/${id}`, notice), status: replayed ? 200 : 201 };
     },
   },
 
+  {
+    path: "/receiving/receipts/:id/void", access: "manager",
+    form: (tree) => {
+      if (!isOn(tree.confirm)) throw new AppError(422, "invalid", "Tick the box to confirm, then cancel the count.");
+      return tree.stock === undefined ? {} : { stock: tree.stock };
+    },
+    run: (ctx, { id }, input) => {
+      const result = voidReceipt(ctx, id!, input.stock);
+      const notice = result.status !== "voided" ? "This count was already cancelled, so nothing changed."
+        : result.receipt.stock_kept ? "The count is cancelled. Stock was left as the import set it." : "The count is cancelled and its copies are off stock.";
+      return done(result, `/admin/receiving/receipts/${id}`, notice);
+    },
+  },
+
   { path: "/import/apply", run: async (ctx, _params, input) => done(await applyImport(ctx, input), "/admin/setup/catalogue", "The import is applied.") },
-  { path: "/catalogue/tax-class", access: "manager", run: (ctx, _params, input) => done(setTaxClass(ctx, input), "/admin/setup/catalogue", "The tax class is saved.") },
+  { path: "/catalogue/tax-class", access: "manager", run: (ctx, _params, input) => done(setTaxClass(ctx, input), "/admin/catalogue/tax-review", "The tax class is saved.") },
   { path: "/shop/orders/:id/close", access: "associate", run: (ctx, { id }, input) => { const order = closeShopOrder(ctx, id!, input.outcome); return done(order, "/admin/shop/orders", `${order.reference} is ${order.status}.`); } },
 
   {

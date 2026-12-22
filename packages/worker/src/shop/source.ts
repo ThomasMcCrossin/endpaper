@@ -1,11 +1,15 @@
 // The online store's read side of one tenant: the profile from setup and the listed part of the catalogue.
-import type { BrandSettings, StoreProfile as Setup } from "@endpaper/admin";
+import { type BrandSettings, shopClosedPage, type StoreProfile as Setup, type TaxSettings } from "@endpaper/admin";
 import type { Province, TaxClass } from "@endpaper/domain";
-import type { BookFormat, StorefrontSource, StoreProfile, Title } from "@endpaper/storefront";
+import {
+  type BookFormat, createStorefront as storefront, type Storefront, type StorefrontOptions, type StorefrontSource, type StoreProfile, type Title,
+} from "@endpaper/storefront";
 import { type CatalogueItem, LISTED, listedCount, selectItems } from "../catalogue/items.ts";
 import type { TenantContext } from "../context.ts";
 import { readSetting } from "../db/store.ts";
 import { AppError } from "../errors.ts";
+import { page } from "../http.ts";
+import { gstRegistered } from "../setup/steps.ts";
 
 const DEFAULT_ACCENT = "#1f4e5f";
 const MAX_TITLES = 100;
@@ -46,6 +50,10 @@ export const listedItem = (ctx: TenantContext, isbn13: string): CatalogueItem | 
 function profile(ctx: TenantContext, origin: string): StoreProfile {
   const setup = readSetting<Setup>(ctx.sql, "setup.profile");
   if (!setup) throw new AppError(409, "store_not_set_up", "Save the store profile before opening the online store.");
+  const registered = gstRegistered(readSetting<TaxSettings>(ctx.sql, "setup.tax"));
+  if (registered === null) {
+    throw new AppError(409, "tax_not_set", "Our online store is closed for now. Please visit us in person. / Notre boutique en ligne est fermée pour le moment. Venez nous voir en magasin.");
+  }
   const brand = readSetting<BrandSettings>(ctx.sql, "setup.brand");
   const name = brand?.display_name || setup.store_name;
   const tagline = brand?.tagline ?? "";
@@ -63,6 +71,7 @@ function profile(ctx: TenantContext, origin: string): StoreProfile {
     locales: ["en-CA", "fr-CA"],
     brand: { accent: brand?.accent ?? DEFAULT_ACCENT },
     features: { gift_cards: false, events: false, shipping: false },
+    gst_hst_registered: registered,
     gift_card_denominations_cents: [],
     shipping_rate_cents: 0,
   };
@@ -111,5 +120,34 @@ export function storefrontSource(ctx: TenantContext, origin: string): Storefront
       isbn13: ctx.sql.all<{ isbn13: string }>(`SELECT isbn13 FROM catalogue_items WHERE ${LISTED} ${SHELF_ORDER} LIMIT ?`, limit).map((row) => row.isbn13),
       event_slugs: [],
     }),
+  };
+}
+
+/**
+ * What shoppers get while the sales tax question is open, in place of the admin's error page: the store's own
+ * page, temporary to crawlers. Any other error is thrown on.
+ */
+export function closedForTax(ctx: TenantContext, path: string, error: unknown): Response {
+  if (!(error instanceof AppError && error.code === "tax_not_set")) throw error;
+  const setup = readSetting<Setup>(ctx.sql, "setup.profile")!; // read before the tax step was
+  const prefix = /^\/(en|fr)(\/|$)/.exec(path)?.[1];
+  const lang = (prefix ?? (setup.province === "QC" ? "fr" : "en")) === "fr" ? "fr-CA" : "en-CA";
+  const response = page(shopClosedPage(readSetting<BrandSettings>(ctx.sql, "setup.brand")?.display_name || setup.store_name, lang), 503);
+  response.headers.set("retry-after", "3600");
+  response.headers.set("cache-control", "no-store");
+  return response;
+}
+
+/**
+ * The storefront answers its own failures with "try again". A store whose setup cannot price an order says so
+ * instead, before any page quotes a tax.
+ */
+export function createStorefront(options: StorefrontOptions): Storefront {
+  const shop = storefront(options);
+  return {
+    async fetch(request) {
+      await options.source.getStore();
+      return shop.fetch(request);
+    },
   };
 }

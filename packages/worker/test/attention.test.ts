@@ -111,4 +111,44 @@ describe("what needs a person", () => {
     for (let n = 20; n < 40; n += 1) add(n);
     expect(attention(ctx)).toMatchObject({ truncated: false, items: [{ title: "More than 20 items need a tax class" }] });
   });
+
+  const sale = (ctx: Parameters<typeof attention>[0], n: number, received_at: string, flag: string | null = "own_rates") => ctx.sql.run(
+    "INSERT INTO sales (command_id, register_id, receipt_number, sold_at, business_date, tax_cents, total_cents, body, received_at, flag) VALUES (?, 'till-1', ?, ?, '2026-12-20', 0, 0, '{}', ?, ?)",
+    `sale-${n}`, `R-${n}`, received_at, received_at, flag,
+  );
+
+  it("lists till sales at other tax rates for seven days, from their own index", () => {
+    const ctx = testTenant();
+    sale(ctx, 1, "2026-12-14T14:59:59.000Z"); // a second over seven days
+    sale(ctx, 2, "2026-12-14T15:00:00.000Z");
+    sale(ctx, 3, "2026-12-21T14:00:00.000Z");
+    sale(ctx, 4, "2026-12-21T14:00:00.000Z", null);
+    expect(attention(ctx).items).toMatchObject([
+      { kind: "sale_flagged", ref_id: "sale-3", title: "Check the tax on receipt R-3 of 2026-12-20", partner_name: null, since: "2026-12-21T14:00:00.000Z" },
+      { kind: "sale_flagged", ref_id: "sale-2" },
+    ]);
+    expect(attention(ctx).items[0]!.detail).toMatch(/other tax rates.*reopening it online.*books/);
+    sale(ctx, 40, "2026-12-21T14:30:00.000Z", "store_settings");
+    expect(attention(ctx).items[0]!.detail).toMatch(/another province or GST\/HST registration.*reopening it online.*books/);
+    const plan = ctx.sql.all<{ detail: string }>("EXPLAIN QUERY PLAN SELECT command_id FROM sales WHERE flag IS NOT NULL AND received_at >= '2026' ORDER BY received_at DESC LIMIT 21");
+    expect(plan.map((row) => row.detail).join()).toContain("sales_flagged");
+    for (let n = 5; n < 30; n += 1) sale(ctx, n, "2026-12-21T14:30:00.000Z");
+    expect([attention(ctx).items.length, attention(ctx).truncated]).toEqual([20, true]);
+  });
+
+  it("puts a shop closed for want of the sales tax answer first", () => {
+    const ctx = testTenant();
+    sale(ctx, 1, "2026-12-21T14:00:00.000Z");
+    // Unpublished, there is no shop to be closed.
+    expect(kinds(ctx)).toEqual(["sale_flagged"]);
+    writeSetting(ctx, "setup.published_at", "2026-12-01T12:00:00.000Z");
+    expect(attention(ctx).items[0]).toMatchObject({ kind: "tax_not_set", title: "Your online shop and till are closed", since: "2026-12-01T12:00:00.000Z" });
+    // An older save with no number has not answered either.
+    writeSetting(ctx, "setup.tax", { gst_hst_number: null });
+    expect(kinds(ctx)).toEqual(["tax_not_set", "sale_flagged"]);
+    for (const tax of [{ gst_hst_registered: false }, { gst_hst_registered: true }, { gst_hst_number: "123456782RT0001" }]) {
+      writeSetting(ctx, "setup.tax", tax);
+      expect(kinds(ctx)).toEqual(["sale_flagged"]);
+    }
+  });
 });

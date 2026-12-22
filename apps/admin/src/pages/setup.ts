@@ -28,19 +28,35 @@ const INTRO: Record<SetupStep, string> = {
 /** Service kinds with a working adapter. Whoever ships or overrides one adds it here. */
 export const CONNECTED_PROVIDERS = new Set(["mock", "resend", "postmark"]);
 
-function taxTable(preview: TaxPreview): SafeHtml {
-  const { book, merchandise } = preview;
+type TaxExample = TaxPreview["merchandise"];
+
+function exampleTable(caption: string, book: TaxExample, merchandise: TaxExample): SafeHtml {
   const rows = [
     { name: "A printed book", item: book },
     { name: "Other goods (cards, gifts)", item: merchandise },
   ];
-  return html`<h3>What customers in ${preview.province} will pay</h3>
-${table("Tax examples", [{ label: "Example" }, { label: "Price", numeric: true }, { label: "Taxes" }, { label: "Tax charged", numeric: true }], rows.map(({ name, item }) => ({
+  return table(caption, [{ label: "Example" }, { label: "Price", numeric: true }, { label: "Taxes" }, { label: "Tax charged", numeric: true }], rows.map(({ name, item }) => ({
     cells: [name, money(item.price_cents), item.components.length ? html`${item.components.map((c) => html`<span class="tax-part">${c.kind} ${c.rate_percent}% (${c.jurisdiction}): ${money(c.collected_cents)}</span>`)}` : "No tax", money(item.tax_cents)],
-  })))}
+  })));
+}
+
+/** The same example for a store that collects no GST or HST. */
+function unregistered(item: TaxExample): TaxExample {
+  const components = item.components.filter((c) => c.kind !== "GST" && c.kind !== "HST");
+  return { ...item, components, tax_cents: components.reduce((sum, c) => sum + c.collected_cents, 0) };
+}
+
+/** Both cases are shown, so whichever is chosen below, the owner confirms what will be charged. */
+function taxTable(preview: TaxPreview): SafeHtml {
+  const { book, merchandise } = preview;
+  return html`<h3>What customers in ${preview.province} will pay</h3>
+<h4>If your store is registered for GST/HST</h4>
+${exampleTable("Tax examples for a registered store", book, merchandise)}
 <p>${book.rebate_cents > 0
     ? `Printed books get a rebate: ${money(book.rebate_cents)} of the provincial part on this ${money(book.price_cents)} book is taken off at the till, so the customer does not pay it.`
     : "There is no book rebate to take off here. Books are charged only the taxes listed above."}</p>
+<h4>If your store is not registered for GST/HST</h4>
+${exampleTable("Tax examples for a store that is not registered", unregistered(book), unregistered(merchandise))}
 <p class="muted">Rates as of ${preview.date}. Ask your accountant if anything looks wrong.</p>`;
 }
 
@@ -115,7 +131,11 @@ function stepBody(state: SetupState, step: SetupStep, form: FormState): SafeHtml
       const t = state.tax;
       return [
         state.tax_preview ? taxTable(state.tax_preview) : emptyState("No rates to show yet.", html`<a href="/admin/setup/profile">Save your store profile first</a>, then the rates for your province appear here.`),
-        textField(form, "gst_hst_number", "GST/HST number", { value: t?.gst_hst_number ?? "", required: true, hint: "A store that is not registered for GST/HST cannot use the till or online store yet, because both would charge the tax." }),
+        radios(form, "gst_hst_registered", "GST/HST registration", [
+          ["true", "Registered for GST/HST"],
+          ["false", "Not registered: charge no GST or HST"],
+        ], t?.gst_hst_registered === false ? "false" : t?.gst_hst_number ? "true" : ""),
+        textField(form, "gst_hst_number", "GST/HST number", { value: t?.gst_hst_number ?? "", hint: "Needed if you are registered. Leave it empty if you are not." }),
         textField(form, "provincial_tax_number", "Provincial tax number", { value: t?.provincial_tax_number ?? "", hint: "Only if your province has its own sales tax registration." }),
         html`<div id="f-confirmed" tabindex="-1">${checkbox("confirmed", "I have checked these taxes and they are right for my store", form.values.confirmed === "true" || (!Object.keys(form.values).length && !!t), "true", raw(" required"))}${form.errors.confirmed ? html`<p class="field-error">${form.errors.confirmed}</p>` : ""}</div>`,
       ];
@@ -185,14 +205,13 @@ function publishStep(state: SetupState, form: FormState): SafeHtml {
   const missing = steps.filter((s) => s.required && !s.complete);
   // Saved details for a service with no adapter do not make it work.
   const unconnected = Object.values(state.providers ?? {}).some((p) => !CONNECTED_PROVIDERS.has(p.kind));
-  // An older save may lack the number. The server still counts that step as complete.
-  const unnumbered = state.tax !== null && !state.tax.gst_hst_number;
+  const taxDone = steps.some((s) => s.step === "tax" && s.complete);
   return html`<ul class="checklist">${steps.map(
-    (s) => html`<li>${s.step === "providers" && unconnected ? mark("warn", "Not connected yet") : s.step === "tax" && unnumbered ? mark("warn", "No GST/HST number") : s.complete ? mark("ok", "Done") : s.required ? mark("warn", "Still needed") : mark("off", "Skipped")}<a href="${url`/admin/setup/${s.step}`}">${s.title}</a>${s.required ? "" : html`<span class="muted">optional</span>`}</li>`,
+    (s) => html`<li>${s.step === "providers" && unconnected ? mark("warn", "Not connected yet") : s.complete ? mark("ok", "Done") : s.required ? mark("warn", "Still needed") : mark("off", "Skipped")}<a href="${url`/admin/setup/${s.step}`}">${s.title}</a>${s.required ? "" : html`<span class="muted">optional</span>`}</li>`,
   )}</ul>
-${unnumbered ? html`<p class="banner">Without a GST/HST number the till will not open, and your online store still charges the tax.</p>` : ""}
+${state.tax && !taxDone ? html`<p class="banner">Say whether your store is registered for GST/HST. Until then the till will not open and the online store takes no orders.</p>` : ""}
 ${state.published_at
-    ? html`<p>${mark("ok", "Published")} Your online store is open.</p>`
+    ? taxDone ? html`<p>${mark("ok", "Published")} Your online store is open.</p>` : html`<p>${mark("warn", "Closed")} Your online store is closed until the <a href="/admin/setup/tax">Sales tax step</a> is saved.</p>`
     : missing.length
       ? html`<p>Finish the steps marked "Still needed" to publish.</p>`
       : formBlock(form, "/admin/setup/publish", html`<p>Publishing opens your online store to the public.</p><button class="primary">Publish my store</button>`)}`;

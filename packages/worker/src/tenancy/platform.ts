@@ -5,7 +5,7 @@ import { hashKey } from "../auth.ts";
 import { type PageRequest, pageLimit } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import type { CustomHostnames } from "./custom-hostnames.ts";
-import { normalizeHostname } from "./hosts.ts";
+import { isLocalHost, normalizeHostname } from "./hosts.ts";
 import {
   type HostnameRecord, type HostnameStatus, hostnameTaken, type ResolvedHost, type TenantRecord,
   type TenantStatus, type TenantWithHostnames,
@@ -21,6 +21,7 @@ export interface Directory {
   removeHostname(tenant_id: string, hostname: string): Promise<void>;
   setHostnameStatus(tenant_id: string, hostname: string, status: HostnameStatus): Promise<void>;
   setTenantStatus(id: string, status: TenantStatus, now: string): Promise<void>;
+  beginDeletion(id: string, now: string): Promise<void>;
   deleteTenant(id: string): Promise<void>;
 }
 
@@ -167,7 +168,10 @@ async function createStore(request: Request, deps: PlatformDeps): Promise<Respon
     });
     throw error;
   }
-  return reply(201, { tenant: await findTenant(deps, id), owner_key: ownerKey, admin_url: `https://${input.hostname}/admin` });
+  // A store on this machine is reached the way this request was: there is no certificate or port 443 there.
+  const { protocol, port } = new URL(request.url);
+  const origin = isLocalHost(input.hostname) ? `${protocol}//${input.hostname}${port ? `:${port}` : ""}` : `https://${input.hostname}`;
+  return reply(201, { tenant: await findTenant(deps, id), owner_key: ownerKey, admin_url: `${origin}/admin` });
 }
 
 async function deleteStore(request: Request, deps: PlatformDeps, id: string): Promise<Response> {
@@ -176,13 +180,22 @@ async function deleteStore(request: Request, deps: PlatformDeps, id: string): Pr
   if (tenant.status !== "closed") throw conflict("tenant_not_closed", "Close the store before deleting it.");
   if (confirm !== tenant.name)
     throw new AppError(422, "invalid", "The name does not match.", { confirm: "Type the store name exactly." });
-  const adapter = tenant.hostnames.some((h) => h.external_id) ? adapterFor(deps) : null;
+  if (tenant.hostnames.some((h) => h.external_id)) adapterFor(deps); // fail before beginning what cannot finish
+  // From here the store stays closed and takes no new hostname until it is gone.
+  await deps.directory.beginDeletion(id, deps.now().toISOString());
+  // Read again: one may have been added before the line above.
+  const { hostnames } = await findTenant(deps, id);
+  const adapter = hostnames.some((h) => h.external_id) ? adapterFor(deps) : null;
   // Hostnames go first, so a failure later never leaves one pointing at a purged store.
-  for (const { hostname: host, external_id } of tenant.hostnames) {
+  for (const { hostname: host, external_id } of hostnames) {
     if (external_id) await adapter!.remove(external_id);
     await deps.directory.removeHostname(id, host);
   }
-  await deps.tenant(id).purge();
+  // A resume sent before the store was closed may only now have reached it, so close it again: the object
+  // erases nothing else, and repeating the delete must always be able to finish.
+  const object = deps.tenant(id);
+  await object.setStatus("closed");
+  await object.purge();
   await deps.directory.deleteTenant(id);
   return reply(200, { deleted: id });
 }
@@ -191,9 +204,12 @@ const ACTIONS: Record<string, TenantStatus> = { suspend: "suspended", resume: "a
 
 async function setStatus(deps: PlatformDeps, id: string, status: TenantStatus): Promise<Response> {
   await findTenant(deps, id);
-  // The store object first: if the directory write fails, the store has already changed and a retry finishes.
-  await deps.tenant(id).setStatus(status);
-  await deps.directory.setTenantStatus(id, status, deps.now().toISOString());
+  const store = () => deps.tenant(id).setStatus(status);
+  const directory = () => deps.directory.setTenantStatus(id, status, deps.now().toISOString());
+  // Closing stops the store first, so it serves nothing even if the second write fails. Opening and
+  // suspending ask the directory first, which refuses a store being deleted before the store changes.
+  // Either way, repeating the request finishes a half-made change.
+  for (const write of status === "closed" ? [store, directory] : [directory, store]) await write();
   return reply(200, { tenant: await findTenant(deps, id) });
 }
 

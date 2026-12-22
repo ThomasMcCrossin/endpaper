@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { HostCache, normalizeHostname } from "../src/tenancy/hosts.ts";
+import { HostCache, isLocalHost, normalizeHostname } from "../src/tenancy/hosts.ts";
 
 describe("normalizeHostname", () => {
   it.each([
@@ -13,6 +13,12 @@ describe("normalizeHostname", () => {
     "bücher.example", "\u212A.example.com", "127.0.0.1", "127.1", "0x7f.0x1", "[::1]", "::1", "a.example.com/x",
     "user@example.com", " books.example.com", `${"a".repeat(64)}.com`, `${"a.".repeat(127)}com`,
   ])("rejects %j", (input) => expect(normalizeHostname(input)).toBeNull());
+});
+
+describe("isLocalHost", () => {
+  it.each(["localhost", "books.localhost", "127.0.0.1", "[::1]"])("counts %s", (host) => expect(isLocalHost(host)).toBe(true));
+  it.each(["localhost.example.com", "notlocalhost", "127.0.0.2", "127.0.0.1.example.com", "books.example.com", "[::2]"])(
+    "does not count %s", (host) => expect(isLocalHost(host)).toBe(false));
 });
 
 describe("HostCache", () => {

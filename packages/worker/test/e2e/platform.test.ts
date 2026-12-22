@@ -71,6 +71,14 @@ describe("one Worker, many stores", () => {
     expect((await south.get("/setup")).status).toBe(200);
   });
 
+  it("finishes a delete that stopped after the store was erased", async () => {
+    const gone = await app.store("Brief Books", "brief2.test");
+    await app.platform("POST", `/tenants/${gone.tenant_id}/close`);
+    await app.sql(gone, "PURGE");
+    expect((await app.platform("DELETE", `/tenants/${gone.tenant_id}`, { confirm: "Brief Books" })).status).toBe(200);
+    expect((await app.platform("GET", `/tenants/${gone.tenant_id}`)).status).toBe(404);
+  });
+
   it("rotates an owner key and drops the old one", async () => {
     const { body } = await app.platform("POST", `/tenants/${south.tenant_id}/rotate-owner-key`);
     expect((await south.get("/setup")).status).toBe(401);

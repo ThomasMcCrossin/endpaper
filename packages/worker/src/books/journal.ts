@@ -3,13 +3,14 @@ import type { AccountingSettings, StoreProfile } from "@endpaper/admin";
 import {
   buildPostingBatch, canadianTaxDrafts, IsoDate, type PostingBatch, type PostingDraft,
 } from "@endpaper/contracts";
-import { computeLineTax, type Province, type TaxClass, type TaxComponentAmount, taxRuleFor } from "@endpaper/domain";
+import { computeCartTax, type Province, type TaxClass, type TaxComponentAmount, taxRuleFor } from "@endpaper/domain";
 import type { SaleDocument } from "@endpaper/pos/sale";
 import type { TenantContext } from "../context.ts";
 import { readSetting } from "../db/store.ts";
 import { invalid } from "../edi/partners.ts";
 import { conflict } from "../errors.ts";
 import { localInstant, nextDate } from "../local-time.ts";
+import { NOT_REGISTERED } from "../setup/steps.ts";
 import { localDate } from "../setup/tax-preview.ts";
 
 export interface Journal {
@@ -69,9 +70,14 @@ const rateKey = (c: TaxComponentAmount): string => `${c.kind}|${c.jurisdiction}|
 function saleTax(sale: SaleDocument): Component[] {
   const rule = taxRuleFor(sale.store.province as Province, sale.business_date);
   const id = `${sale.store.province}@${rule.effective_from}`;
-  const split: Component[] = sale.lines.flatMap((line) =>
-    computeLineTax({ amount_cents: line.net_cents, tax_class: line.tax_class, rule }).components
-      .map((component) => ({ ...component, tax_class: line.tax_class, rule: id })));
+  const again = computeCartTax({
+    destination: { province: sale.store.province },
+    date: sale.business_date,
+    ...(sale.store.gst_hst_number === null && { not_collected: NOT_REGISTERED }),
+    lines: sale.lines.map((line) => ({ id: line.line_id, amount_cents: line.net_cents, tax_class: line.tax_class })),
+  });
+  const split: Component[] = again.lines.flatMap((line) =>
+    line.components.map((component) => ({ ...component, tax_class: line.tax_class, rule: id })));
   const summed = new Map<string, TaxComponentAmount>();
   for (const component of split) addInto(summed, rateKey(component), component);
   const stored = sale.totals.tax_components;
@@ -79,8 +85,10 @@ function saleTax(sale: SaleDocument): Component[] {
     const again = summed.get(rateKey(component));
     return again !== undefined && sameAmounts(component, again);
   });
-  // Tax rules were corrected after this sale, so state what was really collected, without the split.
-  return agrees ? split : stored.map((component) => ({ ...component, tax_class: "mixed", rule: id }));
+  // Tax rules were corrected after this sale, so state what was really collected, without the split. Each rate
+  // is named for itself: today's rule did not set it, and different rates must not be added into one line.
+  return agrees ? split : stored.map((component) => (
+    { ...component, tax_class: "mixed", rule: `${sale.store.province}@${component.rate_tenths_bp / 1000}%` }));
 }
 
 function drafts(sales: readonly SaleDocument[]): PostingDraft[] {

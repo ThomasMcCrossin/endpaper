@@ -85,4 +85,52 @@ describe("pasting a list into an order", () => {
     expect(preview.body).toMatchObject({ lines: [{ qty: 2, price_cents: 1999, distributor: { id: "raincoast" } }], problems: [], merged: [] });
     expect(await orders()).toHaveLength(4);
   });
+
+  it("makes one order for one command over the API", async () => {
+    const command = { command_id: "order-api-1", partner_id: supplier, lines: [{ isbn13: BOOKS[0], qty: 1, unit_price_cents: 1999 }] };
+    const made = await store.post("/edi/orders/new", command);
+    expect(made.status).toBe(201);
+    const again = await store.post("/edi/orders/new", command);
+    expect([again.status, again.body.id]).toEqual([200, made.body.id]);
+    expect((await store.post("/edi/orders/new", { ...command, currency: "USD" })).body.error.code).toBe("idempotency_conflict");
+    expect((await store.post("/edi/orders/new", { partner_id: supplier, lines: command.lines })).status).toBe(201);
+    await store.post(`/edi/orders/${made.body.id}/delete`, {});
+    const gone = await store.post("/edi/orders/new", command);
+    expect([gone.status, gone.body.error.code]).toEqual([409, "order_deleted"]);
+    expect(await orders()).toHaveLength(5);
+  });
+
+  it("opens the same order when Save is pressed twice, and keeps what is typed when the id is spent", async () => {
+    await browser.visit(target);
+    const id = browser.valueOf(target, "command_id");
+    expect(id).toMatch(/^[A-Za-z0-9_-]{1,64}$/);
+    // A refused or checked form keeps its id.
+    await browser.submit(target, { paste: `${BOOKS[5]}, 2` }, "Save draft");
+    expect([browser.status, browser.valueOf(target, "command_id")]).toEqual([422, id]);
+    await browser.submit(target, { partner_id: supplier }, "Check titles");
+    expect(browser.valueOf(target, "command_id")).toBe(id);
+    const filled = browser.html;
+    await browser.submit(target, {}, "Save draft");
+    const saved = browser.path;
+    browser.html = filled; // the Back button
+    await browser.submit(target, {}, "Save draft");
+    expect(browser.path).toBe(saved);
+    expect(browser.html).toContain("was already saved, so no second order was made.");
+    expect(await orders()).toHaveLength(6);
+
+    browser.html = filled;
+    await browser.submit(target, { "lines.0.qty": "9" }, "Save draft");
+    expect(browser.status).toBe(409);
+    expect(browser.html).toContain("already used for a different order");
+    expect(browser.valueOf(target, "lines.0.qty")).toBe("9");
+    expect(browser.valueOf(target, "command_id")).not.toBe(id);
+    expect(await orders()).toHaveLength(6);
+    await browser.submit(target, {}, "Save draft");
+    expect(browser.path).not.toBe(saved);
+    expect(await orders()).toHaveLength(7);
+
+    // The edit screen has no id to send.
+    await browser.visit(`${saved}/edit`);
+    expect(browser.valueOf(`${saved}/edit`, "command_id")).toBeUndefined();
+  });
 });

@@ -36,15 +36,16 @@ export interface LineProgress {
 
 const CODE_ORDER: readonly ExceptionCode[] = [
   "ORDER_REJECTED", "NOT_ACKNOWLEDGED", "ACK_SHORT", "BACKORDERED", "CANCELLED", "SUBSTITUTED",
-  "SHIPPED_OVER_ORDER", "SHIPPED_NOT_ACKNOWLEDGED", "INVOICED_NOT_SHIPPED", "INVOICED_OVER_SHIPPED",
+  "SHIPPED_OVER_ORDER", "SHIPPED_NOT_ACKNOWLEDGED", "COUNTED_OVER_ORDER", "INVOICED_NOT_SHIPPED", "INVOICED_OVER_SHIPPED",
   "PRICE_ABOVE_ORDER", "NOT_ORDERED", "INVOICE_ARITHMETIC", "CURRENCY_MISMATCH",
 ];
 /**
  * Exceptions which do not stop an order from being complete: expected answers from a supplier, and
- * doubts about whether or how many books will arrive, which completion's count of them settles.
+ * doubts about whether or how many books will arrive, which completion's count of them settles. A count
+ * over the order is one only when shipping notices (856) say that many shipped; `reconcile` checks that itself.
  */
 const SETTLED: ReadonlySet<ExceptionCode> = new Set([
-  "BACKORDERED", "CANCELLED", "SUBSTITUTED", "ACK_SHORT", "NOT_ACKNOWLEDGED", "SHIPPED_OVER_ORDER", "SHIPPED_NOT_ACKNOWLEDGED",
+  "BACKORDERED", "CANCELLED", "SUBSTITUTED", "ACK_SHORT", "NOT_ACKNOWLEDGED", "SHIPPED_OVER_ORDER", "SHIPPED_NOT_ACKNOWLEDGED", "COUNTED_OVER_ORDER",
 ]);
 
 const none = (): LineProgress => ({ acknowledged: null, backordered: 0, cancelled: 0, substituted: 0, shipped: 0, invoiced: 0 });
@@ -91,6 +92,28 @@ export function substitutesToCome(lines: readonly { isbn13: string; qty: number 
   return Math.max(0, substituted - surplus);
 }
 
+/**
+ * Copies of ordered books counted beyond what is due, by ISBN. A replacement edition is not on the order, so
+ * books not on it stand for substitutes first, and surplus of an ordered book only for those left over.
+ */
+function countedOver(lines: readonly ReconcileLine[], progress: ReadonlyMap<string, LineProgress>, received: ReadonlyMap<string, number>): Map<string, { due: number; over: number }> {
+  const ordered = new Map<string, number>(); // an ISBN may be on two lines
+  for (const { isbn13, qty } of lines) ordered.set(isbn13, (ordered.get(isbn13) ?? 0) + qty);
+  let standing = lines.reduce((sum, { isbn13, qty }) => sum + Math.min(progress.get(isbn13)?.substituted ?? 0, qty), 0);
+  for (const [isbn13, count] of received) if (!ordered.has(isbn13)) standing -= count;
+  standing = Math.max(0, standing);
+  const out = new Map<string, { due: number; over: number }>();
+  for (const [isbn13, qty] of ordered) {
+    const p = progress.get(isbn13) ?? none();
+    const due = Math.max(0, qty - p.cancelled - p.substituted);
+    const surplus = Math.max(0, (received.get(isbn13) ?? 0) - due);
+    const covered = Math.min(surplus, standing);
+    standing -= covered;
+    if (surplus > covered) out.set(isbn13, { due, over: surplus - covered });
+  }
+  return out;
+}
+
 /** Compares exact dollar fractions with whole cents, so no amount passes through a float. */
 function above(numerator: string | null, denominator: string | null, cents: number): boolean {
   if (numerator === null || denominator === null) return false;
@@ -124,6 +147,8 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
 
   const ordered = new Set(lines.map((line) => line.isbn13));
   const inOrder = [...lines].sort((a, b) => a.line_no - b.line_no);
+  const excess = countedOver(inOrder, progress, received);
+  let unexplained = false; // more counted than due, and no shipping notice says that many shipped
   let counted = inOrder.length > 0; // nothing is left to count
   inOrder.forEach((line, at) => {
     const isbn = line.isbn13;
@@ -143,6 +168,11 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
     if (p.shipped > line.qty) say("SHIPPED_OVER_ORDER", `${p.shipped} copies shipped but ${line.qty} were ordered. Count the box and contact the supplier about the extra.`);
     if (has855 && p.shipped > (p.acknowledged ?? 0) + p.backordered)
       say("SHIPPED_NOT_ACKNOWLEDGED", `${p.shipped} copies shipped, more than the supplier's acknowledgement said would come. Check the box when it arrives.`);
+    const extra = excess.get(isbn);
+    if (extra) {
+      if (p.shipped < arrived) unexplained = true;
+      say("COUNTED_OVER_ORDER", `${arrived} copies have been counted but ${extra.due} ${extra.due === 1 ? "is" : "are"} due. If that was a typing mistake, cancel the count and enter it again. If the extra copies are really there, cancel it, count what was ordered, and record the rest as a delivery without an order.`);
+    }
 
     for (const fact of sorted) {
       if (fact.st01 !== "810" || fact.isbn13 !== isbn) continue;
@@ -179,7 +209,7 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
   let status: OrderStatus;
   if (order.status === "draft" || order.status === "frozen") status = order.status;
   else if (order.ack_result === "rejected" && !sorted.length && ![...received.values()].some((n) => n > 0)) status = "rejected";
-  else if (counted && exceptions.every((e) => SETTLED.has(e.code))) status = "complete";
+  else if (counted && !unexplained && exceptions.every((e) => SETTLED.has(e.code))) status = "complete";
   else status = has810 ? "invoiced" : has856 ? "shipping" : has855 ? "acknowledged" : "sent";
   return { status, exceptions, counted };
 }

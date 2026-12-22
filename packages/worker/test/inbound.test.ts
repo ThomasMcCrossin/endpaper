@@ -63,7 +63,7 @@ function count(ctx: TestTenant, order_id: string, counts: Record<string, number>
 }
 
 const edit = (bytes: Uint8Array, change: (text: string) => string): Uint8Array => new TextEncoder().encode(change(new TextDecoder().decode(bytes)));
-const upload = (ctx: TestTenant, bytes: Uint8Array, partner_id?: string) => ingestFile(ctx, { bytes, filename: "in.edi", source: "upload", partner_id });
+const upload = (ctx: TestTenant, bytes: Uint8Array, partner_id?: string) => ingestFile(ctx, { bytes, filename: "in.edi", source: "upload", ...(partner_id === undefined ? {} : { partner_id }) });
 const only = (ctx: TestTenant, file_id: string) => getFile(ctx, file_id).transactions[0]!;
 
 const plain850 = (po: string, qty = 2) => new TextEncoder().encode(render850(

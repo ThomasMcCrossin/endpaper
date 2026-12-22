@@ -27,6 +27,24 @@ export interface EntryOf {
 
 export type Snapshot = { [K in ImportKind]: EntryOf[K][] };
 
+/** The identifiers a set of files can match on: no other stored record changes how they plan. */
+export interface Wanted {
+  items: string[];
+  customers: string[];
+  cards: string[];
+}
+
+/** Which stored records a snapshot needs. Inventory goes by the items kept, credit by the customers kept. */
+export function wantedMatcher({ items, customers, cards }: Wanted) {
+  const [ids, people, codes] = [new Set(items), new Set(customers), new Set(cards)];
+  return {
+    item: (i: { isbn13: string | null; sku: string | null }): boolean => (i.isbn13 !== null && ids.has(i.isbn13)) || (i.sku !== null && ids.has(i.sku)),
+    customer: (c: { source_id: string; card_code: string | null }): boolean => people.has(c.source_id) || (c.card_code !== null && codes.has(c.card_code)),
+    /** A customer id the files name, stored or not. */
+    named: (id: string): boolean => people.has(id),
+  };
+}
+
 export const emptySnapshot = (): Snapshot => ({ catalogue: [], inventory: [], customers: [], store_credit: [] });
 
 export const catalogueKey = (item: { isbn13: string | null; sku: string | null }): string => item.isbn13 ?? `sku:${item.sku}`;

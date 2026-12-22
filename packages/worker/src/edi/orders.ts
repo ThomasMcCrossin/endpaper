@@ -45,7 +45,15 @@ const orderSchema = z.object({
 });
 type OrderInput = z.output<typeof orderSchema>;
 // Only a new order may leave its number out: one is chosen when it is saved.
-const newOrderSchema = orderSchema.extend({ po_number: z.string({ error: "Enter a PO number." }).trim().default("") });
+const newOrderSchema = orderSchema.extend({
+  po_number: z.string({ error: "Enter a PO number." }).trim().default(""),
+  // Names one request to make an order, so sending it again makes no second one.
+  command_id: z.string({ error: "This order has no usable form id." }).regex(/^[A-Za-z0-9_-]{1,64}$/, "This order has no usable form id.").optional(),
+});
+/** JSON with sorted keys, so the same order always reads the same. */
+const stable = (value: unknown): string =>
+  JSON.stringify(value, (_key, v: unknown) =>
+    v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v);
 export const LAST_PO = "orders.last_po_number";
 /** Marks a number whose order was deleted or renumbered. The supplier may have seen it, so it is not handed out again. */
 export const retiredPo = (number: string): string => `orders.retired_po:${number}`;
@@ -142,17 +150,34 @@ function draft(ctx: TenantContext, id: string): OrderRow {
   return row;
 }
 
-export function createOrder(ctx: TenantContext, input: unknown): OrderDetail {
-  const data = parseInput(newOrderSchema, input);
-  const id = ctx.id("po");
-  ctx.sql.tx(() => {
+/** A used `command_id` answers the order it made, as it is now. The field error is shown on the form, which then takes a new id. */
+export function createOrderOnce(ctx: TenantContext, input: unknown): { order: OrderDetail; replayed: boolean } {
+  const { command_id, ...data } = parseInput(newOrderSchema, input);
+  // Compared as understood, before a number or date is filled in.
+  const body = stable(data);
+  const made = ctx.sql.tx(() => {
+    if (command_id !== undefined) {
+      const stored = ctx.sql.get<{ order_id: string; body: string }>("SELECT order_id, body FROM order_commands WHERE command_id = ?", command_id);
+      if (stored) {
+        if (stored.body !== body) throw new AppError(409, "idempotency_conflict", "This form was already used for a different order, so nothing was saved. Check the orders list first.",
+          { command_id: "Saving again makes a separate order from what is typed here." });
+        if (!ctx.sql.get("SELECT 1 FROM orders WHERE id = ?", stored.order_id)) throw new AppError(409, "order_deleted", "The order this form made has been deleted, so it was not made again. Start a new order.",
+          { command_id: "Saving again starts a new order from what is typed here." });
+        return { id: stored.order_id, replayed: true };
+      }
+    }
+    const id = ctx.id("po");
     const po_number = data.po_number
       || nextPoNumber(ctx, ctx.sql.get<{ max_po_length: number }>("SELECT max_po_length FROM partners WHERE id = ?", data.partner_id)?.max_po_length);
     save(ctx, id, { ...data, po_number }, false);
     if (/\d$/.test(po_number)) writeSetting(ctx, LAST_PO, po_number);
+    if (command_id !== undefined) ctx.sql.run("INSERT INTO order_commands (command_id, order_id, body) VALUES (?, ?, ?)", command_id, id, body);
+    return { id, replayed: false };
   });
-  return getOrder(ctx, id);
+  return { order: getOrder(ctx, made.id), replayed: made.replayed };
 }
+
+export const createOrder = (ctx: TenantContext, input: unknown): OrderDetail => createOrderOnce(ctx, input).order;
 
 export function updateOrder(ctx: TenantContext, id: string, input: unknown): OrderDetail {
   ctx.sql.tx(() => {
@@ -233,7 +258,7 @@ export function getOrder(ctx: TenantContext, id: string): OrderDetail {
   };
 }
 
-export interface OrderFilter extends PageRequest { partner_id?: string; status?: OrderStatus; exceptions?: boolean }
+export interface OrderFilter extends PageRequest { partner_id?: string | undefined; status?: OrderStatus | undefined; exceptions?: boolean | undefined }
 
 export function listOrders(ctx: TenantContext, filter: OrderFilter): Page<OrderSummary> {
   const limit = pageLimit(filter);

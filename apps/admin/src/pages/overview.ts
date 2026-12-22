@@ -17,6 +17,8 @@ const ATTENTION: Record<AttentionKind, [Tone, string]> = {
   reply_overdue: ["warn", "No reply yet"],
   tax_review: ["warn", "Tax class needed"],
   digest_failed: ["bad", "Daily email"],
+  tax_not_set: ["bad", "Shop closed"],
+  sale_flagged: ["warn", "Check sales tax"],
 };
 
 function attentionAction(shell: Shell, item: AttentionItem): SafeHtml | null {
@@ -38,8 +40,12 @@ function attentionAction(shell: Shell, item: AttentionItem): SafeHtml | null {
       return linkButton(url`/admin/edi/orders/${item.ref_id}`, "Open the order");
     case "digest_failed":
       return canSee(shell, "owner") ? linkButton("/admin/setup/providers", "Check email settings") : null;
-    case "tax_review":
+    case "tax_not_set":
+      return canSee(shell, "owner") ? linkButton("/admin/setup/tax", "Answer the sales tax question", true) : html`<p class="muted">The owner can answer it.</p>`;
+    case "sale_flagged":
       return null;
+    case "tax_review":
+      return canSee(shell, "manager") ? linkButton("/admin/catalogue/tax-review", "Set sales tax") : html`<p class="muted">A manager can set it.</p>`;
   }
 }
 

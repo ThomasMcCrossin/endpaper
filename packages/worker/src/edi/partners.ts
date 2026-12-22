@@ -42,7 +42,8 @@ const transportSchema = z.discriminatedUnion("kind", [
       // A form posts an empty box for the optional folder.
       { inbound: folder, outbound: folder, archive: folder, rejected: z.preprocess((value) => value || undefined, folder.optional()) },
       { error: "Enter the server folders." },
-    ),
+    // A blank box leaves the key out, as the transport's type has it.
+    ).transform(({ rejected, ...folders }) => ({ ...folders, ...(rejected === undefined ? {} : { rejected }) })),
   }),
 ], { error: "Choose how files are exchanged." });
 

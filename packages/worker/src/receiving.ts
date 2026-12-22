@@ -1,12 +1,13 @@
 // Counting a delivery into stock. Only a person's count moves stock: a shipping notice says what should
 // be in the box, so it is shown as a hint and never added.
-import type { OpenOrder, OpenOrderLine, OrderStatus, Page, Receipt, ReceiptLine, ReceivingResult, Stamp } from "@endpaper/admin";
+import type { OpenOrder, OpenOrderLine, OrderStatus, Page, Receipt, ReceiptLine, ReceivingResult, Stamp, VoidResult } from "@endpaper/admin";
 import { normalizeIsbn } from "@endpaper/edi";
 import { MAX_UNIT_CENTS } from "@endpaper/pos/sale";
 import { z } from "zod";
-import { addStock, getItem, putItem } from "./catalogue/items.ts";
+import { hasRole } from "./auth.ts";
+import { addStock, adoptIsbn, bareSkuItems, type CatalogueItem, getItem, putItem, STOCK_IMPORTED, takeStock, toRecord } from "./catalogue/items.ts";
 import { nowIso, type TenantContext } from "./context.ts";
-import { cursorId, type PageRequest, pageLimit, toPage } from "./db/store.ts";
+import { cursorId, type PageRequest, pageLimit, readSetting, toPage } from "./db/store.ts";
 import { orderLines, type OrderRow, readOrderRow } from "./edi/orders.ts";
 import { getPartner, invalid, parseInput } from "./edi/partners.ts";
 import { lineProgress, receivedCopies, recomputeOrder, substitutesToCome } from "./edi/reconcile.ts";
@@ -55,6 +56,36 @@ function summed(lines: readonly CountLine[]): (CountLine & { at: number })[] {
   return [...books.values()];
 }
 
+/** The item with this ISBN, or failing that those that carry it only as their SKU. */
+function itemsFor(ctx: TenantContext, isbn13: string): CatalogueItem[] {
+  const item = getItem(ctx.sql, isbn13);
+  return item ? [item] : bareSkuItems(ctx.sql, isbn13);
+}
+
+const TAXED = { book: "as a book", standard: "at the standard rate", zero: "as zero-rated" } as const;
+
+/**
+ * A count does not change a book that is already in the catalogue, so a price or tax class that differs is
+ * refused, not dropped. The one exception settles the tax class of an item waiting for it, and is returned.
+ * Titles are not compared: a supplier's rarely matches the store's.
+ */
+function checkKnown(ctx: TenantContext, item: CatalogueItem, isbn13: string, lines: readonly CountLine[], fields: Record<string, string>): CountLine["tax_class"] {
+  const manages = hasRole(ctx.current ? ctx.current() : ctx.actor, "manager");
+  let settled: CountLine["tax_class"];
+  lines.forEach((line, at) => {
+    if (line.isbn13 !== isbn13) return;
+    if (line.price_cents !== undefined && line.price_cents !== item.price_cents)
+      fields[`lines.${at}.price_cents`] = `“${item.title}” is in your catalogue at $${(item.price_cents / 100).toFixed(2)}. Leave the price blank.`;
+    if (line.tax_class === undefined) return;
+    if (item.tax_class !== "needs_review") {
+      if (line.tax_class !== item.tax_class) fields[`lines.${at}.tax_class`] = `“${item.title}” is taxed ${TAXED[item.tax_class]} in your catalogue. Leave Sales tax blank.`;
+    } else if (!manages) fields[`lines.${at}.tax_class`] = `A manager sets the sales tax for “${item.title}”. Leave Sales tax blank.`;
+    else if (settled && settled !== line.tax_class) fields[`lines.${at}.tax_class`] = `Two lines give “${item.title}” different tax classes. Choose one.`;
+    else settled = line.tax_class;
+  });
+  return settled;
+}
+
 /** Refuse an order whose books cannot be on a shelf yet, or are all there already. */
 function receivable(ctx: TenantContext, order: OrderRow): OrderRow {
   const po = `PO ${order.po_number}`;
@@ -70,8 +101,11 @@ const listPrice = (order: OrderRow | null, line: { price_basis: "SR" | "NT"; uni
   line && line.price_basis === "SR" && order?.currency === "CAD" ? line.unit_price_cents : null;
 
 /** The stamp is read from its columns: receipts stored before staff sign-in have none in their JSON. */
-type StoredReceipt = Stamp & { result: string };
-const receiptOf = ({ result, actor_id, actor_name }: StoredReceipt): Receipt => ({ ...(JSON.parse(result) as Receipt), actor_id, actor_name });
+type Voided = Pick<Receipt, "voided_at" | "voided_by_id" | "voided_by_name">;
+type StoredReceipt = Stamp & Voided & { result: string };
+const STORED = "result, actor_id, actor_name, voided_at, voided_by_id, voided_by_name";
+const receiptOf = ({ result, actor_id, actor_name, voided_at, voided_by_id, voided_by_name }: StoredReceipt): Receipt =>
+  ({ ...(JSON.parse(result) as Receipt), actor_id, actor_name, voided_at, voided_by_id, voided_by_name });
 
 /** Add the counted copies to stock, once for each `command_id`. Everything is written or nothing is. */
 export function receiveCount(ctx: TenantContext, input: unknown): ReceivingResult {
@@ -80,7 +114,7 @@ export function receiveCount(ctx: TenantContext, input: unknown): ReceivingResul
   const body = stable(data);
   return ctx.sql.tx((): ReceivingResult => {
     // A replay is answered before the order is looked at: the first count may have completed it.
-    const stored = ctx.sql.get<StoredReceipt & { body: string }>("SELECT body, result, actor_id, actor_name FROM receipts WHERE command_id = ?", data.command_id);
+    const stored = ctx.sql.get<StoredReceipt & { body: string }>(`SELECT body, ${STORED} FROM receipts WHERE command_id = ?`, data.command_id);
     if (stored) {
       if (stored.body !== body) throw conflict("idempotency_conflict", "This form was already used for a different count, so nothing was added. Start a new count.");
       return { status: "already_recorded", receipt: receiptOf(stored) };
@@ -88,27 +122,38 @@ export function receiveCount(ctx: TenantContext, input: unknown): ReceivingResul
     const order = data.order_id === undefined ? null : receivable(ctx, readOrderRow(ctx, data.order_id));
     const ordered = new Map((order ? orderLines(ctx, order.id) : []).map((line) => [line.isbn13, line]));
 
-    // Every new book is checked before anything is written, so all the problems are reported together.
+    // Every book is checked before anything is written, so all the problems are reported together.
     const fields: Record<string, string> = {};
     const books = summed(data.lines).map((line) => {
-      if (getItem(ctx.sql, line.isbn13)) return { line, create: null };
+      const [item, other] = itemsFor(ctx, line.isbn13);
+      if (other) {
+        fields[`lines.${line.at}.isbn13`] = `Two items in your catalogue share ISBN ${line.isbn13} as their SKU. Fix the catalogue first, then count this book.`;
+        return { line, item: null, create: null, settle: undefined };
+      }
+      if (item) {
+        // Each line as submitted, not the sum: a second line may say something else.
+        return { line, item, create: null, settle: checkKnown(ctx, item, line.isbn13, data.lines, fields) };
+      }
       const on = ordered.get(line.isbn13);
       const title = line.title || on?.description;
       const price_cents = line.price_cents ?? listPrice(order, on);
       if (!title) fields[`lines.${line.at}.title`] = "This book is not in your catalogue. Enter its title.";
       if (price_cents === null) fields[`lines.${line.at}.price_cents`] = "This book is not in your catalogue. Enter its selling price.";
       return {
-        line,
+        line, item: null, settle: undefined,
         create: title && price_cents !== null ? {
           isbn13: line.isbn13, sku: null, title, contributors: null, publisher: null, format: null, product_type: null,
           price_cents, tax_class: line.tax_class ?? "needs_review" as const, publication_date: null,
         } : null,
       };
     });
-    if (Object.keys(fields).length) throw new AppError(422, "invalid", "Some books need a title or a price before they can be counted in.", fields);
+    if (Object.keys(fields).length) throw new AppError(422, "invalid", "Some books need a change before they can be counted in. Nothing was added.", fields);
 
-    const lines: ReceiptLine[] = books.map(({ line: { isbn13, quantity }, create }) => {
+    const lines: ReceiptLine[] = books.map(({ line: { isbn13, quantity }, item: found, create, settle }) => {
       if (create) putItem(ctx.sql, isbn13, create);
+      // A copy in hand is good evidence that the item carrying this ISBN as its SKU is this book.
+      if (found && found.key !== isbn13) adoptIsbn(ctx.sql, found, isbn13);
+      if (settle) putItem(ctx.sql, isbn13, { ...toRecord(getItem(ctx.sql, isbn13)!), tax_class: settle });
       addStock(ctx.sql, isbn13, quantity);
       if (order) ctx.sql.run(
         "INSERT INTO order_received (order_id, isbn13, received) VALUES (?, ?, ?) ON CONFLICT (order_id, isbn13) DO UPDATE SET received = received + excluded.received",
@@ -123,7 +168,7 @@ export function receiveCount(ctx: TenantContext, input: unknown): ReceivingResul
       id: ctx.id("rc"), command_id: data.command_id, order_id: order?.id ?? null, po_number: order?.po_number ?? null,
       order_status: order ? readOrderRow(ctx, order.id).status : null, reference: data.reference,
       unit_count: lines.reduce((sum, line) => sum + line.quantity, 0), lines, received_at: nowIso(ctx),
-      actor_id: ctx.actor?.id ?? null, actor_name: ctx.actor?.name ?? null,
+      actor_id: ctx.actor?.id ?? null, actor_name: ctx.actor?.name ?? null, voided_at: null, voided_by_id: null, voided_by_name: null,
     };
     ctx.sql.run(
       "INSERT INTO receipts (id, command_id, order_id, body, result, received_at, actor_id, actor_name) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -147,14 +192,16 @@ function openOrder(ctx: TenantContext, row: NamedOrderRow): OpenOrder {
   const ordered = orderLines(ctx, row.id);
 
   const view = (isbn13: string, on?: (typeof ordered)[number]): OpenOrderLine => {
-    const item = getItem(ctx.sql, isbn13);
+    // As a count would find it, so the form asks for no price the count would then refuse.
+    const found = itemsFor(ctx, isbn13);
+    const item = found.length === 1 ? found[0]! : null;
     const at = progress.get(isbn13);
     const counted = received.get(isbn13) ?? 0;
     return {
       isbn13, title: on?.description || item?.title || "", ordered: on?.qty ?? 0, acknowledged: at?.acknowledged ?? null,
       expected: hasNotice ? at?.shipped ?? 0 : null, received: counted,
       outstanding: on ? Math.max(0, on.qty - counted - (at?.cancelled ?? 0) - (at?.substituted ?? 0)) : 0,
-      in_catalogue: item !== null, price_cents: item?.price_cents ?? listPrice(row, on),
+      in_catalogue: found.length > 0, price_cents: item?.price_cents ?? (found.length ? null : listPrice(row, on)),
     };
   };
   const listed = new Set(ordered.map((line) => line.isbn13));
@@ -193,7 +240,51 @@ export function getOpenOrder(ctx: TenantContext, id: string): OpenOrder {
 }
 
 export function getReceipt(ctx: TenantContext, id: string): Receipt {
-  const row = ctx.sql.get<StoredReceipt>("SELECT result, actor_id, actor_name FROM receipts WHERE id = ?", id);
+  const row = ctx.sql.get<StoredReceipt>(`SELECT ${STORED} FROM receipts WHERE id = ?`, id);
   if (!row) throw notFound("The receipt");
   return receiptOf(row);
+}
+
+/** Newest first, for one order or for all of them. */
+export function listReceipts(ctx: TenantContext, request: PageRequest & { order_id?: string | undefined } = {}): Page<Receipt> {
+  const limit = pageLimit(request);
+  const rows = request.order_id === undefined
+    ? ctx.sql.all<StoredReceipt & { id: string }>(`SELECT id, ${STORED} FROM receipts WHERE id < ? ORDER BY id DESC LIMIT ?`, cursorId(request), limit + 1)
+    : ctx.sql.all<StoredReceipt & { id: string }>(
+        `SELECT id, ${STORED} FROM receipts INDEXED BY receipts_order WHERE order_id = ? AND id < ? ORDER BY id DESC LIMIT ?`, request.order_id, cursorId(request), limit + 1,
+      );
+  return toPage(rows, limit, receiptOf);
+}
+
+/** An import may have set stock to a figure that already allows for this count's copies, or lacks them. */
+export const stockImportedSince = (ctx: TenantContext, receipt: Receipt): boolean =>
+  (readSetting<string>(ctx.sql, STOCK_IMPORTED) ?? "") >= receipt.received_at;
+
+/**
+ * Take a count back, once: its copies come off the shelf and off the order, which may need counting again. Stock
+ * goes below zero if copies were sold since. The command id stays used, and a book the count added stays.
+ * After a stock import a person says whether the copies come off stock ("take") or stock stays ("keep").
+ */
+export function voidReceipt(ctx: TenantContext, id: string, stock?: unknown): VoidResult {
+  return ctx.sql.tx((): VoidResult => {
+    const receipt = getReceipt(ctx, id);
+    if (receipt.voided_at) return { status: "already_voided", receipt };
+    if (stock !== undefined && stock !== "take" && stock !== "keep") throw invalid("stock", "Choose whether to take the copies off stock (take) or keep stock as it is (keep).");
+    if (stock === undefined && stockImportedSince(ctx, receipt)) throw new AppError(409, "stock_imported",
+      "Stock was imported after this count, so nothing was changed. Choose what happens to stock: “take” takes these copies off it, and “keep” leaves it as the import set it. The count is cancelled either way.",
+      { stock: "Send take or keep." });
+    const keep = stock === "keep";
+    for (const { isbn13, quantity } of receipt.lines) {
+      if (!keep) takeStock(ctx.sql, isbn13, quantity);
+      if (!receipt.order_id) continue;
+      // A restored backup may be missing counts, so this never goes below zero. No copies, no row.
+      ctx.sql.run("UPDATE order_received SET received = max(0, received - ?) WHERE order_id = ? AND isbn13 = ?", quantity, receipt.order_id, isbn13);
+      ctx.sql.run("DELETE FROM order_received WHERE order_id = ? AND isbn13 = ? AND received = 0", receipt.order_id, isbn13);
+    }
+    ctx.sql.run("UPDATE receipts SET voided_at = ?, voided_by_id = ?, voided_by_name = ? WHERE id = ?", nowIso(ctx), ctx.actor?.id ?? null, ctx.actor?.name ?? null, id);
+    // Kept in the stored receipt, so the page can still say it and a backup carries it.
+    if (keep) ctx.sql.run("UPDATE receipts SET result = json_set(result, '$.stock_kept', json('true')) WHERE id = ?", id);
+    if (receipt.order_id) recomputeOrder(ctx, receipt.order_id);
+    return { status: "voided", receipt: getReceipt(ctx, id) };
+  });
 }

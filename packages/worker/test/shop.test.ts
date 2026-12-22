@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { getItem, putItem, putStock, toRecord } from "../src/catalogue/items.ts";
 import { writeSetting } from "../src/db/store.ts";
 import { closeShopOrder, listShopOrders, orderPort } from "../src/shop/orders.ts";
+import { handleTenant } from "../src/tenant/router.ts";
 import { storefrontSource } from "../src/shop/source.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
 
@@ -27,6 +28,7 @@ function shop(province = "NS") {
     store_name: "Northern Leaf Books", legal_name: "Northern Leaf Books Ltd", san: "1000012", mailbox_id: "S1000012", province,
     timezone: "America/Halifax", contact_email: "hello@example.com", street: null, city: "Sampleton", postal_code: null, phone: null,
   });
+  writeSetting(ctx, "setup.tax", { gst_hst_registered: true, gst_hst_number: "123456782RT0001", provincial_tax_number: null, confirmed_at: "2026-12-01T00:00:00.000Z" });
   add(ctx, SHELF, { title: "Harbour Lights", contributors: ["Wren Halloway"], format: "Hard-Cover", publisher: "Example Press", publication_date: "2025-03-01" }, 2);
   add(ctx, ORDERABLE, { title: "Harbour Winter", publication_date: "2026-01-01" });
   add(ctx, ETE, { title: "L'Été au phare", publication_date: "2024-01-01" }, 5);
@@ -163,7 +165,7 @@ describe("online orders", () => {
     const reason = (value: string) => ({ status: "rejected", reason: value });
 
     expect(await port.submit(sent)).toEqual({ status: "accepted", reference: "W-1" });
-    expect(await port.submit({ ...sent, customer: { ...sent.customer, name: "Someone Else" } })).toEqual(reason("other"));
+    expect(await port.submit({ ...sent, customer: { ...sent.customer, name: "Someone Else" } })).toEqual({ status: "already_placed", reference: "W-1" });
     expect(await submit({ fulfilment: { method: "shipping", address: { street: "1 Test Street", city: "Sampleton", province: "NS", postal_code: "B0B 0B0" } } })).toEqual(reason("address_not_serviceable"));
     expect(await submit({ lines: [{ kind: "gift_card", denomination_cents: 2500, quantity: 1, amount_cents: 2500, tax_class: "zero" }] })).toEqual(reason("other"));
     expect(await submit({ lines: [{ ...line, isbn13: REVIEW }] })).toEqual(reason("out_of_stock"));
@@ -199,5 +201,103 @@ describe("online orders", () => {
     expect(() => closeShopOrder(ctx, id, "lost")).toThrow(expect.objectContaining({ status: 422 }));
     expect(() => closeShopOrder(ctx, "so_missing", "cancelled")).toThrow(expect.objectContaining({ status: 404 }));
     expect(listShopOrders(ctx, { status: "open" }).items.map((o) => o.reference)).toEqual(["W-2", "W-1"]);
+  });
+});
+
+describe("a checkout sent again", () => {
+  async function placed() {
+    const s = shop();
+    const { cookie, fields } = await s.fill(2);
+    await s.post("/checkout", fields, cookie);
+    const sent = JSON.parse(s.ctx.sql.get<{ body: string }>("SELECT body FROM shop_orders WHERE command_id = ?", fields.key)!.body) as OrderSubmission;
+    return { ...s, sent, port: orderPort(s.ctx), line: sent.lines[0] as Extract<OrderSubmission["lines"][number], { kind: "book" }> };
+  }
+  const first = { status: "accepted", reference: "W-1" }, earlier = { status: "already_placed", reference: "W-1" };
+
+  it("is the same order whatever the day, language or price", async () => {
+    const { ctx, sent, port, line } = await placed();
+    reprice(ctx, 2500);
+    restock(ctx, 0);
+    ctx.at("2026-12-22T15:00:00.000Z");
+    expect(await port.submit({ ...sent, locale: "fr-CA", total_cents: 1, tax: { ...sent.tax, date: "2026-12-22" }, lines: [{ ...line, unit_price_cents: 2500, amount_cents: 5000 }] })).toEqual(first);
+    closeShopOrder(ctx, orders(ctx)[0]!.id, "cancelled");
+    expect(await port.submit(sent)).toEqual(first);
+    expect(orders(ctx)).toHaveLength(1);
+  });
+
+  it("points to the first order when what was asked differs, before refusing anything else", async () => {
+    const { ctx, sent, port, line } = await placed();
+    const changed: Partial<OrderSubmission>[] = [
+      { customer: { ...sent.customer, phone: "902-555-0100" } },
+      { lines: [{ ...line, quantity: 1, amount_cents: 2000 }] },
+      { lines: [{ ...line, isbn13: ORDERABLE }] },
+      { lines: [line, { ...line, isbn13: ORDERABLE }] },
+      { fulfilment: { method: "shipping", address: { street: "1 Test Street", city: "Sampleton", province: "NS", postal_code: "B0B 0B0" } } },
+      { lines: [{ kind: "gift_card", denomination_cents: 2500, quantity: 1, amount_cents: 2500, tax_class: "zero" }] },
+    ];
+    for (const over of changed) expect(await port.submit({ ...sent, ...over })).toEqual(earlier);
+    expect(orders(ctx)).toHaveLength(1);
+  });
+
+  it("ignores the order of the lines", async () => {
+    const { sent, port, line } = await placed();
+    const two = [line, { ...line, isbn13: ORDERABLE, quantity: 1, amount_cents: 2000 }];
+    const both = { ...sent, idempotency_key: "two", lines: two, total_cents: 6300 };
+    expect(await port.submit(both)).toEqual({ status: "accepted", reference: "W-2" });
+    expect(await port.submit({ ...both, lines: [...two].reverse() })).toEqual({ status: "accepted", reference: "W-2" });
+  });
+});
+
+describe("GST/HST registration online", () => {
+  const tax = (ctx: TestTenant, value: object | null) => writeSetting(ctx, "setup.tax", value && { provincial_tax_number: null, confirmed_at: "2026-12-01T00:00:00.000Z", ...value });
+
+  it.each(["NS", "QC"])("charges an unregistered store's shoppers no GST or HST in %s", async (province) => {
+    const { ctx, post, text, fill } = shop(province);
+    tax(ctx, { gst_hst_registered: false, gst_hst_number: null });
+    const { cookie, fields } = await fill(2);
+    expect(await text("/checkout", cookie)).not.toMatch(/\b(HST|GST|TPS|TVH)\b/);
+    expect((await post("/checkout", fields, cookie)).status).toBe(303);
+    expect(orders(ctx)).toMatchObject([{ tax_cents: 0, total_cents: 4000 }]);
+  });
+
+  it.each([["a save from before the question", { gst_hst_number: null }], ["no tax step", null]])("closes a published shop after %s", async (_name, value) => {
+    const { ctx, post, fill } = shop();
+    const { cookie, fields } = await fill();
+    await post("/checkout", fields, cookie);
+    const sent = JSON.parse(ctx.sql.get<{ body: string }>("SELECT body FROM shop_orders WHERE command_id = ?", fields.key)!.body) as OrderSubmission;
+    tax(ctx, value);
+    writeSetting(ctx, "setup.published_at", "2026-12-01T00:00:00.000Z");
+    for (const path of ["/", "/checkout", `/books/${SHELF}`]) {
+      const page = await handleTenant(ctx, new Request(`${ORIGIN}${path}`, { headers: { cookie } }));
+      expect(page.status, path).toBe(503);
+      const body = await page.text();
+      expect(body).toContain("Our online store is closed for now");
+      expect(body).not.toContain("$");
+    }
+    expect(await orderPort(ctx).submit({ ...sent, idempotency_key: "another" })).toEqual({ status: "rejected", reason: "other" });
+    expect(orders(ctx)).toHaveLength(1);
+  });
+
+  it.each([
+    ["NS", "/", "en-CA"], ["NS", "/fr", "fr-CA"], ["NS", "/fr/search?q=sea", "fr-CA"], ["QC", "/", "fr-CA"], ["QC", "/en", "en-CA"], ["NS", "/robots.txt", "en-CA"],
+  ])("tells shoppers in %s at %s that the shop is closed for now, in %s and with no way into the admin", async (province, path, lang) => {
+    const { ctx } = shop(province);
+    tax(ctx, null);
+    writeSetting(ctx, "setup.published_at", "2026-12-01T00:00:00.000Z");
+    const answer = await handleTenant(ctx, new Request(`${ORIGIN}${path}`));
+    expect(answer.status).toBe(503);
+    expect(answer.headers.get("retry-after")).toBe("3600");
+    expect(answer.headers.get("cache-control")).toBe("no-store");
+    const body = await answer.text();
+    expect(body).toContain(`<main class="solo closed" lang="${lang}">`);
+    expect(body).toContain(lang === "fr-CA" ? "Notre boutique en ligne est fermée" : "Our online store is closed");
+    expect(body).toContain("Northern Leaf Books");
+    expect(body).not.toMatch(/href="\/admin(?!\/app\.css)|Back to the start page|Error \d/);
+  });
+
+  it("treats a number saved before the question as registered", async () => {
+    const { ctx, source } = shop();
+    tax(ctx, { gst_hst_number: "123456782RT0001" });
+    expect((await source.getStore()).gst_hst_registered).toBe(true);
   });
 });

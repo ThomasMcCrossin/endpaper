@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { writeSetting } from "../src/db/store.ts";
-import { createOrder, deleteOrder, getOrder, listOrders, nextPoNumber, reopenRejected, updateOrder } from "../src/edi/orders.ts";
+import { createOrder, createOrderOnce, deleteOrder, getOrder, listOrders, nextPoNumber, reopenRejected, updateOrder } from "../src/edi/orders.ts";
 import { createPartner } from "../src/edi/partners.ts";
 import { testTenant } from "./support/tenant.ts";
 
@@ -11,7 +11,7 @@ const STORE = {
 const LINE = { isbn13: "978-0-00-000000-2", qty: 3, unit_price_cents: 2495 };
 
 async function setup(now?: string) {
-  const ctx = testTenant({ now });
+  const ctx = testTenant(now === undefined ? {} : { now });
   writeSetting(ctx, "setup.profile", STORE);
   const partner = await createPartner(ctx, { name: "Maple Book Distribution", san: "2000024", environment: "sandbox", transport: { kind: "manual" }, max_po_length: 10 });
   const order = (po_number: string, more: object = {}) => createOrder(ctx, { partner_id: partner.id, po_number, lines: [LINE], ...more });
@@ -147,7 +147,7 @@ describe("automatic PO numbers", () => {
   });
 
   it("drops the prefix for a supplier that takes fewer characters, and otherwise asks", async () => {
-    const { ctx, order } = await setup();
+    const { order } = await setup();
     order("LONG-99999");
     expect(order("").po_number).toBe("100000");
     order("9999999999");
@@ -183,5 +183,55 @@ describe("who made an order", () => {
   it("leaves the stamp empty when nobody is signed in", async () => {
     const { ctx, partner } = await setup();
     expect(createOrder({ ...ctx, actor: null }, { partner_id: partner.id, po_number: "PO-1", lines: [LINE] })).toMatchObject(nobody);
+  });
+});
+
+describe("an order sent twice", () => {
+  const all = (ctx: Parameters<typeof listOrders>[0]) => listOrders(ctx, {}).items.map((o) => o.po_number);
+
+  it("makes one order, however the same command is written", async () => {
+    const { ctx, partner } = await setup();
+    const first = createOrderOnce(ctx, { command_id: "order-0001", partner_id: partner.id, lines: [LINE] });
+    expect(first).toMatchObject({ replayed: false, order: { po_number: "PO-1001" } });
+    // Other key order, the ISBN without hyphens and a default spelled out: all parse to the same order.
+    const again = createOrderOnce(ctx, { lines: [{ unit_price_cents: 2495, qty: 3, isbn13: "9780000000002" }], currency: "CAD", po_number: " ", partner_id: partner.id, command_id: "order-0001" });
+    expect(again).toMatchObject({ replayed: true, order: { id: first.order.id, po_number: "PO-1001" } });
+    expect(all(ctx)).toEqual(["PO-1001"]);
+    expect(nextPoNumber(ctx)).toBe("PO-1002");
+    // Without an id nothing is remembered.
+    createOrder(ctx, { partner_id: partner.id, lines: [LINE] });
+    createOrder(ctx, { partner_id: partner.id, lines: [LINE] });
+    expect(all(ctx)).toEqual(["PO-1003", "PO-1002", "PO-1001"]);
+  });
+
+  it("answers an edited order as it is now, and keeps the id out of it and its updates", async () => {
+    const { ctx, partner } = await setup();
+    const command = { command_id: "order-0001", partner_id: partner.id, lines: [LINE] };
+    const { order } = createOrderOnce(ctx, command);
+    expect(order).not.toHaveProperty("command_id");
+    expect(updateOrder(ctx, order.id, { backorder: "B", command_id: "order-0002" })).not.toHaveProperty("command_id");
+    expect(createOrderOnce(ctx, command)).toMatchObject({ replayed: true, order: { backorder: "B" } });
+    expect(createOrderOnce(ctx, { ...command, command_id: "order-0002" }).replayed).toBe(false);
+  });
+
+  it("refuses a different order under a used id, and never remakes a deleted one", async () => {
+    const { ctx, partner } = await setup();
+    const command = { command_id: "order-0001", partner_id: partner.id, lines: [LINE] };
+    const { order } = createOrderOnce(ctx, command);
+    for (const other of [{ po_number: "PO-1001" }, { order_date: "2026-12-21" }, { lines: [{ ...LINE, qty: 4 }] }])
+      throws(() => createOrderOnce(ctx, { ...command, ...other }), { status: 409, code: "idempotency_conflict" });
+    expect(all(ctx)).toEqual(["PO-1001"]);
+    deleteOrder(ctx, order.id);
+    throws(() => createOrderOnce(ctx, command), { status: 409, code: "order_deleted", message: expect.stringContaining("Start a new order") });
+    expect(all(ctx)).toEqual([]);
+  });
+
+  it("spends no id on a refused order, and refuses an unusable one", async () => {
+    const { ctx, partner } = await setup();
+    throws(() => createOrderOnce(ctx, { command_id: "order-0001", partner_id: "tp_none", lines: [LINE] }), { status: 422 });
+    expect(createOrderOnce(ctx, { command_id: "order-0001", partner_id: partner.id, lines: [LINE] }).replayed).toBe(false);
+    for (const command_id of ["", "a b", "x".repeat(65), "'; DROP TABLE orders; --", 7, null])
+      throws(() => createOrderOnce(ctx, { command_id, partner_id: partner.id, lines: [LINE] }), { status: 422, fields: { command_id: expect.any(String) } });
+    expect(all(ctx)).toEqual(["PO-1001"]);
   });
 });

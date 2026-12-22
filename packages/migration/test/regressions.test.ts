@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  applyPlan, buildReport, neutralizeFormula, parseFile, parseIdentifier, parseMoney, parseQuantity, parseSnapshot, planImport, rejectedCsv, renderReportText,
+  applyPlan, buildReport, neutralizeFormula, parseFile, parseIdentifier, parseMoney, parseQuantity, parseSnapshot, planImport, rejectedCsv, renderReportText, type Snapshot, wantedMatcher,
 } from "../src/index.ts";
 import { isbn, plan } from "./helpers.ts";
 import { MemorySink } from "./support/memory-sink.ts";
@@ -114,5 +114,43 @@ describe("bugs found while testing", () => {
 
   it("does not read a currency amount as a quantity", () => {
     expect(parseQuantity("5 CAD").ok).toBe(false);
+  });
+});
+
+describe("planning from only the records the files can match", () => {
+  const item = (sku: string | null, isbn13: string | null) => ({ isbn13, sku, title: "Held", price_cents: 100, tax_class: "book" });
+  const stored = parseSnapshot({
+    catalogue: [
+      item("SHARED", isbn(1)), item("SHARED", isbn(2)), item(`ISBN ${isbn(3)}`, null), item(isbn(4), null), item("S-5", isbn(5)), item("UNNAMED", isbn(9)),
+    ],
+    inventory: [{ item: isbn(5), location: "BACK", on_hand: 2 }, { item: isbn(9), location: "", on_hand: 2 }],
+    customers: [{ source_id: "u1", card_code: "CARD-1" }, { source_id: "u2", card_code: "CARD-2" }, { source_id: "u3", card_code: "CARD-3" }],
+    store_credit: [{ customer: "u2", balance_cents: 500 }, { customer: "u3", balance_cents: 500 }],
+  });
+  const narrowed = (wanted: Parameters<typeof wantedMatcher>[0]): Snapshot => {
+    const match = wantedMatcher(wanted);
+    const catalogue = stored.catalogue.filter(match.item), items = new Set(catalogue.map((i) => i.isbn13 ?? `sku:${i.sku}`));
+    const customers = stored.customers.filter(match.customer), people = new Set(customers.map((c) => c.source_id));
+    return {
+      catalogue, customers, inventory: stored.inventory.filter((row) => items.has(row.item)),
+      store_credit: stored.store_credit.filter((row) => people.has(row.customer) || match.named(row.customer)),
+    };
+  };
+
+  it("plans as the whole store would", async () => {
+    const files = {
+      catalogue: { data: `ISBN,SKU,Title,Price\n,SHARED,A,1.00\nISBN ${isbn(3)},,B,1.00\n${isbn(4)},,C,1.00\n,S-5,D,1.00\n` },
+      inventory: { data: `ISBN,SKU,Qty,Location\n,S-5,3,MAIN\n,SHARED,1,MAIN\n` },
+      customers: { data: "Customer ID,Card Code,Name\nu1,CARD-2,Rowan Vale\n" },
+      store_credit: { data: "Card Code,Balance\nCARD-2,7.00\n" },
+    };
+    let read!: Snapshot;
+    const some = await planImport({ files, existing: (wanted) => (read = narrowed(wanted)) });
+    const all = await planImport({ files, existing: stored });
+    expect(read.catalogue).toHaveLength(5);
+    expect(read.customers.map((c) => c.source_id)).toEqual(["u1", "u2"]);
+    const outcome = ({ operations, unchanged, blocked, findings }: typeof all) => ({ operations, unchanged, blocked, findings });
+    expect(outcome(some)).toEqual(outcome(all));
+    expect(all.blocked.map((b) => b.codes[0])).toEqual(expect.arrayContaining(["identifier_conflict", "card_code_conflict", "existing_balance"]));
   });
 });

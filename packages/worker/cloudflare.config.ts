@@ -1,7 +1,7 @@
-// Deploy with `npx cf deploy` from this directory. Secrets are set once per deployment, never here:
-//   npx cf workers secrets update PLATFORM_ADMIN_TOKEN --worker endpaper --type secret_text
-//   npx cf workers secrets update CREDENTIAL_KEY --worker endpaper --type secret_text   (openssl rand -base64 32)
-// See README.md for hostnames and for stores that bring their own domain.
+// Deploy from this directory. Secret values never go here. Both declared below must come with the first
+// deploy, which creates the Worker: `npm run deploy -- --secrets-file .env.deploy`. To change one later:
+//   npx cf workers secrets update CREDENTIAL_KEY --worker endpaper --type secret_text
+// See README.md for how to make that file, for hostnames and for stores that bring their own domain.
 import { bindings, defineConfig, exports } from "cf/config";
 
 export default defineConfig({

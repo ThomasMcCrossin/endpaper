@@ -4,7 +4,12 @@
     "types": [
       "@cloudflare/workers-types",
       "node"
-    ]
+    ],
+    "exactOptionalPropertyTypes": true,
+    "noUnusedLocals": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "noUnusedParameters": true
   },
   "include": [
     "src",

@@ -1,10 +1,11 @@
 // The failure and retry queue: everything that is waiting for a person, from indexes that hold only
 // open work. Reads are bounded however much history a store has.
-import type { AttentionItem, EdiOverview, StoreProfile } from "@endpaper/admin";
+import type { AttentionItem, EdiOverview, StoreProfile, TaxSettings } from "@endpaper/admin";
 import type { EmailMessage } from "@endpaper/contracts";
 import type { TenantContext } from "../context.ts";
 import { readSetting } from "../db/store.ts";
 import { localInstant, nextDate } from "../local-time.ts";
+import { gstRegistered } from "../setup/steps.ts";
 import { localDate } from "../setup/tax-preview.ts";
 import { getSendHold } from "./holds.ts";
 import { listFiles } from "./inbound.ts";
@@ -43,6 +44,16 @@ function digestProblem(ctx: TenantContext): AttentionItem | null {
   };
 }
 
+/** A published store that has not answered about GST/HST sells nothing, and nothing else says so. */
+function taxNotSet(ctx: TenantContext): AttentionItem | null {
+  const published = readSetting<string>(ctx.sql, "setup.published_at");
+  if (!published || gstRegistered(readSetting<TaxSettings>(ctx.sql, "setup.tax")) !== null) return null;
+  return {
+    kind: "tax_not_set", title: "Your online shop and till are closed", ref_id: "", partner_name: null, since: published,
+    detail: "The store has not said whether it is registered for GST/HST, so sales tax cannot be worked out. Saving the sales tax step opens them again.",
+  };
+}
+
 export function attention(ctx: TenantContext): { items: AttentionItem[]; truncated: boolean } {
   const { sql } = ctx;
   const partners = listPartners(ctx);
@@ -56,8 +67,17 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
   type Sent = { id: string; partner_id: string; filename: string; refs: string; last_error: string | null; ack_status: string; created_at: string; sent_at: string | null; acknowledged_at: string | null };
   const partner = (id: string | null) => (id ? names.get(id) ?? null : null);
   const refs = (row: Sent) => (JSON.parse(row.refs) as string[]).join(", ");
+  const closed = taxNotSet(ctx);
+  if (closed) items.push(closed);
   const digest = digestProblem(ctx);
   if (digest) items.push(digest);
+  take(sql.all<{ command_id: string; receipt_number: string; business_date: string; received_at: string; flag: string }>(
+    "SELECT command_id, receipt_number, business_date, received_at, flag FROM sales WHERE flag IS NOT NULL AND received_at >= ? ORDER BY received_at DESC LIMIT ?",
+    new Date(ctx.now().getTime() - RECENT_MS).toISOString(), EACH + 1), (row) => ({
+    kind: "sale_flagged", title: `Check the tax on receipt ${row.receipt_number} of ${row.business_date}`,
+    detail: `${row.flag === "store_settings" ? "The till went by another province or GST/HST registration than your store has now." : "The till used other tax rates than this version of Endpaper."} Update that till by reopening it online, and have whoever does the books check the tax.`,
+    ref_id: row.command_id, partner_name: null, since: row.received_at,
+  }));
   // Those three statuses share a partial index, which SQLite uses only when its whole condition is repeated.
   const columns = "id, partner_id, filename, refs, last_error, ack_status, created_at, sent_at, acknowledged_at";
 
@@ -119,7 +139,7 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
   take(sql.all<{ id: string; partner_id: string; po_number: string; exception_count: number; updated_at: string }>(
     "SELECT id, partner_id, po_number, exception_count, updated_at FROM orders WHERE exception_count > 0 AND status NOT IN ('complete', 'rejected') ORDER BY id DESC LIMIT ?", EACH + 1), (row) => ({
     kind: "order_exceptions", title: `${row.po_number} has ${row.exception_count} ${row.exception_count === 1 ? "difference" : "differences"} to check`,
-    detail: "What the supplier confirmed, shipped or billed does not match the order.", ref_id: row.id, partner_name: partner(row.partner_id), since: row.updated_at,
+    detail: "What was confirmed, shipped, billed or counted does not match the order.", ref_id: row.id, partner_name: partner(row.partner_id), since: row.updated_at,
   }));
   // One line for all of them, counted only far enough to say "more than".
   const unclassed = sql.all("SELECT id FROM catalogue_items WHERE tax_class = 'needs_review' ORDER BY id LIMIT ?", EACH + 1).length;

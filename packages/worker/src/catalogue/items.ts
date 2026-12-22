@@ -3,8 +3,8 @@
 import type { CatalogueRecord, InventoryEntry } from "@endpaper/migration";
 import type { TenantContext } from "../context.ts";
 import type { Sql } from "../db/sql.ts";
-import { takeNumbers } from "../db/store.ts";
-import { AppError, notFound } from "../errors.ts";
+import { type PageRequest, pageLimit, takeNumbers } from "../db/store.ts";
+import { AppError, conflict, notFound } from "../errors.ts";
 
 interface ItemRow extends Omit<CatalogueRecord, "contributors"> { id: number; key: string; contributors: string | null; on_hand: number | null }
 export interface CatalogueItem extends CatalogueRecord {
@@ -65,7 +65,35 @@ export function putItem(sql: Sql, key: string, record: CatalogueRecord): void {
 }
 export const listedCount = (sql: Sql): number => sql.get<{ value: number }>("SELECT value FROM counters WHERE name = ?", LISTED_COUNT)?.value ?? 0;
 
+/**
+ * Items without an ISBN whose SKU is this one, in either length and however punctuated. Two are enough to know
+ * it is shared. The expression and condition are written exactly as in the index, or SQLite will not use it.
+ */
+export function bareSkuItems(sql: Sql, isbn13: string): CatalogueItem[] {
+  return selectItems(
+    sql, "INDEXED BY catalogue_bare_sku WHERE isbn13 IS NULL AND sku IS NOT NULL AND replace(replace(upper(sku), '-', ''), ' ', '') IN (?, ?) LIMIT 2",
+    isbn13, isbn10Of(isbn13) ?? isbn13,
+  );
+}
+/** Only a 978 ISBN has a ten-digit form. */
+function isbn10Of(isbn13: string): string | null {
+  if (!isbn13.startsWith("978")) return null;
+  const core = isbn13.slice(3, 12);
+  const check = (11 - ([...core].reduce((sum, digit, at) => sum + Number(digit) * (10 - at), 0) % 11)) % 11;
+  return core + (check === 10 ? "X" : check);
+}
+
+/** Give an item its ISBN and re-key it, stock and all. Its id, which the till's codes use, stays. Call inside a transaction. */
+export function adoptIsbn(sql: Sql, item: CatalogueItem, isbn13: string): void {
+  sql.run("UPDATE catalogue_items SET key = ? WHERE id = ?", isbn13, item.id);
+  sql.run("UPDATE inventory SET item = ? WHERE item = ?", isbn13, item.key);
+  putItem(sql, isbn13, { ...toRecord(item), isbn13 });
+}
+
 // --- Stock -------------------------------------------------------------------------------------
+
+/** The setting holding when an import last wrote or confirmed stock. */
+export const STOCK_IMPORTED = "stock.imported_at";
 
 /** Set the count at one location. Call inside a transaction. */
 export function putStock(sql: Sql, entry: InventoryEntry): void {
@@ -73,7 +101,9 @@ export function putStock(sql: Sql, entry: InventoryEntry): void {
     "INSERT INTO inventory (item, location, on_hand, unit_cost_cents) VALUES (?, ?, ?, ?) ON CONFLICT (item, location) DO UPDATE SET on_hand = excluded.on_hand, unit_cost_cents = excluded.unit_cost_cents",
     entry.item, entry.location, entry.on_hand, entry.unit_cost_cents,
   );
-  sql.run("UPDATE catalogue_items SET on_hand = (SELECT sum(on_hand) FROM inventory WHERE item = ?) WHERE key = ?", entry.item, entry.item);
+  // No item by that key: an import previewed before a count gave the item its ISBN.
+  if (!sql.get("UPDATE catalogue_items SET on_hand = (SELECT sum(on_hand) FROM inventory WHERE item = ?) WHERE key = ? RETURNING id", entry.item, entry.item))
+    throw conflict("import_conflict", "The store's data changed while the import ran. Preview the import again.");
 }
 
 /**
@@ -107,7 +137,10 @@ export function addStock(sql: Sql, key: string, quantity: number): void {
 const TAX_CLASSES = ["book", "standard", "zero"] as const;
 
 /** Neither the till nor the online store offers these until someone decides. */
-export function listNeedsReview(ctx: TenantContext, after: number, limit: number): { items: CatalogueItem[]; next_cursor: string | null } {
+export function listNeedsReview(ctx: TenantContext, page: PageRequest = {}): { items: CatalogueItem[]; next_cursor: string | null } {
+  const limit = pageLimit(page);
+  if (page.cursor && !/^\d{1,15}$/.test(page.cursor)) throw new AppError(400, "bad_cursor", "This page of items could not be found. Start again from the first page.");
+  const after = Number(page.cursor ?? 0);
   const rows = selectItems(ctx.sql, "WHERE tax_class = 'needs_review' AND id > ? ORDER BY id LIMIT ?", after, limit + 1);
   const items = rows.slice(0, limit);
   return { items, next_cursor: rows.length > limit ? String(items[items.length - 1]!.id) : null };

@@ -21,6 +21,12 @@ export function errorPage(data: { status: number; title: string; message: string
   );
 }
 
+/** A published shop that cannot sell for now. In the language of the page asked for, and no way into the admin. */
+export function shopClosedPage(storeName: string, lang: "en-CA" | "fr-CA"): string {
+  return documentFrame(storeName, html`<main class="solo closed" lang="${lang}"><h1>${storeName}</h1>
+<p>${lang === "fr-CA" ? "Notre boutique en ligne est fermée pour le moment. Venez nous voir en magasin." : "Our online store is closed for now. Please visit us in person."}</p></main>`);
+}
+
 // Shoppers see this and the store's language is not passed in, so it says both.
 export function closedStorePage(storeName: string): string {
   return documentFrame(storeName, html`<main class="solo closed"><h1>${storeName}</h1>

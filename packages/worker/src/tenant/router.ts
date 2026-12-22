@@ -2,19 +2,18 @@
 // Durable Object, so nothing here can name another store.
 import {
   ADMIN_CSS, ADMIN_JS, backupsPage, booksPage, type BooksView, brandCss, closedStorePage, countPage, errorPage, filePage, type FormState, inboundPage, invoicesPage, loginPage,
-  openOrdersPage, orderFormPage, orderPage, ordersPage, outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, receiptPage,
-  type Role, SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrdersPage, staffMemberPage, staffPage,
+  openOrdersPage, orderFormPage, orderPage, ordersPage, outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, receiptPage, receiptsPage,
+  type OrderStatus, type Role, SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrdersPage, staffMemberPage, staffPage, taxReviewPage,
 } from "@endpaper/admin";
 import { assertSameOrigin, authenticate, clearedCookie, requireRole, sessionCookie, sessionToken, signIn, signOut } from "../auth.ts";
 import { backupStatus, exportBackup, MAX_BACKUP_BYTES, restoreBackup } from "../backup.ts";
 import { MAX_X12_BYTES, normalizeIsbn } from "@endpaper/edi";
-import { createStorefront } from "@endpaper/storefront";
 import { journalDay, journalResponse, revisionsResponse } from "../books/filing.ts";
 import { webhookUrl } from "../books/notice.ts";
-import { previewImport } from "../catalogue/import.ts";
+import { previewImport, readImportForm } from "../catalogue/import.ts";
 import { listNeedsReview } from "../catalogue/items.ts";
 import type { TenantContext } from "../context.ts";
-import { MAX_PAGE, pageLimit, type PageRequest, readSetting } from "../db/store.ts";
+import { MAX_PAGE, type PageRequest, readSetting } from "../db/store.ts";
 import { attention, overview } from "../edi/attention.ts";
 import { fileBytes, getFile, ingestFile, listFiles } from "../edi/inbound.ts";
 import { inspectX12 } from "../edi/inspector.ts";
@@ -24,16 +23,16 @@ import { flushOutbound, getOutbound, listOutbound } from "../edi/outbound.ts";
 import { directory, getPartner, invalid, listPartners } from "../edi/partners.ts";
 import { findBySscc, getShipment, listInvoices, listShipments } from "../edi/receiving.ts";
 import { getSendHold } from "../edi/holds.ts";
-import { AppError, conflict, notFound } from "../errors.ts";
+import { AppError, conflict, MethodError, notFound } from "../errors.ts";
 import { errorJson, formTree, formValues, json, matchPath, MAX_FORM_BYTES, MAX_RESTORE_FORM_BYTES, MAX_UPLOAD_BYTES, page, type Params, readBody, readChunks, readForm, readJson, seeOther } from "../http.ts";
 import { posApp } from "../pos-app.ts";
 import { posCatalogue } from "../pos/catalogue.ts";
-import { getOpenOrder, getReceipt, listOpenOrders } from "../receiving.ts";
+import { getOpenOrder, getReceipt, listOpenOrders, listReceipts, stockImportedSince } from "../receiving.ts";
 import { listSales, recordSale } from "../pos/sales.ts";
 import { getSetup } from "../setup/steps.ts";
 import { localDate } from "../setup/tax-preview.ts";
 import { listShopOrders, orderPort } from "../shop/orders.ts";
-import { storefrontSource } from "../shop/source.ts";
+import { createStorefront, closedForTax, storefrontSource } from "../shop/source.ts";
 import { getStaff, listStaff } from "../staff.ts";
 import { ACTIONS, type Action } from "./actions.ts";
 
@@ -43,10 +42,14 @@ function paging(url: URL): PageRequest {
   const limit = url.searchParams.get("limit");
   return { cursor: url.searchParams.get("cursor"), ...(limit ? { limit: /^\d{1,3}$/.test(limit) ? Number(limit) : MAX_PAGE + 1 } : {}) };
 }
+const ORDER_STATUSES: Record<OrderStatus, true> = { draft: true, frozen: true, sent: true, acknowledged: true, shipping: true, invoiced: true, complete: true, rejected: true };
 function orderFilter(url: URL) {
-  const pick = (name: string) => url.searchParams.get(name) || undefined;
-  return { partner_id: pick("partner_id"), status: pick("status"), exceptions: url.searchParams.has("exceptions") || undefined };
+  const pick = (name: string) => url.searchParams.get(name) || undefined; // the filter form sends blanks
+  const status = pick("status");
+  if (status && !Object.hasOwn(ORDER_STATUSES, status)) throw new AppError(400, "bad_filter", "There is no order status by that name. Choose one from the list.");
+  return { partner_id: pick("partner_id"), status, exceptions: url.searchParams.has("exceptions") || undefined };
 }
+const receiptFilter = (url: URL) => ({ order_id: url.searchParams.get("order_id") || undefined, ...paging(url) });
 /** Orders still to hand over, unless everything is asked for. */
 const shopFilter = (url: URL): Parameters<typeof listShopOrders>[1] => ({ ...(url.searchParams.has("all") ? {} : { status: "open" as const }), ...paging(url) });
 /** A file moved by hand can be taken from any of these pages, and after a restore the supplier may already have it. */
@@ -89,7 +92,7 @@ async function download(ctx: TenantContext): Promise<Response> {
 }
 
 // The last item is the least role that may read it. Left out, only the owner may.
-type Row<T> = readonly [path: string, value: T, access?: Role];
+type Row<T> = readonly [path: string, value: T, access?: Role | undefined];
 const READS: readonly Row<Reader>[] = [
   ["/edi/overview", (ctx) => overview(ctx), "associate"],
   ["/edi/partners", (ctx) => ({ items: listPartners(ctx) }), "associate"],
@@ -114,13 +117,11 @@ const READS: readonly Row<Reader>[] = [
   ["/edi/invoices", (ctx, _params, url) => listInvoices(ctx, paging(url)), "associate"],
   ["/receiving/open", (ctx, _params, url) => listOpenOrders(ctx, paging(url)), "associate"],
   ["/receiving/open/:id", (ctx, { id }) => getOpenOrder(ctx, id!), "associate"],
+  ["/receiving/receipts", (ctx, _params, url) => listReceipts(ctx, receiptFilter(url)), "associate"],
   ["/receiving/receipts/:id", (ctx, { id }) => getReceipt(ctx, id!), "associate"],
   ["/pos/catalogue", (ctx) => posCatalogue(ctx), "associate"],
   ["/pos/sales", (ctx, _params, url) => listSales(ctx, paging(url)), "manager"],
-  ["/catalogue/review", (ctx, _params, url) => {
-    const { cursor, limit } = paging(url);
-    return listNeedsReview(ctx, /^\d{1,15}$/.test(cursor ?? "") ? Number(cursor) : 0, pageLimit(limit === undefined ? {} : { limit }));
-  }, "manager"],
+  ["/catalogue/review", (ctx, _params, url) => listNeedsReview(ctx, paging(url)), "manager"],
   ["/shop/orders", (ctx, _params, url) => listShopOrders(ctx, shopFilter(url)), "associate"],
   // The owner alone, like every row that names no role.
   ["/books/journal", (ctx, _params, url) => journalResponse(ctx, url)],
@@ -138,6 +139,7 @@ const booksScreen: Screen = async (ctx, shell, _params, url, form) =>
   booksPage(shell, await books(ctx, url, form.values.date), { command_id: form.values.command_id || ctx.id("file") }, form);
 const backups = (ctx: TenantContext, shell: Shell, form: FormState): string =>
   backupsPage(shell, { status: backupStatus(ctx, ctx.snapshots !== null), store_name: storeName(ctx), hold: getSendHold(ctx), form });
+const taxReview: Screen = (ctx, shell, _params, url, form) => taxReviewPage(shell, listNeedsReview(ctx, paging(url)), form);
 const SCREENS: readonly Row<Screen>[] = [
   ["/edi", (ctx, shell) => overviewPage(shell, overview(ctx)), "associate"],
   ["/edi/partners", (ctx, shell) => partnersPage(shell, listPartners(ctx), directory(ctx))],
@@ -153,7 +155,11 @@ const SCREENS: readonly Row<Screen>[] = [
     const filter = orderFilter(url);
     return ordersPage(shell, listOrders(ctx, { ...filter, ...paging(url) } as Parameters<typeof listOrders>[1]), filter, listPartners(ctx));
   }, "associate"],
-  ["/edi/orders/new", (ctx, shell, _params, _url, form) => orderFormPage(shell, { order: null, partners: listPartners(ctx), form, next_po: suggestedPoNumber(ctx, form.values.partner_id) }), "associate"],
+  ["/edi/orders/new", (ctx, shell, _params, _url, form) => orderFormPage(shell, {
+    order: null, partners: listPartners(ctx), form, next_po: suggestedPoNumber(ctx, form.values.partner_id),
+    // An error on the id means it is spent: keeping it would refuse every later save of what is typed.
+    command_id: (!form.errors.command_id && form.values.command_id) || ctx.id("order"),
+  }), "associate"],
   ["/edi/orders/:id", (ctx, shell, { id }) => orderPage(shell, getOrder(ctx, id!)), "associate"],
   ["/edi/orders/:id/edit", (ctx, shell, { id }, _url, form) => orderFormPage(shell, { order: getOrder(ctx, id!), partners: listPartners(ctx), form }), "associate"],
   ["/edi/outbound", (ctx, shell, _params, url) => outboundPage(shell, listOutbound(ctx, paging(url))), "associate"],
@@ -170,11 +176,15 @@ const SCREENS: readonly Row<Screen>[] = [
     : countPage(shell, { order: form.values.order_id ? getOpenOrder(ctx, form.values.order_id) : null, command_id: form.values.command_id || ctx.id("count"), form })), "associate"],
   ["/receiving/new", (ctx, shell, _params, _url, form) => countPage(shell, { order: null, command_id: ctx.id("count"), form }), "associate"],
   ["/receiving/:id", (ctx, shell, { id }, _url, form) => countPage(shell, { order: getOpenOrder(ctx, id!), command_id: ctx.id("count"), form }), "associate"],
-  ["/receiving/receipts/:id", (ctx, shell, { id }) => receiptPage(shell, getReceipt(ctx, id!)), "associate"],
+  ["/receiving/receipts", (ctx, shell, _params, url) => receiptsPage(shell, listReceipts(ctx, receiptFilter(url)), receiptFilter(url)), "associate"],
+  ["/receiving/receipts/:id", (ctx, shell, { id }) => { const receipt = getReceipt(ctx, id!); return receiptPage(shell, receipt, stockImportedSince(ctx, receipt)); }, "associate"],
   ["/shop/orders", (ctx, shell, _params, url) => shopOrdersPage(shell, listShopOrders(ctx, shopFilter(url)), { all: url.searchParams.has("all") }), "associate"],
   ["/staff", (ctx, shell, _params, _url, form) => staffPage(shell, listStaff(ctx), form)],
   ["/staff/:id", (ctx, shell, { id }, _url, form) => staffMemberPage(shell, getStaff(ctx, id!), form)],
   ["/backups", (ctx, shell, _params, _url, form) => backups(ctx, shell, form)],
+  ["/catalogue/tax-review", taxReview, "manager"],
+  // The tax class forms post here, so a refused one is shown again.
+  ["/catalogue/tax-class", taxReview, "manager"],
   ["/books", booksScreen],
   // These forms post to their own addresses, so a refused one is shown again from what was typed.
   ["/books/journal/file", booksScreen],
@@ -235,16 +245,33 @@ async function allowed<T>(ctx: TenantContext, role: Role, read: () => Promise<T>
   return body;
 }
 
+const reading = (request: Request): boolean => request.method === "GET" || request.method === "HEAD";
+type Match = { params: Params } | null;
+/** An address with no route table of its own, such as an upload. */
+const EXACT: Match = { params: {} };
+/**
+ * 404 for an address nothing answers, 405 for the wrong method. A path spelled out on one side beats an
+ * `:id` on the other: `/edi/orders/freeze` is only for posting, not an order to read.
+ */
+function checkMethod(request: Request, read: Match, write: Match, what: string): void {
+  const depth = (match: Match) => (match ? Object.keys(match.params).length : Infinity);
+  const best = Math.min(depth(read), depth(write));
+  const methods = [...(read && depth(read) === best ? ["GET", "HEAD"] : []), ...(write && depth(write) === best ? ["POST"] : [])];
+  if (!methods.length) throw notFound(what);
+  if (!methods.includes(request.method)) throw new MethodError(methods);
+}
+const only = (request: Request, ...methods: string[]): void => { if (!methods.includes(request.method)) throw new MethodError(methods); };
+const API_UPLOADS = ["/edi/inbound", "/pos/sales", "/admin/backup/restore", "/import/preview"];
+
 async function api(ctx: TenantContext, request: Request, url: URL): Promise<Response> {
   const path = url.pathname.slice("/api".length);
-  if (request.method === "GET") {
-    const found = find(READS, path);
-    if (!found) throw notFound("That address");
+  checkMethod(request, find(READS, path), API_UPLOADS.includes(path) ? EXACT : find(ACTION_TABLE, path), "That address");
+  if (reading(request)) {
+    const found = find(READS, path)!;
     requireRole(ctx, found.access);
     const result = await found.value(ctx, found.params, url);
     return result instanceof Response ? result : json(result);
   }
-  if (request.method !== "POST") throw new AppError(400, "method", "Use GET or POST.");
   if (path === "/edi/inbound") {
     const result = await receive(ctx, await allowed(ctx, "manager", () => readBody(request, MAX_X12_BYTES)), url.searchParams.get("filename"));
     return json(result, result.duplicate ? 200 : 201);
@@ -256,9 +283,8 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
   if (path === "/admin/backup/restore") {
     return json(await restoreBackup(ctx, await allowed(ctx, "owner", () => readChunks(request, MAX_BACKUP_BYTES)), { confirm: url.searchParams.get("confirm") }));
   }
-  if (path === "/import/preview") return json(await previewImport(ctx, await allowed(ctx, "owner", () => readForm(request, MAX_UPLOAD_BYTES))));
-  const found = find(ACTION_TABLE, path);
-  if (!found) throw notFound("That address");
+  if (path === "/import/preview") return json(await previewImport(ctx, await allowed(ctx, "owner", () => readImportForm(request))));
+  const found = find(ACTION_TABLE, path)!;
   const input = await allowed(ctx, found.access, () => readJson(request));
   if (typeof input !== "object" || input === null || Array.isArray(input)) throw new AppError(400, "bad_json", "Send a JSON object.");
   const { result, status } = await found.value.run(ctx, found.params, input as Record<string, unknown>);
@@ -322,7 +348,7 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
     if (!(error instanceof AppError)) throw error;
     if (error.status === 409 && found.value.onConflict) return redirect(found.value.onConflict, "error", error.message);
     // Actions without a form of their own are buttons.
-    if (!screen || error.status === 404) return redirect(path.startsWith("/setup") ? "/admin/setup/publish" : backTo(path), "error", error.message);
+    if (!screen || (error.status === 404 && path !== "/catalogue/tax-class")) return redirect(path.startsWith("/setup") ? "/admin/setup/publish" : backTo(path), "error", error.message);
     const errors = found.value.formErrors?.(tree, error.fields, found.params) ?? error.fields;
     return show({ values, errors: { ...errors, ...prepared?.errors }, message: error.message, ...(prepared ? { notes: prepared.notes } : {}) }, error.status);
   }
@@ -335,15 +361,17 @@ function backTo(path: string): string {
 
 async function admin(ctx: TenantContext, request: Request, url: URL): Promise<Response> {
   const path = url.pathname.slice("/admin".length);
+  const screen = find(SCREENS, path);
+  const action = path === "/edi/inbound" || path === "/backups/restore" ? EXACT : find(ACTION_TABLE, path);
+  // A setup step that exists is spelled out on both sides, though the routes say `:step`.
+  const step = SETUP_STEPS.includes(screen?.params.step as SetupStep);
+  checkMethod(request, step || path === "" || path === "/" || path === "/setup" ? EXACT : screen, step && action ? EXACT : action, "That page");
   if ((path === "" || path === "/") && ctx.actor?.role !== "owner") return seeOther("/admin/edi");
   if (path === "" || path === "/") return seeOther(getSetup(ctx).published_at ? "/admin/edi" : `/admin/setup/${getSetup(ctx).current}`);
   if (path === "/setup") return seeOther(`/admin/setup/${getSetup(ctx).current}`);
   if (request.method === "POST") return submit(ctx, request, url, path);
-  if (request.method !== "GET" && request.method !== "HEAD") throw new AppError(400, "method", "Use GET or POST.");
-  const found = find(SCREENS, path);
-  if (!found) throw notFound("That page");
-  requireRole(ctx, found.access);
-  const body = await found.value(ctx, shell(ctx, request, url.pathname), found.params, url, NO_FORM);
+  requireRole(ctx, screen!.access);
+  const body = await screen!.value(ctx, shell(ctx, request, url.pathname), screen!.params, url, NO_FORM);
   if (body instanceof Response) return body;
   const response = page(body);
   if (readNotice(request)) response.headers.append("set-cookie", `${NOTICE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict`);
@@ -355,13 +383,15 @@ const asset = (body: string, type: string): Response => new Response(body, { hea
 /** The public store. It answers every path that is not the API's or the admin's, and signs nobody in. */
 function shop(ctx: TenantContext, request: Request, url: URL): Response | Promise<Response> {
   if (readSetting(ctx.sql, "setup.published_at") === null) return page(closedStorePage(storeName(ctx)), url.pathname === "/" ? 200 : 404);
-  return createStorefront({ source: storefrontSource(ctx, url.origin), orders: orderPort(ctx), now: () => ctx.now() }).fetch(request);
+  return createStorefront({ source: storefrontSource(ctx, url.origin), orders: orderPort(ctx), now: () => ctx.now() }).fetch(request)
+    .catch((error: unknown) => closedForTax(ctx, url.pathname, error));
 }
 
 export async function handleTenant(ctx: TenantContext, request: Request): Promise<Response> {
   const url = new URL(request.url);
   const isApi = url.pathname.startsWith("/api/");
   try {
+    if (url.pathname === "/admin/app.css" || url.pathname === "/admin/app.js") only(request, "GET", "HEAD");
     if (url.pathname === "/admin/app.css") return asset(`${ADMIN_CSS}\n${brandCss(readSetting<{ accent: string }>(ctx.sql, "setup.brand")?.accent ?? "#1f4b3f")}`, "text/css");
     if (url.pathname === "/admin/app.js") return asset(ADMIN_JS, "text/javascript");
     if (url.pathname === "/pos" || url.pathname.startsWith("/pos/")) return posApp(request);
@@ -370,13 +400,14 @@ export async function handleTenant(ctx: TenantContext, request: Request): Promis
 
     const who = await authenticate(ctx, request);
     if (who?.via !== "key") assertSameOrigin(request);
-    if (url.pathname === "/admin/login") return await login(ctx, request, who !== null);
-    if (url.pathname === "/api/auth/sign-in" && request.method === "POST") return await signInWithJson(ctx, request);
+    if (url.pathname === "/admin/login") { only(request, "GET", "HEAD", "POST"); return await login(ctx, request, who !== null); }
+    if (url.pathname === "/api/auth/sign-in") { only(request, "POST"); return await signInWithJson(ctx, request); }
     if (!who) {
       if (isApi) throw new AppError(401, "unauthorized", "Sign in, or send a sign-in key as a bearer token.");
       return seeOther("/admin/login");
     }
-    if (url.pathname === "/admin/logout" && request.method === "POST") {
+    if (url.pathname === "/admin/logout") {
+      only(request, "POST");
       await signOut(ctx, sessionToken(request) ?? "");
       const response = seeOther("/admin/login");
       response.headers.append("set-cookie", clearedCookie());
@@ -386,11 +417,17 @@ export async function handleTenant(ctx: TenantContext, request: Request): Promis
     return await (isApi ? api(acting, request, url) : admin(acting, request, url));
   } catch (error) {
     if (!(error instanceof AppError)) throw error;
-    // The till reads `error` as a code and shows `message` to the cashier.
-    if (url.pathname.startsWith("/api/pos/")) return json({ error: error.code, message: error.message }, error.status);
-    if (isApi) return errorJson(error);
-    return page(errorPage({ status: error.status, title: error.status === 404 ? "Page not found" : "That did not work", message: error.message, store_name: storeName(ctx) }), error.status);
+    const response = failed(ctx, url, isApi, error);
+    if (error instanceof MethodError) response.headers.set("allow", error.allow);
+    return response;
   }
+}
+
+function failed(ctx: TenantContext, url: URL, isApi: boolean, error: AppError): Response {
+  // The till reads `error` as a code and shows `message` to the cashier.
+  if (url.pathname.startsWith("/api/pos/")) return json({ error: error.code, message: error.message }, error.status);
+  if (isApi) return errorJson(error);
+  return page(errorPage({ status: error.status, title: error.status === 404 ? "Page not found" : "That did not work", message: error.message, store_name: storeName(ctx) }), error.status);
 }
 
 async function signInWithJson(ctx: TenantContext, request: Request): Promise<Response> {

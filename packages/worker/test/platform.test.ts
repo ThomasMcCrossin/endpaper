@@ -22,6 +22,7 @@ function directory(): Directory {
     removeHostname: async (id, h) => { calls.push("removeHostname"); registry.removeHostname(sql, id, h); },
     setHostnameStatus: async (id, h, s) => registry.setHostnameStatus(sql, id, h, s),
     setTenantStatus: async (id, s, now) => { calls.push(`directory:${s}`); registry.setTenantStatus(sql, id, s, now); },
+    beginDeletion: async (id, now) => registry.beginDeletion(sql, id, now),
     deleteTenant: async (id) => registry.deleteTenant(sql, id),
   };
 }
@@ -134,12 +135,13 @@ describe("platform API", () => {
     expect((await call("DELETE", `${base}/%E0%A4%A`)).status).toBe(404);
   });
 
-  it("changes status on the store first and rotates the key", async () => {
+  it("closes the store first, asks the directory first otherwise, and rotates the key", async () => {
     const id = (await create()).body.tenant.id;
     calls = [];
     expect((await call("POST", `/platform/tenants/${id}/suspend`)).body.tenant.status).toBe("suspended");
     expect((await call("POST", `/platform/tenants/${id}/resume`)).body.tenant.status).toBe("active");
-    expect(calls).toEqual(["object:suspended", "directory:suspended", "object:active", "directory:active"]);
+    expect((await call("POST", `/platform/tenants/${id}/close`)).body.tenant.status).toBe("closed");
+    expect(calls).toEqual(["directory:suspended", "object:suspended", "directory:active", "object:active", "object:closed", "directory:closed"]);
     const rotated = await call("POST", `/platform/tenants/${id}/rotate-owner-key`);
     expect(object.setOwnerKey).toHaveBeenCalledWith(await hashKey(rotated.body.owner_key));
   });
@@ -153,8 +155,96 @@ describe("platform API", () => {
     expect(object.purge).not.toHaveBeenCalled();
     calls = [];
     expect((await remove("Northern Leaf Books")).status).toBe(200);
-    expect(calls).toEqual(["cf:remove", "removeHostname", "purge"]);
+    expect(calls).toEqual(["cf:remove", "removeHostname", "object:closed", "purge"]);
     expect(count()).toBe(0);
+  });
+});
+
+describe("changes during a delete", () => {
+  const closed = async (hostname = "books.example.com") => {
+    const id = (await create(hostname)).body.tenant.id;
+    await call("POST", `/platform/tenants/${id}/close`);
+    return id;
+  };
+  const remove = (id: string) => call("DELETE", `/platform/tenants/${id}`, { confirm: "Northern Leaf Books" });
+
+  it("refuses to reopen or add a hostname while the slow calls run", async () => {
+    const id = await closed();
+    const during: { status: number; code: string }[] = [];
+    vi.mocked(adapter.remove).mockImplementationOnce(async () => {
+      for (const [path, body] of [["resume"], ["suspend"], ["hostnames", { hostname: "late.example.com" }]] as const) {
+        const answer = await call("POST", `/platform/tenants/${id}/${path}`, body);
+        during.push({ status: answer.status, code: answer.body.error.code });
+      }
+      expect((await call("GET", `/platform/tenants/${id}`)).body.tenant.deleting).toBe(true);
+      expect((await call("POST", `/platform/tenants/${id}/close`)).status).toBe(200);
+    });
+    calls = [];
+    expect((await remove(id)).status).toBe(200);
+    expect(during).toEqual(Array(3).fill({ status: 409, code: "tenant_deleting" }));
+    expect(calls).not.toContain("object:active");
+    expect(calls).not.toContain("object:suspended");
+    // The Cloudflare hostname made for the refused addition was taken back.
+    expect(adapter.remove).toHaveBeenCalledTimes(2);
+    expect(count()).toBe(0);
+  });
+
+  it("stays closed after a failure until the delete is repeated", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const id = await closed();
+    vi.mocked(object.purge).mockRejectedValueOnce(new Error("down"));
+    expect((await remove(id)).status).toBe(500);
+    expect((await call("GET", `/platform/tenants/${id}`)).body.tenant).toMatchObject({ status: "closed", deleting: true });
+    expect((await call("POST", `/platform/tenants/${id}/resume`)).body.error.code).toBe("tenant_deleting");
+    expect((await remove(id)).status).toBe(200);
+    expect(count()).toBe(0);
+  });
+
+  it("finishes a delete although a delayed resume reached the store object after it was closed", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const id = await closed();
+    // As the store object behaves: only a closed store is erased.
+    let status = "closed";
+    vi.mocked(object.setStatus).mockImplementation(async (s) => { status = s; });
+    vi.mocked(object.purge).mockImplementation(async () => { if (status !== "closed") throw new Error("not erased"); });
+    vi.mocked(adapter.remove).mockImplementationOnce(async () => { await object.setStatus("active"); });
+    expect((await remove(id)).status).toBe(200);
+    expect(count()).toBe(0);
+  });
+
+  it("begins nothing for a wrong name, and finishes a resume that failed half way", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const id = await closed();
+    expect((await call("DELETE", `/platform/tenants/${id}`, { confirm: "wrong" })).status).toBe(422);
+    expect((await call("GET", `/platform/tenants/${id}`)).body.tenant.deleting).toBeUndefined();
+    vi.mocked(object.setStatus).mockRejectedValueOnce(new Error("down"));
+    expect((await call("POST", `/platform/tenants/${id}/resume`)).status).toBe(500);
+    calls = [];
+    expect((await call("POST", `/platform/tenants/${id}/resume`)).body.tenant.status).toBe("active");
+    expect(calls).toEqual(["directory:active", "object:active"]);
+  });
+});
+
+describe("what the operator API refuses and answers", () => {
+  it("refuses a cursor that is no id, and takes a blank one", async () => {
+    await create();
+    for (const cursor of ["zzz", "~", "t_1' OR 1", "%00"]) {
+      const answer = await call("GET", `/platform/tenants?cursor=${encodeURIComponent(cursor)}`);
+      expect([answer.status, answer.body.error.code], cursor).toEqual([400, "bad_cursor"]);
+    }
+    expect((await call("GET", "/platform/tenants?cursor=")).body.items).toHaveLength(1);
+  });
+
+  it.each([
+    ["http://localhost:8787", "localhost", "http://localhost:8787/admin"],
+    ["http://localhost:8787", "books.localhost", "http://books.localhost:8787/admin"],
+    ["http://localhost:8787", "books.example.com", "https://books.example.com/admin"],
+  ])("asked at %s, links the admin of %s at %s", async (origin, hostname, expected) => {
+    deps.customHostnames = null;
+    const response = await handlePlatform(new Request(`${origin}/platform/tenants`, {
+      method: "POST", headers: { authorization: "Bearer operator-token" }, body: JSON.stringify({ name: "Northern Leaf Books", hostname }),
+    }), deps);
+    expect((await response.json() as { admin_url: string }).admin_url).toBe(expected);
   });
 });
 

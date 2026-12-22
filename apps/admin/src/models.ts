@@ -150,7 +150,7 @@ export interface OrderLine {
 
 export type ExceptionCode =
   | "ORDER_REJECTED" | "NOT_ACKNOWLEDGED" | "ACK_SHORT" | "BACKORDERED" | "CANCELLED" | "SUBSTITUTED"
-  | "SHIPPED_OVER_ORDER" | "SHIPPED_NOT_ACKNOWLEDGED" | "INVOICED_NOT_SHIPPED" | "INVOICED_OVER_SHIPPED"
+  | "SHIPPED_OVER_ORDER" | "SHIPPED_NOT_ACKNOWLEDGED" | "COUNTED_OVER_ORDER" | "INVOICED_NOT_SHIPPED" | "INVOICED_OVER_SHIPPED"
   | "PRICE_ABOVE_ORDER" | "NOT_ORDERED" | "INVOICE_ARITHMETIC" | "CURRENCY_MISMATCH";
 
 export interface OrderException {
@@ -376,7 +376,10 @@ export interface ReceiptLine {
   /** Not offered at the till or online until someone settles its tax class. */
   needs_review: boolean;
 }
-/** One recorded count. It never changes, so sending the same command again returns the same receipt. */
+/**
+ * One recorded count. What was counted never changes, so sending the same command again returns the same
+ * receipt. A cancelled count took its copies back off stock; the three `voided_` fields say when and by whom.
+ */
 export interface Receipt extends Stamp {
   id: string;
   command_id: string;
@@ -390,6 +393,15 @@ export interface Receipt extends Stamp {
   unit_count: number;
   lines: ReceiptLine[];
   received_at: string;
+  voided_at: string | null;
+  voided_by_id: string | null;
+  voided_by_name: string | null;
+  /** Set when it was cancelled with stock left as a later import had set it. */
+  stock_kept?: boolean;
+}
+export interface VoidResult {
+  status: "voided" | "already_voided";
+  receipt: Receipt;
 }
 export interface ReceivingResult {
   status: "recorded" | "already_recorded";
@@ -399,13 +411,13 @@ export interface ReceivingResult {
 // --- Failure and retry queue -------------------------------------------------------------------
 
 export type AttentionKind = "send_failed" | "send_unknown" | "manual_delivery" | "ack_overdue" | "ack_rejected" | "file_held" | "document_held" | "ack_due" | "order_exceptions"
-  | "reply_overdue" | "tax_review" | "digest_failed";
+  | "reply_overdue" | "tax_review" | "digest_failed" | "tax_not_set" | "sale_flagged";
 
 export interface AttentionItem {
   kind: AttentionKind;
   title: string;
   detail: string;
-  /** What to open: the order for `order_exceptions`, the obligation for `ack_due`, the file for `file_held` and `document_held`, empty for `tax_review` and `digest_failed`, else the outbound file. */
+  /** What to open: the order for `order_exceptions`, the obligation for `ack_due`, the file for `file_held` and `document_held`, the sale for `sale_flagged`, empty for `tax_review`, `digest_failed` and `tax_not_set`, else the outbound file. */
   ref_id: string;
   partner_name: string | null;
   since: string;

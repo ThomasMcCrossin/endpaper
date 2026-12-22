@@ -2,7 +2,7 @@ import { html, raw, url, type SafeHtml } from "../html.ts";
 import { dollars, formatDate, money, plural, when } from "../format.ts";
 import type { Invoice, OpenOrder, OpenOrderLine, Page, Receipt, ReceivingPack, Shipment, ShipmentDetail } from "../models.ts";
 import {
-  emptyState, environmentMark, facts, formBlock, layout, linkButton, mark, orderLink, pageHead, pager, section, selectField, table, textField, type FormState, type Shell,
+  canSee, emptyState, environmentMark, facts, formBlock, layout, linkButton, mark, orderLink, pageHead, pager, section, selectField, table, textField, type FormState, type Shell,
 } from "../ui.ts";
 import { matchStatusMark, orderStatusMark } from "../status.ts";
 
@@ -14,7 +14,7 @@ const TAX_CLASSES: [string, string][] = [["", "Not set"], ["book", "Book"], ["st
 
 export function openOrdersPage(shell: Shell, page: Page<OpenOrder>): string {
   return layout(shell, "Receive stock", [
-    pageHead("Receive stock", "Count the books in a delivery. Stock goes up only when you save a count.", linkButton("/admin/receiving/new", "Delivery without an order")),
+    pageHead("Receive stock", "Count the books in a delivery. Stock goes up only when you save a count.", [linkButton("/admin/receiving/new", "Delivery without an order"), linkButton("/admin/receiving/receipts", "Past counts")]),
     page.items.length
       ? table(
           "Orders with books to count",
@@ -107,21 +107,24 @@ export function countPage(shell: Shell, data: { order: OpenOrder | null; command
   ]);
 }
 
-export function receiptPage(shell: Shell, receipt: Receipt): string {
+/** `imported`: stock was imported after this count, so cancelling asks what to do with stock. */
+export function receiptPage(shell: Shell, receipt: Receipt, imported = false): string {
   const review = receipt.lines.some((l) => l.needs_review);
-  return layout(shell, "Count recorded", [
+  const voided = receipt.voided_at !== null;
+  return layout(shell, voided ? "Count cancelled" : "Count recorded", [
     pageHead(
       receipt.po_number ? `Counted for order ${receipt.po_number}` : "Counted delivery",
       html`${copies(receipt.unit_count)} added to stock ${when(receipt.received_at)}`,
-      [receipt.order_id && receipt.order_status !== "complete" ? linkButton(url`/admin/receiving/${receipt.order_id}`, "Count more for this order") : null, linkButton("/admin/receiving", "Next delivery", true)],
+      [receipt.order_id && (voided || receipt.order_status !== "complete") ? linkButton(url`/admin/receiving/${receipt.order_id}`, voided ? "Count this order again" : "Count more for this order") : null, linkButton("/admin/receiving", "Next delivery", true)],
     ),
+    voided ? html`<p class="banner">This count was cancelled ${when(receipt.voided_at)} by ${receipt.voided_by_name ?? "someone not recorded"}. ${receipt.stock_kept ? "Stock was left as a later import had set it." : "Its copies were taken back off stock."}</p>` : "",
     facts([
       ["Order", receipt.order_id ? orderLink(receipt.order_id, receipt.po_number ?? "") : "None"],
       ...(receipt.order_status ? [["Order status after this count", orderStatusMark(receipt.order_status)] as [string, SafeHtml]] : []),
       ["Packing slip or note", receipt.reference ?? "None"],
       ["Counted by", receipt.actor_name ?? "Not recorded"],
     ]),
-    review ? html`<p class="banner">Books marked “Tax not set” are in stock, but the till and online store will not offer them until their tax class is set.</p>` : "",
+    review ? html`<p class="banner">Books marked “Tax not set” are in stock, but the till and online store will not offer them until their tax class is set. ${canSee(shell, "manager") ? html`<a href="/admin/catalogue/tax-review">Set their sales tax</a>` : "A manager can set it."}</p>` : "",
     table(
       "Books counted",
       [{ label: "Book" }, { label: "Added", numeric: true }, { label: "In stock after", numeric: true }, { label: "Notes" }],
@@ -133,6 +136,40 @@ export function receiptPage(shell: Shell, receipt: Receipt): string {
         ],
       })),
     ),
+    voided ? "" : section("Counted by mistake?", canSee(shell, "manager")
+      ? html`<p>${imported
+          ? `Stock was imported after this count, so choose what happens to stock.${receipt.order_id ? " The copies come off the order either way." : ""}`
+          : `Cancelling takes these copies back off stock${receipt.order_id ? " and off the order" : ""}.`} Then count the delivery again.</p>
+<form method="post" action="${url`/admin/receiving/receipts/${receipt.id}/void`}">${imported ? html`<fieldset><legend>Stock</legend>
+<label class="check"><input type="radio" name="stock" value="take" required><span>Take ${copies(receipt.unit_count)} off stock<small>Right if the import did not set stock for these books.</small></span></label>
+<label class="check"><input type="radio" name="stock" value="keep" required><span>Keep stock as it is<small>Right if the import set stock for these books.</small></span></label></fieldset>` : ""}<label class="check"><input type="checkbox" name="confirm" value="true" required><span>${imported ? "Yes, cancel this count" : `Yes, take ${copies(receipt.unit_count)} back off stock`}</span></label><button class="danger">Cancel this count</button></form>`
+      : html`<p>A manager or the owner can cancel this count.</p>`),
+  ]);
+}
+
+export function receiptsPage(shell: Shell, page: Page<Receipt>, filter: { order_id?: string | undefined } = {}): string {
+  const query: Record<string, string> = filter.order_id ? { order_id: filter.order_id } : {};
+  return layout(shell, "Past counts", [
+    pageHead("Past counts", filter.order_id ? "Counts for one order, newest first." : "Every count, newest first.", [
+      filter.order_id ? orderLink(filter.order_id, "See the order") : null,
+      filter.order_id ? linkButton("/admin/receiving/receipts", "All counts") : null,
+    ]),
+    page.items.length
+      ? table(
+          "Counts",
+          [{ label: "Counted" }, { label: "Order" }, { label: "Copies", numeric: true }, { label: "Counted by" }, { label: "State" }],
+          page.items.map((r) => ({
+            cells: [
+              html`<a href="${url`/admin/receiving/receipts/${r.id}`}">${when(r.received_at)}</a>`,
+              r.order_id ? orderLink(r.order_id, r.po_number ?? "Order") : "None",
+              r.unit_count,
+              r.actor_name ?? "Not recorded",
+              r.voided_at ? mark("off", "Cancelled") : mark("ok", "In stock"),
+            ],
+          })),
+        )
+      : emptyState("No counts yet.", html`<a href="/admin/receiving">Receive stock</a>`),
+    pager("/admin/receiving/receipts", page.next_cursor, query),
   ]);
 }
 

@@ -1,7 +1,7 @@
 import { describe, expect, it, onTestFinished } from "vitest";
 import {
   ADMIN_JS, backupsPage, brandCss, canSee, closedStorePage, CONNECTED_PROVIDERS, countPage, errorPage, filePage, html, inboundPage, inspector, invoicesPage, loginPage, openOrdersPage, orderFormPage, orderPage, ordersPage,
-  outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, raw, receiptPage, setupPage, shipmentPage, shipmentsPage, shopOrdersPage, SETUP_STEPS, staffKeyPage, staffMemberPage, staffPage, taxReviewPage, url,
+  outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, raw, receiptPage, receiptsPage, setupPage, shipmentPage, shipmentsPage, shopOrdersPage, SETUP_STEPS, staffKeyPage, staffMemberPage, staffPage, taxReviewPage, url,
   type BackupStatus, type InspectorView, type OpenOrder, type OrderStatus, type OutboundStatus, type Receipt, type Role, type SetupState, type Shell, type StaffMember, type TaxReviewItem,
 } from "../src/index.ts";
 import { directory, file, order, outbound, overview, partner, setup, shell, shopOrder, view } from "./fixtures.ts";
@@ -17,7 +17,7 @@ const toCount = (over: Partial<OpenOrder> = {}): OpenOrder => ({
   ...over,
 });
 const receipt = (over: Partial<Receipt> = {}): Receipt => ({
-  actor_id: "st1", actor_name: "Robin Example", id: "rc1", command_id: "c1", order_id: "r1", po_number: "NL-1042", order_status: "shipping", reference: null, unit_count: 3, received_at: "2026-12-21T14:05:00Z",
+  actor_id: "st1", actor_name: "Robin Example", voided_at: null, voided_by_id: null, voided_by_name: null, id: "rc1", command_id: "c1", order_id: "r1", po_number: "NL-1042", order_status: "shipping", reference: null, unit_count: 3, received_at: "2026-12-21T14:05:00Z",
   lines: [{ isbn13: "9780000000019", title: "Small Harbours", quantity: 3, on_hand: 7, on_order: true, added: false, needs_review: false }], ...over,
 });
 const noForm = { values: {}, errors: {} };
@@ -76,6 +76,8 @@ describe("escaping", () => {
       countPage(s, { order: toCount({ id: EVIL, po_number: EVIL, partner_name: EVIL, shipments: [{ transaction_id: EVIL, shipment_id: EVIL, carton_count: 1 }],
         lines: [{ ...toCount().lines[1]!, title: EVIL, isbn13: EVIL }] }), command_id: EVIL, form }),
       receiptPage(s, receipt({ order_id: EVIL, po_number: EVIL, reference: EVIL, lines: [{ ...receipt().lines[0]!, title: EVIL, isbn13: EVIL }] })),
+      receiptPage(s, receipt({ id: EVIL, voided_at: EVIL, voided_by_name: EVIL })),
+      receiptsPage(s, { items: [receipt({ id: EVIL, order_id: EVIL, po_number: EVIL, actor_name: EVIL })], next_cursor: EVIL }, { order_id: EVIL }),
       outboundDetailPage(s, outbound({ id: EVIL, partner_name: EVIL, filename: EVIL, references: [EVIL], ack_issues: [EVIL], last_error: EVIL, status: "unknown" }), bad),
       filePage(s, f, bad),
       loginPage({ store_name: EVIL, error: EVIL }),
@@ -334,6 +336,51 @@ describe("counting deliveries", () => {
   });
 });
 
+describe("cancelling a count", () => {
+  const as = (role: Role): Shell => ({ ...shell, actor: { name: "Robin Example", role } });
+
+  it("asks a manager to confirm, and offers an associate no button", () => {
+    const page = receiptPage(as("manager"), receipt());
+    expect(posts(page)).toEqual(["/admin/receiving/receipts/rc1/void"]);
+    expect(page).toMatch(/type="checkbox" name="confirm" value="true" required/);
+    expect(posts(receiptPage(as("associate"), receipt()))).toEqual([]);
+    expect(page).not.toContain('name="stock"');
+  });
+
+  it("asks what happens to stock after an import, with neither answer chosen", () => {
+    const page = receiptPage(as("manager"), receipt(), true);
+    expect([...page.matchAll(/<input type="radio" name="stock" value="(\w+)" required>/g)].map((m) => m[1])).toEqual(["take", "keep"]);
+    expect(page).not.toContain("checked");
+    expect(page).toContain("Stock was imported after this count");
+    expect(page).not.toContain("back off stock");
+  });
+
+  it("says whether a cancelled count's copies came off stock", () => {
+    const voided = { voided_at: "2026-12-22T10:00:00Z", voided_by_name: "Sam Example" };
+    expect(receiptPage(shell, receipt(voided))).toContain("Its copies were taken back off stock.");
+    const kept = receiptPage(shell, receipt({ ...voided, stock_kept: true }));
+    expect(kept).toContain("Stock was left as a later import had set it.");
+    expect(kept).not.toContain("back off stock");
+  });
+
+  it("says who cancelled a count, offers to count again and no second cancel", () => {
+    const page = receiptPage(as("owner"), receipt({ order_status: "complete", voided_at: "2026-12-22T10:00:00Z", voided_by_name: "Sam Example" }));
+    expect(posts(page)).toEqual([]);
+    expect(page).toContain("by Sam Example");
+    expect(page).toContain('href="/admin/receiving/r1"');
+  });
+
+  it("lists past counts, links them from receiving and the order, and keeps the order filter across pages", () => {
+    const page = receiptsPage(shell, { items: [receipt(), receipt({ id: "rc2", voided_at: "2026-12-22T10:00:00Z" })], next_cursor: "rc_2" }, { order_id: "r1" });
+    expect(page).toContain('href="/admin/receiving/receipts/rc2"');
+    expect(page).toContain("Cancelled");
+    expect(page).toContain('href="/admin/receiving/receipts?order_id=r1&amp;cursor=rc_2"');
+    expect(openOrdersPage(shell, { items: [], next_cursor: null })).toContain('href="/admin/receiving/receipts"');
+    expect(orderPage(shell, order({ status: "complete" }))).toContain('href="/admin/receiving/receipts?order_id=r1"');
+    expect(orderPage(shell, order({ status: "draft" }))).not.toContain("/admin/receiving/receipts");
+  });
+});
+
 describe("setup wizard for a brand-new store", () => {
   it.each([...SETUP_STEPS])("renders %s", (step) => {
     const page = setupPage({ ...shell, published: false, path: `/admin/setup/${step}` }, setup(), step, noForm);
@@ -406,26 +453,74 @@ describe("setup wizard for a brand-new store", () => {
     expect(list).toMatch(/Done<\/span><a href="\/admin\/setup\/tax"/);
   });
 
-  it("requires a GST/HST number and says what an unregistered store cannot do", () => {
+  it("asks whether the store is registered and keeps the answer", () => {
     const page = setupPage(shell, setup(), "tax", noForm);
-    expect(page).toMatch(/name="gst_hst_number"[^>]* required/);
-    expect(page).toContain("cannot use the till or online store yet, because both would charge the tax");
-    expect(page).not.toContain("Leave empty if you are not registered");
+    expect(page).toContain("Registered for GST/HST");
+    expect(page).toContain("Not registered: charge no GST or HST");
+    expect(page).not.toMatch(/name="gst_hst_registered"[^>]* checked/);
+    expect(page).not.toMatch(/name="gst_hst_number"[^>]* required/);
+    const saved = setupPage(shell, setup({ tax: { gst_hst_registered: false, gst_hst_number: null, provincial_tax_number: null, confirmed_at: "2026-12-14T15:00:00.000Z" } }), "tax", noForm);
+    expect(saved).toMatch(/name="gst_hst_registered" value="false" checked/);
     // The attribute does nothing on a form marked novalidate.
     expect(page).not.toContain("novalidate");
     expect(setupPage(shell, setup(), "profile", noForm)).toContain("novalidate");
   });
 
-  it("does not call sales tax done when an older save has no GST/HST number", () => {
-    const list = (gst_hst_number: string | null) => {
-      const state = setup({ tax: { gst_hst_number, provincial_tax_number: null, confirmed_at: "2026-12-14T15:00:00.000Z" } });
-      for (const s of state.steps) s.complete = s.step !== "publish";
+  it("shows what an unregistered store would charge", () => {
+    const part = (kind: string, collected_cents: number) => ({ kind, jurisdiction: "QC", rate_percent: "5", collected_cents });
+    const item = { price_cents: 2000, tax_cents: 300, components: [part("GST", 100), part("QST", 200)] };
+    const page = setupPage(shell, setup({ tax_preview: { province: "QC", date: "2026-12-21", book: { ...item, rebate_cents: 0 }, merchandise: item } }), "tax", noForm);
+    const [registered, not] = page.split("If your store is not registered for GST/HST");
+    expect(registered).toContain("GST 5%");
+    expect(not).toContain("QST 5%");
+    expect(not).not.toContain("GST 5%");
+    expect(not).toContain("$2.00");
+    expect(not).not.toContain("$3.00");
+  });
+
+  it("does not call sales tax done, or the store open, while registration is unanswered", () => {
+    const list = (done: boolean, published_at: string | null = null) => {
+      const state = setup({ published_at, tax: { gst_hst_number: null, provincial_tax_number: null, confirmed_at: "2026-12-14T15:00:00.000Z" } });
+      for (const s of state.steps) s.complete = s.step !== "publish" && (done || s.step !== "tax");
       return setupPage(shell, state, "publish", noForm);
     };
-    expect(list(null)).toMatch(/No GST\/HST number<\/span><a href="\/admin\/setup\/tax"/);
-    expect(list(null)).toContain("your online store still charges the tax");
-    expect(list("123456782RT0001")).toMatch(/Done<\/span><a href="\/admin\/setup\/tax"/);
-    expect(list("123456782RT0001")).not.toContain("still charges the tax");
+    expect(list(false)).toMatch(/Still needed<\/span><a href="\/admin\/setup\/tax"/);
+    expect(list(false)).toContain("Say whether your store is registered");
+    expect(list(false, "2026-12-14T15:00:00.000Z")).toContain("Your online store is closed");
+    expect(list(true, "2026-12-14T15:00:00.000Z")).toContain("Your online store is open");
+    expect(list(true)).not.toContain("Say whether your store is registered");
+  });
+
+  it("sends a manager to set tax classes, and tells an associate who can", () => {
+    const held = receipt({ lines: [{ ...receipt().lines[0]!, needs_review: true }] });
+    const queue = overview({ attention: [{ kind: "tax_review", title: "1 item needs a tax class", detail: "", ref_id: "", partner_name: null, since: "2026-12-21T15:00:00.000Z" }] });
+    for (const role of ["manager", "associate"] as const) {
+      const as = { ...shell, actor: { name: "Sam Example", role } };
+      for (const page of [receiptPage(as, held), overviewPage(as, queue)]) {
+        expect(page.includes('href="/admin/catalogue/tax-review"'), role).toBe(role === "manager");
+        expect(page.includes("A manager can set it."), role).toBe(role === "associate");
+      }
+    }
+  });
+
+  it("sends the owner to answer the sales tax question, and tells others who can", () => {
+    const item = { title: "Check", detail: "", partner_name: null, since: "2026-12-21T15:00:00.000Z" };
+    const queue = overview({ attention: [{ ...item, kind: "tax_not_set", ref_id: "" }, { ...item, kind: "sale_flagged", ref_id: "sale-1" }] });
+    for (const role of ["owner", "manager", "associate"] as const) {
+      const page = overviewPage({ ...shell, actor: { name: "Sam Example", role } }, queue);
+      expect(page.includes('href="/admin/setup/tax"'), role).toBe(role === "owner");
+      expect(page.includes("The owner can answer it."), role).toBe(role !== "owner");
+      expect(page).toContain("Shop closed");
+      expect(page).toContain("Check sales tax");
+      expect(page).not.toContain("sale-1");
+    }
+  });
+
+  it("sends a command id only from a new order's form, escaped", () => {
+    const data = { partners: [partner()], form: noForm };
+    expect(orderFormPage(shell, { ...data, order: null, command_id: EVIL })).not.toContain(EVIL);
+    expect(orderFormPage(shell, { ...data, order: null, command_id: "order_1" })).toContain('<input type="hidden" name="command_id" value="order_1">');
+    expect(orderFormPage(shell, { ...data, order: order({ status: "draft" }) })).not.toContain('name="command_id"');
   });
 
   it("lists directory suppliers plus one blank row", () => {

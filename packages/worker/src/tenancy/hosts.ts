@@ -15,6 +15,9 @@ export function normalizeHostname(input: string): string | null {
   return /^(\d+|0x[0-9a-f]*)$/.test(labels[labels.length - 1]!) ? null : host;
 }
 
+/** This machine, where there is no certificate and nothing crosses a network. */
+export const isLocalHost = (hostname: string): boolean => /^((.*\.)?localhost|127\.0\.0\.1|\[::1\])$/.test(hostname);
+
 const MAX_ENTRIES = 1000;
 const FOUND_MS = 60_000;
 const MISSING_MS = 10_000;

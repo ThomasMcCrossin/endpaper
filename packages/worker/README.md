@@ -21,21 +21,33 @@ Then create a store with the operator API, as below, using `localhost` as its ho
 
 ## Deploy
 
+The first deploy creates the Worker, and must bring both secrets with it in a file. `.env.deploy` is ignored by git.
+
+```bash
+cd packages/worker
+(umask 077; cat > .env.deploy <<EOF
+PLATFORM_ADMIN_TOKEN=$(openssl rand -hex 32)
+CREDENTIAL_KEY=$(openssl rand -base64 32)
+EOF
+)
+npm run check     # builds and stops before uploading
+npm run deploy -- --secrets-file .env.deploy
+```
+
+Keep the values somewhere safe. A `$` in this kind of file is expanded, and a variable of the same name set in your shell wins over the file; the values generated above have no `$`. Later deploys are `npm run deploy`, and keep the secrets. To change one:
+
 ```bash
 npx cf workers secrets update PLATFORM_ADMIN_TOKEN --worker endpaper --type secret_text
-npx cf workers secrets update CREDENTIAL_KEY --worker endpaper --type secret_text
-npm run check     # builds and stops before uploading
-npm run deploy
 ```
 
 | Setting | Needed | What it does |
 |---|---|---|
 | `PLATFORM_ADMIN_TOKEN` | to create stores | Bearer token for `/platform/*`. The operator API is off without it. |
-| `CREDENTIAL_KEY` | to store passwords and API keys | 32 random bytes in base64. Seals each store's credentials with a key of its own. Keep a copy: without it the stored credentials cannot be read. |
+| `CREDENTIAL_KEY` | to store passwords and API keys | 32 random bytes in base64. Seals each store's credentials with a key of its own. Keep a copy: without it the stored credentials cannot be read. A value in any other shape is logged and treated as missing. |
 | `PLATFORM_HOSTNAME` | recommended | Serves `/platform/*` on this hostname only. |
 | `SAAS_ZONE_ID`, `SAAS_API_TOKEN` | for stores with their own domains | Registers hostnames through Cloudflare for SaaS. Without them, route each hostname to the Worker yourself. |
 
-Set the optional ones the same way, as secrets.
+Set the optional ones as secrets with `cf workers secrets update`, after the first deploy.
 
 To roll back, deploy the previous version, unless the newer one added a database migration (`src/db/migrations.ts`). Each store applies migrations the next time it wakes, and older code refuses to open a store that already has a newer schema. In that case deploy a fix instead.
 
@@ -51,6 +63,8 @@ curl https://platform.example.com/platform/tenants \
 
 The answer holds the store's owner key, shown once. The owner signs in with it at `https://books.example.com/admin`.
 
+Use HTTPS. Except on localhost, a plain HTTP read is redirected to HTTPS and anything else is refused (the health check at `/healthz` answers either way), and HTTPS answers send `strict-transport-security`.
+
 | Request | What it does |
 |---|---|
 | `GET /platform/tenants`, `GET /platform/tenants/:id` | List stores, or read one |
@@ -61,6 +75,8 @@ The answer holds the store's owner key, shown once. The owner signs in with it a
 | `DELETE /platform/tenants/:id/hostnames/:host` | Remove a hostname |
 | `DELETE /platform/tenants/:id` | Delete a closed store and all its data. The body must repeat its name: `{"confirm": "Northern Leaf Books"}`. |
 
+Once a delete has begun, reading the store shows `"deleting": true`, and resuming, suspending or adding a hostname answers 409 `tenant_deleting`. If the delete fails part way, send it again to finish.
+
 The Worker looks up the hostname, then passes the request to that store's object. The object checks that it is the store the Worker named, and has no way to address another. The Worker remembers a hostname for up to a minute, so allow that long after moving one between stores.
 
 ## Staff
@@ -69,8 +85,8 @@ The owner adds people under **Staff** in the admin. Each gets a personal sign-in
 
 | Role | May |
 |---|---|
-| `associate` | Read orders, files, deliveries and supplier settings, never passwords; write draft orders; count deliveries; use the till; close online orders; stop all sending |
-| `manager` | Also prepare, release, retry and cancel files, start sending again, deal with held files and receipts owed, settle tax classes, list till sales |
+| `associate` | Read orders, files, deliveries and supplier settings, never passwords; write draft orders; count deliveries and read past counts; use the till; close online orders; stop all sending |
+| `manager` | Also prepare, release, retry and cancel files, start sending again, deal with held files and receipts owed, settle tax classes, cancel delivery counts, list till sales |
 | `owner` | Also staff, adding and changing suppliers, setup, imports, bookkeeping, backups, and releasing the hold after a restore |
 
 A request beyond someone's role answers 403. A route that names no role is the owner's alone. The key from the operator API always works as an owner, and issuing a new one signs everyone out.
@@ -133,7 +149,7 @@ The admin pages and the JSON API under `/api` run the same actions. The API take
 | Shipments and invoices | `/api/edi/shipments`, `/api/edi/sscc/:sscc`, `/api/edi/invoices` |
 | Stop and restart sending | `POST /api/edi/hold`, `POST /api/edi/hold/release`; after a restore, `POST /api/edi/restore-hold/release` |
 
-A new order may leave `po_number` out or blank: the last number used is counted on by one (`NL-2001`, then `NL-2002`). The order screens also take a pasted list, one ISBN per line with the number of copies, and fill in titles and Canadian list prices from the catalogue.
+A new order may leave `po_number` out or blank: the last number used is counted on by one (`NL-2001`, then `NL-2002`). It answers 201. Give it a `command_id` (the same rule as a count's) and sending the same order again answers 200 with the order already made, as it is now; a different order under the same id is refused (409 `idempotency_conflict`), and so is one whose order was since deleted (409 `order_deleted`). The order screens also take a pasted list, one ISBN per line with the number of copies, and fill in titles and Canadian list prices from the catalogue.
 
 ### Sending never guesses
 
@@ -206,21 +222,22 @@ curl https://books.example.com/api/import/apply -H "authorization: Bearer $OWNER
   -H "content-type: application/json" -d '{"plan_id": "…from the preview…"}'
 ```
 
-- Any of the four files may be left out. Together they may be up to 8 MB; send a larger catalogue in parts.
+- Any of the four files may be left out. One import may be up to 4 MB and 25,000 lines, not counting headings. Send a larger catalogue in parts: titles before their stock, customers before their credit, and all of one title's stock lines in the same part.
 - Other preview fields: `locale`, `date_order`, `delimiter`, `allow_existing_balances`, and `map.<file>.<field>` to choose a column, where `<file>` is `catalogue`, `inventory`, `customers` or `store_credit`. They mean what they do in [`@endpaper/migration`](../migration/README.md).
 - Rows with errors stop the import. Fix them, or add `"skip_bad_rows": true` to the second call.
 - Repeating the second call changes nothing. If it is interrupted, repeat it and it finishes.
-- If anything changed since the preview, a till sale included, the import is refused and nothing sold is overwritten. Preview again.
+- If anything the files touch changed since the preview, a till sale included, the import is refused and nothing sold is overwritten. Preview again. That includes stock of an imported title at a location the files do not name, so a count made meanwhile is not added twice.
 - Only the latest preview is kept, and only one preview or import runs at a time.
 
-Some items cannot be given a tax class from the file, such as audiobooks. Neither the till nor the shop offers them until someone decides: `GET /api/catalogue/review` lists them, and `POST /api/catalogue/tax-class` with `{"key": "…", "tax_class": "book"}` (or `standard`, `zero`) settles one.
+Some items cannot be given a tax class from the file, such as audiobooks. Neither the till nor the shop offers them until someone decides: `GET /api/catalogue/review` lists them, and `POST /api/catalogue/tax-class` with `{"key": "…", "tax_class": "book"}` (or `standard`, `zero`) settles one. In the admin, a manager or the owner does this at `/admin/catalogue/tax-review`, reached from the overview and from a count's receipt.
 
 ## Till
 
-`GET /api/pos/catalogue` and `POST /api/pos/sales` follow the contract in [`@endpaper/pos`](../pos/README.md). Anyone on the staff can sign in to it. The catalogue needs the store's profile and GST/HST number, because both are printed on receipts.
+`GET /api/pos/catalogue` and `POST /api/pos/sales` follow the contract in [`@endpaper/pos`](../pos/README.md). Anyone on the staff can sign in to it. The catalogue needs the store's profile and the answer to whether it is registered for GST/HST. A registered store's number is printed on receipts; a store that is not registered charges no GST or HST. Items waiting for a tax class are listed apart, so the till can say why it will not sell them.
 
 - A sale is stored once for its `Idempotency-Key`, with the exact bytes the till sent, and its copies leave the shelf in the same transaction.
-- The server works out the tax and the 5-cent cash rounding again. A sale that does not add up is refused, and the till keeps it for a person.
+- The server works out the tax and the 5-cent cash rounding again. A sale that matches only the rates it states itself, as from a till still on the rates from before a correction, is recorded with `flag: "own_rates"`. If it carries a GST/HST number, its books and standard goods must still bear at least the lowest GST or HST that any rule puts on them. A sale that does not add up is refused, and the till keeps it for a person.
+- A sale that adds up is recorded with `flag: "store_settings"` if it names another province than the store's, has no number while the store is not recorded as unregistered, or has one while it is, as from a till that has not refreshed its catalogue. This takes the place of `own_rates`.
 - A sale is never refused because a price has changed, a title is unknown or stock has run out. The customer already has the book, so stock may go below zero. An item whose stock was never counted stays uncounted.
 
 The Worker serves the till app at `/pos/`; there is nothing else to host. The page opens without a sign-in, because it holds no store data and must load after a session has expired. When the server asks for one, the till links to `/admin/login?next=till`, which comes back to `/pos/`. The catalogue and the sales waiting to be sent stay on the device.
@@ -236,7 +253,9 @@ Stock goes up only when someone counts the books. A supplier's shipping notice (
 | `GET /api/receiving/open?limit=&cursor=` | Sent orders with copies still to count, newest first |
 | `GET /api/receiving/open/:id` | One order, book by book: ordered, expected from shipping notices, counted and outstanding |
 | `POST /api/receiving` | Add a count to stock |
+| `GET /api/receiving/receipts?order_id=&limit=&cursor=` | Past counts, newest first, for one order or all. Also **Past counts** in the admin |
 | `GET /api/receiving/receipts/:id` | What one count added |
+| `POST /api/receiving/receipts/:id/void` | Cancel a count. A manager or the owner |
 
 ```bash
 curl https://books.example.com/api/receiving -H "authorization: Bearer $OWNER_KEY" -H "content-type: application/json" \
@@ -247,13 +266,17 @@ curl https://books.example.com/api/receiving -H "authorization: Bearer $OWNER_KE
 - `command_id` names one count. It answers 201 when recorded. Sending the same count again answers 200 with the same receipt and adds nothing; a different count under the same id is refused.
 - Leave out `order_id` for a delivery with no purchase order, including extra copies for a finished order.
 - Books that are not on the order, such as extras and substitutes, can be counted against it.
+- More copies of an ordered book than are due is a difference on the order (`COUNTED_OVER_ORDER`). It keeps the order from completing unless the supplier's shipping notices (856) say that many shipped.
+- Cancelling a count takes its copies off stock and off the order, which may then need counting again. It happens once; a repeat answers 200 and changes nothing. If a stock file was imported since the count, the request must say `"stock": "take"` (take the copies off) or `"stock": "keep"` (leave stock as the import set it), or it is refused with 409 `stock_imported`; otherwise `stock` may be left out and means `take`. Stock goes below zero if copies were sold since, and a book the count added stays in the catalogue. Its `command_id` stays used.
+- A book already in the catalogue keeps its details. A `price_cents` or `tax_class` that differs from the item's is refused; leave it out. A manager or the owner can give a `tax_class` to an item that is waiting for one. A different `title` is ignored, since supplier and store titles rarely match.
+- An item with no ISBN whose SKU is the counted ISBN, in its 10 or 13 digit form, is that book: the count gives it the ISBN and keeps its SKU. If two items share it, nothing is added until the catalogue is fixed.
 - Copies go to the location that holds the most. An item that was never counted becomes counted.
 - A book missing from the catalogue is added to it. Its title and price come from the line (`title`, `price_cents`), or from the order when it has a description and a Canadian list price. Without a `tax_class` (`book`, `standard` or `zero`), the till and shop leave it out until you [settle one](#importing-a-catalogue).
 - One problem in any line means nothing is added.
 
 ## Online store
 
-Publishing in the setup wizard opens the shop at `/`, in English and French. Before that, visitors see a closed page. It lists every item with an ISBN and a settled tax class. Items with none in stock are shown as special orders.
+Publishing in the setup wizard opens the shop at `/`, in English and French. Before that, visitors see a closed page. It lists every item with an ISBN and a settled tax class. Items with none in stock are shown as special orders. A store that is not registered for GST/HST charges neither. While the sales tax step is unanswered, a published shop is closed and says so. Sending a checkout again returns the first order, or says it was already placed if the customer or the items differ.
 
 There is no payment adapter yet, so orders are for pickup and paid at the till. They appear under **Online orders** in the admin, or `GET /api/shop/orders`; `POST /api/shop/orders/:id/close` with `{"outcome": "collected"}` or `"cancelled"` closes one. An order does not reserve stock, and nobody is emailed about it. Anyone can place one, so put a rate limit in front of `/checkout`. Limit `/search` and `/sitemap.xml` too: a search visits every match, and the sitemap up to 5,000 titles. The first two also exist under `/fr`, and a Quebec store, which opens in French, has them under `/en` as well.
 
@@ -279,6 +302,7 @@ With the BorealBooks export turned on in the setup wizard, each day's till sales
 - A filed day cannot be filed again under a different store identifier or legal entity, because BorealBooks would count it twice.
 - Repeating a filing with the same `command_id` returns the first answer. Filing before the day is over needs `"confirm_provisional": true`.
 - Lines name what the money is, such as `till_cash` or `tax_component`. BorealBooks decides which accounts they go to.
+- Tax that the current rules do not reproduce is not split by class. It is listed as `mixed`, on a separate line for each rate, with a rule such as `NS@15%`.
 - Online orders are paid at the till, so their money is in the till sales. They are not posted a second time.
 - A notice is sent once when a day is filed. If it fails, the filing stands, and the page offers to send the notice again.
 
@@ -292,13 +316,13 @@ It uses the email service chosen in the setup wizard, and the contact address is
 
 Eight steps: store profile, sales tax, brand, catalogue, services, suppliers, bookkeeping and publish. Tax examples come from `@endpaper/domain`, for all 13 provinces and territories. Service settings are checked against `@endpaper/contracts`, and secrets are sealed and never shown again.
 
-Changing the province asks for the tax confirmation again. It does not close a store that is already published.
+The sales tax step asks whether the store is registered for GST/HST. Changing the province asks that step again. The store stays published, but the shop is closed until the step is saved.
 
 The wizard saves the choices. The adapters that take payments and ship parcels are not part of this package.
 
 ## What it costs to run
 
-Durable Objects bill each SQLite row visited. Lists and most shop pages read one page from an index, the list of orders to count also reads each listed order's lines, a shop search visits its matches, the work queue reads only open items, a journal reads one day's sales, and a store with nothing due has no alarm. One with an email service wakes at least once a day. An import preview, an import and a till catalogue download each read the whole catalogue. Every response carries `x-endpaper-rows-read`, and the tests fail a query that scans a table that grows.
+Durable Objects bill each SQLite row visited. Lists and most shop pages read one page from an index, the list of orders to count also reads each listed order's lines, a shop search visits its matches, the work queue reads only open items, a journal reads one day's sales, and a store with nothing due has no alarm. One with an email service wakes at least once a day. An import preview, an import and a till catalogue download each read the whole catalogue. Answers from an active store carry `x-endpaper-rows-read`; the health check, the operator API, redirects to HTTPS and answers for an unknown, suspended or closed store do not. The tests fail a query that scans a table that grows.
 
 ## Tests
 

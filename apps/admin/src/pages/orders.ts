@@ -9,9 +9,9 @@ import { ORDER_STATUS, orderStatusMark, transactionStatusMark } from "../status.
 
 type PartnerChoice = Pick<Partner, "id" | "name" | "environment">;
 export interface OrderFilter {
-  status?: string;
-  partner_id?: string;
-  exceptions?: boolean;
+  status?: string | undefined;
+  partner_id?: string | undefined;
+  exceptions?: boolean | undefined;
 }
 
 const ASK_FIRST = mark("doubt", "May have been sent");
@@ -80,8 +80,8 @@ ${asked ? html`<label class="check"><input type="checkbox" name="confirm_not_rec
 
 export const BLANK_ORDER_ROWS = 8;
 
-export function orderFormPage(shell: Shell, data: { order: OrderDetail | null; partners: PartnerChoice[]; form: FormState; next_po?: string | undefined }): string {
-  const { order, partners, form, next_po } = data;
+export function orderFormPage(shell: Shell, data: { order: OrderDetail | null; partners: PartnerChoice[]; form: FormState; next_po?: string | undefined; command_id?: string }): string {
+  const { order, partners, form, next_po, command_id } = data;
   const typed = Object.keys(form.values).flatMap((k) => /^lines\.(\d+)\./.exec(k)?.[1] ?? []).map(Number);
   const rejected = Object.keys(form.values).length > 0;
   const count = rejected ? Math.max(BLANK_ORDER_ROWS, ...typed.map((n) => n + 1)) : (order?.lines.length ?? 0) + BLANK_ORDER_ROWS;
@@ -107,6 +107,8 @@ export function orderFormPage(shell: Shell, data: { order: OrderDetail | null; p
   return layout(shell, order ? `Edit ${order.po_number}` : "New order", [
     pageHead(order ? `Edit order ${order.po_number}` : "New order", "Saved as a draft. Nothing is sent from this screen."),
     formBlock(form, target, [
+      // Only a new order has one, so saving the page twice makes one order.
+      command_id ? html`<input type="hidden" name="command_id" value="${command_id}">` : "",
       form.notes?.length ? html`<div class="notice ok" role="status">${form.notes.map((note) => html`<p>${note}</p>`)}</div>` : "",
       html`<div class="row">`,
       selectField(form, "partner_id", "Supplier", [["", "Choose a supplier"], ...partners.map((p): [string, string] => [p.id, `${p.name} (${environmentName(p.environment)})`])], { value: order?.partner_id ?? "" }),
@@ -139,6 +141,7 @@ const EXCEPTIONS: Record<ExceptionCode, string> = {
   SUBSTITUTED: "Substituted",
   SHIPPED_OVER_ORDER: "Shipped too many",
   SHIPPED_NOT_ACKNOWLEDGED: "Shipped without confirmation",
+  COUNTED_OVER_ORDER: "Counted too many",
   INVOICED_NOT_SHIPPED: "Billed, not shipped",
   INVOICED_OVER_SHIPPED: "Billed more than shipped",
   PRICE_ABOVE_ORDER: "Price higher than ordered",
@@ -158,6 +161,7 @@ export function orderPage(shell: Shell, order: OrderDetail): string {
     manages && order.status === "rejected" ? action(`${base}/reopen`, "Reopen as draft", { tone: "primary" }) : null,
     order.status === "frozen" && outbound ? linkButton(outbound, manages ? "Review and release" : "See the file waiting to go", manages) : null,
     order.status !== "frozen" && outbound ? linkButton(outbound, "See the sent file") : null,
+    order.status !== "draft" && order.status !== "frozen" ? linkButton(url`/admin/receiving/receipts?order_id=${order.id}`, "Counts for this order") : null,
   ];
   const differs = new Set(order.exceptions.map((e) => e.isbn13).filter(Boolean));
   const short = (n: number) => (n ? html`<strong>${n}</strong>` : html`<span class="muted">0</span>`);
