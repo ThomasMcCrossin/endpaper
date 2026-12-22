@@ -9,7 +9,7 @@ import { type TenantContext, nowIso } from "../context.ts";
 import { cursorId, groupCounter, isaCounter, type PageRequest, pageLimit, putBytes, readBytes, readSetting, sha256, takeNumbers, toPage } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { getSendHold, restoresSettled } from "./holds.ts";
-import { edi850Order, orderLines, preparedBefore, readOrderRow } from "./orders.ts";
+import { edi850Order, orderLines, type PreparedBefore, preparedBefore, readOrderRow } from "./orders.ts";
 import { getPartner, parseInput, storeIdentity } from "./partners.ts";
 import { NotSentError, openTransport } from "./transports.ts";
 
@@ -149,8 +149,9 @@ function draftsOf(ctx: TenantContext, partnerId: string, ids: string[]) {
     const order = readOrderRow(ctx, id);
     if (order.partner_id !== partnerId) throw conflict("wrong_partner", `PO ${order.po_number} is for another trading partner.`);
     if (order.status !== "draft") throw conflict("order_not_draft", `PO ${order.po_number} has already been prepared for sending.`);
-    if (readSetting(ctx.sql, preparedBefore(id)) === order.po_number)
-      throw conflict("prepared_before_restore", `PO ${order.po_number} was prepared for sending before data was restored, so the supplier may have it. Ask them. If they have it, delete this draft. If not, give it a new PO number, then send it.`);
+    const sent = readSetting<PreparedBefore>(ctx.sql, preparedBefore(id));
+    if (sent)
+      throw conflict("prepared_before_restore", `Before data was restored, this order was prepared for ${sent.supplier} as PO ${sent.po_number}, so they may have it. Ask them. If they have it, delete this draft. If not, give it a new PO number, then send it.`);
     return order;
   });
 }

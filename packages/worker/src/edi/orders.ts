@@ -3,7 +3,7 @@ import type { OrderDetail, OrderDocument, OrderException, OrderStatus, OrderSumm
 import { type BackorderRule, build850Body, type Edi850Order, MAX_850_LINES, normalizeIsbn, X12RenderError } from "@endpaper/edi";
 import { z } from "zod";
 import { type TenantContext, nowIso } from "../context.ts";
-import { cursorId, type PageRequest, pageLimit, readSetting, toPage, writeSetting } from "../db/store.ts";
+import { cursorId, deleteSetting, type PageRequest, pageLimit, readSetting, toPage, writeSetting } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { invalid, parseInput, storeIdentity } from "./partners.ts";
 import { lineProgress, receivedCopies } from "./reconcile.ts";
@@ -50,9 +50,10 @@ export const LAST_PO = "orders.last_po_number";
 export const retiredPo = (number: string): string => `orders.retired_po:${number}`;
 
 /**
- * Holds the number of a restored draft that went into a file the backup does not have. A new number says
- * the supplier was asked, so the order may go.
+ * What an order went out as in a file that a restore took away. It may not go again until it gets a new
+ * number, which says that the supplier was asked.
  */
+export interface PreparedBefore { po_number: string; supplier: string }
 export const preparedBefore = (orderId: string): string => `orders.prepared_before:${orderId}`;
 
 /** The last number used, counted on by one with its prefix and zero padding kept. Takes nothing. */
@@ -163,7 +164,10 @@ export function updateOrder(ctx: TenantContext, id: string, input: unknown): Ord
       ...changes,
     });
     save(ctx, id, data, true);
-    if (data.po_number !== row.po_number) writeSetting(ctx, retiredPo(row.po_number), true);
+    if (data.po_number !== row.po_number) {
+      writeSetting(ctx, retiredPo(row.po_number), true);
+      deleteSetting(ctx.sql, preparedBefore(id));
+    }
   });
   return getOrder(ctx, id);
 }

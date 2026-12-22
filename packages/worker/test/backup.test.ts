@@ -314,7 +314,8 @@ describe("restore", () => {
       await send([moved.id], made.id);
       for (let i = 0; i < 2; i += 1) {
         await restore(chunks);
-        for (const { id } of [waiting, moved]) await expect(freeze([id])).rejects.toMatchObject({ code: "prepared_before_restore" });
+        await expect(freeze([waiting.id])).rejects.toMatchObject({ code: "prepared_before_restore" });
+        await expect(freeze([moved.id])).rejects.toThrow(`for Birch Book Distribution as PO ${moved.po_number}`);
       }
       updateOrder(ctx, waiting.id, { po_number: "PO-50" });
       expect((await freeze([waiting.id])).references).toEqual(["PO-50"]);
@@ -329,7 +330,35 @@ describe("restore", () => {
       await send([a.id]);
       await restore(chunks);
       expect([getOrder(ctx, a.id).po_number, getOrder(ctx, b.id).po_number]).toEqual([a.po_number, b.po_number]);
-      await expect(freeze([a.id])).rejects.toMatchObject({ code: "prepared_before_restore" });
+      await expect(freeze([a.id])).rejects.toThrow(`as PO ${b.po_number}`);
+    });
+
+    it("brings back as sent orders that took each other's numbers", async () => {
+      const { ctx, order, send, restore } = await setUp();
+      const [a, b, c, d] = [order(), order(), order(), order()];
+      const { chunks } = await buildBackup(ctx);
+      const renumber = (id: string, po_number: string) => updateOrder(ctx, id, { po_number });
+      renumber(b.id, "PO-90"); renumber(a.id, b.po_number); // a chain
+      renumber(c.id, "PO-91"); renumber(d.id, c.po_number); renumber(c.id, d.po_number); // a swap
+      for (const { id } of [a, b, c, d]) await send([id]);
+      await restore(chunks);
+      expect([a, b, c, d].map(({ id }) => { const now = getOrder(ctx, id); return [now.status, now.po_number]; }))
+        .toEqual([["sent", b.po_number], ["sent", "PO-90"], ["sent", d.po_number], ["sent", c.po_number]]);
+    });
+
+    it("still asks after going through an older backup, whatever number the order had there", async () => {
+      const { ctx, order, freeze, send, restore } = await setUp();
+      const { chunks: before } = await buildBackup(ctx);
+      const [late, renamed] = [order(), order()];
+      const { chunks: first } = await buildBackup(ctx);
+      updateOrder(ctx, renamed.id, { po_number: "PO-100" });
+      const { chunks: second } = await buildBackup(ctx);
+      await send([late.id]);
+      await freeze([renamed.id]);
+      for (const chunks of [before, second, first]) await restore(chunks);
+      expect(getOrder(ctx, renamed.id).po_number).toBe(renamed.po_number);
+      await expect(freeze([renamed.id])).rejects.toThrow("as PO PO-100");
+      await expect(freeze([late.id])).rejects.toMatchObject({ code: "prepared_before_restore" });
     });
 
     it("leaves a file alone when only one of its orders went again", async () => {
@@ -346,6 +375,10 @@ describe("restore", () => {
       await restore(chunks);
       expect(getOutbound(ctx, both.id).status).toBe("unknown");
       for (const { id } of [x, y]) await expect(freeze([id])).rejects.toMatchObject({ code: "order_not_draft" });
+      // The supplier's first refusal may be loaded again.
+      ctx.sql.run("UPDATE orders SET status = 'rejected' WHERE id = ?", x.id);
+      reopenRejected(ctx, x.id);
+      await expect(freeze([x.id])).rejects.toMatchObject({ code: "prepared_before_restore" });
     });
 
     it("does not let a rejected order be sent a third time", async () => {

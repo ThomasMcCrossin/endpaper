@@ -7,7 +7,7 @@ import { MIGRATIONS, migrate } from "./db/migrations.ts";
 import type { Sql, SqlRow, SqlValue } from "./db/sql.ts";
 import { deleteSetting, raiseCounter, readSetting, sha256, writeSetting } from "./db/store.ts";
 import { placeSendHold } from "./edi/holds.ts";
-import { LAST_PO, preparedBefore, retiredPo } from "./edi/orders.ts";
+import { LAST_PO, type PreparedBefore, preparedBefore, retiredPo } from "./edi/orders.ts";
 import { credentialName } from "./edi/partners.ts";
 import { AppError, conflict } from "./errors.ts";
 
@@ -294,24 +294,31 @@ function preparedSince(sql: Sql, chunks: Uint8Array[], end: number): Prepared[] 
 }
 
 /** Leave none of them as an order that could be sent a second time without anyone asking the supplier. */
-function settlePrepared(ctx: TenantContext, prepared: Prepared[]): void {
+function settlePrepared(ctx: TenantContext, prepared: Prepared[], askBefore: (order: SqlRow) => void): void {
   const { sql } = ctx;
   for (const { cancelled } of prepared) {
     if (!cancelled) continue;
     sql.run("UPDATE outbound SET status = 'cancelled', next_attempt_at = NULL WHERE id = ?", cancelled);
     sql.run("UPDATE orders SET status = 'draft', outbound_id = NULL, st02 = NULL, ack_result = NULL WHERE outbound_id = ?", cancelled);
   }
-  for (const { order, lines: orderLines } of prepared) {
-    const restored = sql.get<{ po_number: string; status: string }>("SELECT po_number, status FROM orders WHERE id = ?", order.id!)!;
-    // Still in the file it had: that file is asked about when the hold is released.
-    if (restored.status !== "draft" && restored.status !== "rejected") continue;
-    const known = sql.get("SELECT 1 FROM partners WHERE id = ?", order.partner_id!) && !sql.get("SELECT 1 FROM orders WHERE po_number = ? AND id <> ?", order.po_number!, order.id!);
-    if (order.status === "frozen" || !known) {
-      writeSetting(ctx, preparedBefore(order.id as string), restored.po_number);
-      continue;
+  const current = (id: SqlValue) => sql.get<{ status: string }>("SELECT status FROM orders WHERE id = ?", id)!;
+  // Brought back as sent, unless its supplier is missing or its number is held by an order that stays.
+  const back = new Map(prepared.filter(({ order }) => order.status !== "frozen" && ["draft", "rejected"].includes(current(order.id!).status)
+    && sql.get("SELECT 1 FROM partners WHERE id = ?", order.partner_id!)).map((item) => [item.order.id, item]));
+  for (let before = -1; before !== back.size;) {
+    before = back.size;
+    for (const { order } of [...back.values()]) {
+      const holder = sql.get<{ id: string }>("SELECT id FROM orders WHERE po_number = ?", order.po_number!);
+      if (holder && !back.has(holder.id)) back.delete(order.id);
     }
-    sql.run("DELETE FROM order_lines WHERE order_id = ?", order.id!);
-    sql.run("DELETE FROM orders WHERE id = ?", order.id!);
+  }
+  for (const { order } of prepared) if (!back.has(order.id)) askBefore(order);
+  for (const id of back.keys()) {
+    sql.run("DELETE FROM order_lines WHERE order_id = ?", id!);
+    sql.run("DELETE FROM orders WHERE id = ?", id!);
+    deleteSetting(sql, preparedBefore(id as string));
+  }
+  for (const { order, lines: orderLines } of back.values()) {
     // Its file, what the supplier answered and what was counted are not in the backup.
     put(sql, "orders", { ...order, status: order.status === "rejected" ? "rejected" : "sent", outbound_id: null, st02: null, exceptions: "[]", exception_count: 0, counted: 0 });
     for (const row of orderLines) put(sql, "order_lines", row);
@@ -368,7 +375,8 @@ export async function restoreBackup(ctx: TenantContext, chunks: Uint8Array[], in
     const credentials = sql.all("SELECT * FROM credentials");
     const usesBefore = credentialUses(sql);
     const numbering = sql.all(`SELECT * FROM settings WHERE key = 'orders.last_po_number' OR key LIKE 'orders.retired_po:%' OR key LIKE 'orders.prepared_before:%'`);
-    const poNumbers = sql.all<{ po_number: string }>("SELECT po_number FROM orders /* every row */");
+    const orders = sql.all<{ id: string; po_number: string; partner_id: string; status: string }>("SELECT id, po_number, partner_id, status FROM orders /* every row */");
+    const suppliers = new Map(sql.all<{ id: string; name: string }>("SELECT id, name FROM partners").map((row) => [row.id, row.name]));
     const prepared = preparedSince(sql, chunks, end);
     const sessions = sql.all("SELECT * FROM sessions /* every row */");
     const filings = sql.all("SELECT * FROM journal_filings /* every row */");
@@ -397,10 +405,14 @@ export async function restoreBackup(ctx: TenantContext, chunks: Uint8Array[], in
     // Suppliers may have seen every PO number used since the backup, so none is offered again.
     // A store that never knew the backup's last number is behind it, so the backup's stands.
     const last = readSetting<string>(sql, LAST_PO);
-    const behind = last !== null && !poNumbers.some((row) => row.po_number === last) && !numbering.some((row) => row.key === retiredPo(last));
+    const behind = last !== null && !orders.some((row) => row.po_number === last) && !numbering.some((row) => row.key === retiredPo(last));
     for (const row of numbering) if (row.key !== LAST_PO || !behind) put(sql, "settings", row, "ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at");
-    settlePrepared(ctx, prepared);
-    for (const { po_number } of poNumbers)
+    const askBefore = (order: SqlRow): void =>
+      writeSetting(ctx, preparedBefore(order.id as string), { po_number: order.po_number as string, supplier: suppliers.get(order.partner_id as string) ?? "the supplier" } satisfies PreparedBefore);
+    settlePrepared(ctx, prepared, askBefore);
+    // One the backup lacks can still come back from another backup.
+    for (const order of orders) if (order.status !== "draft" && !sql.get("SELECT 1 FROM orders WHERE id = ?", order.id)) askBefore(order);
+    for (const { po_number } of orders)
       if (!sql.get("SELECT 1 FROM orders WHERE po_number = ?", po_number)) writeSetting(ctx, retiredPo(po_number), true);
 
     // A day filed since the backup is already in the accounting system, and its revision number is taken.
