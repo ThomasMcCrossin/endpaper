@@ -142,6 +142,9 @@ describe("orders that may be in files the backup lacks", () => {
       throws(() => resolveUnknown(ctx, file!.id, "resend"), { code: "may_have_been_sent" });
       expect(getOutbound(ctx, file!.id).status).toBe("unknown");
       expect(resolveUnknown(ctx, file!.id, "resend", { confirm_not_received: true }).status).toBe("manual");
+      // Answered for the order too, so it is not asked again.
+      cancelOutbound(ctx, file!.id, { confirm_not_received: true });
+      expect(await send([a])).toHaveLength(1);
       return;
     }
     await expect(send([a])).rejects.toMatchObject({ code: "may_have_been_sent" });

@@ -420,6 +420,21 @@ describe("restore", () => {
     expect(await send({ confirm_not_received: true })).toHaveLength(1);
   });
 
+  it("does not let a file be cancelled before the supplier's last number is known", async () => {
+    const { ctx, partner } = await store();
+    const order = createOrder(ctx, { partner_id: partner.id, lines: [{ isbn13: ISBN, qty: 1, unit_price_cents: 2000 }] });
+    const [file] = await freezeOrders(ctx, { partner_id: partner.id, order_ids: [order.id] });
+    const { chunks } = await buildBackup(ctx);
+    releaseOutbound(ctx, file!.id);
+    await flushOutbound(ctx);
+    await restoreBackup(ctx, chunks, { confirm: "Northern Leaf Books" });
+    // It went out after the backup, which still shows it waiting.
+    expect(getOutbound(ctx, file!.id).status).toBe("frozen");
+    expect(() => cancelOutbound(ctx, file!.id, { confirm_not_received: true })).toThrow(expect.objectContaining({ code: "restore_hold" }));
+    releaseSendHold(ctx, { last_control_numbers: { [partner.id]: file!.isa13 } });
+    expect(getOutbound(ctx, file!.id).status).toBe("unknown");
+  });
+
   it("waits for an earlier try of a file that is being sent again", async () => {
     const { ctx, out } = await store();
     const { chunks } = await buildBackup(ctx);

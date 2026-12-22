@@ -662,13 +662,15 @@ describe("a stray that reaches the right place later", () => {
     await collect(ctx, rejecting, maple.id);
     expect(getOrder(ctx, ids[0]!)).toMatchObject({ status: "acknowledged", lines: before });
     expect(only(ctx, receipt.file_id)).toMatchObject({ status: "held", hold_reason: expect.stringContaining("later receipt") });
+    // The newest is still the one a repeat is compared with.
+    expect(only(ctx, (await collect(ctx, edit(all["855"], (t) => t.replace(/^(ISA(?:\*[^*]*){12}\*)\d{9}/, "$1000000903").replace(/^(GS(?:\*[^*]*){5}\*)\d+/m, "$1903").replace(/^(GE\*\d+\*)\d+/m, "$1903").replace(/^(IEA\*1\*)\d+/m, "$1000000903")), maple.id)).file_id).status).toBe("superseded");
     expect(getOutbound(ctx, out.id).ack_status).toBe("accepted");
   });
 
   it("moves from the practice mailbox to the live one when practice knew none of its orders", async () => {
     const ctx = tenant();
-    const practice = await partner(ctx);
-    const made = await createPartner(ctx, { name: "Maple Live", san: "2000024", environment: "production", transport: { kind: "manual" } });
+    const practice = await partner(ctx, { auto_997: false });
+    const made = await createPartner(ctx, { name: "Maple Live", san: "2000024", environment: "production", transport: { kind: "manual" }, auto_997: false });
     confirmSan(ctx, made.id);
     const live = activatePartner(ctx, made.id);
     const real = await order(ctx, live, { "LIVE-1": [[A, 1]] });
@@ -676,11 +678,29 @@ describe("a stray that reaches the right place later", () => {
     const marked = edit(reply, (t) => t.replace(/^(ISA(?:\*[^*]*){14}\*)T/, "$1P"));
     const first = await collect(ctx, marked, practice.id);
     expect(only(ctx, first.file_id).status).toBe("held");
-    expect(await collect(ctx, marked, live.id)).toMatchObject({ file_id: first.file_id, duplicate: false });
+    // The live side has no mailbox, so a person uploads what the supplier sent.
+    expect(await upload(ctx, marked)).toMatchObject({ file_id: first.file_id, duplicate: false });
     expect(getFile(ctx, first.file_id)).toMatchObject({ partner_id: live.id });
     expect(getFile(ctx, first.file_id).transactions.map((t) => t.status).sort()).toEqual(["applied", "dismissed"]);
     expect(getOrder(ctx, real.ids[0]!).status).toBe("acknowledged");
-    // Back in the practice mailbox, it stays where it was filed.
+    // One receipt is owed, by the live side.
+    expect(getFile(ctx, first.file_id).obligations.map((o) => [o.partner_id, o.status]).sort()).toEqual([[live.id, "due"], [practice.id, "waived"]].sort());
+    // Back in the practice mailbox, or uploaded again, it stays where it was filed.
     expect((await collect(ctx, marked, practice.id)).duplicate).toBe(true);
+    expect((await upload(ctx, marked)).duplicate).toBe(true);
+  });
+
+  it("stays with the practice side when it is about a practice order", async () => {
+    const ctx = tenant();
+    const practice = await partner(ctx);
+    const made = await createPartner(ctx, { name: "Maple Live", san: "2000024", environment: "production", transport: { kind: "manual" } });
+    confirmSan(ctx, made.id);
+    activatePartner(ctx, made.id);
+    const tried = await order(ctx, practice, { "TEST-1": [[A, 1]] });
+    const doubtful = edit((await answers(tried.bytes))["810"], (t) => t.replace(/^(ISA(?:\*[^*]*){14}\*)T/, "$1P").replace(/CTT\*\d+/, "CTT*99"));
+    const first = await collect(ctx, doubtful, practice.id);
+    expect(only(ctx, first.file_id).status).toBe("held");
+    expect(await upload(ctx, doubtful)).toMatchObject({ duplicate: true });
+    expect(getFile(ctx, first.file_id)).toMatchObject({ partner_id: practice.id, transactions: [{ status: "held" }] });
   });
 });

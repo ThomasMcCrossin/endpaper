@@ -349,6 +349,7 @@ export function cancelOutbound(ctx: TenantContext, id: string, input: unknown = 
   const { confirm_not_received } = parseInput(confirmSchema, input);
   return change(ctx, id, (row) => {
     requireStatus(row, ["frozen", "queued", "manual", "failed"], "cancelled");
+    requireNoRestore(ctx); // it may have gone after the backup, and a cancelled file is never asked about
     if (mayHaveReached(ctx, id) && !confirm_not_received) throw conflict("may_have_arrived",
       `${row.partner_name} may already have this file. Ask them. If they have it, mark it delivered. If they do not, cancel it again and confirm they have not received it.`);
     settleDoubt(ctx, id);

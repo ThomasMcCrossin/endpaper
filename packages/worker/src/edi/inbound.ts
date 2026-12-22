@@ -175,11 +175,13 @@ function strayed(ctx: TenantContext, first: { id: string; partner_id: string | n
   const interchange = staged.groups[0]?.interchange;
   const was = first.partner_id;
   if (!interchange || was === (partner_id ?? null)) return false;
-  const senders = sendersOf(ctx, interchange.sender_id, interchange.usage).map((p) => p.id);
+  const found = sendersOf(ctx, interchange.sender_id, interchange.usage), senders = found.map((p) => p.id);
   if (partner_id ? !senders.includes(partner_id) : !senders.length) return false;
   if (first.hold_reason !== null) return !(was && senders.includes(was));
-  // Read under the supplier's other side, live or practice, which knew none of its orders.
-  return !!partner_id && !ctx.sql.get(
+  // Read under the supplier's other side, live or practice, which knew none of its orders. An upload names
+  // no side, so it only ever moves a file to the live one.
+  const toLive = found.some((p) => p.environment === "production" && p.status !== "setup" && p.id !== was);
+  return (!!partner_id || toLive) && !ctx.sql.get(
     `SELECT t.id FROM transactions t WHERE t.file_id = ? AND (t.status NOT IN ('held', 'dismissed')
        OR EXISTS (SELECT 1 FROM transaction_orders o WHERE o.transaction_id = t.id)) LIMIT 1`, first.id,
   );
