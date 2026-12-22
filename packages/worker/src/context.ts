@@ -1,5 +1,6 @@
 // What every tenant service receives. Built once per request by the Durable Object, and by
 // test/support/tenant.ts in tests.
+import type { EmailProvider, EmailProviderConfig } from "@endpaper/contracts";
 import type { SftpConnect } from "@endpaper/edi";
 import type { Sql } from "./db/sql.ts";
 
@@ -22,6 +23,10 @@ export interface TenantContext {
   readonly vault: Vault | null;
   /** Opens SFTP sessions for one partner. Null when this deployment has no SFTP connector. */
   readonly sftp: ((identity: SftpIdentity) => SftpConnect) | null;
+  /** Outgoing HTTP. Tests replace it, so no test uses the network. */
+  readonly fetch: (url: string, init: RequestInit) => Promise<Response>;
+  /** Builds the sender for the store's email settings. Null when this deployment has none for that kind. */
+  readonly email: (config: EmailProviderConfig) => EmailProvider | null;
 }
 
 export interface Vault {

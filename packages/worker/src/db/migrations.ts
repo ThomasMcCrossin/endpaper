@@ -191,7 +191,25 @@ const V3 = [
   `CREATE INDEX orders_receivable ON orders (id) WHERE counted = 0 AND status IN ('sent', 'acknowledged', 'shipping', 'invoiced')`,
 ];
 
-export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3];
+const V4 = [
+  // One day's sales, for its journal.
+  `CREATE INDEX sales_day ON sales (business_date)`,
+  `CREATE INDEX shop_orders_collected ON shop_orders (closed_at) WHERE status = 'collected'`,
+  // Daily journals as filed. `body` is the exact JSON served; a correction is the next revision.
+  `CREATE TABLE journal_filings (
+    business_date TEXT NOT NULL, revision INTEGER NOT NULL, command_id TEXT NOT NULL UNIQUE, batch_id TEXT NOT NULL,
+    payload_sha256 TEXT NOT NULL, reason TEXT NOT NULL, filed_at TEXT NOT NULL, body TEXT NOT NULL,
+    PRIMARY KEY (business_date, revision)
+  ) WITHOUT ROWID`,
+  `CREATE TRIGGER journal_filings_fixed BEFORE UPDATE ON journal_filings BEGIN SELECT RAISE(ABORT, 'A filed journal never changes.'); END`,
+  // The last attempt to tell BorealBooks about each revision.
+  `CREATE TABLE journal_notices (
+    business_date TEXT NOT NULL, revision INTEGER NOT NULL, status TEXT NOT NULL, at TEXT NOT NULL, error TEXT,
+    PRIMARY KEY (business_date, revision)
+  ) WITHOUT ROWID`,
+];
+
+export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4];
 
 export function migrate(sql: Sql): void {
   sql.run("CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");
