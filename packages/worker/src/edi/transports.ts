@@ -2,7 +2,7 @@
 // may have arrived and must not be repeated without a person.
 import type { Partner } from "@endpaper/admin";
 import {
-  assertOutbound, type EdiPutInput, type EdiTransport, type EdiTransportCapabilities, type EdiTransportObject, parseX12,
+  assertOutbound, type EdiPutInput, type EdiTransport, type EdiTransportCapabilities, type EdiTransportObject, NotSentError, parseX12,
   payloadBytes, SftpEdiTransport, type SftpConnect, VirtualPartnerTransport,
 } from "@endpaper/edi";
 import { type TenantContext, nowIso } from "../context.ts";
@@ -10,14 +10,6 @@ import { putBytes, raiseCounter, readBytes, sandboxCounter } from "../db/store.t
 import { AppError, conflict } from "../errors.ts";
 import { readCredential } from "../vault.ts";
 import { credentialName, storeIdentity } from "./partners.ts";
-
-/** The file certainly did not leave. */
-export class NotSentError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "NotSentError";
-  }
-}
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 

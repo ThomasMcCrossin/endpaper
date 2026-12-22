@@ -2,16 +2,16 @@
 // send that may have arrived is never repeated without a person saying so.
 import type { AckStatus, Environment, OutboundInterchange, OutboundStatus, Page, Partner, StoreProfile } from "@endpaper/admin";
 import {
-  assertOutbound, build850Body, type FunctionalAckBody, render997, renderX12Group, sentGroups, x12DateTime,
+  assertOutbound, build850Body, type FunctionalAckBody, NotSentError, render997, renderX12Group, sentGroups, x12DateTime,
 } from "@endpaper/edi";
 import { z } from "zod";
 import { type TenantContext, nowIso } from "../context.ts";
-import { cursorId, groupCounter, isaCounter, type PageRequest, pageLimit, putBytes, readBytes, readSetting, sha256, takeNumbers, toPage } from "../db/store.ts";
+import { cursorId, deleteSetting, groupCounter, isaCounter, type PageRequest, pageLimit, putBytes, readBytes, readSetting, sha256, takeNumbers, toPage, writeSetting } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { getSendHold, restoresSettled } from "./holds.ts";
 import { edi850Order, orderLines, readOrderRow } from "./orders.ts";
 import { getPartner, parseInput, storeIdentity } from "./partners.ts";
-import { NotSentError, openTransport } from "./transports.ts";
+import { openTransport } from "./transports.ts";
 
 const MAX_ORDERS = 50;
 const BACKOFF_MINUTES = [1, 5, 15, 60, 240];
@@ -256,6 +256,12 @@ export async function queueAck(ctx: TenantContext, obligationId: string): Promis
 
 // --- What a person does with a queued file -----------------------------------------------------
 
+/** Set while an earlier try of this file may have reached the partner, whatever its status is now. */
+const doubtKey = (id: string): string => `edi.may_have_arrived:${id}`;
+export const mayHaveReached = (ctx: TenantContext, id: string): boolean => readSetting(ctx.sql, doubtKey(id)) !== null;
+export const noteMayHaveReached = (ctx: TenantContext, id: string): void => writeSetting(ctx, doubtKey(id), true);
+const settleDoubt = (ctx: TenantContext, id: string): void => deleteSetting(ctx.sql, doubtKey(id));
+
 function requireActive(partner: Partner): void {
   if (partner.status !== "active") throw conflict("partner_not_active", `${partner.name} is not active. Activate the partner, then send.`);
 }
@@ -326,6 +332,7 @@ export function cancelOutbound(ctx: TenantContext, id: string): OutboundIntercha
 /** The partner has it. Call inside a transaction. */
 function markSent(ctx: TenantContext, id: string): void {
   const at = nowIso(ctx);
+  settleDoubt(ctx, id);
   ctx.sql.run("UPDATE outbound SET status = 'sent', sent_at = ?, next_attempt_at = NULL, last_error = NULL WHERE id = ?", at, id);
   ctx.sql.run("UPDATE orders SET status = 'sent', updated_at = ? WHERE outbound_id = ? AND status = 'frozen'", at, id);
   ctx.sql.run("UPDATE ack_obligations SET status = 'sent' WHERE outbound_id = ? AND status = 'queued'", id);
