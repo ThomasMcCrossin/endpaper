@@ -7,7 +7,7 @@ import {
 } from "../src/edi/inbound.ts";
 import { createOrder, getOrder } from "../src/edi/orders.ts";
 import { flushOutbound, freezeOrders, getOutbound, queueAck, releaseOutbound } from "../src/edi/outbound.ts";
-import { activatePartner, createPartner } from "../src/edi/partners.ts";
+import { activatePartner, confirmSan, createPartner } from "../src/edi/partners.ts";
 import { listInvoices, listShipments } from "../src/edi/receiving.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
 
@@ -364,5 +364,51 @@ describe("files and documents that are held", () => {
     expect(owed!.status).toBe("due");
     waiveObligation(ctx, owed!.id);
     expect(() => waiveObligation(ctx, owed!.id)).toThrow(/still due/);
+  });
+});
+
+describe("which partner a file belongs to", () => {
+  /** ISA15 is one character, so the fixed-width header keeps its length. */
+  const marked = (bytes: Uint8Array, usage: "T" | "P") => edit(bytes, (t) => t.replace(/^(ISA(?:\*[^*]*){14}\*)[PT]/, `$1${usage}`));
+
+  it.each(["T", "P"] as const)("applies a %s reply from a sandbox partner and answers it", async (usage) => {
+    const ctx = tenant();
+    const p = await partner(ctx);
+    const { ids, bytes } = await order(ctx, p, { "PO-1": [[A, 2]] });
+    const reply = marked((await answers(bytes))["855"], usage);
+    expect(new TextDecoder().decode(reply)).toContain(`*${usage}*`);
+    const file = await upload(ctx, reply);
+    expect(file.status).toBe("processed");
+    expect(only(ctx, file.file_id).status).toBe("applied");
+    expect(getOrder(ctx, ids[0]!).status).toBe("acknowledged");
+    expect(getFile(ctx, file.file_id)).toMatchObject({ partner_id: p.id, obligations: [{ partner_id: p.id }] });
+  });
+
+  it("takes only live files for a production partner", async () => {
+    const ctx = tenant();
+    const made = await createPartner(ctx, { name: "Maple Live", san: "2000024", environment: "production", transport: { kind: "manual" } });
+    const reply = (await answers(plain850("PO-1")))["855"];
+    const test = await upload(ctx, reply);
+    expect(getFile(ctx, test.file_id).hold_reason).toContain("test files");
+    const file = await upload(ctx, marked(reply, "P"));
+    expect(getFile(ctx, file.file_id)).toMatchObject({ status: "processed", partner_id: made.id });
+  });
+
+  it("chooses between two partners that share a mailbox", async () => {
+    const ctx = tenant();
+    const sandbox = await partner(ctx);
+    const production = await createPartner(ctx, { name: "Maple Live", san: "2000024", environment: "production", transport: { kind: "manual" } });
+    const reply = async (po: string, usage: "T" | "P", partner_id?: string) => {
+      const file = await upload(ctx, marked((await answers(plain850(po)))["855"], usage), partner_id);
+      return getFile(ctx, file.file_id);
+    };
+    // A live partner still being set up has been sent nothing, so it cannot be the one answering.
+    expect(await reply("PO-0", "P")).toMatchObject({ status: "processed", partner_id: sandbox.id });
+    confirmSan(ctx, production.id);
+    activatePartner(ctx, production.id);
+    expect(await reply("PO-1", "P")).toMatchObject({ status: "processed", partner_id: production.id });
+    expect(await reply("PO-2", "P", sandbox.id)).toMatchObject({ status: "processed", partner_id: sandbox.id });
+    expect(await reply("PO-3", "T")).toMatchObject({ status: "processed", partner_id: sandbox.id });
+    expect(await reply("PO-4", "T", production.id)).toMatchObject({ status: "held", hold_reason: expect.stringContaining("not the partner") });
   });
 });

@@ -32,7 +32,8 @@ describe("isValidIsbn", () => {
 });
 
 describe("classifyBookTax", () => {
-  const cases: Array<[string, BookTaxInput, BookTaxClass, BookTaxReason]> = [
+  type Case = [string, BookTaxInput, BookTaxClass, BookTaxReason];
+  const cases: Case[] = [
     // 1. gift cards / certificates
     ["gift card product", { product_type: "Gift Card" }, "zero", "gift_card"],
     ["gift certificate format", { format: "GIFT__CERTIFICATE" }, "zero", "gift_card"],
@@ -221,6 +222,31 @@ describe("classifyBookTax", () => {
       { format: "paperback", isbn: "9790260000438" },
       "needs_review",
       "invalid_isbn",
+    ],
+
+    // common abbreviations
+    ...["Trade Paper", "TRADE PAPER", "PB", "pb", "HC", "TPB", "MMB", "Mass Market", "Hardcover", "Paperback"].map(
+      (format): Case => [`abbreviation ${format}`, { format, isbn: ISBN13 }, "book", "printed_book"],
+    ),
+    ["abbreviation without isbn", { format: "PB" }, "needs_review", "missing_isbn"],
+    ["abbreviated e-book", { format: "PB", product_type: "e-book", isbn: ISBN13 }, "needs_review", "digital_format"],
+    [
+      "abbreviated colouring book",
+      { format: "PB", product_type: "colouring book", isbn: ISBN13 },
+      "needs_review",
+      "activity_book",
+    ],
+    [
+      "abbreviated audiobook",
+      { format: "HC", product_type: "audiobook", isbn: ISBN13 },
+      "needs_review",
+      "physical_audiobook",
+    ],
+    [
+      "abbreviated magazine",
+      { format: "TP", product_type: "magazine", isbn: ISBN13 },
+      "needs_review",
+      "magazine_or_periodical",
     ],
 
     // 5. generic book / bare ISBN
