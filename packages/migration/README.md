@@ -53,7 +53,7 @@ The exact field names for `--map` are in `src/profiles.ts`.
 - Tax class comes from format, product type and ISBN. `needs_review` means someone has to decide. A tax class column is not imported.
 - On a later import, an item keeps its tax class while its format and product type are unchanged. If either changes, the class is worked out again and may become `needs_review`. Filling in a blank one is not a change: the class stays, with a warning if the new detail suggests another. An item at `needs_review` takes a newly settled class.
 - A SKU does not match an item that has a different ISBN.
-- If an existing item's SKU is the ISBN cell as written (for example `ISBN 978...`) and no item has the cleaned code, the row is that item, with a warning. If both exist, the row is blocked. A cell of only digits, spaces and hyphens is read as an ISBN and is not compared with SKUs.
+- If an existing item's SKU is the ISBN cell as written (for example `ISBN 978...`) and no item has the cleaned code, the row is that item, with a warning. If both exist, the row is blocked. A valid ISBN written with only digits, spaces and hyphens is not compared with SKUs.
 - If an item is stored by its SKU alone and the row has that SKU with a labelled ISBN, the item is updated and the ISBN is not added, with a warning.
 - When the ISBN column holds something else, such as `N/A` or a UPC, and the row has its own SKU, only the SKU is used.
 - A partial publication date, such as a year alone, is left blank with a warning.
