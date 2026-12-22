@@ -6,7 +6,7 @@ import {
   SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrdersPage,
 } from "@endpaper/admin";
 import { assertSameOrigin, authenticate, clearedCookie, sessionCookie, sessionToken, signIn, signOut } from "../auth.ts";
-import { MAX_X12_BYTES } from "@endpaper/edi";
+import { MAX_X12_BYTES, normalizeIsbn } from "@endpaper/edi";
 import { createStorefront } from "@endpaper/storefront";
 import { previewImport } from "../catalogue/import.ts";
 import { listNeedsReview } from "../catalogue/items.ts";
@@ -15,9 +15,10 @@ import { MAX_PAGE, pageLimit, type PageRequest, readSetting } from "../db/store.
 import { attention, overview } from "../edi/attention.ts";
 import { fileBytes, getFile, ingestFile, listFiles } from "../edi/inbound.ts";
 import { inspectX12 } from "../edi/inspector.ts";
+import { lookupIsbn, suggestedPoNumber } from "../edi/order-entry.ts";
 import { getOrder, listOrders } from "../edi/orders.ts";
 import { flushOutbound, getOutbound, listOutbound } from "../edi/outbound.ts";
-import { directory, getPartner, listPartners } from "../edi/partners.ts";
+import { directory, getPartner, invalid, listPartners } from "../edi/partners.ts";
 import { findBySscc, getShipment, listInvoices, listShipments } from "../edi/receiving.ts";
 import { getSendHold } from "../edi/holds.ts";
 import { AppError, notFound } from "../errors.ts";
@@ -58,6 +59,11 @@ const READS: readonly [string, Reader][] = [
   ["/edi/partners/:id", (ctx, { id }) => getPartner(ctx, id!)],
   ["/edi/orders", (ctx, _params, url) => listOrders(ctx, { ...orderFilter(url), ...paging(url) } as Parameters<typeof listOrders>[1])],
   ["/edi/orders/:id", (ctx, { id }) => getOrder(ctx, id!)],
+  ["/edi/lookup/:isbn", (ctx, { isbn }) => {
+    const isbn13 = normalizeIsbn(isbn!);
+    if (!isbn13) throw invalid("isbn", "This is not a valid ISBN.");
+    return lookupIsbn(ctx, isbn13);
+  }],
   ["/edi/outbound", (ctx, _params, url) => listOutbound(ctx, paging(url))],
   ["/edi/outbound/:id", (ctx, { id }) => getOutbound(ctx, id!)],
   ["/edi/inbound", (ctx, _params, url) => listFiles(ctx, { direction: "inbound", ...paging(url) })],
@@ -94,7 +100,7 @@ const SCREENS: readonly [string, Screen][] = [
     const filter = orderFilter(url);
     return ordersPage(shell, listOrders(ctx, { ...filter, ...paging(url) } as Parameters<typeof listOrders>[1]), filter, listPartners(ctx));
   }],
-  ["/edi/orders/new", (ctx, shell, _params, _url, form) => orderFormPage(shell, { order: null, partners: listPartners(ctx), form })],
+  ["/edi/orders/new", (ctx, shell, _params, _url, form) => orderFormPage(shell, { order: null, partners: listPartners(ctx), form, next_po: suggestedPoNumber(ctx, form.values.partner_id) })],
   ["/edi/orders/:id", (ctx, shell, { id }) => orderPage(shell, getOrder(ctx, id!))],
   ["/edi/orders/:id/edit", (ctx, shell, { id }, _url, form) => orderFormPage(shell, { order: getOrder(ctx, id!), partners: listPartners(ctx), form })],
   ["/edi/outbound", (ctx, shell, _params, url) => outboundPage(shell, listOutbound(ctx, paging(url)))],
@@ -195,21 +201,35 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
   const found = find(ACTION_TABLE, path);
   if (!found) throw notFound("That page");
   const form = await readForm(request);
-  const tree = formTree(form);
+  let values = formValues(form), tree = formTree(form);
+  // An action with a screen at its own route is a form: it can be shown again with what was typed.
+  const own = SCREENS.find(([pattern]) => pattern === found.value.path);
+  const screen = own && find([own], path);
+  const show = async (state: FormState, status: number): Promise<Response> => {
+    const body = await screen!.value(ctx, shell(ctx, request, url.pathname), screen!.params, url, state);
+    return body instanceof Response ? body : page(body, status);
+  };
+  let prepared: ReturnType<NonNullable<Action["prepare"]>> = null;
   try {
+    prepared = found.value.prepare?.(ctx, values) ?? null;
+    if (prepared) {
+      const checking = values.step === "check";
+      values = prepared.values;
+      const next = new FormData();
+      for (const [name, value] of Object.entries(values)) next.append(name, value);
+      tree = formTree(next);
+      if (checking) return await show(prepared, 200);
+      if (prepared.errors.paste) return await show({ ...prepared, message: "Nothing was saved. Please fix the following" }, 422);
+    }
     const input = found.value.form ? found.value.form(tree, found.params) : tree;
     const outcome = await found.value.run(ctx, found.params, input as Record<string, unknown>);
     return redirect(outcome.next, "ok", outcome.notice);
   } catch (error) {
     if (!(error instanceof AppError)) throw error;
-    // An action with a screen at its own route is a form: show it again with what was typed. Others are buttons.
-    const own = SCREENS.find(([pattern]) => pattern === found.value.path);
-    const screen = own && find([own], path);
+    // Actions without a form of their own are buttons.
     if (!screen || error.status === 404) return redirect(path.startsWith("/setup") ? "/admin/setup/publish" : backTo(path), "error", error.message);
-    const values = formValues(form);
     const errors = found.value.formErrors?.(tree, error.fields, found.params) ?? error.fields;
-    const body = await screen.value(ctx, shell(ctx, request, url.pathname), screen.params, url, { values, errors, message: error.message });
-    return body instanceof Response ? body : page(body, error.status);
+    return show({ values, errors: { ...errors, ...prepared?.errors }, message: error.message, ...(prepared ? { notes: prepared.notes } : {}) }, error.status);
   }
 }
 /** Where a failed button came from: `/edi/outbound/x/release` -> its detail page. */

@@ -72,6 +72,7 @@ The admin pages and the JSON API under `/api` run the same actions. The API take
 | Overview and queue of work for a person | `GET /api/edi/overview` |
 | Suppliers | `/api/edi/partners`, `/api/edi/directory`; `POST /api/edi/partners/:id/{confirm-san,activate,pause,poll}` |
 | Orders | `/api/edi/orders`; `POST /api/edi/orders/freeze` turns drafts into an 850 file |
+| Entering orders | `GET /api/edi/lookup/:isbn`; `POST /api/edi/orders/preview` with `{text, currency?}` reads a pasted list and writes nothing |
 | Sending | `/api/edi/outbound`; `POST /api/edi/outbound/:id/{release,cancel,retry,delivered,resolve}`; `POST /api/edi/flush` |
 | Receiving files | `POST /api/edi/inbound?filename=` with the raw file; `GET /api/edi/inbound` |
 | Reading a file | `GET /api/edi/files/:id`, `/raw`, and `/inspect?offset=&limit=` for its segments |
@@ -79,6 +80,8 @@ The admin pages and the JSON API under `/api` run the same actions. The API take
 | Receipts owed (997) | `POST /api/edi/acks/:id/{send,waive}` |
 | Shipments and invoices | `/api/edi/shipments`, `/api/edi/sscc/:sscc`, `/api/edi/invoices` |
 | Stop and restart sending | `POST /api/edi/hold`, `POST /api/edi/hold/release` |
+
+A new order may leave `po_number` out or blank: the last number used is counted on by one (`NL-2001`, then `NL-2002`). The order screens also take a pasted list, one ISBN per line with the number of copies, and fill in titles and Canadian list prices from the catalogue.
 
 ### Sending never guesses
 

@@ -44,14 +44,14 @@ describe("escaping", () => {
     o.lines[0]!.description = EVIL;
     o.exceptions[0]!.message = EVIL;
     o.documents[0] = { ...o.documents[0]!, reference: EVIL, file_id: EVIL, st01: EVIL };
-    const form = { values: { name: EVIL, "lines.0.isbn13": EVIL }, errors: { name: EVIL, [EVIL]: EVIL }, message: EVIL };
+    const form = { values: { name: EVIL, "lines.0.isbn13": EVIL, paste: `</textarea>${EVIL}` }, errors: { name: EVIL, paste: EVIL, [EVIL]: EVIL }, message: EVIL, notes: [EVIL] };
     const f = file({ filename: EVIL, hold_reason: EVIL, status: "held", id: EVIL });
     for (const page of [
       overviewPage(s, overview({ partners: [p], hold: { reason: "restore", note: EVIL, since: EVIL }, attention: [{ kind: "file_held", title: EVIL, detail: EVIL, ref_id: EVIL, partner_name: EVIL, since: EVIL }] })),
       partnersPage(s, [p], [{ ...directory[0]!, id: EVIL, name: EVIL, san: EVIL, san_source: "javascript:alert(1)" }]),
       partnerFormPage(s, { partner: p, directory, form }),
       ordersPage(s, { items: [o], next_cursor: EVIL }, { status: EVIL, partner_id: EVIL }, [p]),
-      orderFormPage(s, { order: o, partners: [p], form }),
+      orderFormPage(s, { order: o, partners: [p], form, next_po: EVIL }),
       orderPage(s, o),
       outboundDetailPage(s, outbound({ id: EVIL, partner_name: EVIL, filename: EVIL, references: [EVIL], ack_issues: [EVIL], last_error: EVIL, status: "unknown" }), bad),
       filePage(s, f, bad),
@@ -170,6 +170,19 @@ describe("forms", () => {
     const page = orderFormPage(shell, { order: null, partners: [partner()], form: { values: { "lines.0.isbn13": "123" }, errors: { "lines.0.isbn13": "Not an ISBN-13." } } });
     expect(page).toContain('href="#f-lines-0-isbn13"');
     expect(page).toContain('id="f-lines-0-isbn13-error"');
+  });
+
+  it("offers a pasted list and the next PO number, and marks a checked form as unsaved", () => {
+    const blank = orderFormPage(shell, { order: null, partners: [partner()], form: noForm, next_po: "NL-1043" });
+    expect(blank).toContain("Leave blank to use NL-1043, or enter your own.");
+    expect(blank).toContain('<label for="f-paste" class="">Paste a list</label>');
+    expect(blank).toContain('name="step" value="check">Check titles</button>');
+    expect(blank).not.toContain("data-unsaved");
+    const checked = orderFormPage(shell, { order: null, partners: [partner()], form: { values: { paste: "\nbad line" }, errors: {}, notes: ["Nothing is saved yet."] } });
+    expect(checked).toContain("data-guard data-unsaved");
+    expect(checked).toMatch(/role="status"><p>Nothing is saved yet\.<\/p>/);
+    expect(checked).toContain(">\n\nbad line</textarea>");
+    expect(ADMIN_JS).toContain('form.hasAttribute("data-unsaved")');
   });
 
   it("does not echo the login key", () => {
