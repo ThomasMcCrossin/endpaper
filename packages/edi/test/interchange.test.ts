@@ -999,3 +999,24 @@ describe("correlate997 helper shape", () => {
     expect(result.matched?.gs01).toBe("PO");
   });
 });
+
+describe("many transactions in one group", () => {
+  const wire = (count: number, last = String(count).padStart(9, "0")) => {
+    const numbers = Array.from({ length: count }, (_, i) => (i === count - 1 ? last : String(i + 1).padStart(9, "0")));
+    return [
+      "ISA*00*          *00*          *ZZ*S1000012       *ZZ*S2000024       *260115*1030*U*00401*000000001*0*T*>",
+      "GS*PO*S1000012*S2000024*20260115*1030*1*X*004010",
+      ...numbers.flatMap((st02) => [`ST*850*${st02}`, `SE*2*${st02}`]),
+      `GE*${count}*1`, "IEA*1*000000001", "",
+    ].join("\n");
+  };
+  it("still finds a repeated ST02 at the far end", () => {
+    expect(parseX12(wire(500)).findings).toEqual([]);
+    expect(parseX12(wire(500, "000000001")).findings.map((finding) => finding.code)).toContain("DUPLICATE_ST02");
+  });
+  it("takes time in proportion to the file, not to its square", () => {
+    const time = (count: number) => { const text = wire(count), from = performance.now(); parseX12(text); return performance.now() - from; };
+    time(5_000);
+    expect(time(40_000)).toBeLessThan(1_500); // 3.2 s when every ST02 was compared with all before it
+  });
+});

@@ -1,0 +1,203 @@
+// Every change to the control plane, once. The JSON API and the admin forms both call these.
+import { x12ToCents } from "@endpaper/edi";
+import type { TenantContext } from "../context.ts";
+import { AppError } from "../errors.ts";
+import { formRows, type FormTree, type Params } from "../http.ts";
+import { getSendHold, placeSendHold, releaseSendHold } from "../edi/holds.ts";
+import { applyHeld, dismissFile, dismissTransaction, pollPartner, reprocessFile, waiveObligation } from "../edi/inbound.ts";
+import { createOrder, deleteOrder, reopenRejected, updateOrder } from "../edi/orders.ts";
+import { cancelOutbound, flushOutbound, freezeOrders, markDelivered, queueAck, releaseOutbound, resolveUnknown, retryOutbound } from "../edi/outbound.ts";
+import { activatePartner, confirmSan, createPartner, pausePartner, updatePartner } from "../edi/partners.ts";
+import { publish, saveStep, unpublish } from "../setup/steps.ts";
+import { SETUP_STEPS, type SetupStep } from "@endpaper/admin";
+
+export interface Outcome {
+  /** What the API returns. */
+  result: unknown;
+  /** Admin page to show next, and what to tell the person there. */
+  next: string;
+  notice: string;
+}
+type Input = Record<string, unknown>;
+export interface Action {
+  path: string;
+  run(ctx: TenantContext, params: Params, input: Input): Promise<Outcome> | Outcome;
+  /** Turn form fields into the JSON the API takes. Without one the form's fields are the input. */
+  form?: (tree: FormTree, params: Params) => Input;
+  /** Put errors about the input back on the form fields they came from. */
+  formErrors?: (tree: FormTree, fields: Record<string, string>, params: Params) => Record<string, string>;
+}
+
+const done = (result: unknown, next: string, notice: string): Outcome => ({ result: result ?? { ok: true }, next, notice });
+const plural = (count: number, one: string, many: string): string => `${count} ${count === 1 ? one : many}`;
+const text = (value: unknown): string => (typeof value === "string" ? value : "");
+const list = (value: unknown): string[] => (Array.isArray(value) ? value.filter((v): v is string => typeof v === "string") : typeof value === "string" ? [value] : []);
+const isOn = (value: unknown): boolean => value === "on" || value === "true" || value === "1" || value === "yes";
+const number = (value: unknown): unknown => (typeof value === "string" && /^\d{1,12}$/.test(value) ? Number(value) : value);
+
+/** Send what a person just released, so the page they land on shows the result and not "queued". */
+async function sendNow(ctx: TenantContext): Promise<string> {
+  const hold = getSendHold(ctx);
+  if (hold) return "Sending is on hold, so it will go when the hold is released.";
+  const { sent, retried, failed, unknown } = await flushOutbound(ctx);
+  const parts = [
+    sent ? `${plural(sent, "file", "files")} sent.` : "",
+    retried ? `${plural(retried, "file", "files")} could not be sent and will be tried again.` : "",
+    failed ? `${plural(failed, "file", "files")} failed.` : "",
+    unknown ? `${plural(unknown, "file", "files")} may or may not have arrived. Check with the supplier.` : "",
+  ].filter(Boolean);
+  return parts.join(" ") || "Nothing was due to be sent.";
+}
+
+export function partnerInput(tree: FormTree): Input {
+  const transport = typeof tree.transport === "object" && !Array.isArray(tree.transport) ? tree.transport : {};
+  const { distributor_id, credential, mailbox_id, qualifier } = tree;
+  return {
+    name: text(tree.name), san: text(tree.san).replaceAll("-", "").toUpperCase(), environment: tree.environment,
+    ...(distributor_id ? { distributor_id } : {}), ...(credential ? { credential } : {}),
+    ...(mailbox_id ? { mailbox_id } : {}), ...(qualifier ? { qualifier } : {}),
+    transport: transport.kind === "sftp" ? { ...transport, port: number(transport.port ?? "22") } : { kind: transport.kind },
+    supports_multi_st: isOn(tree.supports_multi_st), auto_997: isOn(tree.auto_997), documents: list(tree.documents),
+    ...(tree.max_po_length ? { max_po_length: number(tree.max_po_length) } : {}),
+    poll_minutes: tree.poll_minutes ? number(tree.poll_minutes) : null,
+  };
+}
+
+/** The service numbers only the rows that were filled in. Turn its row numbers back into the form's. */
+function onFormRows(group: string, rows: { index: string }[], fields: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(fields).map(([name, message]) => {
+    const [head, at, ...rest] = name.split(".");
+    const row = head === group && at !== undefined ? rows[Number(at)] : undefined;
+    return [row ? [group, row.index, ...rest].join(".") : name, message];
+  }));
+}
+
+// A row with nothing but its preset price basis was left empty.
+const filledLines = (tree: FormTree) => formRows(tree.lines).filter(({ row }) => row.isbn13 || row.qty || row.unit_price || row.description);
+
+const orderErrors = (tree: FormTree, fields: Record<string, string>): Record<string, string> =>
+  Object.fromEntries(Object.entries(onFormRows("lines", filledLines(tree), fields)).map(([name, message]) => [name.replace(/\.unit_price_cents$/, ".unit_price"), message]));
+
+/** `$1,234.50`. A comma anywhere else, as in `24,95`, is refused below: guessing would misprice an order. */
+const plainPrice = (typed: string): string => {
+  const price = typed.replace(/^\$\s*/, "");
+  return /^\d{1,3}(,\d{3})+(\.\d*)?$/.test(price) ? price.replaceAll(",", "") : price;
+};
+
+export function orderInput(tree: FormTree): Input {
+  const { lines: _lines, ...header } = tree;
+  return {
+    ...header,
+    // Left blank, these are cleared. Without a value here an edit would keep the old one.
+    promo_code: text(tree.promo_code) || null, cancel_after: text(tree.cancel_after) || null,
+    lines: filledLines(tree).map(({ row }) => ({
+      isbn13: text(row.isbn13), description: text(row.description), qty: number(row.qty), price_basis: row.price_basis,
+      unit_price_cents: x12ToCents(plainPrice(text(row.unit_price))),
+    })),
+  };
+}
+
+const chosenSuppliers = (tree: FormTree) => formRows(tree.partners).filter(({ row }) => isOn(row.selected) || (!row.distributor_id && row.name));
+
+export function setupInput(step: SetupStep, tree: FormTree): Input {
+  if (step === "tax") return { ...tree, confirmed: isOn(tree.confirmed) };
+  if (step === "suppliers") {
+    return { partners: chosenSuppliers(tree).map(({ row }) => {
+      const { selected: _selected, ...partner } = row;
+      return { ...partner, san: text(partner.san).replaceAll("-", "").toUpperCase() };
+    }) };
+  }
+  return tree;
+}
+
+function setupStep(params: Params): SetupStep {
+  const step = SETUP_STEPS.find((name) => name === params.step);
+  if (!step) throw new AppError(404, "not_found", "That setup step does not exist.");
+  return step;
+}
+
+export const ACTIONS: readonly Action[] = [
+  { path: "/edi/flush", run: async (ctx) => { const notice = await sendNow(ctx); return done({ message: notice }, "/admin/edi", notice); } },
+  {
+    path: "/edi/hold", run: (ctx, _params, input) => {
+      placeSendHold(ctx, { reason: input.reason === "restore" ? "restore" : "operator", note: text(input.note) });
+      return done(getSendHold(ctx), "/admin/edi", "Sending is on hold.");
+    },
+  },
+  {
+    path: "/edi/hold/release",
+    form: (tree) => ({
+      last_control_numbers: Object.fromEntries(Object.entries(typeof tree.last_control === "object" && !Array.isArray(tree.last_control) ? tree.last_control : {})
+        .map(([id, value]) => [id, number(value)])),
+    }),
+    run: async (ctx, _params, input) => {
+      releaseSendHold(ctx, input);
+      const notice = await sendNow(ctx);
+      return done({ hold: null, message: notice }, "/admin/edi", `The hold is released. ${notice}`);
+    },
+  },
+
+  { path: "/edi/partners/new", form: partnerInput, run: async (ctx, _params, input) => { const made = await createPartner(ctx, input); return done(made, `/admin/edi/partners/${made.id}`, `${made.name} is saved. Activate it when you are ready to send.`); } },
+  { path: "/edi/partners/:id", form: partnerInput, run: async (ctx, { id }, input) => { const saved = await updatePartner(ctx, id!, input); return done(saved, `/admin/edi/partners/${id}`, "Saved."); } },
+  { path: "/edi/partners/:id/confirm-san", run: async (ctx, { id }) => done(await confirmSan(ctx, id!), `/admin/edi/partners/${id}`, "The SAN is marked as confirmed.") },
+  { path: "/edi/partners/:id/activate", run: async (ctx, { id }) => done(await activatePartner(ctx, id!), `/admin/edi/partners/${id}`, "This supplier is active.") },
+  { path: "/edi/partners/:id/pause", run: async (ctx, { id }) => done(await pausePartner(ctx, id!), `/admin/edi/partners/${id}`, "This supplier is paused. Nothing will be sent to it.") },
+  {
+    path: "/edi/partners/:id/poll", run: async (ctx, { id }) => {
+      const result = await pollPartner(ctx, id!);
+      const problems = result.errors.length ? ` ${plural(result.errors.length, "problem", "problems")}: ${result.errors[0]}` : "";
+      const sent = getSendHold(ctx) ? "" : await flushOutbound(ctx).then(() => "");
+      return done(result, "/admin/edi/inbound", `${result.fetched ? `${plural(result.fetched, "file", "files")} collected.` : "No new files."}${problems}${sent}`);
+    },
+  },
+
+  { path: "/edi/orders/new", form: orderInput, formErrors: orderErrors, run: (ctx, _params, input) => { const order = createOrder(ctx, input); return done(order, `/admin/edi/orders/${order.id}`, `${order.po_number} is saved as a draft.`); } },
+  {
+    path: "/edi/orders/freeze", form: (tree) => ({ partner_id: tree.partner_id, order_ids: list(tree.order_ids) }),
+    run: async (ctx, _params, input) => {
+      const made = await freezeOrders(ctx, { partner_id: text(input.partner_id), order_ids: list(input.order_ids) });
+      return done({ items: made }, made.length === 1 ? `/admin/edi/outbound/${made[0]!.id}` : "/admin/edi/outbound", "Ready to send. Check it, then release it.");
+    },
+  },
+  { path: "/edi/orders/:id/edit", form: orderInput, formErrors: orderErrors, run: (ctx, { id }, input) => done(updateOrder(ctx, id!, input), `/admin/edi/orders/${id}`, "Saved.") },
+  { path: "/edi/orders/:id/delete", run: (ctx, { id }) => { deleteOrder(ctx, id!); return done(null, "/admin/edi/orders", "The draft is deleted."); } },
+  { path: "/edi/orders/:id/reopen", run: (ctx, { id }) => done(reopenRejected(ctx, id!), `/admin/edi/orders/${id}`, "The order is a draft again.") },
+
+  {
+    path: "/edi/outbound/:id/release", run: async (ctx, { id }) => {
+      const released = await releaseOutbound(ctx, id!);
+      const notice = released.status === "manual" ? "Download the file, upload it to the supplier, then mark it delivered." : await sendNow(ctx);
+      return done(released, `/admin/edi/outbound/${id}`, notice);
+    },
+  },
+  { path: "/edi/outbound/:id/cancel", run: async (ctx, { id }) => done(await cancelOutbound(ctx, id!), `/admin/edi/outbound/${id}`, "Cancelled. Its orders are drafts again.") },
+  { path: "/edi/outbound/:id/retry", run: async (ctx, { id }) => { const row = await retryOutbound(ctx, id!); return done(row, `/admin/edi/outbound/${id}`, await sendNow(ctx)); } },
+  { path: "/edi/outbound/:id/delivered", run: async (ctx, { id }) => done(await markDelivered(ctx, id!), `/admin/edi/outbound/${id}`, "Marked as delivered.") },
+  {
+    path: "/edi/outbound/:id/resolve", run: async (ctx, { id }, input) => {
+      if (input.outcome !== "delivered" && input.outcome !== "resend") throw new AppError(400, "bad_outcome", "Choose whether the supplier has the file or it should be sent again.");
+      const row = await resolveUnknown(ctx, id!, input.outcome);
+      return done(row, `/admin/edi/outbound/${id}`, input.outcome === "resend" ? await sendNow(ctx) : "Marked as delivered.");
+    },
+  },
+
+  { path: "/edi/files/:id/reprocess", run: async (ctx, { id }) => done(await reprocessFile(ctx, id!), `/admin/edi/files/${id}`, "The file was read again.") },
+  { path: "/edi/files/:id/dismiss", run: async (ctx, { id }) => { await dismissFile(ctx, id!); return done(null, `/admin/edi/files/${id}`, "The file is set aside."); } },
+  { path: "/edi/transactions/:id/apply", run: async (ctx, { id }) => { await applyHeld(ctx, id!); return done(null, "/admin/edi/inbound", "The document is applied."); } },
+  { path: "/edi/transactions/:id/dismiss", run: async (ctx, { id }) => { await dismissTransaction(ctx, id!); return done(null, "/admin/edi/inbound", "The document is set aside."); } },
+  { path: "/edi/acks/:id/send", run: async (ctx, { id }) => { const row = await queueAck(ctx, id!); return done(row, `/admin/edi/outbound/${row.id}`, await sendNow(ctx)); } },
+  { path: "/edi/acks/:id/waive", run: async (ctx, { id }) => { await waiveObligation(ctx, id!); return done(null, "/admin/edi", "No receipt will be sent."); } },
+
+  { path: "/setup/publish", run: async (ctx) => done(await publish(ctx), "/admin/setup/publish", "Your store is published.") },
+  { path: "/setup/unpublish", run: async (ctx) => done(await unpublish(ctx), "/admin/setup/publish", "Your store is closed to the public.") },
+  {
+    path: "/setup/:step",
+    form: (tree, params) => setupInput(setupStep(params), tree),
+    formErrors: (tree, fields, params) => (params.step === "suppliers" ? onFormRows("partners", chosenSuppliers(tree), fields) : fields),
+    run: async (ctx, params, input) => {
+      const step = setupStep(params);
+      const state = await saveStep(ctx, step, input);
+      return done(state, `/admin/setup/${SETUP_STEPS[SETUP_STEPS.indexOf(step) + 1] ?? "publish"}`, "Saved.");
+    },
+  },
+];

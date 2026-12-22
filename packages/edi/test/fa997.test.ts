@@ -53,6 +53,13 @@ function renderAndParse(ack: FunctionalAckBody) {
   return { wire, group, transaction, ack: parse997(transaction) };
 }
 
+it("uses the partner's interchange qualifier, or ZZ", () => {
+  const ack: FunctionalAckBody = { group_code: "PR", group_control: "7", result: "A", counts: { included: 1, received: 1, accepted: 1 } };
+  const isa = (qualifier?: string) => render997({ ...ENVELOPE, ...(qualifier ? { qualifier } : {}) }, ack).split("\n")[0]!.split("*");
+  expect([isa("14")[5], isa("14")[7]]).toEqual(["14", "14"]);
+  expect([isa()[5], isa()[7]]).toEqual(["ZZ", "ZZ"]);
+});
+
 const SEGMENT_ERROR = {
   segment: "PO1",
   position: "1",

@@ -1,0 +1,143 @@
+# @endpaper/worker
+
+The Endpaper server: one Cloudflare Worker for any number of bookstores, with one SQLite Durable Object per store. It holds the EDI control plane, the setup wizard and the operator API. The pages come from [`@endpaper/admin`](../../apps/admin/README.md).
+
+A bookstore that hosts itself runs the same Worker with one store in it.
+
+## Run it locally
+
+Needs Node.js 22.19 or newer.
+
+```bash
+cd packages/worker
+cat > .env <<EOF
+PLATFORM_ADMIN_TOKEN=$(openssl rand -hex 32)
+CREDENTIAL_KEY=$(openssl rand -base64 32)
+EOF
+npm run dev
+```
+
+Then create a store with the operator API, as below, using `localhost` as its hostname.
+
+## Deploy
+
+```bash
+npx cf workers secrets update PLATFORM_ADMIN_TOKEN --worker endpaper --type secret_text
+npx cf workers secrets update CREDENTIAL_KEY --worker endpaper --type secret_text
+npm run check     # builds and stops before uploading
+npm run deploy
+```
+
+| Setting | Needed | What it does |
+|---|---|---|
+| `PLATFORM_ADMIN_TOKEN` | to create stores | Bearer token for `/platform/*`. The operator API is off without it. |
+| `CREDENTIAL_KEY` | to store passwords and API keys | 32 random bytes in base64. Seals each store's credentials with a key of its own. Keep a copy: without it the stored credentials cannot be read. |
+| `PLATFORM_HOSTNAME` | recommended | Serves `/platform/*` on this hostname only. |
+| `SAAS_ZONE_ID`, `SAAS_API_TOKEN` | for stores with their own domains | Registers hostnames through Cloudflare for SaaS. Without them, route each hostname to the Worker yourself. |
+
+Set the optional ones the same way, as secrets.
+
+To roll back, deploy the previous version. Database changes only add to the schema, and each store applies them the next time it wakes.
+
+## Stores
+
+Creating a store is one request. The store starts empty; nothing is seeded.
+
+```bash
+curl https://platform.example.com/platform/tenants \
+  -H "authorization: Bearer $PLATFORM_ADMIN_TOKEN" -H "content-type: application/json" \
+  -d '{"name": "Northern Leaf Books", "hostname": "books.example.com"}'
+```
+
+The answer holds the store's owner key, shown once. The owner signs in with it at `https://books.example.com/admin`.
+
+| Request | What it does |
+|---|---|
+| `GET /platform/tenants`, `GET /platform/tenants/:id` | List stores, or read one |
+| `POST /platform/tenants/:id/suspend`, `/resume`, `/close` | Change its state. A store that is not active serves nothing and sends nothing. |
+| `POST /platform/tenants/:id/rotate-owner-key` | Issue a new owner key and sign everyone out |
+| `POST /platform/tenants/:id/hostnames` | Add a hostname |
+| `POST /platform/tenants/:id/hostnames/:host/refresh` | Ask Cloudflare whether a pending hostname is ready |
+| `DELETE /platform/tenants/:id/hostnames/:host` | Remove a hostname |
+| `DELETE /platform/tenants/:id` | Delete a closed store and all its data. The body must repeat its name: `{"confirm": "Northern Leaf Books"}`. |
+
+The Worker looks up the hostname, then passes the request to that store's object. The object checks that it is the store the Worker named, and has no way to address another. The Worker remembers a hostname for up to a minute, so allow that long after moving one between stores.
+
+## EDI control plane
+
+The admin pages and the JSON API under `/api` run the same actions. The API takes the owner key as a bearer token.
+
+| Area | Endpoints |
+|---|---|
+| Overview and queue of work for a person | `GET /api/edi/overview` |
+| Suppliers | `/api/edi/partners`, `/api/edi/directory`; `POST /api/edi/partners/:id/{confirm-san,activate,pause,poll}` |
+| Orders | `/api/edi/orders`; `POST /api/edi/orders/freeze` turns drafts into an 850 file |
+| Sending | `/api/edi/outbound`; `POST /api/edi/outbound/:id/{release,cancel,retry,delivered,resolve}`; `POST /api/edi/flush` |
+| Receiving files | `POST /api/edi/inbound?filename=` with the raw file; `GET /api/edi/inbound` |
+| Reading a file | `GET /api/edi/files/:id`, `/raw`, and `/inspect?offset=&limit=` for its segments |
+| Held files and documents | `POST /api/edi/files/:id/{reprocess,dismiss}`, `POST /api/edi/transactions/:id/{apply,dismiss}` |
+| Receipts owed (997) | `POST /api/edi/acks/:id/{send,waive}` |
+| Shipments and invoices | `/api/edi/shipments`, `/api/edi/sscc/:sscc`, `/api/edi/invoices` |
+| Stop and restart sending | `POST /api/edi/hold`, `POST /api/edi/hold/release` |
+
+### Sending never guesses
+
+- Freezing fixes the file's bytes and control numbers. A cancelled file's numbers are not used again.
+- Nothing leaves until a person releases it.
+- A failure before the upload starts is retried, with longer waits each time. If the connection drops once an upload has started, the file may have arrived, so it is marked `unknown` and waits for a person. It is never sent again by itself.
+- A partner's reply to an order proves the order arrived.
+
+### After restoring a backup
+
+A restored store has old control numbers, and may believe that orders it already sent are still waiting. Place a hold first:
+
+```bash
+curl https://books.example.com/api/edi/hold -H "authorization: Bearer $OWNER_KEY" \
+  -H "content-type: application/json" -d '{"reason": "restore", "note": "Restored from Tuesday"}'
+```
+
+Ask each supplier for the last interchange control number (ISA13) they received from you. Releasing the hold asks for those numbers and continues after them. Any unsent file with a number the supplier has already seen becomes `unknown`. If you added a supplier after the backup was taken, add and activate it again before you release the hold, so that it is asked about too.
+
+### What gets held
+
+A file is stored before it is read. It is held, with the reason, when the sender is unknown, it is addressed to another store, or its envelope is damaged or cut short. Inside a good file, a damaged transaction is rejected in the 997 and its siblings are still filed. Credit memos and documents that name no known order also wait for a person.
+
+Tax printed under an 810's freight charge is read as part of the invoice's tax of the same type, not as an extra amount. Check it against the supplier's paper invoice before you rely on the total.
+
+### Transports
+
+| Kind | Use |
+|---|---|
+| `virtual` | A practice supplier that answers orders with an 855, 856, 810 and 997. Nothing leaves the store. |
+| `manual` | You download the file and upload it to the supplier yourself, and upload what they send back. |
+| `sftp` | Scheduled exchange with the supplier's server. Needs a connector, below. |
+
+The Worker bundles no SSH client. To use SFTP, wrap one, subclass the store object and deploy your own entry point:
+
+```ts
+import worker, { BusinessDO as Base, TenantRegistry, type SftpIdentity } from "@endpaper/worker";
+
+export class BusinessDO extends Base {
+  protected override sftp = (identity: SftpIdentity) => connectFor(identity); // returns an SftpConnect
+}
+export { TenantRegistry };
+export default worker;
+```
+
+Until then, an SFTP supplier's files stay queued and say why. Store owners choose the server address, so the connector must refuse private network addresses.
+
+## Setup wizard
+
+Eight steps: store profile, sales tax, brand, catalogue, services, suppliers, bookkeeping and publish. Tax examples come from `@endpaper/domain`, for all 13 provinces and territories. Service settings are checked against `@endpaper/contracts`, and secrets are sealed and never shown again.
+
+Changing the province asks for the tax confirmation again. It does not close a store that is already published.
+
+The wizard saves the choices. The adapters that take payments, send email, ship parcels, import a catalogue and export to BorealBooks are separate packages.
+
+## What it costs to run
+
+Durable Objects bill each SQLite row visited. Lists read one page from an index, the work queue reads only open items, and a store with nothing due has no alarm. Every response carries `x-endpaper-rows-read`, and the tests fail a query that scans a table that grows.
+
+## Tests
+
+`npm test` runs the services on Node's SQLite, and the bundled Worker in the Workers runtime through Miniflare. Neither uses the network.

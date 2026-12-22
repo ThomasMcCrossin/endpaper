@@ -1,0 +1,211 @@
+// Purchase orders. A draft is checked by building its 850 body, so anything saved can be sent.
+import type { OrderDetail, OrderDocument, OrderException, OrderStatus, OrderSummary, Page, TransactionStatus } from "@endpaper/admin";
+import { type BackorderRule, build850Body, type Edi850Order, MAX_850_LINES, normalizeIsbn, X12RenderError } from "@endpaper/edi";
+import { z } from "zod";
+import { type TenantContext, nowIso } from "../context.ts";
+import { cursorId, type PageRequest, pageLimit, toPage } from "../db/store.ts";
+import { AppError, conflict, notFound } from "../errors.ts";
+import { invalid, parseInput, storeIdentity } from "./partners.ts";
+import { lineProgress } from "./reconcile.ts";
+
+export interface OrderRow {
+  id: string; partner_id: string; po_number: string; order_date: string; currency: "CAD" | "USD";
+  backorder: BackorderRule; promo_code: string | null; cancel_after: string | null; status: OrderStatus;
+  line_count: number; unit_count: number; exception_count: number; exceptions: string; outbound_id: string | null;
+  st02: string | null; ack_result: string | null; created_at: string; updated_at: string;
+}
+export interface OrderLineRow {
+  line_no: number; isbn13: string; description: string; qty: number; price_basis: "SR" | "NT"; unit_price_cents: number;
+}
+
+const date = z.iso.date("Enter a date as YYYY-MM-DD.");
+const whole = (message: string, max: number) => z.number({ error: message }).int(message).min(1, message).max(max, message);
+const lineSchema = z.object({
+  isbn13: z.string({ error: "Enter an ISBN." }).transform((value, check) => {
+    const isbn = normalizeIsbn(value);
+    if (isbn) return isbn;
+    check.addIssue({ code: "custom", message: "This is not a valid ISBN." });
+    return z.NEVER;
+  }),
+  description: z.string().max(200, "Use 200 characters or fewer.").default(""),
+  qty: whole("Enter a whole number of copies, at least 1.", 999_999),
+  price_basis: z.enum(["SR", "NT"], { error: "Choose SR (list price) or NT (net cost)." }).default("SR"),
+  unit_price_cents: whole("Enter a price above zero, such as 24.95.", 100_000_000),
+});
+const orderSchema = z.object({
+  partner_id: z.string({ error: "Choose a trading partner." }).min(1, "Choose a trading partner."),
+  po_number: z.string({ error: "Enter a PO number." }).trim().min(1, "Enter a PO number."),
+  order_date: date.optional(),
+  currency: z.enum(["CAD", "USD"], { error: "Choose CAD or USD." }).default("CAD"),
+  backorder: z.enum(["O", "B", "Y", "N"], { error: "Choose a backorder rule." }).default("O"),
+  promo_code: z.string().trim().nullable().default(null).transform((value) => value || null),
+  cancel_after: date.nullable().default(null),
+  lines: z.array(lineSchema, { error: "Add at least one line." }).min(1, "Add at least one line.").max(MAX_850_LINES, `An order can have at most ${MAX_850_LINES} lines.`),
+});
+type OrderInput = z.output<typeof orderSchema>;
+
+export const readOrderRow = (ctx: TenantContext, id: string): OrderRow => {
+  const row = ctx.sql.get<OrderRow>("SELECT * FROM orders WHERE id = ?", id);
+  if (!row) throw notFound("The purchase order");
+  return row;
+};
+export const orderLines = (ctx: TenantContext, orderId: string): OrderLineRow[] =>
+  ctx.sql.all<OrderLineRow>("SELECT line_no, isbn13, description, qty, price_basis, unit_price_cents FROM order_lines WHERE order_id = ? ORDER BY line_no", orderId);
+
+const compact = (day: string): string => day.replaceAll("-", "");
+
+/** The order as the 850 builder takes it. The store is both bill-to and ship-to. */
+export function edi850Order(
+  order: Pick<OrderRow, "po_number" | "order_date" | "currency" | "backorder" | "promo_code" | "cancel_after">,
+  lines: Omit<OrderLineRow, "line_no">[],
+  storeSan: string,
+  partner: { san: string; max_po_length: number },
+): Edi850Order {
+  return {
+    po_number: order.po_number, order_date: compact(order.order_date), currency: order.currency, backorder: order.backorder,
+    bill_to_san: storeSan, ship_to_san: storeSan, vendor_san: partner.san, promo_code: order.promo_code,
+    cancel_after: order.cancel_after ? compact(order.cancel_after) : null, max_po_length: partner.max_po_length, lines,
+  };
+}
+
+function today(ctx: TenantContext, timeZone: string): string {
+  // en-CA writes dates as YYYY-MM-DD.
+  return new Intl.DateTimeFormat("en-CA", { timeZone, year: "numeric", month: "2-digit", day: "2-digit" }).format(ctx.now());
+}
+
+/** Validate and write one order and its lines. Call inside a transaction. */
+function save(ctx: TenantContext, id: string, data: OrderInput, exists: boolean): void {
+  const store = storeIdentity(ctx);
+  const partner = ctx.sql.get<{ san: string; max_po_length: number }>("SELECT san, max_po_length FROM partners WHERE id = ?", data.partner_id);
+  if (!partner) throw invalid("partner_id", "Choose a trading partner.");
+  const orderDate = data.order_date ?? today(ctx, store.timezone);
+  try {
+    build850Body(edi850Order({ ...data, order_date: orderDate }, data.lines, store.san, partner));
+  } catch (error) {
+    if (error instanceof X12RenderError) throw new AppError(422, "invalid", error.message);
+    throw error;
+  }
+  const duplicate = ctx.sql.get<{ id: string }>("SELECT id FROM orders WHERE po_number = ?", data.po_number);
+  if (duplicate && duplicate.id !== id) throw conflict("po_number_used", `PO number ${data.po_number} is already used. Choose another.`);
+
+  const units = data.lines.reduce((sum, line) => sum + line.qty, 0);
+  const values = [data.partner_id, data.po_number, orderDate, data.currency, data.backorder, data.promo_code, data.cancel_after, data.lines.length, units, nowIso(ctx)] as const;
+  if (exists) {
+    ctx.sql.run(
+      `UPDATE orders SET partner_id = ?, po_number = ?, order_date = ?, currency = ?, backorder = ?, promo_code = ?, cancel_after = ?,
+        line_count = ?, unit_count = ?, updated_at = ? WHERE id = ?`,
+      ...values, id,
+    );
+    ctx.sql.run("DELETE FROM order_lines WHERE order_id = ?", id);
+  } else {
+    ctx.sql.run(
+      `INSERT INTO orders (partner_id, po_number, order_date, currency, backorder, promo_code, cancel_after, line_count, unit_count, updated_at, id, status, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'draft', ?)`,
+      ...values, id, nowIso(ctx),
+    );
+  }
+  data.lines.forEach((line, index) => ctx.sql.run(
+    "INSERT INTO order_lines (order_id, line_no, isbn13, description, qty, price_basis, unit_price_cents) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    id, index + 1, line.isbn13, line.description, line.qty, line.price_basis, line.unit_price_cents,
+  ));
+}
+
+function draft(ctx: TenantContext, id: string): OrderRow {
+  const row = readOrderRow(ctx, id);
+  if (row.status !== "draft") throw conflict("order_not_draft", `PO ${row.po_number} is no longer a draft. Cancel its unsent file first if you need to change it.`);
+  return row;
+}
+
+export function createOrder(ctx: TenantContext, input: unknown): OrderDetail {
+  const data = parseInput(orderSchema, input);
+  const id = ctx.id("po");
+  ctx.sql.tx(() => save(ctx, id, data, false));
+  return getOrder(ctx, id);
+}
+
+export function updateOrder(ctx: TenantContext, id: string, input: unknown): OrderDetail {
+  ctx.sql.tx(() => {
+    const row = draft(ctx, id);
+    const changes = parseInput(z.record(z.string(), z.unknown()), input);
+    const data = parseInput(orderSchema, {
+      partner_id: row.partner_id, po_number: row.po_number, order_date: row.order_date, currency: row.currency,
+      backorder: row.backorder, promo_code: row.promo_code, cancel_after: row.cancel_after,
+      lines: changes.lines === undefined ? orderLines(ctx, id) : undefined,
+      ...changes,
+    });
+    save(ctx, id, data, true);
+  });
+  return getOrder(ctx, id);
+}
+
+export function deleteOrder(ctx: TenantContext, id: string): void {
+  ctx.sql.tx(() => {
+    draft(ctx, id);
+    // A reopened rejected order still has its document links.
+    ctx.sql.run("DELETE FROM transaction_orders WHERE order_id = ?", id);
+    ctx.sql.run("DELETE FROM order_facts WHERE order_id = ?", id);
+    ctx.sql.run("DELETE FROM order_lines WHERE order_id = ?", id);
+    ctx.sql.run("DELETE FROM orders WHERE id = ?", id);
+  });
+}
+
+export function reopenRejected(ctx: TenantContext, id: string): OrderDetail {
+  ctx.sql.tx(() => {
+    if (readOrderRow(ctx, id).status !== "rejected") throw conflict("order_not_rejected", "Only a rejected order can be reopened.");
+    ctx.sql.run(
+      "UPDATE orders SET status = 'draft', outbound_id = NULL, st02 = NULL, ack_result = NULL, exceptions = '[]', exception_count = 0, updated_at = ? WHERE id = ?",
+      nowIso(ctx), id,
+    );
+  });
+  return getOrder(ctx, id);
+}
+
+type NamedOrderRow = OrderRow & { partner_name: string };
+const NAMED = "SELECT *, (SELECT name FROM partners WHERE partners.id = orders.partner_id) AS partner_name FROM orders";
+
+function summary(row: NamedOrderRow): OrderSummary {
+  return {
+    id: row.id, partner_id: row.partner_id, partner_name: row.partner_name, po_number: row.po_number, order_date: row.order_date,
+    currency: row.currency, status: row.status, line_count: row.line_count, unit_count: row.unit_count,
+    exception_count: row.exception_count, outbound_id: row.outbound_id, created_at: row.created_at, updated_at: row.updated_at,
+  };
+}
+
+export function getOrder(ctx: TenantContext, id: string): OrderDetail {
+  const row = ctx.sql.get<NamedOrderRow>(`${NAMED} WHERE id = ?`, id);
+  if (!row) throw notFound("The purchase order");
+  const progress = lineProgress(ctx, id);
+  const documents = ctx.sql.all<{ transaction_id: string; file_id: string; st01: string; reference: string; status: TransactionStatus; received_at: string }>(
+    `SELECT t.id AS transaction_id, t.file_id, t.st01, t.reference, t.status, t.received_at
+     FROM transaction_orders o CROSS JOIN transactions t ON t.id = o.transaction_id WHERE o.order_id = ? ORDER BY o.transaction_id`,
+    id,
+  ) satisfies OrderDocument[];
+  return {
+    ...summary(row),
+    backorder: row.backorder, promo_code: row.promo_code, cancel_after: row.cancel_after,
+    lines: orderLines(ctx, id).map(({ qty, ...line }) => ({
+      ...line,
+      ordered: qty,
+      ...(progress.get(line.isbn13) ?? { acknowledged: null, backordered: 0, cancelled: 0, substituted: 0, shipped: 0, invoiced: 0 }),
+    })),
+    exceptions: JSON.parse(row.exceptions) as OrderException[],
+    documents,
+  };
+}
+
+export interface OrderFilter extends PageRequest { partner_id?: string; status?: OrderStatus; exceptions?: boolean }
+
+export function listOrders(ctx: TenantContext, filter: OrderFilter): Page<OrderSummary> {
+  const limit = pageLimit(filter);
+  // Every combination of supplier and status has its own index, so a page reads only its own rows.
+  // With differences, the small index of such orders is read instead: `+` keeps the others out of it.
+  const own = filter.exceptions ? "+" : "";
+  const where: string[] = [], bindings: string[] = [];
+  if (filter.exceptions) where.push("exception_count > 0");
+  if (filter.partner_id) { where.push(`${own}partner_id = ?`); bindings.push(filter.partner_id); }
+  if (filter.status) { where.push(`${own}status = ?`); bindings.push(filter.status); }
+  const rows = ctx.sql.all<NamedOrderRow>(
+    `${NAMED} WHERE ${[...where, "id < ?"].join(" AND ")} ORDER BY id DESC LIMIT ?`, ...bindings, cursorId(filter), limit + 1,
+  );
+  return toPage(rows, limit, summary);
+}

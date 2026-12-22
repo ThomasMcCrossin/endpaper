@@ -1,0 +1,103 @@
+import { describe, expect, it } from "vitest";
+import { writeSetting } from "../src/db/store.ts";
+import { createOrder, deleteOrder, getOrder, listOrders, reopenRejected, updateOrder } from "../src/edi/orders.ts";
+import { createPartner } from "../src/edi/partners.ts";
+import { testTenant } from "./support/tenant.ts";
+
+const STORE = {
+  store_name: "Northern Leaf Books", legal_name: "Northern Leaf Books", san: "1000012", mailbox_id: "S1000012",
+  province: "NS", timezone: "America/Halifax", contact_email: "orders@example.com",
+};
+const LINE = { isbn13: "978-0-00-000000-2", qty: 3, unit_price_cents: 2495 };
+
+async function setup(now?: string) {
+  const ctx = testTenant({ now });
+  writeSetting(ctx, "setup.profile", STORE);
+  const partner = await createPartner(ctx, { name: "Maple Book Distribution", san: "2000024", environment: "sandbox", transport: { kind: "manual" }, max_po_length: 10 });
+  const order = (po_number: string, more: object = {}) => createOrder(ctx, { partner_id: partner.id, po_number, lines: [LINE], ...more });
+  return { ctx, partner, order };
+}
+const throws = (run: () => unknown, expected: object) => expect(run).toThrow(expect.objectContaining(expected));
+
+describe("purchase orders", () => {
+  it("saves a draft with defaults and normalized ISBNs", async () => {
+    const { ctx, partner, order } = await setup();
+    const made = order("PO-1001");
+    expect(made).toMatchObject({
+      partner_id: partner.id, partner_name: "Maple Book Distribution", status: "draft", currency: "CAD", backorder: "O",
+      order_date: "2026-12-21", line_count: 1, unit_count: 3, exceptions: [], documents: [],
+    });
+    expect(made.lines[0]).toMatchObject({ line_no: 1, isbn13: "9780000000002", price_basis: "SR", ordered: 3, acknowledged: null, shipped: 0 });
+    expect(getOrder(ctx, made.id)).toEqual(made);
+  });
+
+  it("dates an order in the store's timezone", async () => {
+    const { order } = await setup("2027-01-01T02:00:00.000Z");
+    expect(order("PO-1").order_date).toBe("2026-12-31");
+  });
+
+  it("refuses anything that could not be sent", async () => {
+    const { order } = await setup();
+    throws(() => order("PO-TOO-LONG-1"), { status: 422 });
+    throws(() => order("PO 1"), { status: 422 });
+    throws(() => order("PO-1", { lines: [LINE, { ...LINE, isbn13: "9780000000002" }] }), { status: 422 });
+    throws(() => order("PO-1", { lines: [{ ...LINE, isbn13: "9780000000003" }] }), { status: 422, fields: { "lines.0.isbn13": "This is not a valid ISBN." } });
+    throws(() => order("PO-1", { lines: [{ ...LINE, unit_price_cents: 0 }] }), { status: 422 });
+    throws(() => order("PO-1", { lines: [] }), { status: 422 });
+    throws(() => order("PO-1", { order_date: "2026-02-30" }), { status: 422 });
+    throws(() => order("PO-1", { partner_id: "tp_missing" }), { status: 422, fields: { partner_id: expect.any(String) } });
+  });
+
+  it("keeps PO numbers unique across the store", async () => {
+    const { ctx, order } = await setup();
+    order("PO-1");
+    const second = order("PO-2");
+    throws(() => order("PO-1"), { status: 409, code: "po_number_used" });
+    throws(() => updateOrder(ctx, second.id, { po_number: "PO-1" }), { status: 409 });
+  });
+
+  it("changes only what an update names, and only on a draft", async () => {
+    const { ctx, order } = await setup();
+    const made = order("PO-1", { promo_code: "SPRING" });
+    expect(updateOrder(ctx, made.id, { backorder: "B" })).toMatchObject({ backorder: "B", promo_code: "SPRING", line_count: 1 });
+    expect(updateOrder(ctx, made.id, { lines: [{ ...LINE, qty: 7 }] }).unit_count).toBe(7);
+    ctx.sql.run("UPDATE orders SET status = 'sent' WHERE id = ?", made.id);
+    throws(() => updateOrder(ctx, made.id, { backorder: "O" }), { code: "order_not_draft" });
+    throws(() => deleteOrder(ctx, made.id), { code: "order_not_draft" });
+  });
+
+  it("deletes a draft and its lines", async () => {
+    const { ctx, order } = await setup();
+    const made = order("PO-1");
+    deleteOrder(ctx, made.id);
+    throws(() => getOrder(ctx, made.id), { status: 404 });
+    expect(ctx.sql.all("SELECT * FROM order_lines WHERE order_id = ?", made.id)).toHaveLength(0);
+  });
+
+  it("reopens only a rejected order, clearing what the rejection left", async () => {
+    const { ctx, order } = await setup();
+    const made = order("PO-1");
+    throws(() => reopenRejected(ctx, made.id), { code: "order_not_rejected" });
+    ctx.sql.run("UPDATE orders SET status = 'rejected', outbound_id = 'out_1', st02 = '0001', ack_result = 'rejected', exception_count = 1, exceptions = ? WHERE id = ?",
+      JSON.stringify([{ code: "ORDER_REJECTED", message: "Rejected.", isbn13: null, transaction_id: null }]), made.id);
+    expect(reopenRejected(ctx, made.id)).toMatchObject({ status: "draft", outbound_id: null, exception_count: 0, exceptions: [] });
+  });
+
+  it("pages newest first and takes one filter at a time", async () => {
+    const { ctx, partner, order } = await setup();
+    const ids = ["PO-1", "PO-2", "PO-3"].map((po) => order(po).id);
+    const first = listOrders(ctx, { limit: 2 });
+    expect(first.items.map((item) => item.id)).toEqual([ids[2], ids[1]]);
+    expect(listOrders(ctx, { limit: 2, cursor: first.next_cursor }).items.map((item) => item.id)).toEqual([ids[0]]);
+    expect(listOrders(ctx, { partner_id: partner.id }).items).toHaveLength(3);
+    expect(listOrders(ctx, { status: "sent" }).items).toHaveLength(0);
+    ctx.sql.run("UPDATE orders SET exception_count = 1 WHERE id = ?", ids[0]!);
+    expect(listOrders(ctx, { exceptions: true }).items.map((item) => item.id)).toEqual([ids[0]]);
+    expect(listOrders(ctx, { partner_id: partner.id, status: "draft" }).items).toHaveLength(3);
+    expect(listOrders(ctx, { partner_id: "tp_other", status: "draft" }).items).toHaveLength(0);
+    expect(listOrders(ctx, { partner_id: partner.id, status: "draft", exceptions: true }).items.map((item) => item.id)).toEqual([ids[0]]);
+    const plan = (where: string) => ctx.sql.all<{ detail: string }>(`EXPLAIN QUERY PLAN SELECT id FROM orders WHERE ${where} AND id < 'z' ORDER BY id DESC LIMIT 5`).map((row) => row.detail).join();
+    expect(plan("partner_id = 'a' AND status = 'draft'")).toContain("orders_partner_status");
+    expect(plan("exception_count > 0 AND +partner_id = 'a' AND +status = 'draft'")).toContain("orders_exceptions");
+  });
+});

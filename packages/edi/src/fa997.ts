@@ -162,7 +162,7 @@ export function render997(envelope: Omit<X12EnvelopeInput, "functional_id" | "tr
   // above, render its first numeric component, then restore ONLY AK401 in the finished segment.
   const positions = body.filter(s => s[0] === "AK4").map(s => s[1]);
   const scalarBody = body.map(s => s[0] === "AK4" ? [s[0], s[1].split(">")[0], ...s.slice(2)] : s);
-  const wire = renderX12({ ...envelope, qualifier: "ZZ", functional_id: "FA", transaction: { st01: "997", st02: envelope.st02, body: scalarBody } });
+  const wire = renderX12({ ...envelope, functional_id: "FA", transaction: { st01: "997", st02: envelope.st02, body: scalarBody } });
   let i = 0;
   return wire.replace(/^AK4\*[^*\n]+/gm, () => `AK4*${positions[i++]}`);
 }

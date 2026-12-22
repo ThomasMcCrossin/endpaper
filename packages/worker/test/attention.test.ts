@@ -1,0 +1,81 @@
+import { VirtualPartnerTransport } from "@endpaper/edi";
+import { describe, expect, it } from "vitest";
+import { readBytes, writeSetting } from "../src/db/store.ts";
+import { attention, overview } from "../src/edi/attention.ts";
+import { ingestFile } from "../src/edi/inbound.ts";
+import { createOrder } from "../src/edi/orders.ts";
+import { freezeOrders, releaseOutbound } from "../src/edi/outbound.ts";
+import { activatePartner, createPartner } from "../src/edi/partners.ts";
+import { testTenant } from "./support/tenant.ts";
+
+async function setup() {
+  const ctx = testTenant();
+  writeSetting(ctx, "setup.profile", {
+    store_name: "Northern Leaf Books", legal_name: "Northern Leaf Books", san: "1000012", mailbox_id: "S1000012",
+    province: "NS", timezone: "America/Halifax", contact_email: "orders@example.com",
+  });
+  const { id } = await createPartner(ctx, { name: "Maple Book Distribution", san: "2000024", environment: "sandbox", transport: { kind: "manual" }, auto_997: false });
+  await activatePartner(ctx, id);
+  const send = async (po_number: string) => {
+    const order = createOrder(ctx, { partner_id: id, po_number, lines: [{ isbn13: "9780000000019", qty: 1, unit_price_cents: 1000 }] });
+    const [out] = await freezeOrders(ctx, { partner_id: id, order_ids: [order.id] });
+    releaseOutbound(ctx, out!.id);
+    return { order: order.id, out: out!.id, bytes: readBytes(ctx.sql, out!.file_id) };
+  };
+  return { ctx, send };
+}
+const kinds = (ctx: Parameters<typeof attention>[0]) => attention(ctx).items.map((item) => item.kind);
+
+describe("what needs a person", () => {
+  it("is empty for a new store", () => {
+    // testTenant fails any query that would scan a table that grows.
+    expect(overview(testTenant())).toEqual({ hold: null, attention: [], attention_truncated: false, partners: [], recent_outbound: [], recent_inbound: [] });
+  });
+
+  it("lists a file to upload, then the missing receipt a day later", async () => {
+    const { ctx, send } = await setup();
+    const { out } = await send("PO-1");
+    expect(attention(ctx).items).toMatchObject([{ kind: "manual_delivery", ref_id: out, partner_name: "Maple Book Distribution" }]);
+    ctx.sql.run("UPDATE outbound SET status = 'sent', sent_at = ? WHERE id = ?", "2026-12-21T15:00:00.000Z", out);
+    expect(kinds(ctx)).toEqual([]);
+    ctx.at("2026-12-22T15:00:01.000Z");
+    expect(attention(ctx).items).toMatchObject([{ kind: "ack_overdue", ref_id: out }]);
+  });
+
+  it("points a held document at its file and an owed receipt at itself", async () => {
+    const { ctx, send } = await setup();
+    const { bytes } = await send("PO-1");
+    const practice = new VirtualPartnerTransport({ now: ctx.now });
+    await practice.put({ filename: "850.edi", payload: bytes });
+    const reply = (await practice.list()).find((object) => object.document_type === "855")!;
+    const text = new TextDecoder().decode(await practice.get(reply.id)).replaceAll("PO-1", "PO-X");
+    const file = await ingestFile(ctx, { bytes: new TextEncoder().encode(text), filename: "855.edi", source: "upload" });
+    const due = ctx.sql.get<{ id: string }>("SELECT id FROM ack_obligations WHERE file_id = ?", file.file_id)!;
+    expect(attention(ctx).items).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: "document_held", ref_id: file.file_id }),
+      expect.objectContaining({ kind: "ack_due", ref_id: due.id }),
+    ]));
+  });
+
+  it("says when there is more than it lists", async () => {
+    const { ctx, send } = await setup();
+    for (let n = 0; n < 21; n += 1) await send(`PO-${n}`);
+    const { items, truncated } = attention(ctx);
+    expect([items.length, truncated]).toEqual([20, true]);
+  });
+
+  it("keeps showing an open problem behind many settled ones, from small indexes", async () => {
+    const { ctx, send } = await setup();
+    const open = await send("PO-0");
+    ctx.sql.run("UPDATE orders SET exception_count = 1 WHERE id = ?", open.order);
+    ctx.sql.run("UPDATE outbound SET status = 'sent', ack_status = 'errors', acknowledged_at = ? WHERE id = ?", "2026-12-21T14:00:00.000Z", open.out);
+    for (let n = 1; n <= 25; n += 1) {
+      const { order, out } = await send(`PO-${n}`);
+      ctx.sql.run("UPDATE orders SET exception_count = 1, status = 'complete' WHERE id = ?", order);
+      ctx.sql.run("UPDATE outbound SET status = 'sent', ack_status = 'errors', acknowledged_at = '2026-11-01T00:00:00.000Z' WHERE id = ?", out);
+    }
+    expect(attention(ctx)).toMatchObject({ truncated: false, items: [{ kind: "ack_rejected", ref_id: open.out }, { kind: "order_exceptions", ref_id: open.order }] });
+    const plan = ctx.sql.all<{ detail: string }>("EXPLAIN QUERY PLAN SELECT id FROM orders WHERE exception_count > 0 AND status NOT IN ('complete', 'rejected') ORDER BY id DESC LIMIT 21");
+    expect(plan.map((row) => row.detail).join()).toContain("orders_to_check");
+  });
+});
