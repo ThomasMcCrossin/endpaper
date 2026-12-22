@@ -160,7 +160,7 @@ describe("a supplier item number", () => {
     expect(codes(s)).not.toContain("SUBSTITUTION");
     expect(s.issues.filter((i) => i.code === "ITEM_NUMBER")).toEqual([{
       severity: "warning", line: 1, code: "ITEM_NUMBER",
-      message: `Line 1 (${ISBN}): 5 (AC) also named VN SKU-123. That is not an ISBN, so the copies are not counted as a substitution.`,
+      message: `Line 1 (${ISBN}): 5 (AC) also named VN SKU-123, the supplier's own item number, so the copies are not counted as a substitution.`,
     }]);
     expect(s.held).toBe(false);
   });
@@ -185,16 +185,18 @@ describe("a supplier item number", () => {
     expect(codes(s)).not.toContain("ITEM_NUMBER");
   });
 
-  it.each(["VN", "rr"])("that is another book's ISBN-13 names that book (%s)", (qualifier) => {
-    const s = summary([{ code: "AC", sub: [qualifier, OTHER] }]);
-    expect(s.counts).toMatchObject({ shipping: 0, substituted: 5 });
-    expect(s.lines[0]?.substitute_isbns).toEqual([OTHER]);
-    expect(codes(s)).not.toContain("ITEM_NUMBER");
+  it("that is another book's ISBN-13 is pointed out, and not counted", () => {
+    for (const a of [{ code: "AC", sub: ["VN", OTHER] }, { code: "AC", sub: ["RR", ISBN], sub2: ["VN", OTHER] }] satisfies Ack[]) {
+      const s = summary([a]);
+      expect(buckets(s)).toEqual({ ...NONE, shipping: 5 });
+      expect(s.lines[0]?.substitute_isbns).toEqual([]);
+      expect(s.issues.find((i) => i.code === "ITEM_NUMBER")?.message).toContain("another book's ISBN; ask the supplier which book is coming.");
+    }
   });
 
-  it("that is the ordered ISBN-13 changes nothing", () => {
+  it("that is the ordered ISBN-13 is not called another book", () => {
     const s = summary([{ code: "AC", sub: ["VN", ISBN] }]);
     expect(buckets(s)).toEqual({ ...NONE, shipping: 5 });
-    expect(codes(s)).not.toContain("ITEM_NUMBER");
+    expect(s.issues.find((i) => i.code === "ITEM_NUMBER")?.message).not.toContain("another book");
   });
 });
