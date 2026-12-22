@@ -66,7 +66,11 @@ export function pageLimit(request: PageRequest): number {
  * Newest first, keyed by id. Query `id < ? ORDER BY id DESC LIMIT ?` with `cursorId(request)` and
  * `pageLimit(request) + 1`, then pass the rows here.
  */
-export const cursorId = (request: PageRequest): string => request.cursor || "~"; // "~" sorts after every id
+export function cursorId(request: PageRequest): string {
+  if (!request.cursor) return "~"; // "~" sorts after every id
+  if (!/^[a-z0-9]+_[a-z0-9]+$/.test(request.cursor)) throw new AppError(400, "bad_cursor", "That page of the list could not be found. Start again from the first page.");
+  return request.cursor;
+}
 export function toPage<R extends { id: string }, T>(rows: R[], limit: number, map: (row: R) => T): Page<T> {
   const items = rows.slice(0, limit);
   return { items: items.map(map), next_cursor: rows.length > limit ? items[items.length - 1]!.id : null };

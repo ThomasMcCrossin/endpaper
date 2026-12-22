@@ -177,9 +177,16 @@ export const ACTIONS: readonly Action[] = [
   { path: "/edi/flush", access: "manager", run: async (ctx) => { const notice = await sendNow(ctx); return done({ message: notice }, "/admin/edi", notice); } },
   {
     path: "/edi/hold", access: "associate", run: (ctx, _params, input) => {
+      // A mistyped "restore" must not become an ordinary hold, whose release asks for no control numbers.
+      const given = input.reason ?? "";
+      const reason = typeof given === "string" && !given.trim() ? "operator" : given;
+      if (reason !== "operator" && reason !== "restore") {
+        const message = 'Use "restore" after putting data back, or "operator" (or leave it out) for any other stop.';
+        throw new AppError(422, "invalid", message, { reason: message });
+      }
       // Only the owner can release this one, so only the owner places it.
-      if (input.reason === "restore") requireRole(ctx, "owner");
-      placeSendHold(ctx, { reason: input.reason === "restore" ? "restore" : "operator", note: text(input.note) });
+      if (reason === "restore") requireRole(ctx, "owner");
+      placeSendHold(ctx, { reason, note: text(input.note) });
       return done(getSendHold(ctx), "/admin/edi", "Sending is on hold.");
     },
   },
