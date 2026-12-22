@@ -3,11 +3,13 @@ import type { DirectoryEntry, DocumentType, Environment, Partner, PartnerStatus,
 import { CANADIAN_DISTRIBUTORS, EDI_DOCUMENT_TYPES, isValidSan, SftpEdiTransport } from "@endpaper/edi";
 import { z } from "zod";
 import { type TenantContext, nowIso } from "../context.ts";
-import { readSetting } from "../db/store.ts";
+import { deleteSetting, readSetting } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { deleteCredential, hasCredential, sealCredential } from "../vault.ts";
 
 const MAX_PARTNERS = 100;
+/** Counts the failed checks of one connection in a row, so a new or restarted one begins again. */
+export const downKey = (partner_id: string): string => `edi.poll_down:${partner_id}`;
 
 export const credentialName = (partnerId: string): string => `partner:${partnerId}`;
 
@@ -220,6 +222,7 @@ export async function updatePartner(ctx: TenantContext, id: string, input: unkno
   const storeCredential = data.credential === undefined ? null : await sealCredential(ctx, credentialName(id), data.credential);
   ctx.sql.tx(() => {
     const { row, data: next, mailbox, sanChanged } = planUpdate(ctx, id, input);
+    if (storeCredential || JSON.stringify(next.transport) !== row.transport) deleteSetting(ctx.sql, downKey(id));
     if (storeCredential) storeCredential();
     else if (next.transport.kind !== "sftp") deleteCredential(ctx, credentialName(id));
     const at = nowIso(ctx);
@@ -264,6 +267,7 @@ export function activatePartner(ctx: TenantContext, id: string): Partner {
       "UPDATE partners SET status = 'active', next_poll_at = ?, updated_at = ? WHERE id = ?",
       partner.transport.kind === "manual" || partner.poll_minutes === null ? null : at, at, id,
     );
+    deleteSetting(ctx.sql, downKey(id));
     ctx.sql.run("UPDATE outbound SET next_attempt_at = ? WHERE status = 'queued' AND partner_id = ?", at, id);
   });
   return getPartner(ctx, id);

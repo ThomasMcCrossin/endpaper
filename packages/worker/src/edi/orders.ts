@@ -5,7 +5,7 @@ import { z } from "zod";
 import { type TenantContext, nowIso } from "../context.ts";
 import { cursorId, deleteSetting, type PageRequest, pageLimit, readSetting, toPage, writeSetting } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
-import { mayHaveBeenSent, settleMayHaveBeenSent } from "./holds.ts";
+import { getSendHold, mayHaveBeenSent, settleMayHaveBeenSent } from "./holds.ts";
 import { invalid, parseInput, storeIdentity } from "./partners.ts";
 import { lineProgress, receivedCopies } from "./reconcile.ts";
 
@@ -150,6 +150,12 @@ function draft(ctx: TenantContext, id: string): OrderRow {
   return row;
 }
 
+/** Releasing a restore lists each supplier's open orders as possibly sent. One deleted or moved before then would be missed. */
+function refuseDuringRestore(ctx: TenantContext): void {
+  if (getSendHold(ctx)?.reason === "restore")
+    throw conflict("restore_hold", "Data was restored, and suppliers may already have some of these orders. An order can be deleted or moved to another supplier once the owner releases the hold.");
+}
+
 /** A used `command_id` answers the order it made, as it is now. The field error is shown on the form, which then takes a new id. */
 export function createOrderOnce(ctx: TenantContext, input: unknown): { order: OrderDetail; replayed: boolean } {
   const { command_id, ...data } = parseInput(newOrderSchema, input);
@@ -189,6 +195,7 @@ export function updateOrder(ctx: TenantContext, id: string, input: unknown): Ord
       lines: changes.lines === undefined ? orderLines(ctx, id) : undefined,
       ...changes,
     });
+    if (data.partner_id !== row.partner_id) refuseDuringRestore(ctx);
     save(ctx, id, data, true);
     if (data.po_number !== row.po_number) {
       writeSetting(ctx, retiredPo(row.po_number), true);
@@ -203,7 +210,9 @@ export function updateOrder(ctx: TenantContext, id: string, input: unknown): Ord
 
 export function deleteOrder(ctx: TenantContext, id: string): void {
   ctx.sql.tx(() => {
-    writeSetting(ctx, retiredPo(draft(ctx, id).po_number), true);
+    const { po_number } = draft(ctx, id);
+    refuseDuringRestore(ctx);
+    writeSetting(ctx, retiredPo(po_number), true);
     // A reopened rejected order still has its document links.
     ctx.sql.run("DELETE FROM transaction_orders WHERE order_id = ?", id);
     ctx.sql.run("DELETE FROM order_facts WHERE order_id = ?", id);

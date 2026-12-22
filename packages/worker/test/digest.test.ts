@@ -2,6 +2,7 @@ import type { EmailMessage, EmailProvider, EmailProviderKind, EmailSendResult } 
 import { describe, expect, it } from "vitest";
 import { readSetting, writeSetting } from "../src/db/store.ts";
 import { attention, type DigestState } from "../src/edi/attention.ts";
+import { activatePartner, createPartner } from "../src/edi/partners.ts";
 import { nextDigestAt, sendDigest } from "../src/notifications/digest.ts";
 import { createVault, sealCredential } from "../src/vault.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
@@ -275,5 +276,14 @@ describe("the daily email", () => {
     await sendDigest(ctx);
     expect(sent[0]!.subject).toBe("3 things need you at Northern Leaf Books");
     expect(sent[0]!.text).toMatch(/Shop and till closed\n- Your online shop and till are closed[\s\S]*Files not processed[\s\S]*Sales tax to check\n- Check the tax on receipt R-7 of 2026-12-21/);
+  });
+
+  it("names a mailbox that keeps failing", async () => {
+    const { ctx, sent } = await store("mock");
+    const { id } = await createPartner(ctx, { name: "Maple Book Distribution", san: "2000024", environment: "sandbox", transport: { kind: "virtual" } });
+    await activatePartner(ctx, id);
+    writeSetting(ctx, `edi.poll_down:${id}`, { checks: 3, since: "2026-12-21T09:00:00.000Z" });
+    await sendDigest(ctx);
+    expect(sent[0]!.text).toContain("Mailboxes that cannot be checked\n- The mailbox failed its last 3 checks (Maple Book Distribution)");
   });
 });

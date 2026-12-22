@@ -67,7 +67,7 @@ export function parse856(tx: X12Transaction, profile: { ca_is_sscc?: boolean } =
   }
   let node: AsnNode | null = null, item: AsnItem | null = null, closed = false;
   let sn1Sum = 0, sn1Valid = true;
-  const seen = new Map<string, AsnNode>();
+  const seen = new Map<string, AsnNode>(), repeated = new Set<string>();
   const nodeSegments = new Map<number, { lin: number; sn1: number }>();
   for (const raw of tx.segments) {
     const s: X12Segment = { ...raw, elements: raw.elements.map(v => decode(v, raw.start)) };
@@ -83,7 +83,7 @@ export function parse856(tx: X12Transaction, profile: { ca_is_sscc?: boolean } =
       node = { occurrence: out.nodes.length, id: e(1), parent_id: e(2), level: e(3), start: s.start, end: s.end, segments: [], aliases: [], references: [], po_references: [], items: [] };
       out.nodes.push(node); item = null; nodeSegments.set(node.occurrence, { lin: 0, sn1: 0 });
       if (!/^\d{1,12}$/.test(node.id) || (node.parent_id && !/^\d{1,12}$/.test(node.parent_id))) issue("HL_ID", "HL identifiers must be 1–12 digits as sent.", s.start);
-      if (seen.has(node.id)) issue("DUPLICATE_HL", "HL id repeats; occurrences remain separate.", s.start);
+      if (seen.has(node.id)) { repeated.add(node.id); issue("DUPLICATE_HL", "HL id repeats; occurrences remain separate.", s.start); }
       else seen.set(node.id, node);
       if (!["S", "O", "T", "P", "I"].includes(node.level)) issue("UNSUPPORTED_HIERARCHY", "Unknown HL level retained for manual handling.", s.start);
     }
@@ -175,6 +175,13 @@ export function parse856(tx: X12Transaction, profile: { ca_is_sscc?: boolean } =
   if (!out.dates.some(d => d.qualifier === "011")) issue("MISSING_SHIP_DATE", "Shipped date DTM 011 is required.");
   const roots = out.nodes.filter(n => !n.parent_id);
   if (roots.length !== 1 || roots[0]?.level !== "S") issue("HL_ROOT", "Exactly one shipment root is required.");
+  // A repeated number does not say which HL a child belongs to, so no order or pack is read through it.
+  const unique = new Map([...seen].filter(([id]) => !repeated.has(id)));
+  // When every order HL names the same single PO there is no doubt which one an item is on.
+  const orders = out.nodes.filter(n => n.level === "O");
+  const orderPos = new Set(orders.flatMap(n => n.po_references));
+  const unresolved = new Set<string>();
+  const onlyPo = orders.every(n => n.po_references.length) && orderPos.size === 1 ? [...orderPos] : [];
   for (const n of out.nodes) {
     if (n.level !== "S" && !n.parent_id) issue("DISCONNECTED_HL", "Non-shipment HL has no parent.", n.start);
     const parent = seen.get(n.parent_id);
@@ -194,17 +201,21 @@ export function parse856(tx: X12Transaction, profile: { ca_is_sscc?: boolean } =
       const counts = nodeSegments.get(n.occurrence)!;
       if (counts.lin !== 1 || counts.sn1 !== 1) issue("ITEM_STRUCTURE", "Each item HL requires exactly one LIN and SN1.", n.start);
       for (const i of n.items) {
-        let order: AsnNode | undefined = n; let depth = 0;
-        while (order && order.level !== "O" && depth++ < ASN_LIMITS.depth) order = seen.get(order.parent_id);
-        const pos = new Set(i.po_overrides.length ? i.po_overrides : order?.po_references ?? []);
-        if (pos.size !== 1) issue("UNRESOLVED_PO", "Item PO context is ambiguous or missing; no default is guessed.", n.start);
+        let order: AsnNode | undefined = n; let depth = 0, ambiguous: string | null = null;
+        while (order && order.level !== "O" && depth++ < ASN_LIMITS.depth) { if (repeated.has(order.parent_id)) ambiguous = order.parent_id; order = unique.get(order.parent_id); }
+        const pos = new Set(i.po_overrides.length ? i.po_overrides : ambiguous !== null ? onlyPo : order?.po_references ?? []);
+        if (pos.size !== 1 && ambiguous !== null && !i.po_overrides.length) {
+          // Once for each repeated number: hundreds of items under it must not crowd out other findings.
+          if (!unresolved.has(ambiguous)) issue("UNRESOLVED_PO", `HL ${ambiguous} repeats, so the PO of the items under it is not known; no default is guessed.`, n.start);
+          unresolved.add(ambiguous);
+        } else if (pos.size !== 1) issue("UNRESOLVED_PO", "Item PO context is ambiguous or missing; no default is guessed.", n.start);
         else i.po_number = [...pos][0]!;
       }
     }
   }
   if (!out.nodes.length || !out.items.length) issue("EMPTY_ASN", "Shipment hierarchy and items are required.");
   if (!out.ctt || out.ctt.hl_count !== out.nodes.length || !sn1Valid || out.ctt.quantity !== sn1Sum) issue("CTT", "CTT01 must count HL occurrences and CTT02 must sum every SN1 quantity.");
-  out.packs = groupPacks(out.nodes, seen, issue);
+  out.packs = groupPacks(out.nodes, unique, issue);
   return out;
 }
 

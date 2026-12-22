@@ -311,8 +311,9 @@ function writeFacts(ctx: TenantContext, input: DocumentInput, rows: readonly Fac
 const PACK_KINDS: Record<string, string> = { S: "shipment", O: "order", T: "pallet", P: "carton", I: "item" };
 
 function writeShipment(ctx: TenantContext, input: DocumentInput, asn: Edi856, orders: Map<string, Order>): void {
-  const byId = new Map<string, AsnNode>();
-  for (const node of asn.nodes) if (!byId.has(node.id)) byId.set(node.id, node);
+  // A repeated HL number names no parent: either could be meant.
+  const byId = new Map<string, AsnNode | null>();
+  for (const node of asn.nodes) byId.set(node.id, byId.has(node.id) ? null : node);
   const shipDate = asn.dates.find((d) => d.qualifier === "011")?.value;
   ctx.sql.run(
     "INSERT INTO shipments (transaction_id, partner_id, shipment_id, ship_date, carton_count, unit_count, received_at) VALUES (?, ?, ?, ?, ?, ?, ?)",

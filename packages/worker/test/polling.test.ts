@@ -2,7 +2,8 @@ import type { Partner } from "@endpaper/admin";
 import { type EdiTransport, type EdiTransportObject, MAX_X12_BYTES, VirtualPartnerTransport, render850 } from "@endpaper/edi";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readSetting, writeSetting } from "../src/db/store.ts";
-import { duePolls, getFile, listFiles, pollPartner } from "../src/edi/inbound.ts";
+import { attention } from "../src/edi/attention.ts";
+import { dismissFile, duePolls, getFile, listFiles, mailboxDown, pollPartner, reprocessFile } from "../src/edi/inbound.ts";
 import { activatePartner, createPartner, pausePartner, updatePartner } from "../src/edi/partners.ts";
 import { openTransport } from "../src/edi/transports.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
@@ -79,6 +80,26 @@ const row = (ctx: TestTenant, p: Partner) =>
   ctx.sql.get<{ next_poll_at: string | null; last_polled_at: string | null; last_error: string | null }>(
     "SELECT next_poll_at, last_polled_at, last_error FROM partners WHERE id = ?", p.id)!;
 
+const marker = (p: Partner, id: string, length: number) => `not-stored:${JSON.stringify([p.id, id, length, AT])}`;
+const heldItems = (ctx: TestTenant) => attention(ctx).items.filter((item) => item.kind === "file_held");
+const chunks = (ctx: TestTenant, id: string) => ctx.sql.all("SELECT seq FROM blob_chunks WHERE owner_id = ?", id);
+
+/** The one record of a file set aside without its contents. */
+async function setAside(ctx: TestTenant, p: Partner, name: string, length: number, why: string) {
+  const [file, ...more] = listFiles(ctx).items;
+  expect(more).toEqual([]);
+  expect(file).toMatchObject({
+    filename: name, byte_length: length, sha256: marker(p, name, length), partner_id: p.id, status: "held", source: "transport",
+    hold_reason: expect.stringContaining(why),
+  });
+  expect(file!.hold_reason).toContain("not stored");
+  expect(chunks(ctx, file!.id)).toEqual([]);
+  expect(heldItems(ctx)).toMatchObject([{ ref_id: file!.id }]);
+  await pollPartner(ctx, p.id);
+  expect(row(ctx, p).last_error).toBeNull();
+  expect(heldItems(ctx)).toHaveLength(1);
+}
+
 beforeEach(() => { vi.mocked(openTransport).mockReset(); });
 afterEach(() => vi.useRealTimers());
 
@@ -92,9 +113,11 @@ describe("files that fail", () => {
       expect(box.settled).toEqual([]);
       expect(failed(ctx, p)).toMatchObject([{ id: "empty.edi", tries }]);
     }
-    expect((await pollPartner(ctx, p.id)).errors).toEqual([expect.stringContaining("set aside as rejected")]);
+    expect(listFiles(ctx).items).toEqual([]);
+    expect(await pollPartner(ctx, p.id)).toMatchObject({ held: 1, errors: [expect.stringContaining("set aside as rejected")] });
     expect(box.settled).toEqual([["empty.edi", "rejected"]]);
     expect(failed(ctx, p)).toBeNull();
+    await setAside(ctx, p, "empty.edi", 0, "The file is empty.");
   });
 
   it("never fetches a file listed as too large, and sets it aside the same way", async () => {
@@ -105,6 +128,34 @@ describe("files that fail", () => {
     expect(box.got).toEqual([]);
     expect(box.settled).toEqual([["huge.edi", "rejected"]]);
     expect(row(ctx, p).last_error).toContain("larger than 8 MB");
+    await setAside(ctx, p, "huge.edi", MAX_X12_BYTES + 1, "split it");
+  });
+
+  it("keeps a record of each file set aside, which can be dismissed but not processed", async () => {
+    const ctx = tenant();
+    const p = await partner(ctx);
+    mailbox([{ name: "one.edi" }, { name: "two.edi" }]);
+    for (let i = 0; i < 3; i += 1) await pollPartner(ctx, p.id);
+    const [first, second] = listFiles(ctx).items;
+    expect([first!.filename, second!.filename].sort()).toEqual(["one.edi", "two.edi"]);
+    await expect(reprocessFile(ctx, first!.id)).rejects.toMatchObject({ status: 409, code: "not_stored" });
+    expect(getFile(ctx, first!.id)).toMatchObject({ status: "held", hold_reason: first!.hold_reason });
+    dismissFile(ctx, first!.id);
+    expect(heldItems(ctx)).toMatchObject([{ ref_id: second!.id }]);
+  });
+
+  it("records a file once when setting it aside fails, and leaves a dismissed one dismissed", async () => {
+    const ctx = tenant();
+    const p = await partner(ctx);
+    const box = mailbox([{ name: "empty.edi" }]);
+    box.transport.settle.mockRejectedValueOnce(new Error("Connection reset.")).mockRejectedValueOnce(new Error("Connection reset."));
+    for (let i = 0; i < 3; i += 1) await pollPartner(ctx, p.id);
+    expect(listFiles(ctx).items).toHaveLength(1);
+    dismissFile(ctx, listFiles(ctx).items[0]!.id);
+    expect((await pollPartner(ctx, p.id)).held).toBe(0);
+    await pollPartner(ctx, p.id);
+    expect(box.settled).toEqual([["empty.edi", "rejected"]]);
+    expect(listFiles(ctx).items).toMatchObject([{ status: "processed" }]);
   });
 
   it("starts the count again when the size or time changes", async () => {
@@ -175,6 +226,79 @@ describe("files that fail", () => {
     writeSetting(ctx, `edi.poll_failed:${p.id}`, files.map((f) => ({ id: f.name, byte_length: 10, received_at: AT, tries: 0 })));
     await pollPartner(ctx, p.id);
     expect(failed(ctx, p)).toHaveLength(1_000);
+  });
+});
+
+describe("a mailbox that keeps failing", () => {
+  const down = (ctx: TestTenant, p: Partner) => mailboxDown(ctx, p.id);
+
+  it("is counted from its first failed check until one works", async () => {
+    const ctx = tenant();
+    const p = await partner(ctx);
+    const box = mailbox([]);
+    box.transport.list.mockRejectedValueOnce(new Error("Connection reset."));
+    await pollPartner(ctx, p.id);
+    ctx.at("2026-12-21T15:30:00.000Z");
+    vi.mocked(openTransport).mockRejectedValueOnce(new Error("Login refused."));
+    await pollPartner(ctx, p.id);
+    box.transport.list.mockRejectedValueOnce(new Error("Connection reset."));
+    await pollPartner(ctx, p.id);
+    expect(down(ctx, p)).toEqual({ checks: 3, since: NOW });
+    await pollPartner(ctx, p.id);
+    expect(down(ctx, p)).toBeNull();
+  });
+
+  it("counts a call that times out", async () => {
+    const ctx = tenant();
+    const p = await partner(ctx);
+    const box = mailbox([]);
+    box.transport.list.mockImplementation(() => new Promise<never>(() => {}));
+    vi.useFakeTimers();
+    const running = pollPartner(ctx, p.id);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await running;
+    expect(down(ctx, p)).toMatchObject({ checks: 1 });
+  });
+
+  it("counts a check that collects none of its files, and not one that collects any", async () => {
+    const ctx = tenant();
+    const p = await partner(ctx);
+    const bad: Held[] = [{ name: "a.edi", length: 10, fail: true }, { name: "b.edi", length: 10, fail: true }];
+    const box = mailbox([...bad]);
+    await pollPartner(ctx, p.id);
+    await pollPartner(ctx, p.id);
+    expect(down(ctx, p)).toMatchObject({ checks: 2 });
+    box.files.push({ name: "good.edi", bytes: await reply(1) });
+    await pollPartner(ctx, p.id);
+    expect(down(ctx, p)).toBeNull();
+    await pollPartner(ctx, p.id);
+    expect(down(ctx, p)).toMatchObject({ checks: 1 });
+    box.files = [];
+    await pollPartner(ctx, p.id);
+    expect(down(ctx, p)).toBeNull();
+  });
+
+  it("is counted afresh for a new connection or after a pause, and not for another change", async () => {
+    const ctx = tenant();
+    const p = await partner(ctx);
+    const three = () => writeSetting(ctx, `edi.poll_down:${p.id}`, { checks: 3, since: AT });
+    three();
+    await updatePartner(ctx, p.id, { name: "Renamed" });
+    expect(down(ctx, p)).toMatchObject({ checks: 3 });
+    pausePartner(ctx, p.id);
+    activatePartner(ctx, p.id);
+    expect(down(ctx, p)).toBeNull();
+    three();
+    await updatePartner(ctx, p.id, { transport: { kind: "manual" } });
+    expect(down(ctx, p)).toBeNull();
+  });
+
+  it("is forgotten when its files are moved by hand", async () => {
+    const ctx = tenant();
+    const p = await partner(ctx, { transport: { kind: "manual" } });
+    writeSetting(ctx, `edi.poll_down:${p.id}`, { checks: 4, since: AT });
+    await expect(pollPartner(ctx, p.id)).rejects.toMatchObject({ code: "manual_partner" });
+    expect(down(ctx, p)).toBeNull();
   });
 });
 

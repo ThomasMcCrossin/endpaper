@@ -208,7 +208,7 @@ function packTree(packs: ReceivingPack[]): SafeHtml {
     const children = packs.filter((p) => p.parent_hl === pack.hl && !seen.has(p.hl));
     return html`<li class="pack ${pack.kind}"><p class="pack-head"><strong>${KIND[pack.kind]}</strong>${pack.sscc ? html` <span class="muted">SSCC-18</span> <code class="sscc">${pack.sscc}</code>` : ""}</p>
 ${pack.items.length ? html`<ul class="items">${pack.items.map(
-      (i) => html`<li><span class="qty">${i.quantity ?? "?"} ×</span> <code>${i.isbn13 ?? "No ISBN"}</code>${i.po_number ? html` <span class="muted">PO ${i.po_number}</span>` : ""}${i.ordered ? "" : html` ${mark("warn", "Not on the order")}`}</li>`,
+      (i) => html`<li><span class="qty">${i.quantity ?? "?"} ×</span> <code>${i.isbn13 ?? "No ISBN"}</code>${i.po_number ? html` <span class="muted">PO ${i.po_number}</span>` : ""}${i.ordered ? "" : html` ${mark("warn", i.po_number ? "Not on the order" : "Order not known")}`}</li>`,
     )}</ul>` : ""}
 ${children.length ? html`<ul>${children.map(node)}</ul>` : ""}</li>`;
   };

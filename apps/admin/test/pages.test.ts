@@ -172,6 +172,22 @@ describe("order, partner, file and hold actions", () => {
     ]);
   });
 
+  it("offers only to dismiss a file whose contents were not stored", () => {
+    const page = filePage(shell, file({ status: "held", sha256: `not-stored:["p1","empty.edi"]`, hold_reason: "The file is empty.", transactions: [], obligations: [] }), view());
+    expect(posts(page)).toEqual(["/admin/edi/files/f2/dismiss"]);
+    expect(page).toContain("The file is empty.");
+    for (const absent of ["not-stored:", "/raw", "Inside the file", "Documents inside"]) expect(page).not.toContain(absent);
+  });
+
+  it("sends the owner to a supplier whose mailbox keeps failing", () => {
+    const queue = overview({ attention: [{ kind: "mailbox_failing", title: "The mailbox failed its last 3 checks", detail: "", ref_id: "p9", partner_name: "Maple", since: "2026-12-21T15:00:00.000Z" }] });
+    for (const role of ["owner", "manager", "associate"] as const) {
+      const page = overviewPage({ ...shell, actor: { name: "Sam Example", role } }, queue);
+      expect(page.includes('href="/admin/edi/partners/p9"'), role).toBe(role === "owner");
+      expect(page).toContain("Mailbox not checked");
+    }
+  });
+
   it("asks for each supplier's last control number to release a restore hold", () => {
     const page = overviewPage(shell, overview({ hold: { reason: "restore", note: "Restored", since: "2026-12-21T00:00:00Z" } }));
     expect(page).toContain('name="last_control.p1"');
@@ -636,11 +652,13 @@ describe("inspector and shipments", () => {
       { hl: 1, parent_hl: null, kind: "shipment", sscc: null, items: [] },
       { hl: 2, parent_hl: 1, kind: "carton", sscc: "000000000000000018", items: [{ isbn13: "9780000000019", po_number: "NL-1042", quantity: 3, ordered: false }] },
       { hl: 3, parent_hl: 4, kind: "carton", sscc: "LOOP-A", items: [] },
+      { hl: 5, parent_hl: null, kind: "item", sscc: null, items: [{ isbn13: "9780000000026", po_number: null, quantity: 1, ordered: false }] },
       { hl: 4, parent_hl: 3, kind: "carton", sscc: "LOOP-B", items: [] },
     ] });
     expect(nested).toContain("000000000000000018");
     expect(nested).toContain('class="env sandbox"');
-    expect(nested).toContain("Not on the order");
+    expect(nested.match(/Not on the order/g)).toHaveLength(1);
+    expect(nested.match(/Order not known/g)).toHaveLength(1);
     expect(nested.match(/LOOP-A/g)).toHaveLength(1);
     expect(nested.match(/LOOP-B/g)).toHaveLength(1);
   });

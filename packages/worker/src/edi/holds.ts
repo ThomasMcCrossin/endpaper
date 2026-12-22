@@ -98,11 +98,13 @@ export function refuseIfMayHaveBeenSent(ctx: TenantContext, orders: { id: string
   }
 }
 
-/** The person confirmed these orders. Forget them, and any that have since been deleted. */
+/**
+ * The person confirmed these orders. Deleted ones stay listed: restoring the same backup again brings
+ * them back as drafts, and the supplier may still have them.
+ */
 export function settleMayHaveBeenSent(ctx: TenantContext, frozen: string[]): void {
   for (const { id, missing, order_ids } of inQuestion(ctx)) {
-    const left = ctx.sql.all<{ id: string }>("SELECT id FROM orders WHERE id IN (SELECT value FROM json_each(?))", JSON.stringify(order_ids))
-      .map((order) => order.id).filter((order) => !frozen.includes(order));
+    const left = order_ids.filter((order) => !frozen.includes(order));
     if (!left.length) deleteSetting(ctx.sql, missingKey(id));
     else if (left.length !== order_ids.length) writeSetting(ctx, missingKey(id), { missing, order_ids: left } satisfies Missing);
   }

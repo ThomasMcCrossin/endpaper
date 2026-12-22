@@ -143,7 +143,11 @@ export class BusinessDO extends DurableObject<Env> {
       for (const partner of duePolls(context)) {
         if (this.record()?.status !== "active") return;
         // A partner that cannot be reached records its own error and next check; the rest still run.
-        await step(`mailbox check for ${partner}`, async () => { if ((await pollPartner(context, partner)).fetched && this.snapshots) noteChange(context); });
+        await step(`mailbox check for ${partner}`, async () => {
+          const { fetched, held } = await pollPartner(context, partner);
+          // A file set aside unread is held, not fetched, and its record is all that is left of it.
+          if ((fetched || held) && this.snapshots) noteChange(context);
+        });
       }
     });
     if (this.record()?.status !== "active") return;
