@@ -114,15 +114,29 @@ function mergeProvided<T extends object>(before: T | undefined, incoming: T): T 
 const term = (value: string | null) => (value ?? "").toLowerCase().replace(/[ _-]+/g, "-");
 
 /**
- * An export carries no tax class, so the one staff chose stands while the facts behind it do.
- * Filling in a blank is not a change; `disagrees` is the class those new facts would have given.
+ * An export carries no tax class, so the one staff chose stands unless a stated format or product type
+ * changes what the details give, and the stored class is what the old details gave.
+ * `disagrees` is the class the new details suggest where the stored one is kept; `replaced` is the class given up.
  */
-function keptTaxClass(before: CatalogueRecord, after: CatalogueRecord): { tax_class: CatalogueRecord["tax_class"]; disagrees?: string } {
-  const fields = ["format", "product_type"] as const;
-  const differs = fields.filter((f) => term(before[f]) !== term(after[f]));
-  const worked = classifyBookTax({ isbn: after.isbn13, format: after.format, product_type: after.product_type }).tax_class;
-  if (before.tax_class === "needs_review" || differs.some((f) => term(before[f]) !== "")) return { tax_class: worked };
-  return { tax_class: before.tax_class, ...(differs.length > 0 && worked !== before.tax_class ? { disagrees: worked } : {}) };
+function keptTaxClass(
+  before: CatalogueRecord,
+  after: CatalogueRecord,
+): { tax_class: CatalogueRecord["tax_class"]; disagrees?: string; replaced?: string } {
+  const classify = (item: CatalogueRecord) => classifyBookTax({ isbn: item.isbn13, format: item.format, product_type: item.product_type });
+  const stored = before.tax_class;
+  const next = classify(after);
+  if (stored === "needs_review") return { tax_class: next.tax_class };
+  const differs = (["format", "product_type"] as const).filter((f) => term(before[f]) !== term(after[f]));
+  if (differs.length === 0) return { tax_class: stored };
+  const kept = { tax_class: stored, ...(next.tax_class !== stored ? { disagrees: next.tax_class } : {}) };
+  // Filling in a blank is not a change.
+  if (differs.every((f) => term(before[f]) === "")) return kept;
+  const old = classify(before);
+  if (old.tax_class === next.tax_class) {
+    // Staff who chose a class for one unsettled reason have not judged another.
+    return next.tax_class === "needs_review" && old.reason !== next.reason ? kept : { tax_class: stored };
+  }
+  return stored === old.tax_class ? { tax_class: next.tax_class, replaced: stored } : kept;
 }
 
 /** Every identifier the planner below looks a stored record up by, the ISBN cell's other readings included. */
@@ -305,7 +319,7 @@ export async function planImport({ files, existing: given = emptySnapshot(), opt
       }
       const after = mergeProvided<CatalogueRecord>(before, record);
       if (before) {
-        const { tax_class, disagrees } = keptTaxClass(before, after);
+        const { tax_class, disagrees, replaced } = keptTaxClass(before, after);
         after.tax_class = tax_class;
         if (disagrees) {
           findings.push({
@@ -313,6 +327,16 @@ export async function planImport({ files, existing: given = emptySnapshot(), opt
             code: "tax_class_kept",
             message: `Line ${row.line}: these details suggest "${disagrees}", but the stored class "${tax_class}" was kept.`,
             fix: "Decide which class is right and set it on the item.",
+            file: "catalogue",
+            line: row.line,
+          });
+        }
+        if (replaced) {
+          findings.push({
+            severity: "warning",
+            code: "tax_class_changed",
+            message: `Line ${row.line}: the format or product type changed, so the tax class changed from "${replaced}" to "${tax_class}".`,
+            fix: "Check the item's tax class.",
             file: "catalogue",
             line: row.line,
           });
