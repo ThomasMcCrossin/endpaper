@@ -7,7 +7,7 @@ import { activatePartner, createPartner, pausePartner, updatePartner } from "../
 import { openTransport } from "../src/edi/transports.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
 
-vi.mock("../src/edi/transports.ts", () => ({ openTransport: vi.fn() }));
+vi.mock("../src/edi/transports.ts", async (original) => ({ ...await original<typeof import("../src/edi/transports.ts")>(), openTransport: vi.fn() }));
 
 const NOW = "2026-12-21T15:00:00.000Z";
 const AT = "2026-12-21T14:00:00.000Z";

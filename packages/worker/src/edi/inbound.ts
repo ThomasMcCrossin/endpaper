@@ -10,7 +10,7 @@ import { AppError, conflict, notFound } from "../errors.ts";
 import { applyDocument, type DocumentInput, recordTransaction } from "./documents.ts";
 import { queueAck } from "./outbound.ts";
 import { findPartnerByMailbox, getPartner, storeIdentity } from "./partners.ts";
-import { openTransport } from "./transports.ts";
+import { CALL_MS, openTransport, TimedOut, within } from "./transports.ts";
 
 export interface IngestInput {
   bytes: Uint8Array;
@@ -22,12 +22,12 @@ export interface IngestInput {
 export interface IngestResult { file_id: string; duplicate: boolean; status: FileStatus }
 
 const MAX_POLL_FILES = 25;
-const CALL_MS = 30_000;
 const POLL_MS = 120_000;
 const UNREADABLE_TRIES = 3;
 const MAX_FAILED = 1_000;
 const MAX_SKIPPED_SHOWN = 5;
 const MAX_DUE_POLLS = 5;
+const LATE = "The mailbox did not answer in time. It will be tried again at the next check.";
 /** A SQLite row holds 2 MB, and a damaged file must still be stored. */
 const MAX_FINDINGS_BYTES = 1_000_000;
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 500);
@@ -298,26 +298,6 @@ export function waiveObligation(ctx: TenantContext, obligation_id: string): void
 interface Failed { id: string; byte_length: number; received_at: string; tries: number }
 const failedKey = (partner_id: string): string => `edi.poll_failed:${partner_id}`;
 
-class TimedOut extends Error {}
-
-/** No transport call may hang the store. A result that comes after its deadline is never looked at. */
-function deadline(ends: number): <T>(call: () => Promise<T>) => Promise<T> {
-  return async <T>(call: () => Promise<T>) => {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const late = new Promise<never>((_, reject) => {
-      timer = setTimeout(
-        () => reject(new TimedOut("The mailbox did not answer in time. It will be tried again at the next check.")),
-        Math.max(0, Math.min(CALL_MS, ends - Date.now())),
-      );
-    });
-    try {
-      return await Promise.race([call(), late]);
-    } finally {
-      clearTimeout(timer);
-    }
-  };
-}
-
 export async function pollPartner(ctx: TenantContext, partner_id: string): Promise<{ fetched: number; duplicates: number; held: number; errors: string[] }> {
   const partner = getPartner(ctx, partner_id);
   if (partner.status !== "active") throw conflict("not_active", "Activate the trading partner before checking its mailbox.");
@@ -333,7 +313,7 @@ export async function pollPartner(ctx: TenantContext, partner_id: string): Promi
 
   const out = { fetched: 0, duplicates: 0, held: 0, errors: [] as string[] };
   const ends = Date.now() + POLL_MS;
-  const call = deadline(ends);
+  const call = <T>(run: () => Promise<T>) => within(Math.min(CALL_MS, ends - Date.now()), run, LATE);
   // Oldest attempt first, so that failed files take turns. Saved after each file, in case the check dies.
   let failed = readSetting<Failed[]>(ctx.sql, key) ?? [];
   const save = () => (failed.length ? writeSetting(ctx, key, failed.slice(-MAX_FAILED)) : deleteSetting(ctx.sql, key));

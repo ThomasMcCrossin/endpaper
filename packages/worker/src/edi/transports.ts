@@ -13,6 +13,21 @@ import { credentialName, storeIdentity } from "./partners.ts";
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
+/** How long to wait for a partner's server to answer one call. */
+export const CALL_MS = 30_000;
+export class TimedOut extends Error {}
+
+/** No transport call may hang the store. A result that comes after its deadline is never looked at. */
+export async function within<T>(ms: number, call: () => Promise<T>, message: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new TimedOut(message)), Math.max(0, ms)); });
+  try {
+    return await Promise.race([call(), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function capabilitiesOf(partner: Partner): EdiTransportCapabilities {
   return { supportsMultiSt: partner.supports_multi_st, supportedDocuments: partner.documents, environment: partner.environment };
 }

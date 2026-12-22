@@ -11,11 +11,14 @@ import { AppError, conflict, notFound } from "../errors.ts";
 import { getSendHold, refuseIfMayHaveBeenSent, restoresSettled, settleMayHaveBeenSent } from "./holds.ts";
 import { edi850Order, orderLines, readOrderRow } from "./orders.ts";
 import { getPartner, parseInput, storeIdentity } from "./partners.ts";
-import { openTransport } from "./transports.ts";
+import { CALL_MS, openTransport, TimedOut, within } from "./transports.ts";
 
 const MAX_ORDERS = 50;
 const BACKOFF_MINUTES = [1, 5, 15, 60, 240];
 const SENDING_TIMEOUT_MS = 5 * 60_000;
+/** A send connects, checks, writes and renames, so it gets longer than one call. Must stay below SENDING_TIMEOUT_MS. */
+const PUT_MS = 2 * 60_000;
+const LATE = "The supplier's server did not answer in time.";
 
 export interface OutboundRow {
   id: string; partner_id: string; kind: "850" | "997"; environment: Environment; file_id: string; filename: string;
@@ -439,7 +442,7 @@ async function transmit(ctx: TenantContext, row: NamedRow): Promise<boolean> {
   let payload;
   try {
     payload = readBytes(ctx.sql, row.file_id);
-    transport = await openTransport(ctx, partner);
+    transport = await within(CALL_MS, () => openTransport(ctx, partner), LATE);
   } catch (error) {
     throw new NotSentError(reasonOf(error));
   }
@@ -448,7 +451,8 @@ async function transmit(ctx: TenantContext, row: NamedRow): Promise<boolean> {
   const mayGo = (): boolean => !stopped && !(stopped = !mayStillGo(ctx, row, partner));
   if (!mayGo()) return false;
   try {
-    await transport.put({ filename: row.filename, payload, mayGo });
+    // Once this gives up the claim is settled, so mayGo stops a late send that has not finished.
+    await within(PUT_MS, () => transport.put({ filename: row.filename, payload, mayGo }), LATE);
   } catch (error) {
     if (stopped) return false;
     throw error;
@@ -508,6 +512,8 @@ export async function flushOutbound(ctx: TenantContext, limit = 10): Promise<Flu
     }
     const kind = record(ctx, row, outcome);
     if (kind) result[kind] += 1;
+    // The rest are still due, and the next wake is a fresh start for them.
+    if (outcome?.error instanceof TimedOut) break;
   }
   return result;
 }

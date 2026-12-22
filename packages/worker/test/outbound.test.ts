@@ -25,7 +25,7 @@ const SFTP = {
 
 /** One fake server. `mode` says where the next session breaks. */
 function server() {
-  const state = { mode: "ok" as "ok" | "refuse" | "impostor" | "unchecked" | "drop" | "hang", files: new Map<string, Uint8Array>() };
+  const state = { mode: "ok" as "ok" | "refuse" | "impostor" | "unchecked" | "drop" | "hang", stalling: false, files: new Map<string, Uint8Array>() };
   let release = () => {};
   const stalled = new Promise<void>((resolve) => { release = resolve; });
   const connect: SftpConnect = async (connection) => {
@@ -37,7 +37,7 @@ function server() {
       read: async () => new Uint8Array(),
       exists: async (path) => state.files.has(path),
       write: async (path, bytes) => {
-        if (state.mode === "hang") await stalled;
+        if (state.mode === "hang") { state.stalling = true; await stalled; }
         state.files.set(path, bytes);
       },
       rename: async (from, to) => {
@@ -568,5 +568,35 @@ describe("names and wake times", () => {
     await updatePartner(ctx, partner.id, { transport: { kind: "manual" } });
     ctx.sql.run("UPDATE partners SET next_poll_at = ? WHERE id = ?", ctx.now().toISOString(), partner.id);
     expect(nextWake(ctx)).toBeNull();
+  });
+});
+
+describe("a server that never answers a send", () => {
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("is given up as unknown, leaves the rest due, and a late write never becomes visible", async () => {
+    const { ctx, queue, remote } = await setup();
+    const stuck = await queue("PO-1");
+    later(ctx, 1);
+    const waiting = await queue("PO-2");
+    remote.state.mode = "hang";
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const turn = () => new Promise((resolve) => setImmediate(resolve));
+    const flushing = flushOutbound(ctx);
+    while (!remote.state.stalling) await turn(); // opening the credential takes real time
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    expect(await flushing).toEqual({ sent: 0, retried: 0, failed: 0, unknown: 1 });
+    expect(vi.getTimerCount()).toBe(0);
+    expect(getOutbound(ctx, stuck.id)).toMatchObject({ status: "unknown", last_error: expect.stringContaining("did not answer in time") });
+    expect(getOutbound(ctx, waiting.id)).toMatchObject({ status: "queued", attempts: 0 });
+
+    remote.state.mode = "ok";
+    remote.release();
+    for (let i = 0; i < 5; i += 1) await turn();
+    expect([...remote.state.files.keys()]).toEqual([expect.stringMatching(/\.partial$/)]);
+    expect([...remote.state.files.keys()].filter((name) => !name.endsWith(".partial"))).toEqual([]);
+    expect(getOutbound(ctx, stuck.id).status).toBe("unknown");
+    expect(await flushOutbound(ctx)).toMatchObject({ sent: 1 });
+    expect(getOutbound(ctx, waiting.id).status).toBe("sent");
   });
 });
