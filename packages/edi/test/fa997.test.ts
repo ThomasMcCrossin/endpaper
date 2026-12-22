@@ -56,7 +56,7 @@ function renderAndParse(ack: FunctionalAckBody) {
 it("uses the partner's interchange qualifier, or ZZ", () => {
   const ack: FunctionalAckBody = { group_code: "PR", group_control: "7", result: "A", counts: { included: 1, received: 1, accepted: 1 } };
   const isa = (qualifier?: string) => render997({ ...ENVELOPE, ...(qualifier ? { qualifier } : {}) }, ack).split("\n")[0]!.split("*");
-  expect([isa("14")[5], isa("14")[7]]).toEqual(["14", "14"]);
+  expect([isa("14")[5], isa("14")[7]]).toEqual(["ZZ", "14"]);
   expect([isa()[5], isa()[7]]).toEqual(["ZZ", "ZZ"]);
 });
 

@@ -4,7 +4,10 @@
 // character offset IS a byte offset) and never normalizes what it was given: every segment carries
 // its exact start/end so a transaction can be located in, and re-hashed from, the original file.
 // It reports every framing fault as a finding instead of guessing; a file with any error finding is
-// not a document anyone may act on.
+// not a document anyone may act on. Whitespace between segments is skipped, as is NUL or 0x1A
+// filler after the last IEA (with a warning). A transaction with no SE is closed where the next ST
+// or GE begins, so its siblings are still read. Findings are capped at MAX_X12_FINDINGS, plus one
+// TOO_MANY_ISSUES error that ends the reading.
 //
 // The writer emits exactly one interchange with one functional group (the profile refuses more than
 // one GS/GE loop, error 8999), ASCII only, and refuses any data element that would carry a delimiter
@@ -13,6 +16,8 @@
 export const MAX_X12_BYTES = 8_000_000; // maximum inbound X12 interchange size
 export const MAX_X12_SEGMENTS = 200_000;
 export const MAX_X12_SEGMENT_BYTES = 4_096;
+export const MAX_X12_FINDINGS = 1_000;
+export const MAX_FINDING_TEXT = 300; // a message may quote an element, which can be 4 KB
 export const ISA_LENGTH = 106; // including its terminator
 
 export interface X12Delimiters {
@@ -40,7 +45,7 @@ export interface X12Segment {
 export interface X12Transaction {
   st01: string;
   st02: string;
-  /** ST through SE inclusive. */
+  /** ST through SE inclusive; a transaction with no SE ends before the ST or GE that follows it. */
   segments: X12Segment[];
   start: number;
   end: number;
@@ -106,10 +111,20 @@ const ISA_WIDTHS = [2, 10, 2, 10, 2, 15, 2, 15, 6, 4, 1, 5, 9, 1, 1, 1];
 export function parseX12(input: string | Uint8Array): X12ParseResult {
   const text = typeof input === "string" ? input : bytesToLatin1(input);
   const findings: X12Finding[] = [];
-  const err = (code: string, message: string, offset: number | null) => findings.push({ severity: "error", code, message, offset });
-  const warn = (code: string, message: string, offset: number | null) => findings.push({ severity: "warning", code, message, offset });
+  let dropped = false;
+  const add = (finding: X12Finding) => {
+    if (findings.length < MAX_X12_FINDINGS) findings.push({ ...finding, message: finding.message.slice(0, MAX_FINDING_TEXT) });
+    else dropped = true;
+  };
+  const err = (code: string, message: string, offset: number | null) => add({ severity: "error", code, message, offset });
+  const warn = (code: string, message: string, offset: number | null) => add({ severity: "warning", code, message, offset });
   const interchanges: X12Interchange[] = [];
-  const done = () => ({ interchanges, findings, ok: !findings.some((f) => f.severity === "error") });
+  // Once a finding has been dropped, a later group could look sound when it is not. So reading stops
+  // there, the open group is never returned, and the file fails.
+  const done = () => {
+    if (dropped) findings.push(tooManyIssues());
+    return { interchanges, findings, ok: !findings.some((f) => f.severity === "error") };
+  };
 
   if (text.length > MAX_X12_BYTES) { err("TOO_LARGE", `File exceeds ${MAX_X12_BYTES} bytes.`, null); return done(); }
   if (/[^\x00-\xff]/.test(text)) { err("NOT_BYTES", "Input must be bytes (latin1), not decoded Unicode.", null); return done(); }
@@ -120,6 +135,7 @@ export function parseX12(input: string | Uint8Array): X12ParseResult {
   let segmentCount = 0;
 
   while (pos < text.length) {
+    if (dropped) return done();
     if (text.slice(pos, pos + 3) !== "ISA") { err("NO_ISA", "Expected an ISA segment.", pos); return done(); }
     if (text.length < pos + ISA_LENGTH) { err("SHORT_ISA", "The ISA segment does not have 106 characters.", pos); return done(); }
     const element = text[pos + 3];
@@ -143,7 +159,7 @@ export function parseX12(input: string | Uint8Array): X12ParseResult {
       isa09: isa[9], isa10: isa[10], isa11: isa[11], isa12: isa[12], isa13: isa[13], usage: isa[15], groups: [], start: pos, end: pos + ISA_LENGTH,
     };
     interchanges.push(ic);
-    pos = skipSuffix(text, pos + ISA_LENGTH, segment);
+    pos = skipWhitespace(text, pos + ISA_LENGTH);
 
     let group: X12Group | null = null;
     let tx: X12Transaction | null = null;
@@ -152,6 +168,7 @@ export function parseX12(input: string | Uint8Array): X12ParseResult {
     let transactionControls = new Set<string>();
     let closed = false;
     while (pos < text.length && !closed) {
+      if (dropped) return done();
       const term = text.indexOf(segment, pos);
       if (term < 0) { err("UNTERMINATED", "The last segment has no terminator.", pos); return done(); }
       if (term - pos > MAX_X12_SEGMENT_BYTES) { err("SEGMENT_TOO_LONG", "A segment exceeds 4096 bytes.", pos); return done(); }
@@ -160,9 +177,14 @@ export function parseX12(input: string | Uint8Array): X12ParseResult {
       const parts = raw.split(element);
       const seg: X12Segment = { id: parts[0], elements: parts.slice(1), start: pos, end: term + 1 };
       if (!/^[A-Z][A-Z0-9]{1,2}$/.test(seg.id)) { err("BAD_SEGMENT_ID", `Unreadable segment id '${seg.id.slice(0, 10)}'.`, pos); return done(); }
-      pos = skipSuffix(text, term + 1, segment);
+      pos = skipWhitespace(text, term + 1);
       const e = (n: number) => seg.elements[n - 1] ?? "";
 
+      if (tx && (seg.id === "ST" || seg.id === "GE")) {
+        err("MISSING_SE", `Transaction ${tx.st02} has no SE trailer before the next ${seg.id} segment.`, tx.start);
+        tx.end = seg.start;
+        tx = null;
+      }
       if (tx) {
         tx.segments.push(seg);
         if (seg.id === "SE") {
@@ -170,7 +192,7 @@ export function parseX12(input: string | Uint8Array): X12ParseResult {
           if (e(2) !== tx.st02) err("SE02", `SE02 '${e(2)}' does not match ST02 '${tx.st02}'.`, seg.start);
           if (Number(e(1)) !== tx.segments.length || !/^\d+$/.test(e(1))) err("SE01", `SE01 says ${e(1)} segments; the transaction has ${tx.segments.length}.`, seg.start);
           tx = null;
-        } else if (["ST", "GS", "GE", "ISA", "IEA"].includes(seg.id)) {
+        } else if (["GS", "ISA", "IEA"].includes(seg.id)) {
           err("UNCLOSED_ST", `${seg.id} inside an open transaction ${tx.st02}.`, seg.start); return done();
         }
         continue;
@@ -197,6 +219,7 @@ export function parseX12(input: string | Uint8Array): X12ParseResult {
           if (Number(e(1)) !== group.transactions.length || !/^\d+$/.test(e(1))) err("GE01", `GE01 says ${e(1)} transactions; the group has ${group.transactions.length}.`, seg.start);
           group.ge01 = e(1);
           group.end = seg.end;
+          if (dropped) return done();
           ic.groups.push(group);
           groupControls.add(group.gs06);
           group = null;
@@ -215,6 +238,10 @@ export function parseX12(input: string | Uint8Array): X12ParseResult {
     if (!closed) { err("NO_IEA", "The interchange has no IEA.", ic.start); return done(); }
     if (!ic.groups.length) err("NO_GS", "The interchange contains no functional group.", ic.start);
     pos = skipWhitespace(text, pos);
+    if (isFiller(text, pos)) {
+      warn("TRAILING_BYTES", "Filler bytes (NUL or end-of-file marks) after the last interchange were ignored.", pos);
+      break;
+    }
   }
   return done();
 }
@@ -224,12 +251,15 @@ function skipWhitespace(text: string, pos: number): number {
   return pos;
 }
 
-// A CR and/or LF after a non-newline terminator is line wrapping, not data.
-function skipSuffix(text: string, pos: number, terminator: string): number {
-  if (terminator === "\n") return pos;
-  if (text[pos] === "\r") pos++;
-  if (text[pos] === "\n") pos++;
-  return pos;
+/** Whether everything from a NUL or 0x1A at `pos` to the end is filler and whitespace. */
+function isFiller(text: string, pos: number): boolean {
+  const first = text.charAt(pos);
+  return (first === "\0" || first === "\x1a") && /^[\x00\x1a\t\n\r ]*$/.test(text.slice(pos));
+}
+
+/** The error that ends a list of findings cut off at MAX_X12_FINDINGS. */
+export function tooManyIssues(): X12Finding {
+  return { severity: "error", code: "TOO_MANY_ISSUES", message: `The file has more than ${MAX_X12_FINDINGS} problems. Checking stopped; ask the sender for a corrected file.`, offset: null };
 }
 
 /** The exact bytes of one transaction (ST..SE) as they appear in the file. */
@@ -245,7 +275,9 @@ export const PUBNET_DELIMITERS: X12Delimiters = { element: "*", component: ">", 
 export interface X12EnvelopeInput {
   sender_id: string; // sender mailbox, e.g. S1000012
   receiver_id: string; // receiver mailbox, e.g. S2000024
-  qualifier?: string; // ISA05/ISA07 qualifier, typically ZZ
+  sender_qualifier?: string; // ISA05, default ZZ
+  receiver_qualifier?: string; // ISA07, default ZZ
+  qualifier?: string; // another name for receiver_qualifier, which wins if both are given
   isa13: number;
   gs06: number;
   usage: "P" | "T";
@@ -253,7 +285,7 @@ export interface X12EnvelopeInput {
   date: string;
   time: string;
   functional_id: string; // GS01: PO, PR, SH, IN, FA
-  gs_sender?: string; // defaults to the mailbox ids
+  gs_sender?: string; // GS02 and GS03; default to the mailbox ids
   gs_receiver?: string;
   transaction: { st01: string; st02: string; body: string[][] };
   delimiters?: X12Delimiters;
@@ -280,7 +312,6 @@ export function renderX12Group(input: X12GroupInput): string {
   const delimiters = [d.element, d.component, d.segment];
   if (new Set(delimiters).size !== 3 || delimiters.some((c) => !/^[\x00-\xff]$/.test(c) || /[A-Za-z0-9 ]/.test(c)))
     throw new X12RenderError("Delimiters must be three distinct non-alphanumeric bytes other than a space.");
-  const q = input.qualifier ?? "ZZ";
   const check = (v: string, what: string) => {
     if (!/^[\x20-\x7e]*$/.test(v)) throw new X12RenderError(`${what} contains a non-ASCII or control character.`);
     for (const c of [d.element, d.component, d.segment]) if (v.includes(c)) throw new X12RenderError(`${what} contains the delimiter '${c === "\n" ? "\\n" : c}'.`);
@@ -290,9 +321,21 @@ export function renderX12Group(input: X12GroupInput): string {
     if (!/^[A-Z0-9]{2,15}$/.test(v)) throw new X12RenderError(`${what} must be 2–15 upper-case letters or digits.`);
     return v.padEnd(15, " ");
   };
+  const qualifier = (v: string, what: string) => {
+    if (!/^[A-Z0-9]{2}$/.test(v)) throw new X12RenderError(`${what} must be two upper-case letters or digits.`);
+    return v;
+  };
+  // GS02 and GS03 take the X12 basic character set, with no space at either end.
+  const applicationCode = (v: string, what: string) => {
+    if (!/^(?! )[A-Z0-9!"&'()*+,\-./:;?= ]{2,15}(?<! )$/.test(v))
+      throw new X12RenderError(`${what} must be 2–15 characters: upper-case letters, digits, spaces or X12 punctuation.`);
+    return check(v, what);
+  };
+  const isa05 = qualifier(input.sender_qualifier ?? "ZZ", "Sender qualifier");
+  const isa07 = qualifier(input.receiver_qualifier ?? input.qualifier ?? "ZZ", "Receiver qualifier");
   if (!Number.isInteger(input.isa13) || input.isa13 < 1 || input.isa13 > ISA13_MAX) throw new X12RenderError("ISA13 must be 1–999999999.");
   if (!Number.isInteger(input.gs06) || input.gs06 < 1 || input.gs06 > ISA13_MAX) throw new X12RenderError("GS06 must be 1–999999999.");
-  if (!/^\d{8}$/.test(input.date) || !/^\d{4}$/.test(input.time)) throw new X12RenderError("Date is YYYYMMDD and time HHMM.");
+  if (!isX12Date(input.date) || !isX12Time(input.time)) throw new X12RenderError("Date must be a real date as YYYYMMDD and time a 24-hour HHMM.");
   if (!input.transactions.length) throw new X12RenderError("A functional group needs at least one transaction.");
   if (!/^[A-Z]{2}$/.test(input.functional_id)) throw new X12RenderError("Bad GS01 or ST01.");
   const controls = new Set<string>();
@@ -305,7 +348,7 @@ export function renderX12Group(input: X12GroupInput): string {
   }
   const isa13 = String(input.isa13).padStart(9, "0");
   const gs06 = String(input.gs06);
-  const isa = ["ISA", "00", " ".repeat(10), "00", " ".repeat(10), q, id15(input.sender_id, "Sender mailbox"), q, id15(input.receiver_id, "Receiver mailbox"),
+  const isa = ["ISA", "00", " ".repeat(10), "00", " ".repeat(10), isa05, id15(input.sender_id, "Sender mailbox"), isa07, id15(input.receiver_id, "Receiver mailbox"),
     input.date.slice(2), input.time, "U", "00401", isa13, "0", input.usage, d.component].join(d.element) + d.segment;
   if (isa.length !== ISA_LENGTH) throw new X12RenderError("ISA did not render to 106 bytes.");
 
@@ -323,7 +366,8 @@ export function renderX12Group(input: X12GroupInput): string {
   const body = input.transactions.flatMap((tx) => [
     ["ST", tx.st01, tx.st02], ...tx.body, ["SE", String(tx.body.length + 2), tx.st02],
   ]);
-  const gsSender = input.gs_sender ?? input.sender_id, gsReceiver = input.gs_receiver ?? input.receiver_id;
+  const gsSender = input.gs_sender === undefined ? input.sender_id : applicationCode(input.gs_sender, "GS02");
+  const gsReceiver = input.gs_receiver === undefined ? input.receiver_id : applicationCode(input.gs_receiver, "GS03");
   return isa
     + seg(["GS", input.functional_id, gsSender, gsReceiver, input.date, input.time, gs06, "X", "004010"], "GS")
     + body.map((s) => seg(s, s[0] ?? "segment")).join("")

@@ -7,9 +7,10 @@ export function wellFormed(text: string): boolean {
   if (!text.startsWith("ISA") || element === undefined || terminator === undefined) return false;
   const isa = text.slice(0, 105).split(element);
   if (isa.length !== 17) return false;
-  const pieces = text.slice(106).split(terminator).map((p) => (terminator === "\n" ? p : p.replace(/^\r?\n?/, "")));
+  // Whitespace between segments is not data, and where the terminator is whitespace neither is a blank line.
+  const pieces = text.slice(106).split(terminator).map((p) => p.replace(/^[ \t\r\n]+/, ""));
   if (!/^[ \t\r\n]*$/.test(pieces.pop()!)) return false;
-  const rows = pieces.map((p) => p.split(element));
+  const rows = pieces.filter((p) => p !== "" || !/[\t\r\n]/.test(terminator)).map((p) => p.split(element));
   let i = 0, groups = 0;
   const count = (value: string | undefined, n: number) => /^\d+$/.test(value ?? "") && Number(value) === n;
   while (rows[i]?.[0] === "GS") {
