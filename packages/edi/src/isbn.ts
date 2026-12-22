@@ -2,7 +2,8 @@
 const digits = (s: string) => s.replace(/[^0-9Xx]/g, "").toUpperCase();
 
 export function isValidIsbn13(s: string): boolean {
-  if (!/^97[89]\d{10}$/.test(s)) return false;
+  // 979-0 is ISMN (printed music), not ISBN.
+  if (!/^(?:978\d|979[1-9])\d{9}$/.test(s)) return false;
   const sum = [...s].reduce((a, ch, i) => a + Number(ch) * (i % 2 ? 3 : 1), 0);
   return sum % 10 === 0;
 }
@@ -27,7 +28,8 @@ function stripEanAddon(raw: string): string {
   if (compact.length === 18 && allDigits(compact)) return compact.slice(0, 13);
   if (compact.length === 15) {
     if (allDigits(compact) && isValidIsbn13(compact.slice(0, 13))) return compact.slice(0, 13);
-    if (allDigits(compact.slice(10)) && isValidIsbn10(compact.slice(0, 10))) return compact.slice(0, 10);
+    // A damaged 978/979 barcode must not become the ISBN-10 its first ten digits happen to spell.
+    if (!/^97[89]/.test(compact) && allDigits(compact.slice(10)) && isValidIsbn10(compact.slice(0, 10))) return compact.slice(0, 10);
   }
   if (compact.length === 12 && allDigits(compact.slice(10)) && isValidIsbn10(compact.slice(0, 10))) {
     return compact.slice(0, 10);

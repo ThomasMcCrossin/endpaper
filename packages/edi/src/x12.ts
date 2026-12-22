@@ -147,6 +147,9 @@ export function parseX12(input: string | Uint8Array): X12ParseResult {
 
     let group: X12Group | null = null;
     let tx: X12Transaction | null = null;
+    // Sets, not array scans: a file may hold 100,000 groups or transactions.
+    const groupControls = new Set<string>();
+    let transactionControls = new Set<string>();
     let closed = false;
     while (pos < text.length && !closed) {
       const term = text.indexOf(segment, pos);
@@ -177,13 +180,15 @@ export function parseX12(input: string | Uint8Array): X12ParseResult {
           if (group) { err("UNCLOSED_GS", "GS inside an open group.", seg.start); return done(); }
           group = { gs01: e(1), gs02: e(2), gs03: e(3), gs04: e(4), gs05: e(5), gs06: e(6), gs07: e(7), gs08: e(8), ge01: "", transactions: [], start: seg.start, end: seg.end };
           if (!/^\d{1,9}$/.test(group.gs06)) err("GS06", "GS06 must be 1–9 digits.", seg.start);
-          if (ic.groups.some((g) => g.gs06 === group!.gs06)) err("DUPLICATE_GS06", `Group control ${group.gs06} repeats in one interchange.`, seg.start);
+          if (groupControls.has(group.gs06)) err("DUPLICATE_GS06", `Group control ${group.gs06} repeats in one interchange.`, seg.start);
+          transactionControls = new Set();
           break;
         case "ST":
           if (!group) { err("ST_OUTSIDE_GS", "ST outside a functional group.", seg.start); return done(); }
           tx = { st01: e(1), st02: e(2), segments: [seg], start: seg.start, end: seg.end };
           if (!/^\d{4,9}$/.test(tx.st02)) err("ST02", "ST02 must be 4–9 digits.", seg.start);
-          if (group.transactions.some((t) => t.st02 === tx!.st02)) err("DUPLICATE_ST02", `Transaction control ${tx.st02} repeats in one group.`, seg.start);
+          if (transactionControls.has(tx.st02)) err("DUPLICATE_ST02", `Transaction control ${tx.st02} repeats in one group.`, seg.start);
+          transactionControls.add(tx.st02);
           group.transactions.push(tx);
           break;
         case "GE":
@@ -193,6 +198,7 @@ export function parseX12(input: string | Uint8Array): X12ParseResult {
           group.ge01 = e(1);
           group.end = seg.end;
           ic.groups.push(group);
+          groupControls.add(group.gs06);
           group = null;
           break;
         case "IEA":
@@ -258,6 +264,7 @@ export class X12RenderError extends Error {
 }
 
 const ISA13_MAX = 999_999_999;
+const ENVELOPE_SEGMENTS = new Set(["ISA", "GS", "ST", "SE", "GE", "IEA"]);
 
 /** Render one interchange holding one functional group with one transaction set. */
 export function renderX12({ transaction, ...envelope }: X12EnvelopeInput): string {
@@ -270,6 +277,9 @@ export type X12GroupInput = Omit<X12EnvelopeInput, "transaction"> & { transactio
 /** Render one interchange holding one functional group with every given transaction set, in order. */
 export function renderX12Group(input: X12GroupInput): string {
   const d = input.delimiters ?? PUBNET_DELIMITERS;
+  const delimiters = [d.element, d.component, d.segment];
+  if (new Set(delimiters).size !== 3 || delimiters.some((c) => !/^[\x00-\xff]$/.test(c) || /[A-Za-z0-9 ]/.test(c)))
+    throw new X12RenderError("Delimiters must be three distinct non-alphanumeric bytes other than a space.");
   const q = input.qualifier ?? "ZZ";
   const check = (v: string, what: string) => {
     if (!/^[\x20-\x7e]*$/.test(v)) throw new X12RenderError(`${what} contains a non-ASCII or control character.`);
@@ -304,8 +314,12 @@ export function renderX12Group(input: X12GroupInput): string {
     while (last > 1 && elements[last - 1] === "") last--; // X12: no trailing empty elements
     const kept = elements.slice(0, last);
     if (!/^[A-Z][A-Z0-9]{1,2}$/.test(kept[0])) throw new X12RenderError(`Bad segment id in ${what}.`);
-    return kept.map((v, i) => check(v, `${kept[0]}${String(i).padStart(2, "0")}`)).join(d.element) + d.segment;
+    const text = kept.map((v, i) => check(v, `${kept[0]}${String(i).padStart(2, "0")}`)).join(d.element);
+    if (text.length > MAX_X12_SEGMENT_BYTES) throw new X12RenderError(`${kept[0]} is longer than ${MAX_X12_SEGMENT_BYTES} bytes.`);
+    return text + d.segment;
   };
+  for (const tx of input.transactions) for (const [id] of tx.body)
+    if (ENVELOPE_SEGMENTS.has(id)) throw new X12RenderError(`${id} is an envelope segment and cannot appear in a transaction body.`);
   const body = input.transactions.flatMap((tx) => [
     ["ST", tx.st01, tx.st02], ...tx.body, ["SE", String(tx.body.length + 2), tx.st02],
   ]);

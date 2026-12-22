@@ -67,6 +67,7 @@ export function parse810(tx: X12Transaction): Edi810 {
   const err = (code: string, message: string, offset: number | null = null) => out.findings.push({ severity: "error", code, message, offset });
   let line: Edi810Line | null = null, sac: Edi810Sac | null = null;
   let big = 0, cur = 0, tds = 0, ctt = 0;
+  const taxCoverage = new Set<string>(), sacCoverage = new Set<string>();
   const decode = (v: string): string => {
     try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Uint8Array.from(v, c => c.charCodeAt(0))); }
     catch { err("ENCODING", "Invalid UTF-8; original bytes require manual handling."); return v; }
@@ -152,14 +153,18 @@ export function parse810(tx: X12Transaction): Edi810 {
         if (!tds) err("TXI_POSITION", "Tax precedes invoice summary.", seg.start);
         const tax: Edi810Tax = { ordinal: out.taxes.length + 1, sac_ordinal: sac?.ordinal ?? null, elements, type: e(1), amount_cents: explicitCents(e(2)), coverage: sac ? "unresolved_sac_tax" : "invoice_total" };
         if (!["GS", "SP"].includes(tax.type) || tax.amount_cents === null) err("TAX", "Missing/unsupported tax type or exact decimal amount.", seg.start);
-        if (out.taxes.some(t => t.sac_ordinal === tax.sac_ordinal && t.type === tax.type)) err("TAX_REPEATED", "Repeated tax coverage; do not sum duplicate representations.", seg.start);
+        const taxKey = `${tax.sac_ordinal}/${tax.type}`;
+        if (taxCoverage.has(taxKey)) err("TAX_REPEATED", "Repeated tax coverage; do not sum duplicate representations.", seg.start);
+        taxCoverage.add(taxKey);
         out.taxes.push(tax); break;
       }
       case "SAC":
         sac = { ordinal: out.sacs.length + 1, line_ordinal: line?.ordinal ?? null, elements, indicator: e(1), code: e(2), amount_cents: cents(e(5)), treatment: tds && e(1) === "C" && e(2) === "G830" && e(12) === "06" ? "additive_freight" : "unresolved" };
         if (sac.amount_cents === null) err("SAC_AMOUNT", "SAC amount must be implied integer cents.", seg.start);
         if (sac.treatment === "unresolved") err("SAC_TREATMENT", "Allowance/charge/informational treatment needs review; never subtract a discount twice.", seg.start);
-        if (out.sacs.some(s => s.line_ordinal === sac!.line_ordinal && s.code === sac!.code)) err("SAC_REPEATED", "Repeated charge/allowance coverage needs manual resolution.", seg.start);
+        const sacKey = `${sac.line_ordinal}/${sac.code}`;
+        if (sacCoverage.has(sacKey)) err("SAC_REPEATED", "Repeated charge/allowance coverage needs manual resolution.", seg.start);
+        sacCoverage.add(sacKey);
         out.sacs.push(sac); break;
       case "CAD": if (!tds) err("CAD_POSITION", "Carrier outside summary.", seg.start); sac = null; out.carriers.push(elements); break;
       case "ISS": if (!tds) err("ISS_POSITION", "Shipping total outside summary.", seg.start); sac = null; out.shipment_totals.push(elements); break;
@@ -173,7 +178,8 @@ export function parse810(tx: X12Transaction): Edi810 {
   if (big !== 1 || cur !== 1 || tds !== 1 || ctt !== 1 || !out.lines.length) err("REQUIRED", "BIG, CUR, lines, TDS and CTT are required.");
   for (const role of ["BT", "ST", "VN"]) if (!out.parties[role]) err("PARTY_MISSING", `Missing ${role}.`);
   if (!out.taxes.some(t => t.coverage === "invoice_total" && t.type === "GS")) err("TAX_MISSING", "No stated invoice GST/HST; no zero or retail-tax default is inferred.");
-  for (const s of out.sacs) if (s.code === "G830" && !out.taxes.some(t => t.sac_ordinal === s.ordinal && t.type === "GS")) err("FREIGHT_TAX_MISSING", "Freight SAC needs its own stated tax evidence.");
+  const gstSacs = new Set(out.taxes.filter(t => t.type === "GS").map(t => t.sac_ordinal));
+  for (const s of out.sacs) if (s.code === "G830" && !gstSacs.has(s.ordinal)) err("FREIGHT_TAX_MISSING", "Freight SAC needs its own stated tax evidence.");
   for (const l of out.lines) {
     const ctpNet = l.ctp?.list && l.ctp?.multiplier ? multiply810(l.ctp.list, l.ctp.multiplier) : null;
     if (!ctpNet) err("COST_MISSING", `Line ${l.ordinal}: mandatory CTP price/discount is incomplete.`);
