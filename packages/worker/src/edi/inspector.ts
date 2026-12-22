@@ -112,7 +112,12 @@ export function inspectX12(bytes: Uint8Array, { offset = 0, limit = 200 }: { off
   if (shortened) fileShown.push({ severity: "warning", code: "TEXT_SHORTENED", message: "Some long segments are cut short here (…). Open the original file to see them whole.", offset: null });
 
   // Only what the page touches, plus the first envelope, which names the sender and the separators.
+  let lead: { group: Group; tx: Transaction } | null = null;
   const onPage = new Set<Envelope | Group | Transaction | null>(page.flatMap((slice) => [slice.envelope, slice.group, slice.tx]));
+  // The screen finds a page's separators by the last transaction to start at or before it, so keep that one too.
+  for (const group of page[0]?.envelope?.groups ?? [])
+    for (const tx of group.transactions) if (tx.first_segment <= offset + 1) lead = { group, tx };
+  if (lead) onPage.add(lead.group).add(lead.tx);
   const header = (value: string) => cut(value, MAX_HEADER_BYTES);
 
   return {

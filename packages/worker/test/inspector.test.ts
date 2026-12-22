@@ -151,7 +151,8 @@ describe("inspectX12", () => {
       expect(view.envelopes[0]!.isa13).toBe("000000007");
       for (const envelope of view.envelopes) for (const group of envelope.groups) for (const tx of group.transactions) {
         expect(tx.first_segment).toBeLessThanOrEqual(offset + 4);
-        expect(tx.first_segment + tx.segment_count - 1).toBeGreaterThan(offset);
+        // On the page, or the last one to start before it, which says whose separators the page begins with.
+        if (tx.first_segment + tx.segment_count - 1 <= offset) expect(offset + 1 - tx.first_segment).toBeLessThan(14);
         transactions.set(`${envelope.isa13}/${tx.st02}`, tx);
       }
       expect(view.segment_total).toBe(whole.segment_total);
@@ -163,7 +164,10 @@ describe("inspectX12", () => {
     // A page holding only the last trailers still names their envelope and group.
     const trailers = inspectX12(data, { offset: whole.segment_total - 2, limit: 2 });
     expect(trailers.segments.map((s) => s.id)).toEqual(["GE", "IEA"]);
-    expect(trailers.envelopes.map((e) => [e.isa13, e.groups.map((g) => g.transactions.length)])).toEqual([["000000007", []], ["000000008", [0]]]);
+    expect(trailers.envelopes.map((e) => [e.isa13, e.groups.map((g) => g.transactions.length)])).toEqual([["000000007", []], ["000000008", [1]]]);
+    expect(trailers.envelopes[1]!.groups[0]!.transactions[0]!.st02).toBe("1003");
+    const last = inspectX12(data, { offset: whole.segment_total - 1, limit: 1 });
+    expect(last.envelopes[1]!.groups[0]!.transactions[0]!.first_segment - 2).toBeLessThanOrEqual(last.segments[0]!.index);
   });
 
   it("stays under 2 MB whatever the elements and headers hold", () => {
