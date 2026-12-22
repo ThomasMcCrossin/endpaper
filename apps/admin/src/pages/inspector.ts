@@ -39,8 +39,9 @@ function rawSegments({ envelopes, segments }: InspectorView): string {
   }).join("\n");
 }
 
-/** `offset` counts segments skipped, so segment number N starts the page at offset N - 1. */
-export function inspector(view: InspectorView, basePath: string): SafeHtml {
+/** A null view is a file nobody may take out yet. `offset` counts segments skipped, so segment number N starts the page at offset N - 1. */
+export function inspector(view: InspectorView | null, basePath: string): SafeHtml {
+  if (!view) return html`<p>Data was restored, so files for suppliers cannot be opened or downloaded until the owner releases the hold.</p>`;
   const shown = new Set(view.segments.map((s) => s.index));
   const jump = (first: number) => (shown.has(first) ? `#seg-${first}` : `${basePath}?offset=${Math.max(0, first - 1)}#seg-${first}`);
   // Going back by what is shown can overlap on a short last page but never skips a segment.

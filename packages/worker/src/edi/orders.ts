@@ -45,9 +45,15 @@ const orderSchema = z.object({
 type OrderInput = z.output<typeof orderSchema>;
 // Only a new order may leave its number out: one is chosen when it is saved.
 const newOrderSchema = orderSchema.extend({ po_number: z.string({ error: "Enter a PO number." }).trim().default("") });
-const LAST_PO = "orders.last_po_number";
+export const LAST_PO = "orders.last_po_number";
 /** Marks a number whose order was deleted or renumbered. The supplier may have seen it, so it is not handed out again. */
 export const retiredPo = (number: string): string => `orders.retired_po:${number}`;
+
+/**
+ * Holds the number of a restored draft that went into a file the backup does not have. A new number says
+ * the supplier was asked, so the order may go.
+ */
+export const preparedBefore = (orderId: string): string => `orders.prepared_before:${orderId}`;
 
 /** The last number used, counted on by one with its prefix and zero padding kept. Takes nothing. */
 export function nextPoNumber(ctx: TenantContext, maxLength = 22): string {

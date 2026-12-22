@@ -7,7 +7,7 @@ import {
 } from "../src/edi/inbound.ts";
 import { createOrder, getOrder } from "../src/edi/orders.ts";
 import { flushOutbound, freezeOrders, getOutbound, queueAck, releaseOutbound } from "../src/edi/outbound.ts";
-import { activatePartner, confirmSan, createPartner } from "../src/edi/partners.ts";
+import { activatePartner, confirmSan, createPartner, updatePartner } from "../src/edi/partners.ts";
 import { listInvoices, listShipments } from "../src/edi/receiving.ts";
 import { recomputeOrder } from "../src/edi/reconcile.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
@@ -110,7 +110,10 @@ describe("the practice partner from order to invoice", () => {
   it("refuses to check a partner whose files are moved by hand", async () => {
     const ctx = tenant();
     const p = await partner(ctx);
+    ctx.sql.run("UPDATE partners SET next_poll_at = ? WHERE id = ?", ctx.now().toISOString(), p.id);
     await expect(pollPartner(ctx, p.id)).rejects.toMatchObject({ code: "manual_partner" });
+    // Or the alarm would come straight back for it.
+    expect(duePolls(ctx)).toEqual([]);
   });
 });
 
@@ -421,5 +424,19 @@ describe("which partner a file belongs to", () => {
     expect(await reply("PO-2", "P", sandbox.id)).toMatchObject({ status: "processed", partner_id: sandbox.id });
     expect(await reply("PO-3", "T")).toMatchObject({ status: "processed", partner_id: sandbox.id });
     expect(await reply("PO-4", "T", production.id)).toMatchObject({ status: "held", hold_reason: expect.stringContaining("not the partner") });
+  });
+
+  it("stops checks for a supplier changed to files by hand, and starts them again when it is changed back", async () => {
+    const ctx = tenant();
+    const p = await partner(ctx);
+    const next = () => ctx.sql.get<{ next_poll_at: string | null }>("SELECT next_poll_at FROM partners WHERE id = ?", p.id)!.next_poll_at;
+    await updatePartner(ctx, p.id, { transport: { kind: "virtual" }, poll_minutes: 15 });
+    expect(next()).not.toBeNull();
+    await updatePartner(ctx, p.id, { transport: { kind: "manual" } });
+    expect(next()).toBeNull();
+    activatePartner(ctx, p.id);
+    expect(next()).toBeNull();
+    await updatePartner(ctx, p.id, { transport: { kind: "virtual" } });
+    expect(next()).not.toBeNull();
   });
 });

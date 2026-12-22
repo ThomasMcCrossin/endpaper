@@ -190,8 +190,17 @@ describe("staff and backups in the Workers runtime", () => {
     ok(await as("Alex").post("/admin/backup/restore?confirm=Northern%20Leaf%20Books", text));
     for (const reply of [
       await as("Kim").post(`/edi/outbound/${frozen.id}/release`), await as("Kim").post(`/edi/outbound/${released.id}/delivered`),
-      await as("Robin").get(`/edi/files/${released.file_id}/raw`), await store.get(`/edi/files/${frozen.file_id}/raw`),
+      await as("Robin").get(`/edi/files/${released.file_id}/raw`), await store.get(`/edi/files/${frozen.file_id}/raw`), await as("Robin").get(`/edi/files/${released.file_id}/inspect`),
     ]) expect([reply.status, reply.body.error.code]).toEqual([409, "restore_hold"]);
+    const browser = new Browser(app, store.origin);
+    await browser.visit("/admin/login");
+    await browser.submit("/admin/login", { key: store.owner_key });
+    for (const path of [`/admin/edi/outbound/${released.id}`, `/admin/edi/files/${released.file_id}`]) {
+      await browser.visit(path);
+      expect(browser.status).toBe(200);
+      expect(browser.html).toContain("until the owner releases the hold");
+      expect(browser.html).not.toMatch(/raw-text|Download raw file|<code>BEG</);
+    }
     ok(await store.post("/edi/restore-hold/release", { last_control_numbers: { [partner]: 0, [byHand]: 2 } }));
     for (const { id } of [frozen, released]) expect(ok(await store.get(`/edi/outbound/${id}`)).status).toBe("unknown");
     // A hold only the owner can release is the owner's to place.

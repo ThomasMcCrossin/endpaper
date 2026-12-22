@@ -9,7 +9,7 @@ import { type TenantContext, nowIso } from "../context.ts";
 import { cursorId, groupCounter, isaCounter, type PageRequest, pageLimit, putBytes, readBytes, readSetting, sha256, takeNumbers, toPage } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { getSendHold, restoresSettled } from "./holds.ts";
-import { edi850Order, orderLines, readOrderRow } from "./orders.ts";
+import { edi850Order, orderLines, preparedBefore, readOrderRow } from "./orders.ts";
 import { getPartner, parseInput, storeIdentity } from "./partners.ts";
 import { NotSentError, openTransport } from "./transports.ts";
 
@@ -149,6 +149,8 @@ function draftsOf(ctx: TenantContext, partnerId: string, ids: string[]) {
     const order = readOrderRow(ctx, id);
     if (order.partner_id !== partnerId) throw conflict("wrong_partner", `PO ${order.po_number} is for another trading partner.`);
     if (order.status !== "draft") throw conflict("order_not_draft", `PO ${order.po_number} has already been prepared for sending.`);
+    if (readSetting(ctx.sql, preparedBefore(id)) === order.po_number)
+      throw conflict("prepared_before_restore", `PO ${order.po_number} was prepared for sending before data was restored, so the supplier may have it. Ask them. If they have it, delete this draft. If not, give it a new PO number, then send it.`);
     return order;
   });
 }
@@ -473,7 +475,8 @@ export async function flushOutbound(ctx: TenantContext, limit = 10): Promise<Flu
     const row = claim(ctx);
     if (!row) break;
     // However long it takes, a restore waits for it: a file that arrives afterwards would be unknown here.
-    const job = `send:${row.id}`;
+    // Each send has its own name, since a file given up as unknown can be sent again while the first try still runs.
+    const job = ctx.id("send");
     ctx.running.add(job);
     try {
       let outcome: { error: unknown } | null = null;

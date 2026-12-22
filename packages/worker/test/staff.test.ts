@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { authenticate, hashKey, hasRole, requireRole, setOwnerKeyHash, signIn } from "../src/auth.ts";
 import { type Actor, OWNER, type TenantContext } from "../src/context.ts";
 import { createStaff, getStaff, listStaff, resetStaffKey, setStaffActive, updateStaff } from "../src/staff.ts";
+import { createVault, hasCredential, sealCredential } from "../src/vault.ts";
 import { testTenant } from "./support/tenant.ts";
 
 const ownerKey = `epk_${"a".repeat(43)}`;
@@ -112,6 +113,15 @@ describe("staff accounts", () => {
     expect(() => updateStaff(self, staff.id, { role: "manager" })).toThrow("your own role");
     expect(updateStaff(self, staff.id, { name: "Robin E.", role: "owner" }).name).toBe("Robin E.");
     expect(listStaff(self)[0]).toMatchObject({ active: true, role: "owner" });
+  });
+
+  it("does not store a password from someone whose access has ended", async () => {
+    const ctx = testTenant({ vault: await createVault(btoa("k".repeat(32)), "tenant_test") });
+    let signedIn = true;
+    const store = await sealCredential({ ...ctx, current: () => (signedIn ? ctx.actor : null) }, "partner:a", "example");
+    signedIn = false;
+    expect(store).toThrow(expect.objectContaining({ status: 401 }));
+    expect(hasCredential(ctx, "partner:a")).toBe(false);
   });
 
   it("stops a change already under way when access is taken away", async () => {

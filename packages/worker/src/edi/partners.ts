@@ -228,8 +228,8 @@ export async function updatePartner(ctx: TenantContext, id: string, input: unkno
     if (row.status !== "active") return;
     // A live partner may not go on sending to a SAN nobody has confirmed.
     if (next.environment === "production" && (sanChanged || !row.san_confirmed_at)) pausePartner(ctx, id);
-    else if (next.poll_minutes !== row.poll_minutes)
-      ctx.sql.run("UPDATE partners SET next_poll_at = ? WHERE id = ?", next.poll_minutes === null ? null : at, id);
+    else if (next.poll_minutes === null || next.transport.kind === "manual") ctx.sql.run("UPDATE partners SET next_poll_at = NULL WHERE id = ?", id);
+    else if (next.poll_minutes !== row.poll_minutes || row.next_poll_at === null) ctx.sql.run("UPDATE partners SET next_poll_at = ? WHERE id = ?", at, id);
   });
   return getPartner(ctx, id);
 }
@@ -251,7 +251,7 @@ export function activatePartner(ctx: TenantContext, id: string): Partner {
     const at = nowIso(ctx);
     ctx.sql.run(
       "UPDATE partners SET status = 'active', next_poll_at = ?, updated_at = ? WHERE id = ?",
-      partner.poll_minutes === null ? null : at, at, id,
+      partner.poll_minutes === null || partner.transport.kind === "manual" ? null : at, at, id,
     );
     ctx.sql.run("UPDATE outbound SET next_attempt_at = ? WHERE status = 'queued' AND partner_id = ?", at, id);
   });

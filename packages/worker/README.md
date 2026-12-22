@@ -100,7 +100,7 @@ curl "https://books.example.com/api/admin/backup/restore?confirm=Northern%20Leaf
 - Restoring replaces everything in the store, so `confirm` must be the store's name. The admin page takes files up to 20 MB.
 - The file is checked before anything changes, and it is all restored or none of it is. A backup from an older version is brought up to date; one from a newer version is refused.
 - All sending stops in the same step. See [After restoring a backup](#after-restoring-a-backup).
-- Current sign-in keys, control numbers, used PO numbers and [filed journals](#books) are kept. So are stored passwords and API keys, except where the backup changes the server or service they are for; enter those again. People found only in the backup come back deactivated, so an old backup never restores access that was taken away.
+- Current sign-in keys, control numbers, used PO numbers and [filed journals](#books) are kept. An order sent since the backup comes back as sent, without its file. Where that is not certain, it comes back as a draft that will not go out until you have asked the supplier and given it a new PO number. So are stored passwords and API keys, except where the backup changes the server or service they are for; enter those again. People found only in the backup come back deactivated, so an old backup never restores access that was taken away.
 - In a new store, enter supplier passwords and API keys again and issue new staff keys.
 
 To keep copies automatically, subclass the store object and say where they go. A store in use is copied about once a day, and an idle one not at all. Without this, no copies are kept.
@@ -179,7 +179,7 @@ export { TenantRegistry };
 export default worker;
 ```
 
-Until then, an SFTP supplier's files stay queued and say why. Store owners choose the server address, so the connector must refuse private network addresses.
+Until then, an SFTP supplier's files stay queued and say why. Store owners choose the server address, so the connector must refuse private network addresses. It must also give up on a server that stops answering: a restore waits for every send to finish.
 
 ## Importing a catalogue
 

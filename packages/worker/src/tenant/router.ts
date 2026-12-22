@@ -49,14 +49,18 @@ function orderFilter(url: URL) {
 }
 /** Orders still to hand over, unless everything is asked for. */
 const shopFilter = (url: URL): Parameters<typeof listShopOrders>[1] => ({ ...(url.searchParams.has("all") ? {} : { status: "open" as const }), ...paging(url) });
+/** A file moved by hand can be taken from any of these pages, and after a restore the supplier may already have it. */
+const heldBack = (ctx: TenantContext, fileId: string): boolean =>
+  getSendHold(ctx)?.reason === "restore" && getFile(ctx, fileId).direction === "outbound";
+function requireReadable(ctx: TenantContext, fileId: string): void {
+  if (heldBack(ctx, fileId)) throw conflict("restore_hold", "Data was restored, so files for suppliers cannot be opened or downloaded until the owner releases the hold.");
+}
 function inspect(ctx: TenantContext, fileId: string, url: URL) {
   const read = (name: string, fallback: number) => { const v = url.searchParams.get(name); return v && /^\d{1,7}$/.test(v) ? Number(v) : fallback; };
   return inspectX12(fileBytes(ctx, fileId).bytes, { offset: read("offset", 0), limit: Math.min(500, Math.max(1, read("limit", 200))) });
 }
 function rawFile(ctx: TenantContext, fileId: string): Response {
-  // A file moved by hand leaves here, and after a restore the supplier may already have it.
-  if (getSendHold(ctx)?.reason === "restore" && getFile(ctx, fileId).direction === "outbound")
-    throw conflict("restore_hold", "Data was restored, so files for suppliers cannot be downloaded until the owner releases the hold.");
+  requireReadable(ctx, fileId);
   const { filename, bytes } = fileBytes(ctx, fileId);
   const name = filename.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "interchange.edi";
   return new Response(bytes as Uint8Array<ArrayBuffer>, { headers: { "content-type": "application/octet-stream", "content-disposition": `attachment; filename="${name}"` } });
@@ -103,7 +107,7 @@ const READS: readonly Row<Reader>[] = [
   ["/edi/inbound", (ctx, _params, url) => listFiles(ctx, { direction: "inbound", ...paging(url) }), "associate"],
   ["/edi/files/:id", (ctx, { id }) => getFile(ctx, id!), "associate"],
   ["/edi/files/:id/raw", (ctx, { id }) => rawFile(ctx, id!), "associate"],
-  ["/edi/files/:id/inspect", (ctx, { id }, url) => inspect(ctx, id!, url), "associate"],
+  ["/edi/files/:id/inspect", (ctx, { id }, url) => { requireReadable(ctx, id!); return inspect(ctx, id!, url); }, "associate"],
   ["/edi/shipments", (ctx, _params, url) => listShipments(ctx, paging(url)), "associate"],
   ["/edi/shipments/:id", (ctx, { id }) => getShipment(ctx, id!), "associate"],
   ["/edi/sscc/:sscc", (ctx, { sscc }) => ({ items: findBySscc(ctx, sscc!) }), "associate"],
@@ -153,9 +157,9 @@ const SCREENS: readonly Row<Screen>[] = [
   ["/edi/orders/:id", (ctx, shell, { id }) => orderPage(shell, getOrder(ctx, id!)), "associate"],
   ["/edi/orders/:id/edit", (ctx, shell, { id }, _url, form) => orderFormPage(shell, { order: getOrder(ctx, id!), partners: listPartners(ctx), form }), "associate"],
   ["/edi/outbound", (ctx, shell, _params, url) => outboundPage(shell, listOutbound(ctx, paging(url))), "associate"],
-  ["/edi/outbound/:id", (ctx, shell, { id }, url) => { const row = getOutbound(ctx, id!); return outboundDetailPage(shell, row, inspect(ctx, row.file_id, url)); }, "associate"],
+  ["/edi/outbound/:id", (ctx, shell, { id }, url) => { const row = getOutbound(ctx, id!); return outboundDetailPage(shell, row, heldBack(ctx, row.file_id) ? null : inspect(ctx, row.file_id, url)); }, "associate"],
   ["/edi/inbound", (ctx, shell, _params, url) => inboundPage(shell, listFiles(ctx, { direction: "inbound", ...paging(url) })), "associate"],
-  ["/edi/files/:id", (ctx, shell, { id }, url) => filePage(shell, getFile(ctx, id!), inspect(ctx, id!, url)), "associate"],
+  ["/edi/files/:id", (ctx, shell, { id }, url) => filePage(shell, getFile(ctx, id!), heldBack(ctx, id!) ? null : inspect(ctx, id!, url)), "associate"],
   ["/edi/files/:id/raw", (ctx, _shell, { id }) => rawFile(ctx, id!), "associate"],
   ["/edi/shipments", (ctx, shell, _params, url) => shipmentsPage(shell, listShipments(ctx, paging(url))), "associate"],
   ["/edi/shipments/:id", (ctx, shell, { id }) => shipmentPage(shell, getShipment(ctx, id!)), "associate"],

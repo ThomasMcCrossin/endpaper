@@ -438,7 +438,7 @@ describe("public pages", () => {
   it("gives the error page's fixed text in both languages", () => {
     const page = errorPage({ status: 404, title: "Page not found", message: "Gone.", store_name: "Northern Leaf Books" });
     expect(page).toContain('<span lang="fr-CA">Erreur 404</span>');
-    expect(page).toContain('<span lang="en-CA">Back to the overview</span> · <span lang="fr-CA">Retour');
+    expect(page).toContain('<span lang="en-CA">Back to the start page</span> · <span lang="fr-CA">Retour');
   });
 });
 

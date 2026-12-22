@@ -8,9 +8,9 @@ import { OWNER } from "../src/context.ts";
 import { MIGRATIONS } from "../src/db/migrations.ts";
 import { deleteSetting, putBytes, raiseCounter, readBytes, readSetting, takeNumbers, writeSetting } from "../src/db/store.ts";
 import { getSendHold, releaseSendHold } from "../src/edi/holds.ts";
-import { createOrder, getOrder } from "../src/edi/orders.ts";
-import { flushOutbound, freezeOrders, getOutbound, releaseOutbound } from "../src/edi/outbound.ts";
-import { activatePartner, createPartner } from "../src/edi/partners.ts";
+import { createOrder, deleteOrder, getOrder, reopenRejected, updateOrder } from "../src/edi/orders.ts";
+import { cancelOutbound, flushOutbound, freezeOrders, getOutbound, releaseOutbound, resolveUnknown } from "../src/edi/outbound.ts";
+import { activatePartner, createPartner, updatePartner } from "../src/edi/partners.ts";
 import { AppError } from "../src/errors.ts";
 import { receiveCount } from "../src/receiving.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
@@ -267,6 +267,127 @@ describe("restore", () => {
     expect(getOutbound(ctx, out.id).status).toBe("sent");
     await restoreBackup(ctx, chunks, { confirm: "Northern Leaf Books" });
     expect(getOutbound(ctx, out.id).status).toBe("queued");
+  });
+
+  describe("orders prepared since the backup", () => {
+    const lines = [{ isbn13: ISBN, qty: 1, unit_price_cents: 2000 }];
+    async function setUp() {
+      const made = await store(), { ctx, partner } = made;
+      await flushOutbound(ctx);
+      const order = (partner_id = partner.id) => createOrder(ctx, { partner_id, lines });
+      const freeze = async (ids: string[], partner_id = partner.id) => (await freezeOrders(ctx, { partner_id, order_ids: ids }))[0]!;
+      const send = async (ids: string[], partner_id = partner.id) => { const out = await freeze(ids, partner_id); releaseOutbound(ctx, out.id); await flushOutbound(ctx); return out; };
+      const restore = async (chunks: Uint8Array[], numbers: Record<string, number> = {}) => {
+        await restoreBackup(ctx, chunks, { confirm: "Northern Leaf Books" });
+        releaseSendHold(ctx, { last_control_numbers: { [partner.id]: 99, ...numbers } });
+      };
+      return { ...made, order, freeze, send, restore };
+    }
+
+    it("brings back as sent what went out, as it was sent", async () => {
+      const { ctx, order, freeze, send, restore } = await setUp();
+      const [draft, again] = [order(), order()];
+      const first = await freeze([again.id]);
+      const { chunks } = await buildBackup(ctx);
+      updateOrder(ctx, draft.id, { lines: [{ ...lines[0], qty: 7 }] });
+      await send([draft.id]);
+      cancelOutbound(ctx, first.id);
+      await send([again.id]);
+      // The second restore starts from orders that have already lost their file.
+      for (let i = 0; i < 2; i += 1) {
+        await restore(chunks);
+        expect(getOrder(ctx, draft.id)).toMatchObject({ status: "sent", outbound_id: null, lines: [{ ordered: 7 }] });
+        expect(getOrder(ctx, again.id)).toMatchObject({ status: "sent", outbound_id: null });
+        expect(getOutbound(ctx, first.id).status).toBe("cancelled");
+        for (const { id } of [draft, again]) await expect(freeze([id])).rejects.toMatchObject({ code: "order_not_draft" });
+      }
+    });
+
+    it("asks before an order goes that was prepared, or sent to a supplier the backup lacks", async () => {
+      const { ctx, order, freeze, send, restore } = await setUp();
+      const [waiting, moved] = [order(), order()];
+      const { chunks } = await buildBackup(ctx);
+      await freeze([waiting.id]);
+      const made = await createPartner(ctx, { name: "Birch Book Distribution", san: "3000001", environment: "sandbox", transport: { kind: "virtual" } });
+      await activatePartner(ctx, made.id);
+      updateOrder(ctx, moved.id, { partner_id: made.id });
+      await send([moved.id], made.id);
+      for (let i = 0; i < 2; i += 1) {
+        await restore(chunks);
+        for (const { id } of [waiting, moved]) await expect(freeze([id])).rejects.toMatchObject({ code: "prepared_before_restore" });
+      }
+      updateOrder(ctx, waiting.id, { po_number: "PO-50" });
+      expect((await freeze([waiting.id])).references).toEqual(["PO-50"]);
+    });
+
+    it("asks before an order goes whose number the backup gives to another", async () => {
+      const { ctx, order, freeze, send, restore } = await setUp();
+      const [a, b] = [order(), order()];
+      const { chunks } = await buildBackup(ctx);
+      deleteOrder(ctx, b.id);
+      updateOrder(ctx, a.id, { po_number: b.po_number });
+      await send([a.id]);
+      await restore(chunks);
+      expect([getOrder(ctx, a.id).po_number, getOrder(ctx, b.id).po_number]).toEqual([a.po_number, b.po_number]);
+      await expect(freeze([a.id])).rejects.toMatchObject({ code: "prepared_before_restore" });
+    });
+
+    it("leaves a file alone when only one of its orders went again", async () => {
+      const { ctx, partner, order, freeze, send, restore } = await setUp();
+      await updatePartner(ctx, partner.id, { supports_multi_st: true });
+      const [x, y] = [order(), order()];
+      const both = await freeze([x.id, y.id]);
+      const { chunks } = await buildBackup(ctx);
+      releaseOutbound(ctx, both.id);
+      await flushOutbound(ctx);
+      ctx.sql.run("UPDATE orders SET status = 'rejected' WHERE id = ?", x.id);
+      reopenRejected(ctx, x.id);
+      await send([x.id]);
+      await restore(chunks);
+      expect(getOutbound(ctx, both.id).status).toBe("unknown");
+      for (const { id } of [x, y]) await expect(freeze([id])).rejects.toMatchObject({ code: "order_not_draft" });
+    });
+
+    it("does not let a rejected order be sent a third time", async () => {
+      const { ctx, order, freeze, send, restore } = await setUp();
+      const { id } = order();
+      await send([id]);
+      ctx.sql.run("UPDATE orders SET status = 'rejected' WHERE id = ?", id);
+      const { chunks } = await buildBackup(ctx);
+      reopenRejected(ctx, id);
+      await send([id]);
+      await restore(chunks);
+      expect(getOrder(ctx, id).status).toBe("sent");
+      await expect(freeze([id])).rejects.toMatchObject({ code: "order_not_draft" });
+    });
+  });
+
+  it("goes on from the backup's last PO number in a new store", async () => {
+    const { ctx, partner } = await store();
+    const lines = [{ isbn13: ISBN, qty: 1, unit_price_cents: 2000 }];
+    createOrder(ctx, { partner_id: partner.id, po_number: "PO-2500", lines });
+    const { chunks } = await buildBackup(ctx);
+    const fresh = testTenant();
+    writeSetting(fresh, "orders.last_po_number", "PO-1001");
+    await restoreBackup(fresh, chunks, confirm);
+    expect(createOrder(fresh, { partner_id: partner.id, lines }).po_number).toBe("PO-2501");
+  });
+
+  it("waits for an earlier try of a file that is being sent again", async () => {
+    const { ctx, out } = await store();
+    const { chunks } = await buildBackup(ctx);
+    const slow = flushOutbound(ctx);
+    ctx.at("2026-12-21T15:06:00.000Z");
+    const [first] = ctx.running;
+    await flushOutbound(ctx);
+    expect(getOutbound(ctx, out.id).status).toBe("unknown");
+    resolveUnknown(ctx, out.id, "resend");
+    const again = flushOutbound(ctx);
+    expect([...ctx.running]).toHaveLength(2);
+    expect(ctx.running.has(first!)).toBe(true);
+    await expect(restoreBackup(ctx, chunks, { confirm: "Northern Leaf Books" })).rejects.toMatchObject({ code: "restore_busy" });
+    await Promise.all([slow, again]);
+    expect(ctx.running.size).toBe(0);
   });
 
   it("never offers a PO number used since the backup", async () => {

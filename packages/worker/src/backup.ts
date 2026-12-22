@@ -7,7 +7,7 @@ import { MIGRATIONS, migrate } from "./db/migrations.ts";
 import type { Sql, SqlRow, SqlValue } from "./db/sql.ts";
 import { deleteSetting, raiseCounter, readSetting, sha256, writeSetting } from "./db/store.ts";
 import { placeSendHold } from "./edi/holds.ts";
-import { retiredPo } from "./edi/orders.ts";
+import { LAST_PO, preparedBefore, retiredPo } from "./edi/orders.ts";
 import { credentialName } from "./edi/partners.ts";
 import { AppError, conflict } from "./errors.ts";
 
@@ -263,6 +263,61 @@ function load(sql: Sql, chunks: Uint8Array[], end: number): void {
   if (more && emptied.size) throw badBackup();
 }
 
+/** The file each order in the backup was put in, or null. */
+function filesOfOrders(chunks: Uint8Array[], end: number): Map<string, string | null> {
+  const files = new Map<string, string | null>();
+  for (const line of lines(chunks, end)) {
+    if (!line.startsWith('["orders",')) continue;
+    const { columns, rows } = parseBatch(line.endsWith(",") ? line.slice(0, -1) : line);
+    const id = columns.indexOf("id"), file = columns.indexOf("outbound_id");
+    if (id < 0 || file < 0) throw badBackup();
+    for (const row of rows) files.set(row[id] as string, row[file] as string | null);
+  }
+  return files;
+}
+
+interface Prepared { order: SqlRow; lines: SqlRow[]; cancelled: string | null }
+
+/** Orders the backup knows, but which have been prepared again since. The supplier may have them already. */
+function preparedSince(sql: Sql, chunks: Uint8Array[], end: number): Prepared[] {
+  const before = filesOfOrders(chunks, end);
+  return sql.all<{ id: string; outbound_id: string | null }>("SELECT id, outbound_id FROM orders WHERE status <> 'draft' /* every row */")
+    .filter(({ id, outbound_id }) => before.has(id) && (before.get(id) === null || before.get(id) !== outbound_id))
+    .map(({ id }) => {
+      const file = before.get(id)!;
+      return {
+        order: sql.get<SqlRow>("SELECT * FROM orders WHERE id = ?", id)!,
+        lines: sql.all("SELECT * FROM order_lines WHERE order_id = ?", id),
+        cancelled: file && sql.get("SELECT 1 FROM outbound WHERE id = ? AND status = 'cancelled'", file) ? file : null,
+      };
+    });
+}
+
+/** Leave none of them as an order that could be sent a second time without anyone asking the supplier. */
+function settlePrepared(ctx: TenantContext, prepared: Prepared[]): void {
+  const { sql } = ctx;
+  for (const { cancelled } of prepared) {
+    if (!cancelled) continue;
+    sql.run("UPDATE outbound SET status = 'cancelled', next_attempt_at = NULL WHERE id = ?", cancelled);
+    sql.run("UPDATE orders SET status = 'draft', outbound_id = NULL, st02 = NULL, ack_result = NULL WHERE outbound_id = ?", cancelled);
+  }
+  for (const { order, lines: orderLines } of prepared) {
+    const restored = sql.get<{ po_number: string; status: string }>("SELECT po_number, status FROM orders WHERE id = ?", order.id!)!;
+    // Still in the file it had: that file is asked about when the hold is released.
+    if (restored.status !== "draft" && restored.status !== "rejected") continue;
+    const known = sql.get("SELECT 1 FROM partners WHERE id = ?", order.partner_id!) && !sql.get("SELECT 1 FROM orders WHERE po_number = ? AND id <> ?", order.po_number!, order.id!);
+    if (order.status === "frozen" || !known) {
+      writeSetting(ctx, preparedBefore(order.id as string), restored.po_number);
+      continue;
+    }
+    sql.run("DELETE FROM order_lines WHERE order_id = ?", order.id!);
+    sql.run("DELETE FROM orders WHERE id = ?", order.id!);
+    // Its file, what the supplier answered and what was counted are not in the backup.
+    put(sql, "orders", { ...order, status: order.status === "rejected" ? "rejected" : "sent", outbound_id: null, st02: null, exceptions: "[]", exception_count: 0, counted: 0 });
+    for (const row of orderLines) put(sql, "order_lines", row);
+  }
+}
+
 /** The schema as it was at `version`. `migrate` finishes it from there. */
 function migrateTo(sql: Sql, version: number): void {
   sql.run("CREATE TABLE schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");
@@ -312,8 +367,9 @@ export async function restoreBackup(ctx: TenantContext, chunks: Uint8Array[], in
     const settings = sql.all(`SELECT * FROM settings WHERE ${EXCLUDED_SETTINGS}`);
     const credentials = sql.all("SELECT * FROM credentials");
     const usesBefore = credentialUses(sql);
-    const numbering = sql.all(`SELECT * FROM settings WHERE key = 'orders.last_po_number' OR key LIKE 'orders.retired_po:%'`);
+    const numbering = sql.all(`SELECT * FROM settings WHERE key = 'orders.last_po_number' OR key LIKE 'orders.retired_po:%' OR key LIKE 'orders.prepared_before:%'`);
     const poNumbers = sql.all<{ po_number: string }>("SELECT po_number FROM orders /* every row */");
+    const prepared = preparedSince(sql, chunks, end);
     const sessions = sql.all("SELECT * FROM sessions /* every row */");
     const filings = sql.all("SELECT * FROM journal_filings /* every row */");
     const notices = sql.all("SELECT * FROM journal_notices /* every row */");
@@ -339,7 +395,11 @@ export async function restoreBackup(ctx: TenantContext, chunks: Uint8Array[], in
     for (const { name: counter, value } of counters) raiseCounter(sql, counter, value);
 
     // Suppliers may have seen every PO number used since the backup, so none is offered again.
-    for (const row of numbering) put(sql, "settings", row, "ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at");
+    // A store that never knew the backup's last number is behind it, so the backup's stands.
+    const last = readSetting<string>(sql, LAST_PO);
+    const behind = last !== null && !poNumbers.some((row) => row.po_number === last) && !numbering.some((row) => row.key === retiredPo(last));
+    for (const row of numbering) if (row.key !== LAST_PO || !behind) put(sql, "settings", row, "ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at");
+    settlePrepared(ctx, prepared);
     for (const { po_number } of poNumbers)
       if (!sql.get("SELECT 1 FROM orders WHERE po_number = ?", po_number)) writeSetting(ctx, retiredPo(po_number), true);
 

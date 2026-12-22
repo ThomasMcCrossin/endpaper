@@ -73,7 +73,7 @@ function controls(o: OutboundInterchange, manages: boolean): SafeHtml | "" {
   }
 }
 
-export function outboundDetailPage(shell: Shell, o: OutboundInterchange, view: InspectorView): string {
+export function outboundDetailPage(shell: Shell, o: OutboundInterchange, view: InspectorView | null): string {
   return layout(shell, `${documentName(o.kind)} to ${o.partner_name}`, [
     pageHead(`${documentName(o.kind)} to ${o.partner_name}`, html`${outboundStatusMark(o.status)} ${environmentMark(o.environment)} ${o.references.join(", ")}`),
     html`<div class="status-block"><p>${EXPLAIN[o.status]}</p>${o.last_error ? html`<p>${mark("bad", "Last problem")} ${o.last_error}</p>` : ""}${controls(o, canSee(shell, "manager"))}</div>`,
@@ -94,7 +94,7 @@ export function outboundDetailPage(shell: Shell, o: OutboundInterchange, view: I
         ["ISA13 / GS06", html`<code>${o.isa13} / ${o.gs06}</code>`],
         ["SHA-256", html`<code class="hash">${o.sha256}</code>`],
       ]),
-      html`<p><a href="${url`/admin/edi/files/${o.file_id}/raw`}">Download raw file</a></p>`,
+      view ? html`<p><a href="${url`/admin/edi/files/${o.file_id}/raw`}">Download raw file</a></p>` : "",
     ]),
     section("Inside the file", inspector(view, url`/admin/edi/outbound/${o.id}`), "wire"),
   ]);

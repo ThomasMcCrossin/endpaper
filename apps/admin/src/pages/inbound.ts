@@ -55,11 +55,11 @@ function obligation(o: AckObligation, manages: boolean) {
   }</div></li>`;
 }
 
-export function filePage(shell: Shell, file: EdiFileDetail, view: InspectorView): string {
+export function filePage(shell: Shell, file: EdiFileDetail, view: InspectorView | null): string {
   const base = url`/admin/edi/files/${file.id}`;
   const manages = canSee(shell, "manager");
   return layout(shell, file.filename, [
-    pageHead(file.filename, html`${fileStatusMark(file.status)} from ${file.partner_name ?? "an unknown sender"}`, html`<a class="button" href="${base}/raw">Download raw file</a>`),
+    pageHead(file.filename, html`${fileStatusMark(file.status)} from ${file.partner_name ?? "an unknown sender"}`, view ? html`<a class="button" href="${base}/raw">Download raw file</a>` : ""),
     file.status === "held"
       ? html`<div class="status-block"><p>${mark("warn", "Held")} ${file.hold_reason ?? "This file needs you before anything in it is used."}</p>
 ${manages ? html`<div class="actions">${action(`${base}/reprocess`, "Read the file again", { tone: "primary" })}${action(`${base}/dismiss`, "Dismiss this file")}</div>` : html`<p>A manager or the owner deals with held files.</p>`}</div>`
