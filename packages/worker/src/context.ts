@@ -1,5 +1,6 @@
 // What every tenant service receives. Built once per request by the Durable Object, and by
 // test/support/tenant.ts in tests.
+import type { Role } from "@endpaper/admin";
 import type { EmailProvider, EmailProviderConfig } from "@endpaper/contracts";
 import type { SftpConnect } from "@endpaper/edi";
 import type { Sql } from "./db/sql.ts";
@@ -11,8 +12,14 @@ export interface SftpIdentity {
   credential: string;
 }
 
+/** Who is making a request. The owner key acts as `OWNER`; everyone else is a row in `staff`. */
+export interface Actor { readonly id: string; readonly name: string; readonly role: Role }
+export const OWNER: Actor = { id: "owner", name: "Owner", role: "owner" };
+
 export interface TenantContext {
   readonly tenant_id: string;
+  /** Null when nobody is signed in: the alarm, the public shop and the operator API. */
+  readonly actor: Actor | null;
   readonly sql: Sql;
   now(): Date;
   /** A unique id that sorts by creation time, e.g. `po_0mbx...`. */

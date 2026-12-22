@@ -52,6 +52,7 @@ export class BusinessDO extends DurableObject<Env> {
     this.vault ??= this.env.CREDENTIAL_KEY ? createVault(this.env.CREDENTIAL_KEY, tenantId) : null;
     return {
       tenant_id: tenantId,
+      actor: null,
       sql: new Sql(this.driver),
       now: () => new Date(),
       id: (prefix) => timeOrderedId(prefix, Date.now()),

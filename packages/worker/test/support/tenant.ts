@@ -3,14 +3,14 @@
 import type { DatabaseSync } from "node:sqlite";
 import type { EmailProvider } from "@endpaper/contracts";
 import type { SftpConnect } from "@endpaper/edi";
-import { type SftpIdentity, type TenantContext, timeOrderedId, type Vault } from "../../src/context.ts";
+import { type Actor, OWNER, type SftpIdentity, type TenantContext, timeOrderedId, type Vault } from "../../src/context.ts";
 import { migrate } from "../../src/db/migrations.ts";
 import { Sql, type SqlDriver, type SqlRow, type SqlValue } from "../../src/db/sql.ts";
 
 const { DatabaseSync: Database } = process.getBuiltinModule("node:sqlite") as { DatabaseSync: typeof DatabaseSync };
 
 /** Bounded by what one store sets up, so reading all of them is fine. */
-const SMALL_TABLES = new Set(["partners", "settings", "credentials", "counters", "schema_version", "json_each", "CONSTANT"]);
+const SMALL_TABLES = new Set(["partners", "staff", "settings", "credentials", "counters", "schema_version", "json_each", "CONSTANT"]);
 
 export class NodeSqlDriver implements SqlDriver {
   readonly db = new Database(":memory:");
@@ -27,6 +27,8 @@ export class NodeSqlDriver implements SqlDriver {
         // An ordered index scan is fine under a LIMIT; without one it reads the whole table.
         // In a full-text index, a MATCH (M) visits only its matches and `=` is one rowid.
         const bounded = (/ USING /.test(detail) && /\bLIMIT\b/i.test(query)) || / VIRTUAL TABLE INDEX \d+:\S*[M=]/.test(detail);
+        // A backup reads everything on purpose, and says so.
+        if (query.includes("/* every row */")) continue;
         if (table && !SMALL_TABLES.has(table) && !bounded) throw new Error(`Full scan: ${detail}\n${query}`);
       }
     }
@@ -55,12 +57,13 @@ export interface TestTenant extends TenantContext {
   at(iso: string): void;
 }
 
-export function testTenant(options: { now?: string; vault?: Vault | null; sftp?: (identity: SftpIdentity) => SftpConnect; fetch?: TenantContext["fetch"]; email?: EmailProvider } = {}): TestTenant {
+export function testTenant(options: { now?: string; actor?: Actor | null; vault?: Vault | null; sftp?: (identity: SftpIdentity) => SftpConnect; fetch?: TenantContext["fetch"]; email?: EmailProvider } = {}): TestTenant {
   const sql = new Sql(new NodeSqlDriver());
   migrate(sql);
   let clock = new Date(options.now ?? "2026-12-21T15:00:00.000Z");
   return {
     tenant_id: "tenant_test",
+    actor: options.actor === undefined ? OWNER : options.actor,
     sql,
     now: () => new Date(clock),
     id: (prefix) => timeOrderedId(prefix, clock.getTime()),
