@@ -4,7 +4,7 @@ import { fulfilmentOr, provinceOr, readCheckout, type CheckoutValues, type Error
 import { escapeHtml, safeUrl } from "./html.ts";
 import { toIsbn13 } from "./isbn.ts";
 import * as catalogue from "./pages/catalogue.ts";
-import { createPage, rootLocale, type Page } from "./pages/context.ts";
+import { createPage, languagePrefix, localePrefix, rootLocale, type Page } from "./pages/context.ts";
 import { layout, type Document } from "./pages/layout.ts";
 import * as shop from "./pages/shop.ts";
 import { cartSnapshot, computeTotals, maxQuantity, orderLines, priceCart, type PricedCart } from "./pricing.ts";
@@ -38,6 +38,12 @@ function reply(
     status,
     headers: { ...SECURITY_HEADERS, "content-type": type, "cache-control": cache, ...extra },
   });
+}
+
+/** The route left after `prefix`, or null when the path is not under it. */
+function underPrefix(path: string, prefix: string): string | null {
+  if (path !== prefix && !path.startsWith(`${prefix}/`)) return null;
+  return path.slice(prefix.length) || "/";
 }
 
 const HTML = "text/html; charset=utf-8";
@@ -417,7 +423,8 @@ export function createStorefront(options: StorefrontOptions): Storefront {
   }
 
   async function robots(request: Request, store: StoreProfile): Promise<Response> {
-    const prefixes = store.locales.length > 1 ? ["", "/fr"] : [""];
+    // Sorted so the unprefixed rules come first, whatever order the store lists its languages in.
+    const prefixes = store.locales.map((locale) => localePrefix(store, locale)).sort();
     const rules = prefixes.flatMap((p) => ["/cart", "/checkout", "/order-received"].map((path) => `Disallow: ${p}${path}`));
     return publicResponse(request, ["User-agent: *", ...rules, `Sitemap: ${store.origin}/sitemap.xml`, ""].join("\n"), TEXT);
   }
@@ -456,11 +463,19 @@ export function createStorefront(options: StorefrontOptions): Storefront {
     const root = rootLocale(store);
     let path = url.pathname;
     let locale: Locale = root;
-    if (store.locales.length > 1 && (path === "/fr" || path.startsWith("/fr/"))) {
-      locale = "fr-CA";
-      path = path.slice(3) || "/";
-    }
     const read = request.method === "GET" || request.method === "HEAD";
+    const other = store.locales.find((l) => l !== root);
+    if (other) {
+      const rest = underPrefix(path, localePrefix(store, other));
+      if (rest !== null) {
+        locale = other;
+        path = rest;
+      }
+      // French pages used to live under /fr even when French came first; keep those links working.
+      const old = root === "fr-CA" && read ? underPrefix(url.pathname, languagePrefix(root)) : null;
+      // One leading slash only: "//host" in a Location header would leave the site.
+      if (old !== null) return redirect(301, `${old.replace(/^\/+/, "/")}${url.search}`);
+    }
     const notAllowed = (allow: string) => reply(405, "Method Not Allowed\n", TEXT, "no-store", { allow });
     const files = await assets(store);
     const page = createPage({

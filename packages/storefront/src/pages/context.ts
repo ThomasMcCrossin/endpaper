@@ -19,25 +19,36 @@ export interface Page {
   href(path: string, locale?: Locale): string;
 }
 
-/** The locale served without a prefix. */
+/** The locale served without a prefix: the store's primary language, if it is offered. */
 export function rootLocale(store: StoreProfile): Locale {
-  return store.locales.includes("en-CA") ? "en-CA" : "fr-CA";
+  if (store.locales.includes(store.default_locale)) return store.default_locale;
+  return store.locales[0] ?? store.default_locale;
+}
+
+/** The prefix a language has whenever it is not the root one. */
+export function languagePrefix(locale: Locale): "/en" | "/fr" {
+  return locale === "fr-CA" ? "/fr" : "/en";
+}
+
+/** What goes in front of a route to serve it in `locale`. */
+export function localePrefix(store: StoreProfile, locale: Locale): string {
+  return locale === rootLocale(store) ? "" : languagePrefix(locale);
 }
 
 export function createPage(
   input: Pick<Page, "store" | "locale" | "now" | "route" | "url" | "assets">,
 ): Page {
   const { store, locale } = input;
-  const root = rootLocale(store);
   return {
     ...input,
     t: locale === "fr-CA" ? fr : en,
     text: (value) => value[locale] ?? value["en-CA"],
     money: (cents) => fmtCad(cents, locale),
     href(path, target = locale) {
-      if (target === root) return path;
+      const prefix = localePrefix(store, target);
+      if (prefix === "") return path;
       const rest = path === "/" ? "" : path.startsWith("/?") ? path.slice(1) : path;
-      return `/fr${rest}`;
+      return `${prefix}${rest}`;
     },
   };
 }
