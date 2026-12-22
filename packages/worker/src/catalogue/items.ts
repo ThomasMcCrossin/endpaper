@@ -92,6 +92,16 @@ export function takeStock(sql: Sql, key: string, quantity: number): void {
   if (left > 0 && shelves[0]) putStock(sql, { ...shelves[0], on_hand: shelves[0].on_hand - left });
 }
 
+/**
+ * Put delivered copies with the fullest location, keeping its unit cost. An item that was never counted
+ * starts at the default location, "". Call inside a transaction.
+ */
+export function addStock(sql: Sql, key: string, quantity: number): void {
+  const shelf = sql.get<InventoryEntry>("SELECT item, location, on_hand, unit_cost_cents FROM inventory WHERE item = ? ORDER BY on_hand DESC, location LIMIT 1", key)
+    ?? { item: key, location: "", on_hand: 0, unit_cost_cents: null };
+  putStock(sql, { ...shelf, on_hand: shelf.on_hand + quantity });
+}
+
 // --- Items whose tax class a person must settle -------------------------------------------------
 
 const TAX_CLASSES = ["book", "standard", "zero"] as const;

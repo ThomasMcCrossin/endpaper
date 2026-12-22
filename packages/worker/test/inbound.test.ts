@@ -9,6 +9,7 @@ import { createOrder, getOrder } from "../src/edi/orders.ts";
 import { flushOutbound, freezeOrders, getOutbound, queueAck, releaseOutbound } from "../src/edi/outbound.ts";
 import { activatePartner, confirmSan, createPartner } from "../src/edi/partners.ts";
 import { listInvoices, listShipments } from "../src/edi/receiving.ts";
+import { recomputeOrder } from "../src/edi/reconcile.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
 
 vi.mock("../src/edi/outbound.ts", async (original) => {
@@ -54,6 +55,13 @@ async function answers(bytes: Uint8Array, config: VirtualPartnerConfig = {}): Pr
   return out;
 }
 
+/** Puts copies counted against an order, and works out the order again. */
+function count(ctx: TestTenant, order_id: string, counts: Record<string, number>): void {
+  for (const [isbn13, received] of Object.entries(counts))
+    ctx.sql.run("INSERT INTO order_received (order_id, isbn13, received) VALUES (?, ?, ?)", order_id, isbn13, received);
+  recomputeOrder(ctx, order_id);
+}
+
 const edit = (bytes: Uint8Array, change: (text: string) => string): Uint8Array => new TextEncoder().encode(change(new TextDecoder().decode(bytes)));
 const upload = (ctx: TestTenant, bytes: Uint8Array, partner_id?: string) => ingestFile(ctx, { bytes, filename: "in.edi", source: "upload", partner_id });
 const only = (ctx: TestTenant, file_id: string) => getFile(ctx, file_id).transactions[0]!;
@@ -73,10 +81,12 @@ describe("the practice partner from order to invoice", () => {
     expect(duePolls(ctx)).toEqual([p.id]);
 
     expect(await pollPartner(ctx, p.id)).toEqual({ fetched: 4, duplicates: 0, held: 0, errors: [] });
+    expect(getOrder(ctx, ids[0]!)).toMatchObject({ status: "invoiced", exceptions: [], lines: [{ received: 0 }, { received: 0 }] });
+    count(ctx, ids[0]!, { [A]: 2, [B]: 1 });
     const done = getOrder(ctx, ids[0]!);
     expect(done.exceptions).toEqual([]);
     expect(done.status).toBe("complete");
-    expect(done.lines[0]).toMatchObject({ ordered: 2, acknowledged: 2, shipped: 2, invoiced: 2 });
+    expect(done.lines[0]).toMatchObject({ ordered: 2, acknowledged: 2, shipped: 2, invoiced: 2, received: 2 });
     expect(getOutbound(ctx, out.id).ack_status).toBe("accepted");
     expect(listInvoices(ctx).items).toMatchObject([{ match: "matched", residual_cents: 0, invoice_number: "INV-PO-1" }]);
     expect(listShipments(ctx).items).toMatchObject([{ unit_count: 3, carton_count: 1 }]);
@@ -120,6 +130,7 @@ describe("documents over time", () => {
     const second = (b: Uint8Array) => edit(b, (t) => t.replaceAll("SHIP-PO-1", "SHIP-PO-1-B").replaceAll("INV-PO-1", "INV-PO-1-B"));
     await upload(ctx, second(rest["856"]));
     await upload(ctx, second(rest["810"]));
+    count(ctx, ids[0]!, { [A]: 5 });
     const done = getOrder(ctx, ids[0]!);
     expect(done.status).toBe("complete");
     expect(done.exceptions).toEqual([]);
@@ -177,7 +188,7 @@ describe("documents over time", () => {
     expect(getOrder(ctx, ids[0]!).exceptions).toMatchObject([{ code: "INVOICED_NOT_SHIPPED" }]);
     expect(listInvoices(ctx).items[0]!.match).toBe("exceptions");
     await upload(ctx, docs["856"]);
-    expect(getOrder(ctx, ids[0]!).status).toBe("complete");
+    expect(getOrder(ctx, ids[0]!)).toMatchObject({ status: "invoiced", exceptions: [] });
     expect(listInvoices(ctx).items[0]!.match).toBe("matched");
   });
 

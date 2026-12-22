@@ -110,7 +110,7 @@ describe("the admin screens in the Workers runtime", () => {
     await browser.visit(`/admin/edi/partners/${supplier}`);
     await browser.submit(`/admin/edi/partners/${supplier}/poll`);
     await browser.visit(`/admin/edi/orders/${order}`);
-    expect((await store.get(`/edi/orders/${order}`)).body.status).toBe("complete");
+    expect((await store.get(`/edi/orders/${order}`)).body.status).toBe("invoiced");
   });
 
   it("opens every screen, following every link", async () => {

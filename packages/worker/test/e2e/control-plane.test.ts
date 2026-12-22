@@ -71,7 +71,7 @@ describe("EDI control plane in the Workers runtime", () => {
     expect(again.status).toBe(409);
   });
 
-  it("sends once released, collects the replies and closes both orders", async () => {
+  it("sends once released, collects the replies and matches both orders", async () => {
     expect(ok(await store.post(`/edi/outbound/${outbound}/release`)).status).toMatch(/queued|sent/);
     expect(ok(await store.get(`/edi/outbound/${outbound}`))).toMatchObject({ status: "sent", attempts: 1, ack_status: "none" });
     expect((await store.post(`/edi/outbound/${outbound}/release`)).status).toBe(409);
@@ -80,7 +80,7 @@ describe("EDI control plane in the Workers runtime", () => {
     expect(ok(await store.get(`/edi/outbound/${outbound}`)).ack_status).toBe("accepted");
     for (const id of orders) {
       const order = ok(await store.get(`/edi/orders/${id}`));
-      expect(order).toMatchObject({ status: "complete", exceptions: [] });
+      expect(order).toMatchObject({ status: "invoiced", exceptions: [] }); // open until counted
       expect(order.lines[0]).toMatchObject({ ordered: 5, acknowledged: 5, shipped: 5, invoiced: 5 });
       expect(order.documents.map((d: any) => d.st01).sort()).toEqual(["810", "855", "856", "997"]);
     }
@@ -154,7 +154,7 @@ describe("EDI control plane in the Workers runtime", () => {
     ok(await store.post(`/edi/partners/${partner}/activate`));
     const [{ at }] = await app.sql(store, "ALARM") as [{ at: number }];
     expect(at).toBeGreaterThan(0);
-    expect(ok(await store.get("/edi/orders")).items.find((o: any) => o.po_number === "NL-1003").status).toBe("complete");
+    expect(ok(await store.get("/edi/orders")).items.find((o: any) => o.po_number === "NL-1003").status).toBe("invoiced");
   });
 
   it("reads a bounded number of rows however much history there is", async () => {

@@ -25,9 +25,9 @@ export const order = (over: Partial<OrderDetail> = {}): OrderDetail => ({
   status: "shipping", line_count: 3, unit_count: 12, exception_count: 2, outbound_id: "o1", created_at: AT, updated_at: AT,
   backorder: "O", promo_code: null, cancel_after: "2027-01-15",
   lines: [
-    { line_no: 1, isbn13: "9780000000019", description: "The Lighthouse Keeper's Almanac", price_basis: "SR", unit_price_cents: 2499, ordered: 6, acknowledged: 6, backordered: 0, cancelled: 0, substituted: 0, shipped: 6, invoiced: 6 },
-    { line_no: 2, isbn13: "9780000000026", description: "Winter Birds of the Boreal Shield: A Field Guide for Patient People", price_basis: "SR", unit_price_cents: 3200, ordered: 4, acknowledged: 3, backordered: 1, cancelled: 0, substituted: 0, shipped: 3, invoiced: 4 },
-    { line_no: 3, isbn13: "9780000000033", description: "Small Harbours", price_basis: "NT", unit_price_cents: 1450, ordered: 2, acknowledged: 2, backordered: 0, cancelled: 0, substituted: 0, shipped: 2, invoiced: 2 },
+    { line_no: 1, isbn13: "9780000000019", description: "The Lighthouse Keeper's Almanac", price_basis: "SR", unit_price_cents: 2499, ordered: 6, acknowledged: 6, backordered: 0, cancelled: 0, substituted: 0, shipped: 6, invoiced: 6, received: 0 },
+    { line_no: 2, isbn13: "9780000000026", description: "Winter Birds of the Boreal Shield: A Field Guide for Patient People", price_basis: "SR", unit_price_cents: 3200, ordered: 4, acknowledged: 3, backordered: 1, cancelled: 0, substituted: 0, shipped: 3, invoiced: 4, received: 0 },
+    { line_no: 3, isbn13: "9780000000033", description: "Small Harbours", price_basis: "NT", unit_price_cents: 1450, ordered: 2, acknowledged: 2, backordered: 0, cancelled: 0, substituted: 0, shipped: 2, invoiced: 2, received: 0 },
   ],
   exceptions: [
     { code: "BACKORDERED", message: "1 copy is backordered: out of stock at the supplier.", isbn13: "9780000000026", transaction_id: "t1" },

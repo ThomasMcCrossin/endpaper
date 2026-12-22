@@ -9,7 +9,7 @@ export { ordersPage, orderFormPage, orderPage, type OrderFilter } from "./pages/
 export { outboundPage, outboundDetailPage } from "./pages/outbound.ts";
 export { inboundPage, filePage } from "./pages/inbound.ts";
 export { inspector } from "./pages/inspector.ts";
-export { shipmentsPage, shipmentPage, invoicesPage } from "./pages/receiving.ts";
+export { EXTRA_ROWS_FROM, openOrdersPage, countPage, receiptPage, shipmentsPage, shipmentPage, invoicesPage } from "./pages/receiving.ts";
 export { shopOrdersPage } from "./pages/shop-orders.ts";
 export { setupPage } from "./pages/setup.ts";
 export { loginPage, errorPage, closedStorePage } from "./pages/public.ts";

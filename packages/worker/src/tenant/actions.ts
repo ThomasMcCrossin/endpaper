@@ -10,9 +10,10 @@ import { applyHeld, dismissFile, dismissTransaction, pollPartner, reprocessFile,
 import { createOrder, deleteOrder, reopenRejected, updateOrder } from "../edi/orders.ts";
 import { cancelOutbound, flushOutbound, freezeOrders, markDelivered, queueAck, releaseOutbound, resolveUnknown, retryOutbound } from "../edi/outbound.ts";
 import { activatePartner, confirmSan, createPartner, pausePartner, updatePartner } from "../edi/partners.ts";
+import { receiveCount } from "../receiving.ts";
 import { publish, saveStep, unpublish } from "../setup/steps.ts";
 import { closeShopOrder } from "../shop/orders.ts";
-import { SETUP_STEPS, type SetupStep } from "@endpaper/admin";
+import { EXTRA_ROWS_FROM, SETUP_STEPS, type SetupStep } from "@endpaper/admin";
 
 export interface Outcome {
   /** What the API returns. */
@@ -20,6 +21,8 @@ export interface Outcome {
   /** Admin page to show next, and what to tell the person there. */
   next: string;
   notice: string;
+  /** The API's status, when not 200. */
+  status?: number;
 }
 type Input = Record<string, unknown>;
 export interface Action {
@@ -27,6 +30,8 @@ export interface Action {
   run(ctx: TenantContext, params: Params, input: Input): Promise<Outcome> | Outcome;
   /** Turn form fields into the JSON the API takes. Without one the form's fields are the input. */
   form?: (tree: FormTree, params: Params) => Input;
+  /** Where a 409 leads, when showing the same form again could never help. */
+  onConflict?: string;
   /** Put errors about the input back on the form fields they came from. */
   formErrors?: (tree: FormTree, fields: Record<string, string>, params: Params) => Record<string, string>;
 }
@@ -99,6 +104,27 @@ export function orderInput(tree: FormTree): Input {
     })),
   };
 }
+
+// A listed book with no count, or a count of 0, was not in the box. A book typed in without one is a mistake.
+const countedLines = (tree: FormTree) => formRows(tree.lines).filter(({ index, row }) =>
+  (row.quantity ? row.quantity !== "0" : (!tree.order_id || Number(index) >= EXTRA_ROWS_FROM) && (row.isbn13 || row.title || row.price)));
+
+export function countInput(tree: FormTree): Input {
+  const { command_id, order_id, reference } = tree;
+  return {
+    command_id, ...(order_id ? { order_id } : {}), ...(reference ? { reference } : {}),
+    lines: countedLines(tree).map(({ row }) => ({
+      isbn13: text(row.isbn13), quantity: number(row.quantity),
+      ...(row.title ? { title: row.title } : {}),
+      // An unreadable price becomes null, which is refused: dropping it would use another price.
+      ...(row.price ? { price_cents: x12ToCents(plainPrice(text(row.price))) } : {}),
+      ...(row.tax_class ? { tax_class: row.tax_class } : {}),
+    })),
+  };
+}
+
+const countErrors = (tree: FormTree, fields: Record<string, string>): Record<string, string> =>
+  Object.fromEntries(Object.entries(onFormRows("lines", countedLines(tree), fields)).map(([name, message]) => [name.replace(/\.price_cents$/, ".price"), message]));
 
 const chosenSuppliers = (tree: FormTree) => formRows(tree.partners).filter(({ row }) => isOn(row.selected) || (!row.distributor_id && row.name));
 
@@ -190,6 +216,17 @@ export const ACTIONS: readonly Action[] = [
   { path: "/edi/transactions/:id/dismiss", run: async (ctx, { id }) => { await dismissTransaction(ctx, id!); return done(null, "/admin/edi/inbound", "The document is set aside."); } },
   { path: "/edi/acks/:id/send", run: async (ctx, { id }) => { const row = await queueAck(ctx, id!); return done(row, `/admin/edi/outbound/${row.id}`, await sendNow(ctx)); } },
   { path: "/edi/acks/:id/waive", run: async (ctx, { id }) => { await waiveObligation(ctx, id!); return done(null, "/admin/edi", "No receipt will be sent."); } },
+
+  {
+    path: "/receiving", form: countInput, formErrors: countErrors, onConflict: "/admin/receiving",
+    run: (ctx, _params, input) => {
+      const result = receiveCount(ctx, input);
+      const { id, unit_count } = result.receipt;
+      const replayed = result.status === "already_recorded";
+      const notice = replayed ? "This count was already recorded, so nothing was added again." : `${plural(unit_count, "copy is", "copies are")} in stock.`;
+      return { ...done(result, `/admin/receiving/receipts/${id}`, notice), status: replayed ? 200 : 201 };
+    },
+  },
 
   { path: "/import/apply", run: async (ctx, _params, input) => done(await applyImport(ctx, input), "/admin/setup/catalogue", "The import is applied.") },
   { path: "/catalogue/tax-class", run: (ctx, _params, input) => done(setTaxClass(ctx, input), "/admin/setup/catalogue", "The tax class is saved.") },
