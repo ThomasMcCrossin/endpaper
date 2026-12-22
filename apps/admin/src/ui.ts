@@ -1,11 +1,13 @@
 import { html, raw, url, type Child, type SafeHtml } from "./html.ts";
 import { environmentName } from "./format.ts";
-import type { Environment } from "./models.ts";
+import { ROLES, type Environment, type Role } from "./models.ts";
 
 export interface Shell {
   store_name: string;
   path: string;
   published: boolean;
+  /** Who is signed in. Pages leave out what their role cannot do; the worker still checks every request. */
+  actor: { name: string; role: Role };
   attention_count: number;
   notice?: { kind: "ok" | "error"; text: string };
 }
@@ -22,7 +24,11 @@ export const emptyForm = (): FormState => ({ values: {}, errors: {} });
 
 // --- Page frame --------------------------------------------------------------------------------
 
-const NAV: [string, string][] = [
+/** True when the person signed in has at least this role. */
+export const canSee = (shell: Shell, role: Role): boolean => ROLES.indexOf(shell.actor.role) <= ROLES.indexOf(role);
+
+// The third entry is the least role that is shown the link.
+const NAV: [string, string, Role?][] = [
   ["/admin/edi", "Overview"],
   ["/admin/edi/orders", "Orders"],
   ["/admin/edi/outbound", "Sent"],
@@ -30,18 +36,20 @@ const NAV: [string, string][] = [
   ["/admin/edi/shipments", "Shipments"],
   ["/admin/edi/invoices", "Invoices"],
   ["/admin/receiving", "Receive stock"],
-  ["/admin/edi/partners", "Suppliers"],
+  ["/admin/edi/partners", "Suppliers", "owner"],
   ["/pos/", "Till"],
   ["/admin/shop/orders", "Online orders"],
-  ["/admin/books", "Books"],
-  ["/admin/setup/profile", "Store setup"],
+  ["/admin/books", "Books", "owner"],
+  ["/admin/staff", "Staff", "owner"],
+  ["/admin/backups", "Backups", "owner"],
+  ["/admin/setup/profile", "Store setup", "owner"],
 ];
 
 function currentNav(path: string): string {
   const clean = path.split("?")[0]!;
   if (clean.startsWith("/admin/setup")) return "/admin/setup/profile";
   if (clean.startsWith("/admin/edi/files")) return "/admin/edi/inbound";
-  return NAV.slice(1, -1).find(([href]) => clean === href || clean.startsWith(`${href}/`))?.[0] ?? "/admin/edi";
+  return NAV.slice(1).find(([href]) => clean === href || clean.startsWith(`${href}/`))?.[0] ?? "/admin/edi";
 }
 
 export function documentFrame(title: string, body: SafeHtml, bodyClass = ""): string {
@@ -69,17 +77,17 @@ export function layout(shell: Shell, title: string, body: Child): string {
 <div class="app">
 <header class="rail">
 <p class="store">${shell.store_name}</p>
-<nav aria-label="Main"><ul>${NAV.map(
+<nav aria-label="Main"><ul>${NAV.filter(([, , role]) => !role || canSee(shell, role)).map(
       ([href, label]) => html`<li><a href="${href}"${href === current ? raw(' aria-current="page"') : ""}>${label}${
         href === "/admin/edi" && shell.attention_count > 0
           ? html` <span class="count">${shell.attention_count}<span class="sr"> need you</span></span>`
           : ""
       }</a></li>`,
     )}</ul></nav>
-<form method="post" action="/admin/logout" class="signout"><button>Sign out</button></form>
+<form method="post" action="/admin/logout" class="signout"><p class="muted">${shell.actor.name}</p><button>Sign out</button></form>
 </header>
 <main id="main">
-${shell.published ? "" : html`<p class="banner">Your online store is not published yet. <a href="/admin/setup/publish">Finish store setup</a></p>`}
+${shell.published || !canSee(shell, "owner") ? "" : html`<p class="banner">Your online store is not published yet. <a href="/admin/setup/publish">Finish store setup</a></p>`}
 ${shell.notice ? html`<p class="notice ${shell.notice.kind === "ok" ? "ok" : "bad"}" role="${shell.notice.kind === "ok" ? "status" : "alert"}">${shell.notice.kind === "ok" ? "Done: " : "Problem: "}${shell.notice.text}</p>` : ""}
 ${body}
 </main>
@@ -239,7 +247,7 @@ export function radios(form: FormState, name: string, legend: string, choices: [
 }
 
 /** Wraps a form with its error summary; summary entries link to the fields actually on the page. */
-export function formBlock(form: FormState, target: string, body: Child, options: { guard?: boolean; unsaved?: boolean; className?: string; validate?: boolean } = {}): SafeHtml {
+export function formBlock(form: FormState, target: string, body: Child, options: { guard?: boolean; unsaved?: boolean; multipart?: boolean; className?: string; validate?: boolean } = {}): SafeHtml {
   const content = html`${body}`;
   const markup = content.toString();
   const errors = Object.entries(form.errors);
@@ -252,5 +260,5 @@ export function formBlock(form: FormState, target: string, body: Child, options:
           : ""
       }</div>`
     : "";
-  return html`<form method="post" action="${target}" class="${options.className ?? "form"}"${options.validate ? "" : raw(" novalidate")}${options.guard ? raw(" data-guard") : ""}${options.unsaved ? raw(" data-unsaved") : ""}>${summary}${content}</form>`;
+  return html`<form method="post" action="${target}" class="${options.className ?? "form"}"${options.validate ? "" : raw(" novalidate")}${options.multipart ? raw(' enctype="multipart/form-data"') : ""}${options.guard ? raw(" data-guard") : ""}${options.unsaved ? raw(" data-unsaved") : ""}>${summary}${content}</form>`;
 }

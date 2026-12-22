@@ -1,7 +1,7 @@
 import { html, url, type SafeHtml } from "../html.ts";
 import { documentName, plural, when } from "../format.ts";
 import type { AttentionItem, AttentionKind, EdiOverview, Partner } from "../models.ts";
-import { action, emptyState, environmentMark, facts, layout, linkButton, mark, pageHead, section, table, type Shell, type Tone } from "../ui.ts";
+import { action, canSee, emptyState, environmentMark, facts, layout, linkButton, mark, pageHead, section, table, type Shell, type Tone } from "../ui.ts";
 import { fileStatusMark, outboundStatusMark, partnerStatusMark } from "../status.ts";
 
 const ATTENTION: Record<AttentionKind, [Tone, string]> = {
@@ -19,7 +19,7 @@ const ATTENTION: Record<AttentionKind, [Tone, string]> = {
   digest_failed: ["bad", "Daily email"],
 };
 
-function attentionAction(item: AttentionItem): SafeHtml | null {
+function attentionAction(shell: Shell, item: AttentionItem): SafeHtml | null {
   switch (item.kind) {
     case "send_failed":
     case "send_unknown":
@@ -33,24 +33,28 @@ function attentionAction(item: AttentionItem): SafeHtml | null {
     case "document_held":
       return linkButton(url`/admin/edi/files/${item.ref_id}`, "Open its file");
     case "ack_due":
-      return action(url`/admin/edi/acks/${item.ref_id}/send`, "Send receipt (997)");
+      return canSee(shell, "manager") ? action(url`/admin/edi/acks/${item.ref_id}/send`, "Send receipt (997)") : null;
     case "order_exceptions":
       return linkButton(url`/admin/edi/orders/${item.ref_id}`, "Open the order");
     case "digest_failed":
-      return linkButton("/admin/setup/providers", "Check email settings");
+      return canSee(shell, "owner") ? linkButton("/admin/setup/providers", "Check email settings") : null;
     case "tax_review":
       return null;
   }
 }
 
-function holdBanner(overview: EdiOverview): SafeHtml | null {
+function holdBanner(shell: Shell, overview: EdiOverview): SafeHtml | null {
   const hold = overview.hold;
   if (!hold) return null;
-  const head = html`<h2>${mark("bad", "Sending is stopped")}</h2><p>${hold.note}</p><p class="muted">Nothing goes to any supplier until you release this. Stopped since ${when(hold.since)}</p>`;
-  if (hold.reason === "operator") return html`<div class="hold">${head}${action("/admin/edi/hold/release", "Start sending again", { tone: "primary" })}</div>`;
+  const head = html`<h2>${mark("bad", "Sending is stopped")}</h2><p>${hold.note}</p><p class="muted">Nothing goes to any supplier until this is released. Stopped since ${when(hold.since)}</p>`;
+  if (hold.reason === "operator") {
+    return html`<div class="hold">${head}${canSee(shell, "manager") ? action("/admin/edi/hold/release", "Start sending again", { tone: "primary" }) : html`<p>A manager or the owner can start sending again.</p>`}</div>`;
+  }
+  // Releasing after a restore means checking control numbers with every supplier, so it is the owner's job.
+  if (!canSee(shell, "owner")) return html`<div class="hold">${head}<p>Your data was restored from a backup. The owner must release this before anything is sent.</p></div>`;
   return html`<div class="hold">${head}
 <p>Your data was restored from a backup, so ask each supplier for the last interchange control number they received from you, to avoid reusing one.</p>
-<form method="post" action="/admin/edi/hold/release" class="form">
+<form method="post" action="/admin/edi/restore-hold/release" class="form">
 ${overview.partners.map(
     (p) => html`<div class="field short"><label for="f-last_control-${p.id}">Last control number ${p.name} received</label><input id="f-last_control-${p.id}" name="last_control.${p.id}" type="number" min="0" max="999999000" required></div>`,
   )}
@@ -58,14 +62,14 @@ ${overview.partners.map(
 </form></div>`;
 }
 
-function partnerRows(partners: Partner[]): SafeHtml {
+function partnerRows(shell: Shell, partners: Partner[]): SafeHtml {
   return table(
     "Suppliers",
     [{ label: "Supplier" }, { label: "Mode" }, { label: "Status" }, { label: "Last checked" }, { label: "Last problem" }],
     partners.map((p) => ({
       flag: p.last_error ? "warn" : undefined,
       cells: [
-        html`<a href="${url`/admin/edi/partners/${p.id}`}">${p.name}</a>`,
+        canSee(shell, "owner") ? html`<a href="${url`/admin/edi/partners/${p.id}`}">${p.name}</a>` : p.name,
         environmentMark(p.environment),
         partnerStatusMark(p.status),
         when(p.last_polled_at, "Not yet"),
@@ -85,9 +89,9 @@ export function overviewPage(shell: Shell, overview: EdiOverview): string {
     pageHead(
       "Orders in and out",
       "What went out, what came back, and what needs you.",
-      !overview.hold && overview.partners.length ? action("/admin/edi/flush", "Send what is due now") : null,
+      !overview.hold && overview.partners.length && canSee(shell, "manager") ? action("/admin/edi/flush", "Send what is due now") : null,
     ),
-    holdBanner(overview) ?? "",
+    holdBanner(shell, overview) ?? "",
     facts([
       ["Needs you", count ? mark("warn", `${count}${overview.attention_truncated ? "+" : ""} waiting`) : mark("ok", "Nothing")],
       ["Unconfirmed sends", unsure ? mark("doubt", plural(unsure, "file")) : mark("ok", "None")],
@@ -99,13 +103,13 @@ export function overviewPage(shell: Shell, overview: EdiOverview): string {
       count
         ? html`<ol class="queue">${overview.attention.map((item) => {
             const [tone, label] = ATTENTION[item.kind];
-            return html`<li class="flag-${tone}">${mark(tone, label)}<div><p class="queue-title">${item.title}</p><p>${item.detail}</p><p class="muted">${item.partner_name ? `${item.partner_name} · ` : ""}since ${when(item.since)}</p></div>${attentionAction(item)}</li>`;
+            return html`<li class="flag-${tone}">${mark(tone, label)}<div><p class="queue-title">${item.title}</p><p>${item.detail}</p><p class="muted">${item.partner_name ? `${item.partner_name} · ` : ""}since ${when(item.since)}</p></div>${attentionAction(shell, item)}</li>`;
           })}</ol>${overview.attention_truncated ? html`<p class="muted">There is more. Clear these and the rest will appear.</p>` : ""}`
-        : emptyState("Nothing needs you.", brandNew ? "Start by adding a supplier below." : "New problems will be listed here first."),
+        : emptyState("Nothing needs you.", brandNew && canSee(shell, "owner") ? "Start by adding a supplier below." : "New problems will be listed here first."),
     ),
     section(
       "Suppliers",
-      overview.partners.length ? partnerRows(overview.partners) : emptyState("No suppliers yet.", linkButton("/admin/edi/partners/new", "Add your first supplier", true)),
+      overview.partners.length ? partnerRows(shell, overview.partners) : emptyState("No suppliers yet.", canSee(shell, "owner") ? linkButton("/admin/edi/partners/new", "Add your first supplier", true) : "The owner adds suppliers."),
     ),
     html`<div class="two-up">`,
     section(
@@ -123,7 +127,7 @@ export function overviewPage(shell: Shell, overview: EdiOverview): string {
               ],
             })),
           )}<p><a href="/admin/edi/outbound">Everything sent</a></p>`
-        : emptyState("Nothing sent yet.", html`Orders appear here once you <a href="/admin/edi/orders/new">write one</a> and release it.`),
+        : emptyState("Nothing sent yet.", html`Orders appear here once one is <a href="/admin/edi/orders/new">written</a> and released.`),
     ),
     section(
       "Recently received",
@@ -140,7 +144,7 @@ export function overviewPage(shell: Shell, overview: EdiOverview): string {
               ],
             })),
           )}<p><a href="/admin/edi/inbound">Everything received</a></p>`
-        : emptyState("Nothing received yet.", html`Supplier replies land here. You can also <a href="/admin/edi/inbound">upload a file</a>.`),
+        : emptyState("Nothing received yet.", canSee(shell, "manager") ? html`Supplier replies land here. You can also <a href="/admin/edi/inbound">upload a file</a>.` : "Supplier replies land here."),
     ),
     html`</div>`,
     overview.hold
