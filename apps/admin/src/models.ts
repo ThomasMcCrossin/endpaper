@@ -228,6 +228,8 @@ export type FileStatus = "processed" | "held" | "outbound";
 /** `held` was read but not applied. `superseded` repeats a document already applied. */
 export type TransactionStatus = "applied" | "held" | "superseded" | "dismissed";
 
+/** Begins the `sha256` of a file that was set aside unread, so has no contents to hash. */
+export const NOT_STORED = "not-stored:";
 export interface EdiFileSummary {
   id: string;
   direction: "inbound" | "outbound";

@@ -201,6 +201,21 @@ describe("orders that may be in files the backup lacks", () => {
     await expect(send([b])).rejects.toMatchObject({ code: "may_have_been_sent" });
   });
 
+  it("cannot be deleted or moved to another supplier before the release has listed them", async () => {
+    const { ctx, draft, restore } = await restored();
+    const a = draft();
+    const other = await createPartner(ctx, { name: "Other", san: "1697978", environment: "sandbox", transport: { kind: "manual" } });
+    placeSendHold(ctx, { reason: "restore", note: "Restored" });
+    throws(() => deleteOrder(ctx, a), { code: "restore_hold" });
+    throws(() => updateOrder(ctx, a, { partner_id: other.id }), { code: "restore_hold" });
+    expect(updateOrder(ctx, a, { backorder: "B" }).partner_id).not.toBe(other.id);
+    restore(1);
+    expect(getOrder(ctx, a).may_have_been_sent).toBe(true);
+    deleteOrder(ctx, a);
+    placeSendHold(ctx, { reason: "operator", note: "Stock count" });
+    deleteOrder(ctx, draft()); // only a restore stops it
+  });
+
   it("are checked again when a restore is released while the file is prepared", async () => {
     const { draft, restore, send } = await restored();
     const a = draft();

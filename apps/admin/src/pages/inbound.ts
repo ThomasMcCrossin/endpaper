@@ -1,6 +1,6 @@
 import { html, url } from "../html.ts";
 import { byteSize, documentName, when } from "../format.ts";
-import type { AckObligation, EdiFileDetail, EdiFileSummary, EdiTransactionSummary, InspectorView, Page } from "../models.ts";
+import { type AckObligation, type EdiFileDetail, type EdiFileSummary, type EdiTransactionSummary, type InspectorView, NOT_STORED, type Page } from "../models.ts";
 import { action, canSee, emptyState, facts, layout, mark, pageHead, pager, section, table, type Shell } from "../ui.ts";
 import { fileStatusMark, obligationStatusMark, transactionStatusMark } from "../status.ts";
 import { findingList, inspector } from "./inspector.ts";
@@ -58,11 +58,12 @@ function obligation(o: AckObligation, manages: boolean) {
 export function filePage(shell: Shell, file: EdiFileDetail, view: InspectorView | null): string {
   const base = url`/admin/edi/files/${file.id}`;
   const manages = canSee(shell, "manager");
+  const stored = !file.sha256.startsWith(NOT_STORED);
   return layout(shell, file.filename, [
-    pageHead(file.filename, html`${fileStatusMark(file.status)} from ${file.partner_name ?? "an unknown sender"}`, view ? html`<a class="button" href="${base}/raw">Download raw file</a>` : ""),
+    pageHead(file.filename, html`${fileStatusMark(file.status)} from ${file.partner_name ?? "an unknown sender"}`, view && stored ? html`<a class="button" href="${base}/raw">Download raw file</a>` : ""),
     file.status === "held"
       ? html`<div class="status-block"><p>${mark("warn", "Held")} ${file.hold_reason ?? "This file needs you before anything in it is used."}</p>
-${manages ? html`<div class="actions">${action(`${base}/reprocess`, "Read the file again", { tone: "primary" })}${action(`${base}/dismiss`, "Dismiss this file")}</div>` : html`<p>A manager or the owner deals with held files.</p>`}</div>`
+${manages ? html`<div class="actions">${stored ? action(`${base}/reprocess`, "Read the file again", { tone: "primary" }) : ""}${action(`${base}/dismiss`, "Dismiss this file")}</div>` : html`<p>A manager or the owner deals with held files.</p>`}</div>`
       : "",
     facts([
       ["Received", when(file.received_at)],
@@ -71,11 +72,11 @@ ${manages ? html`<div class="actions">${action(`${base}/reprocess`, "Read the fi
       ["Receiver ID", html`<code>${file.receiver_id}</code>`],
       ["ISA13", html`<code>${file.isa13}</code>`],
       ["Size", byteSize(file.byte_length)],
-      ["SHA-256", html`<code class="hash">${file.sha256}</code>`],
+      ["SHA-256", stored ? html`<code class="hash">${file.sha256}</code>` : "None, as the contents were not stored"],
     ]),
     file.findings.length ? section("Problems in the file", findingList(file.findings)) : "",
-    section("Documents inside", file.transactions.length ? html`<ul class="docs">${file.transactions.map((t) => transaction(t, manages))}</ul>` : emptyState("No documents could be read.", "Look at the problems and the text below.")),
+    stored ? section("Documents inside", file.transactions.length ? html`<ul class="docs">${file.transactions.map((t) => transaction(t, manages))}</ul>` : emptyState("No documents could be read.", "Look at the problems and the text below.")) : "",
     file.obligations.length ? section("Receipts you owe", html`<ul class="docs">${file.obligations.map((o) => obligation(o, manages))}</ul>`) : "",
-    section("Inside the file", inspector(view, base), "wire"),
+    stored ? section("Inside the file", inspector(view, base), "wire") : "",
   ]);
 }

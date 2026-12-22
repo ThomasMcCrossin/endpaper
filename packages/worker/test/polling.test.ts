@@ -278,6 +278,21 @@ describe("a mailbox that keeps failing", () => {
     expect(down(ctx, p)).toBeNull();
   });
 
+  it("is counted afresh for a new connection or after a pause, and not for another change", async () => {
+    const ctx = tenant();
+    const p = await partner(ctx);
+    const three = () => writeSetting(ctx, `edi.poll_down:${p.id}`, { checks: 3, since: AT });
+    three();
+    await updatePartner(ctx, p.id, { name: "Renamed" });
+    expect(down(ctx, p)).toMatchObject({ checks: 3 });
+    pausePartner(ctx, p.id);
+    activatePartner(ctx, p.id);
+    expect(down(ctx, p)).toBeNull();
+    three();
+    await updatePartner(ctx, p.id, { transport: { kind: "manual" } });
+    expect(down(ctx, p)).toBeNull();
+  });
+
   it("is forgotten when its files are moved by hand", async () => {
     const ctx = tenant();
     const p = await partner(ctx, { transport: { kind: "manual" } });

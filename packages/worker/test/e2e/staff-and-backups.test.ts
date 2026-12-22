@@ -278,4 +278,25 @@ describe("scheduled backups in the Workers runtime", () => {
       expect(await taken()).toHaveLength(1);
     } finally { await app.dispose(); }
   }, 60_000);
+
+  it("counts a file set aside unread at a scheduled check as a change", async () => {
+    const app = await deploy({ snapshots: true });
+    try {
+      const store = await app.store("Northern Leaf Books", "north.test");
+      ok(await store.post("/setup/profile", { store_name: "Northern Leaf Books", legal_name: "Northern Leaf Books Ltd.", san: "1000012", province: "NS", timezone: "America/Halifax", contact_email: "owner@example.com" }));
+      const { id } = ok(await store.post("/edi/partners/new", { name: "Maple", san: "2000024", environment: "sandbox", transport: { kind: "virtual" }, poll_minutes: 30 }));
+      ok(await store.post(`/edi/partners/${id}/activate`));
+      await app.sql(store, "ALARM");
+      expect(ok(await store.get("/admin/backup"))).toMatchObject({ last_error: null, next_at: null });
+
+      // An empty file at its third check, with nothing else to do.
+      const at = "2026-12-01T00:00:00.000Z";
+      await app.sql(store, "INSERT INTO sandbox_inbox (id, partner_id, filename, byte_length, received_at) VALUES ('sbx_empty', ?, 'empty.edi', 0, ?)", id, at);
+      await app.sql(store, "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)", `edi.poll_failed:${id}`, JSON.stringify([{ id: "sbx_empty", byte_length: 0, received_at: at, tries: 2 }]), at);
+      await app.sql(store, "UPDATE partners SET next_poll_at = ? WHERE id = ?", at, id);
+      await app.sql(store, "ALARM");
+      expect(ok(await store.get("/edi/overview")).attention).toMatchObject([{ kind: "file_held", title: "empty.edi was not processed" }]);
+      expect(ok(await store.get("/admin/backup")).next_at).not.toBeNull();
+    } finally { await app.dispose(); }
+  }, 60_000);
 });

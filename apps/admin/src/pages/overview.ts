@@ -44,7 +44,7 @@ function attentionAction(shell: Shell, item: AttentionItem): SafeHtml | null {
     case "tax_not_set":
       return canSee(shell, "owner") ? linkButton("/admin/setup/tax", "Answer the sales tax question", true) : html`<p class="muted">The owner can answer it.</p>`;
     case "mailbox_failing":
-      return linkButton(url`/admin/edi/partners/${item.ref_id}`, "Open the supplier");
+      return canSee(shell, "owner") ? linkButton(url`/admin/edi/partners/${item.ref_id}`, "Open the supplier") : html`<p class="muted">The owner can check the connection.</p>`;
     case "sale_flagged":
       return null;
     case "tax_review":

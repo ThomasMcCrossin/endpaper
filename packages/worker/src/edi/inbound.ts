@@ -1,7 +1,7 @@
 // Files coming in, by upload or from a partner's mailbox. The exact bytes are stored before anything
 // else can fail, and in the same transaction as what was filed from them.
-import type {
-  AckObligation, EdiFileDetail, EdiFileSummary, EdiTransactionSummary, FileStatus, Finding, Page, Partner,
+import {
+  type AckObligation, type EdiFileDetail, type EdiFileSummary, type EdiTransactionSummary, type FileStatus, type Finding, NOT_STORED, type Page, type Partner,
 } from "@endpaper/admin";
 import { acknowledgeGroup, type EdiTransportObject, inboundUsageAccepted, MAX_X12_BYTES, stageInterchanges, type StagedFile, type StagedGroup, type StagedTransaction } from "@endpaper/edi";
 import { type TenantContext, nowIso } from "../context.ts";
@@ -9,7 +9,7 @@ import { cursorId, deleteSetting, pageLimit, type PageRequest, putBytes, readByt
 import { AppError, conflict, notFound } from "../errors.ts";
 import { applyDocument, type DocumentInput, LaterFiled, recordTransaction } from "./documents.ts";
 import { queueAck } from "./outbound.ts";
-import { findPartnerByMailbox, getPartner, storeIdentity } from "./partners.ts";
+import { downKey, findPartnerByMailbox, getPartner, storeIdentity } from "./partners.ts";
 import { CALL_MS, openTransport, TimedOut, within } from "./transports.ts";
 
 export interface IngestInput {
@@ -30,8 +30,6 @@ const MAX_DUE_POLLS = 5;
 const LATE = "The mailbox did not answer in time. It will be tried again at the next check.";
 /** A SQLite row holds 2 MB, and a damaged file must still be stored. */
 const MAX_FINDINGS_BYTES = 1_000_000;
-/** Stands in for the hash of a file that was set aside without storing its contents. */
-const NOT_STORED = "not-stored:";
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 500);
 
 interface Route { partner: Partner | null; reason: string | null }
@@ -367,20 +365,19 @@ const failedKey = (partner_id: string): string => `edi.poll_failed:${partner_id}
 
 /** Consecutive checks of a mailbox that failed, and when the first did. */
 export interface MailboxDown { checks: number; since: string }
-const downKey = (partner_id: string): string => `edi.poll_down:${partner_id}`;
 export const mailboxDown = (ctx: TenantContext, partner_id: string): MailboxDown | null => readSetting<MailboxDown>(ctx.sql, downKey(partner_id));
 
 /** A held row, without bytes, for a file about to be set aside. Returns false when it is on record already. */
 function recordSetAside(ctx: TenantContext, partner_id: string, object: EdiTransportObject, byte_length: number, why: string): boolean {
   const marker = NOT_STORED + JSON.stringify([partner_id, object.id, object.byte_length, object.received_at]);
   if (ctx.sql.get("SELECT id FROM files WHERE direction = 'inbound' AND sha256 = ?", marker)) return false;
-  const again = byte_length > MAX_X12_BYTES ? "Ask the supplier to split it and send it again" : "Ask the supplier to send it again";
+  const again = byte_length > MAX_X12_BYTES ? "ask the supplier to split it and send it again" : "ask the supplier to send it again";
   ctx.sql.run(
     `INSERT INTO files (id, direction, partner_id, filename, byte_length, sha256, source, transport_object_id, status, hold_reason,
        sender_id, receiver_id, isa13, findings, received_at)
      VALUES (?, 'inbound', ?, ?, ?, ?, 'transport', ?, 'held', ?, '', '', '', '[]', ?)`,
     ctx.id("file"), partner_id, object.filename.slice(0, 255), byte_length, marker, object.id,
-    `${why} It was set aside as rejected after ${UNREADABLE_TRIES} checks and its contents were not stored. ${again}, then dismiss this.`, nowIso(ctx),
+    `${why} It was rejected after ${UNREADABLE_TRIES} checks and its contents were not stored. Unless it has arrived whole since, ${again}. Then dismiss this.`, nowIso(ctx),
   );
   return true;
 }
