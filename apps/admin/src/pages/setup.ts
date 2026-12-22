@@ -11,7 +11,7 @@ const PROVINCES: [string, string][] = [
 ];
 const TIMEZONES: [string, string][] = [
   ["America/St_Johns", "Newfoundland"], ["America/Halifax", "Atlantic"], ["America/Toronto", "Eastern"], ["America/Winnipeg", "Central"],
-  ["America/Regina", "Saskatchewan"], ["America/Edmonton", "Mountain"], ["America/Vancouver", "Pacific"],
+  ["America/Regina", "Saskatchewan"], ["America/Edmonton", "Mountain"], ["America/Whitehorse", "Yukon"], ["America/Vancouver", "Pacific"],
 ];
 
 const INTRO: Record<SetupStep, string> = {

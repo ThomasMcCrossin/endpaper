@@ -306,6 +306,7 @@ describe("setup wizard for a brand-new store", () => {
 
   it("asks for an optional address and phone and shows what is saved", () => {
     const blank = setupPage(shell, setup(), "profile", noForm);
+    expect(blank).toContain('<option value="America/Whitehorse">Yukon</option>');
     for (const label of ["Street address", "City or town", "Postal code", "Phone"]) expect(blank).toContain(`${label} (optional)`);
     expect(blank).toContain("Printed on receipts and shown in your online store.");
     const profile = {
