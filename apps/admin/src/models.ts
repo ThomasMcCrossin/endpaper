@@ -423,7 +423,7 @@ export interface JournalDay {
   batch: JournalBatchView;
   /** Newest first. */
   revisions: JournalRevision[];
-  /** Something is filed, and the sales on file now make a different journal. */
+  /** Something is filed, and filing now would make a different journal. */
   changed_since_filed: boolean;
   sale_count: number;
   /** Online orders handed over this day. They are paid at the till, so the till sales already hold them. */

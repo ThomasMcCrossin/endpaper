@@ -109,7 +109,11 @@ describe("a day's books in the Workers runtime", () => {
     await owner.visit(`/admin/books?date=${DATE}&draft=1`);
     await owner.submit("/admin/books/journal/file", { reason: "" });
     expect(owner.status).toBe(422);
+    await sell(sale("NS", [["standard", 700]])); // while the page is open
     await owner.submit("/admin/books/journal/file", { reason: "Found another sale" });
+    expect(owner.status).toBe(409);
+    expect(owner.html).toContain("The amounts changed since you opened this day");
+    await owner.submit("/admin/books/journal/file");
     expect(owner.html).toContain("is filed as revision 3");
     await owner.submit("/admin/books/webhook", { url: "http://books.example.com/hook", secret: "0123456789abcdef-secret" });
     expect(owner.status).toBe(422);

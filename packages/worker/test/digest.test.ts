@@ -181,13 +181,35 @@ describe("the daily email", () => {
     expect(failures(ctx)).toEqual([]);
   });
 
+  it("still sends the next day's email when a service asks for a wait of days", async () => {
+    const { ctx, sent } = await store("resend", [{ status: "deferred", code: "http_429", message: "Slow down", retry_after_seconds: 604_800 }]);
+    hold(ctx);
+    await sendDigest(ctx);
+    expect(nextDigestAt(ctx)).toBe("2026-12-22T12:00:00.000Z");
+    ctx.at("2026-12-22T12:00:00.000Z");
+    await sendDigest(ctx);
+    expect(sent.map((message) => message.message_id)).toEqual(["digest-tenant_test-2026-12-21", "digest-tenant_test-2026-12-22"]);
+  });
+
+  it("does not send again through another service when the first may have delivered it", async () => {
+    const { ctx, sent } = await store("resend", [{ status: "unknown", message: "No answer" }]);
+    hold(ctx);
+    await sendDigest(ctx);
+    expect(state(ctx)).toMatchObject({ status: "retry", service: "resend" });
+    writeSetting(ctx, "setup.providers", { email: { kind: "mock", settings: {} } });
+    ctx.at(nextDigestAt(ctx)!);
+    await sendDigest(ctx);
+    expect(state(ctx)).toMatchObject({ status: "review", message: null });
+    expect(sent).toHaveLength(1);
+  });
+
   it("treats a send that was never recorded as unknown", async () => {
     for (const [kind, expected] of [["postmark", "review"], ["resend", "retry"]] as const) {
       const { ctx, sent } = await store(kind);
       hold(ctx);
       await sendDigest(ctx);
       const message = sent[0]!;
-      writeSetting(ctx, "notify.digest", { date: "2026-12-21", status: "sending", attempts: 1, next_attempt_at: "2026-12-21T15:05:00.000Z", message, error: null });
+      writeSetting(ctx, "notify.digest", { date: "2026-12-21", service: kind, status: "sending", attempts: 1, next_attempt_at: "2026-12-21T15:05:00.000Z", message, error: null });
       await sendDigest(ctx);
       expect(state(ctx)!.status).toBe("sending");
       ctx.at("2026-12-21T15:05:00.000Z");

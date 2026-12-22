@@ -73,9 +73,9 @@ function compose(ctx: TenantContext, profile: StoreProfile, date: string): Email
 }
 
 /** What one attempt means for the day. */
-function settle(ctx: TenantContext, state: DigestState, kind: string, result: EmailSendResult): DigestState {
+function settle(ctx: TenantContext, state: DigestState, result: EmailSendResult): DigestState {
   const next = nextOutboxAction(result, state.attempts, {
-    max_attempts: 5, base_delay_seconds: 300, max_delay_seconds: 3600, provider_deduplicates: kind === "resend",
+    max_attempts: 5, base_delay_seconds: 300, max_delay_seconds: 3600, provider_deduplicates: state.service === "resend",
   });
   const reason = result.status === "accepted" ? null : result.message;
   if (next.action === "retry") {
@@ -95,22 +95,29 @@ function claim(ctx: TenantContext, { profile, kind }: Setup): DigestState | null
     const due = state?.next_attempt_at != null && Date.parse(state.next_attempt_at) <= now.getTime();
     const sending = (message: EmailMessage, attempts: number): DigestState => {
       const claimed: DigestState = {
-        date, status: "sending", attempts, next_attempt_at: new Date(now.getTime() + SENDING_TIMEOUT_MS).toISOString(), message, error: null,
+        date, service: kind, status: "sending", attempts, next_attempt_at: new Date(now.getTime() + SENDING_TIMEOUT_MS).toISOString(), message, error: null,
       };
       writeSetting(ctx, DIGEST_KEY, claimed);
       return claimed;
     };
     if (state?.date === date) {
-      if (state.status === "retry" && due) return sending(state.message!, state.attempts + 1);
+      if (state.status === "retry" && due) {
+        if (state.service === kind) return sending(state.message!, state.attempts + 1);
+        // The old service may have delivered it, and the new one cannot know.
+        writeSetting(ctx, DIGEST_KEY, {
+          ...state, status: "review", next_attempt_at: null, message: null, error: "The email service was changed before we knew whether it arrived, so it was not sent again.",
+        } satisfies DigestState);
+        return null;
+      }
       // Interrupted between sending and recording the answer.
       if (state.status === "sending" && due)
-        writeSetting(ctx, DIGEST_KEY, settle(ctx, state, kind, { status: "unknown", message: "Sending was interrupted." }));
+        writeSetting(ctx, DIGEST_KEY, settle(ctx, state, { status: "unknown", message: "Sending was interrupted." }));
       return null;
     }
     if (now < localInstant(date, HOUR, profile.timezone)) return null;
     const message = compose(ctx, profile, date);
     if (message) return sending(message, 1);
-    writeSetting(ctx, DIGEST_KEY, { date, status: "clear", attempts: 0, next_attempt_at: null, message: null, error: null } satisfies DigestState);
+    writeSetting(ctx, DIGEST_KEY, { date, service: kind, status: "clear", attempts: 0, next_attempt_at: null, message: null, error: null } satisfies DigestState);
     return null;
   });
 }
@@ -145,7 +152,7 @@ export async function sendDigest(ctx: TenantContext): Promise<void> {
   } catch (error) {
     // Close the day, or the alarm would come straight back to the same fault.
     const date = localDate(ctx.now(), setup.profile.timezone);
-    writeSetting(ctx, DIGEST_KEY, { date, status: "failed", attempts: 0, next_attempt_at: null, message: null, error: "The email could not be put together." } satisfies DigestState);
+    writeSetting(ctx, DIGEST_KEY, { date, service: setup.kind, status: "failed", attempts: 0, next_attempt_at: null, message: null, error: "The email could not be put together." } satisfies DigestState);
     throw error;
   }
   if (!claimed) return;
@@ -153,7 +160,7 @@ export async function sendDigest(ctx: TenantContext): Promise<void> {
   ctx.sql.tx(() => {
     const state = readSetting<DigestState>(ctx.sql, DIGEST_KEY);
     if (state?.status !== "sending" || state.date !== claimed.date || state.attempts !== claimed.attempts) return;
-    writeSetting(ctx, DIGEST_KEY, settle(ctx, state, setup.kind, result));
+    writeSetting(ctx, DIGEST_KEY, settle(ctx, state, result));
   });
 }
 
@@ -165,5 +172,7 @@ export function nextDigestAt(ctx: TenantContext): string | null {
   const date = localDate(ctx.now(), timezone);
   const state = readSetting<DigestState>(ctx.sql, DIGEST_KEY);
   if (state?.date !== date) return new Date(Math.max(localInstant(date, HOUR, timezone).getTime(), ctx.now().getTime())).toISOString();
-  return state.next_attempt_at ?? localInstant(nextDate(date), HOUR, timezone).toISOString();
+  // A service may ask for a wait of days, which must not skip tomorrow's email.
+  const tomorrow = localInstant(nextDate(date), HOUR, timezone).toISOString();
+  return state.next_attempt_at !== null && state.next_attempt_at < tomorrow ? state.next_attempt_at : tomorrow;
 }

@@ -240,12 +240,12 @@ export const ACTIONS: readonly Action[] = [
 
   {
     path: "/books/journal/file",
-    form: ({ date, reason, command_id, confirm_provisional }) => ({ date, reason, command_id, ...(confirm_provisional ? { confirm_provisional: isOn(confirm_provisional) } : {}) }),
+    form: ({ date, reason, command_id, draft_sha256, confirm_provisional }) => ({ date, reason, command_id, draft_sha256, ...(confirm_provisional ? { confirm_provisional: isOn(confirm_provisional) } : {}) }),
     run: async (ctx, _params, input) => {
       const { status, filing } = await fileJournal(ctx, input);
       const { business_date, revision } = filing;
-      // A repeat of a request that was cut short still tells BorealBooks, if nothing has yet.
-      const notice = filing.notice ?? await sendNotice(ctx, business_date, revision);
+      // Only the request that filed it, so a double click sends one notice.
+      const notice = status === 201 ? await sendNotice(ctx, business_date, revision) : filing.notice;
       const told = notice?.status === "failed" ? " BorealBooks could not be told, so send the notice again below." : "";
       return { ...done({ ...filing, notice }, `/admin/books?date=${business_date}`, `${business_date} is filed as revision ${revision}.${told}`), status };
     },

@@ -204,12 +204,13 @@ With the BorealBooks export turned on in the setup wizard, each day's till sales
 | `…&draft=1` | What filing now would contain |
 | `…&format=csv` or `&format=envelope` | As a spreadsheet, or as `{status, revision, filed_at, reason, payload_sha256, batch}` |
 | `GET /api/books/journal/revisions?date=` | Every filing of that day, newest first |
-| `POST /api/books/journal/file` | File a day: `{"date", "reason", "command_id"}` |
+| `POST /api/books/journal/file` | File a day: `{"date", "reason", "command_id"}`. Add the draft's `payload_sha256` as `"draft_sha256"` to file only what you looked at. |
 | `POST /api/books/journal/notify` | Send the notice for `{"date", "revision"}` again |
 | `POST /api/books/webhook` | `{"url", "secret"}` for signed `journal.filed` notices. A blank `url` turns them off. |
 
 - The plain answer is the contract's batch and nothing else, because a reader checks its hash and refuses unknown fields. Its `final` field is true only when filed. The `x-journal-status`, `x-journal-revision` and `x-journal-payload-sha256` headers say the same, and `format=envelope` puts the status in the JSON in words.
 - A filed revision never changes. If a till that was offline sends a sale later, the page says so, and filing again adds the next revision.
+- A filed day cannot be filed again under a different store identifier or legal entity, because BorealBooks would count it twice.
 - Repeating a filing with the same `command_id` returns the first answer. Filing before the day is over needs `"confirm_provisional": true`.
 - Lines name what the money is, such as `till_cash` or `tax_component`. BorealBooks decides which accounts they go to.
 - Online orders are paid at the till, so their money is in the till sales. They are not posted a second time.

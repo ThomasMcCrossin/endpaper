@@ -52,7 +52,7 @@ describe("books page", () => {
     expect(page).toContain('<form method="get" action="/admin/books"');
     expect(posts(page)).toEqual(["/admin/books/journal/file", "/admin/books/webhook"]);
     const form = formFor(page, "/admin/books/journal/file");
-    expect(hidden(form)).toEqual({ date: "2026-12-21", command_id: "cmd-1" });
+    expect(hidden(form)).toEqual({ date: "2026-12-21", command_id: "cmd-1", draft_sha256: HASH });
     expect(form).toContain('value="End of day"');
     expect(form).toContain(">File this day</button>");
     expect(form).not.toContain("confirm_provisional");
@@ -67,17 +67,17 @@ describe("books page", () => {
     expect(page).toContain('href="/admin/books?date=2026-12-21&amp;revision=1"');
     expect(page).toContain("<code>a1b2c3d4e5f6</code>");
     expect(page).toContain("Not told");
-    expect(page).not.toContain("Sales arrived after");
+    expect(page).not.toContain("changed after this day was filed");
   });
 
   it("warns that a filed day changed and asks for a reason for the correction", () => {
     const page = render({ day: filed({ changed_since_filed: true }) });
-    expect(page).toContain("Sales arrived after this day was filed");
+    expect(page).toContain("Sales or store settings changed after this day was filed");
     expect(page).toContain('href="/admin/books?date=2026-12-21&amp;draft=1"');
     expect(posts(page)).toEqual(["/admin/books/webhook"]); // the filed amounts are not what would be filed
 
     const draft = render({ day: filed({ changed_since_filed: true, status: "draft", revision: null }) });
-    expect(draft).not.toContain("See the sales as they are now");
+    expect(draft).not.toContain("See the day as it is now");
     const form = formFor(draft, "/admin/books/journal/file");
     expect(form).toContain(">File corrected revision</button>");
     expect(form).toContain('name="reason" type="text" value=""');

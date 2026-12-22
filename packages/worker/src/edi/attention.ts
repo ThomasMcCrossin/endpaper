@@ -20,6 +20,8 @@ const RECENT_MS = 7 * 86_400_000;
 export const DIGEST_KEY = "notify.digest";
 export interface DigestState {
   date: string;
+  /** The email service that made the attempts. */
+  service: string;
   status: "clear" | "sending" | "retry" | "sent" | "failed" | "review";
   attempts: number;
   next_attempt_at: string | null;
@@ -92,10 +94,11 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
   // receipt at all is already listed above.
   const replying = partners.filter((p) => p.documents.includes("855") || p.documents.includes("856")).map((p) => p.id);
   take(sql.all<{ partner_id: string; po_number: string; outbound_id: string; sent_at: string }>(
-    `SELECT orders.partner_id, orders.po_number, orders.outbound_id, outbound.sent_at FROM orders CROSS JOIN outbound ON outbound.id = orders.outbound_id
-     WHERE orders.status = 'sent' AND outbound.status = 'sent' AND outbound.ack_status <> 'none' AND outbound.sent_at < ?
-       AND orders.partner_id IN (SELECT value FROM json_each(?)) ORDER BY orders.id LIMIT ?`,
-    new Date(ctx.now().getTime() - REPLY_OVERDUE_MS).toISOString(), JSON.stringify(replying), EACH + 1), (row) => ({
+    `SELECT orders.partner_id, orders.po_number, orders.outbound_id, outbound.sent_at
+     FROM json_each(?) CROSS JOIN orders INDEXED BY orders_partner_status ON orders.partner_id = json_each.value AND orders.status = 'sent'
+     CROSS JOIN outbound ON outbound.id = orders.outbound_id
+     WHERE outbound.status = 'sent' AND outbound.ack_status <> 'none' AND outbound.sent_at < ? ORDER BY orders.id LIMIT ?`,
+    JSON.stringify(replying), new Date(ctx.now().getTime() - REPLY_OVERDUE_MS).toISOString(), EACH + 1), (row) => ({
     kind: "reply_overdue", title: `No reply yet to ${row.po_number}`, detail: "It was sent more than three days ago. Ask the supplier when to expect it.",
     ref_id: row.outbound_id, partner_name: partner(row.partner_id), since: row.sent_at,
   }));

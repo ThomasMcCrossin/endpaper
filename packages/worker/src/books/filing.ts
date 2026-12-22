@@ -13,6 +13,8 @@ const filingSchema = z.strictObject({
     .max(200, "Use 200 characters or fewer.").regex(/^[^\u0000-\u001f\u007f]*$/, "Use one line of plain text."),
   command_id: z.string({ error: "Reload the page and try again." }).regex(/^[A-Za-z0-9_-]{1,80}$/, "Reload the page and try again."),
   confirm_provisional: z.boolean({ error: "Choose yes or no." }).optional(),
+  /** The draft the person looked at. Anything else on file by now is not filed. */
+  draft_sha256: z.string({ error: "Reload the page and try again." }).regex(/^[0-9a-f]{64}$/, "Reload the page and try again.").optional(),
 });
 
 const SELECT = `SELECT f.business_date, f.revision, f.batch_id, f.payload_sha256, f.reason, f.filed_at, f.body,
@@ -46,7 +48,7 @@ export function readFiled(ctx: TenantContext, date: string, revision: number | n
 }
 
 export async function fileJournal(ctx: TenantContext, input: unknown): Promise<{ status: 200 | 201; filing: JournalRevision }> {
-  const { date, reason, command_id, confirm_provisional } = parseInput(filingSchema, input);
+  const { date, reason, command_id, confirm_provisional, draft_sha256 } = parseInput(filingSchema, input);
   const replay = () => {
     const stored = ctx.sql.get<{ business_date: string; revision: number; reason: string }>(
       "SELECT business_date, revision, reason FROM journal_filings WHERE command_id = ?", command_id,
@@ -66,6 +68,9 @@ export async function fileJournal(ctx: TenantContext, input: unknown): Promise<{
     throw new AppError(409, "day_not_over", message, { confirm_provisional: message });
   }
   const { batch, sale_count } = await buildJournal(ctx, date, true);
+  if (draft_sha256 !== undefined && draft_sha256 !== await computePayloadSha256({ ...batch, final: false })) {
+    throw conflict("amounts_changed", "The amounts changed since you opened this day, so nothing was filed. Check them again, then file.");
+  }
   return ctx.sql.tx(() => {
     const raced = replay();
     if (raced) return raced;
@@ -76,6 +81,10 @@ export async function fileJournal(ctx: TenantContext, input: unknown): Promise<{
     const latest = readFiled(ctx, date, null)?.filing;
     if (latest?.payload_sha256 === batch.payload_sha256) {
       throw conflict("nothing_changed", `Nothing has changed since revision ${latest.revision}, so there is nothing new to file.`);
+    }
+    // A new id is a new batch to BorealBooks, not a correction, and both would be posted.
+    if (latest && latest.batch_id !== batch.batch_id) {
+      throw conflict("identity_changed", "This day was filed under a different store identifier or legal entity. Filing it again would count it twice in BorealBooks. Ask your bookkeeper before changing it.");
     }
     const revision = (latest?.revision ?? 0) + 1;
     ctx.sql.run(

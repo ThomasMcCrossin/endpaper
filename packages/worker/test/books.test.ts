@@ -237,6 +237,26 @@ describe("filing", () => {
     expect(await file(ctx, "c1")).toMatchObject({ status: 201, filing: { revision: 1 } });
   });
 
+  it("files only the draft that was looked at", async () => {
+    const ctx = store();
+    record(ctx, bc());
+    const seen = (await journalDay(ctx, DATE, { draft: true, revision: null })).batch.payload_sha256;
+    record(ctx, ns()); // a till that was offline, while the page was open
+    expect(await failure(() => file(ctx, "c1", { draft_sha256: seen }))).toMatchObject({ status: 409, code: "amounts_changed" });
+    expect(listRevisions(ctx, DATE)).toEqual([]);
+    const now = (await journalDay(ctx, DATE, { draft: true, revision: null })).batch.payload_sha256;
+    expect(await file(ctx, "c1", { draft_sha256: now })).toMatchObject({ status: 201 });
+  });
+
+  it("does not file a day again under another store identifier", async () => {
+    const ctx = store();
+    record(ctx, bc());
+    await file(ctx, "c1");
+    writeSetting(ctx, "setup.accounting", { export: "borealbooks", source_tenant: "renamed", legal_entity_ref: "northern-leaf-books", start_date: "2026-12-01" });
+    expect(await failure(() => file(ctx, "c2"))).toMatchObject({ status: 409, code: "identity_changed" });
+    expect(listRevisions(ctx, DATE)).toHaveLength(1);
+  });
+
   it("files today only when confirmed", async () => {
     const ctx = store({ now: "2026-12-21T23:00:00.000Z" });
     record(ctx, bc());
