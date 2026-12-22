@@ -371,6 +371,19 @@ export function x12ToCents(value: string): number | null {
   return Number.isSafeInteger(cents) ? cents : null;
 }
 
+/** Whether a value is a real calendar date written CCYYMMDD. */
+export function isX12Date(value: string): boolean {
+  if (!/^\d{8}$/.test(value)) return false;
+  const iso = `${value.slice(0, 4)}-${value.slice(4, 6)}-${value.slice(6, 8)}`;
+  const at = new Date(`${iso}T00:00:00Z`);
+  return !Number.isNaN(at.getTime()) && at.toISOString().slice(0, 10) === iso;
+}
+
+/** Whether a value is a 24-hour clock time written HHMM. */
+export function isX12Time(value: string): boolean {
+  return /^(?:[01]\d|2[0-3])[0-5]\d$/.test(value);
+}
+
 /** UTC YYYYMMDD and HHMM for an instant. */
 export function x12DateTime(at: Date): { date: string; time: string } {
   const iso = at.toISOString();
