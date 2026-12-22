@@ -137,6 +137,60 @@ describe("planImport", () => {
       expect(codes(p)).toEqual(["identifier_conflict", "identifier_conflict"]);
       expect(p.operations).toEqual([]);
     });
+
+    it("names the row's own SKU when it is not stored", async () => {
+      const cell = `ISBN ${isbn(1)}`;
+      const p = await plan({ catalogue: `ISBN,SKU,Title,Price\n${cell},S-9,A,2.00\n` }, undefined, earlier(cell));
+      expect(codes(p)).toEqual([]);
+      expect(p.updates.map((u) => u.after)).toMatchObject([{ isbn13: null, sku: cell, price_cents: 200 }]);
+      expect(p.findings.find((f) => f.code === "sku_holds_isbn")!.message).toContain('"S-9"');
+    });
+
+    it("updates an item stored by its SKU alone, and says the ISBN was not added", async () => {
+      const p = await plan({ catalogue: `ISBN,SKU,Title,Price\nISBN ${isbn(1)},S-1,A,2.00\n` }, undefined, earlier("S-1"));
+      expect(codes(p)).toEqual([]);
+      expect(p.creates).toEqual([]);
+      expect(p.updates.map((u) => u.after)).toMatchObject([{ isbn13: null, sku: "S-1", price_cents: 200 }]);
+      expect(p.findings.find((f) => f.code === "isbn_not_added")!.message).toContain(isbn(1));
+    });
+  });
+
+  describe("an ISBN cell that is also some other item's SKU", () => {
+    const stored = (sku: string, more: object[] = []) =>
+      parseSnapshot({ catalogue: [{ isbn13: null, sku, title: "Other", price_cents: 200, tax_class: "zero" }, ...more] });
+
+    it.each(["N/A", "012345678905"])("does not match %j when the row has a SKU of its own", async (cell) => {
+      const files = { catalogue: `ISBN,SKU,Title,Price\n${cell},TOTE-1,Tote,25.00\n`, inventory: `ISBN,SKU,Qty\n${cell},TOTE-1,7\n` };
+      const p = await plan(files, undefined, stored(cell));
+      expect(codes(p)).toEqual([]);
+      expect(p.updates).toEqual([]);
+      expect(p.creates.map((c) => c.after)).toMatchObject([{ sku: "TOTE-1", title: "Tote" }, { item: "sku:TOTE-1", on_hand: 7 }]);
+    });
+
+    it("imports, then re-imports, a file that repeats a placeholder", async () => {
+      const files = {
+        catalogue: "ISBN,SKU,Title,Price\nN/A,,Bookmark,2.00\nN/A,MUG-1,Mug,9.00\n",
+        inventory: "ISBN,SKU,Qty\nN/A,MUG-1,4\n",
+      };
+      const sink = new MemorySink();
+      const first = await plan(files);
+      expect(codes(first)).toEqual([]);
+      await apply(first, sink);
+      const second = await plan(files, undefined, sink.snapshot);
+      expect(codes(second)).toEqual([]);
+      expect(second.operations).toEqual([]);
+    });
+
+    it("keeps a plain ISBN on its own book", async () => {
+      const book = { isbn13: "9780306406157", sku: null, title: "New", price_cents: 100, tax_class: "book" };
+      const files = { catalogue: "ISBN,Title,Price\n0306406152,New,3.00\n" };
+      const known = await plan(files, undefined, stored("0306406152", [book]));
+      expect(codes(known)).toEqual([]);
+      expect(known.updates.map((u) => u.after)).toMatchObject([{ isbn13: "9780306406157", title: "New", price_cents: 300 }]);
+      const unknown = await plan(files, undefined, stored("0306406152"));
+      expect(unknown.updates).toEqual([]);
+      expect(unknown.creates.map((c) => c.after)).toMatchObject([{ isbn13: "9780306406157" }]);
+    });
   });
 
   it("applies nothing from a file with an unclosed quote, even when skipping bad rows", async () => {

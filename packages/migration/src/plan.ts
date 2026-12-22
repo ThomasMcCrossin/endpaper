@@ -30,6 +30,9 @@ import {
 
 export const MAX_BATCH_SIZE = 1000;
 
+// The same characters parseIdentifier reads without removing a label or wrapper.
+const PLAIN_ISBN = /^\d[\d\s-]*[\dXx]$/;
+
 export interface PlanOptions extends ParseOptions {
   /** Let opening balances replace non-zero existing stock or credit. */
   allow_existing_balances?: boolean;
@@ -208,31 +211,40 @@ export async function planImport({ files, existing = emptySnapshot(), options = 
   };
 
   /**
-   * An earlier import may have stored the whole ISBN cell as a SKU (label, wrapper or dashes included).
-   * Such a row is that item, under its stored identifiers. Blocks and returns null if another item also matches.
+   * An earlier import may have stored an ISBN cell it could not read (label, wrapper or other dashes) as a SKU,
+   * or have ignored it beside a SKU. Such a row is that item, under its stored identifiers.
+   * Blocks and returns null if another item also matches.
    */
   const adopt = <T extends ItemRef>(entity: ImportKind, row: ParsedRow<T>): ParsedRow<T> | null => {
     const { record, isbn_cell } = row;
-    const written = (isbn_cell ? [isbn_cell, unwrapCell(isbn_cell)] : []).find(
-      (sku) => sku !== record.isbn13 && sku !== record.sku && bySku.has(sku),
-    );
-    if (written === undefined) return row;
-    const key = bySku.get(written)!;
+    if (!isbn_cell) return row;
+    const cell = unwrapCell(isbn_cell);
+    // Digits and hyphens were always read as an ISBN, so another item's equal SKU is a coincidence.
+    if (record.isbn13 !== null && PLAIN_ISBN.test(isbn_cell.trim())) return row;
+    // With no ISBN in the cell and a SKU of its own, the row is known by that SKU, not by "N/A" or a UPC.
+    if (record.isbn13 === null && record.sku !== cell) return row;
+    const warn = (code: string, message: string, fix: string) => findings.push({ severity: "warning", code, message, fix, file: entity, line: row.line });
+
     const hit = resolveItem(record);
+    const written = [isbn_cell, cell].find((sku) => sku !== record.isbn13 && sku !== record.sku && bySku.has(sku));
+    if (written === undefined) {
+      if (record.isbn13 === null || typeof hit !== "string" || isbnOf.get(hit) !== null) return row;
+      warn("isbn_not_added", `This item is stored without an ISBN, so the row was matched by its SKU and ${record.isbn13} was not added.`, "Add the ISBN to the item.");
+      return { ...row, record: { ...record, isbn13: null } };
+    }
+    const key = bySku.get(written)!;
     if (hit === key) return row;
     const isbn13 = isbnOf.get(key) ?? null;
     if (hit !== null || sharedSkus.has(written) || (isbn13 !== null && record.isbn13 !== null && isbn13 !== record.isbn13)) {
       block(entity, catalogueKey(record), [row], "identifier_conflict", "This ISBN and SKU are tied to different items.", "Make each SKU and ISBN point to one item.");
       return null;
     }
-    findings.push({
-      severity: "warning",
-      code: record.isbn13 ? "sku_holds_isbn" : "sku_as_written",
-      message: record.isbn13 ? "This item's SKU holds an ISBN, so the row was matched to it." : "This item's SKU is stored as the cell is written, so the row was matched to it.",
-      fix: "Correct the item's SKU.",
-      file: entity,
-      line: row.line,
-    });
+    if (record.isbn13 === null) {
+      warn("sku_as_written", "This item's SKU is stored as the cell is written, so the row was matched to it.", "Correct the item's SKU.");
+    } else {
+      const dropped = record.sku === null ? "" : ` The row's own SKU, ${JSON.stringify(record.sku)}, was not stored.`;
+      warn("sku_holds_isbn", `This item's SKU holds an ISBN, so the row was matched to it.${dropped}`, "Correct the item's SKU.");
+    }
     return { ...row, record: { ...record, isbn13, sku: written } };
   };
   const adoptAll = <T extends ItemRef>(entity: ImportKind, rows: readonly ParsedRow<T>[]) => rows.flatMap((row) => adopt(entity, row) ?? []);
