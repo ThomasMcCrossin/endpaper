@@ -1,6 +1,7 @@
 // Runnable end-to-end EDI demo: a Canadian bookstore sends an 850 purchase order to a synthetic
 // distributor and receives (and settles) the 997, 855, 856 and 810 from the virtual partner. It then
-// sends two orders in one interchange and handles the multi-transaction files that come back.
+// sends two orders in one interchange and handles the multi-transaction files that come back. Last,
+// the partner misbehaves on purpose and the demo prints its record of the run.
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import {
@@ -9,6 +10,8 @@ import {
   check855Envelope,
   check855Parties,
   correlate997,
+  formatRunRecord,
+  inboundUsageAccepted,
   invoice810Arithmetic,
   isValidIsbn13,
   isValidSscc,
@@ -32,6 +35,7 @@ import {
   type EdiTransport,
   type Exact810,
   type FunctionalAckBody,
+  type VirtualPartnerRunRecord,
   type X12Transaction,
 } from "./index.ts";
 
@@ -594,6 +598,55 @@ export async function runMultiStDemo(options: { silent?: boolean } = {}): Promis
   return result;
 }
 
+/** One order to a partner with every fault switched on, and what a careful bookstore does about it. */
+export async function runFaultDemo(options: { silent?: boolean } = {}): Promise<VirtualPartnerRunRecord> {
+  const transport = new VirtualPartnerTransport({
+    faults: { liveMarkInPractice: true, correctedInvoice: true, omitShipNotice: true, shortShipment: true },
+    now: () => DEMO_DATE,
+  });
+  const { date, time } = x12DateTime(DEMO_DATE);
+  const payload = render850(
+    { sender_id: BOOKSTORE.mailbox, receiver_id: DISTRIBUTOR.mailbox, isa13: 1, gs06: 1, usage: "T", date, time, st02: "0001" },
+    {
+      po_number: "PO-2026-1004",
+      order_date: DEMO_DATE_COMPACT,
+      currency: "CAD",
+      backorder: "O",
+      bill_to_san: BOOKSTORE.san,
+      ship_to_san: BOOKSTORE.san,
+      vendor_san: DISTRIBUTOR.san,
+      lines: DEMO_LINES.map((line) => ({ ...line })),
+    },
+  );
+  await transport.put({ filename: "850-PO-2026-1004.edi", payload });
+
+  // A sandbox accepts a live mark on what comes in, because real partners reply that way in testing.
+  const liveNote = "Accepted in testing although marked live (ISA15 P).";
+  const invoices = new Map<string, string>(); // invoice number -> the file that carried it
+  for (const file of await transport.list()) {
+    const staged = stageInterchanges(await transport.get(file.id));
+    must(staged.ok, `${file.filename}: X12 framing has error findings.`);
+    const { usage } = staged.groups[0].interchange;
+    must(inboundUsageAccepted("sandbox", usage), `${file.filename}: ISA15 ${usage} is not accepted.`);
+    const [{ document }] = staged.transactions;
+    if (document.type === "810") {
+      const replaced = invoices.get(document.value.invoice_number);
+      invoices.set(document.value.invoice_number, file.id);
+      if (replaced) {
+        await transport.settle(replaced, { outcome: "archived", note: "Replaced by the corrected invoice with the same number." });
+        await transport.settle(file.id, { outcome: "accepted", note: liveNote });
+      }
+      continue;
+    }
+    await transport.settle(file.id, { outcome: "accepted", note: liveNote });
+  }
+  must((await transport.list()).length === 0, "Inbox is not empty after the faulty run.");
+
+  const record = transport.getRunRecord();
+  if (!options.silent) process.stdout.write(`\n${formatRunRecord(record)}`);
+  return record;
+}
+
 function isMainModule(): boolean {
   if (!process.argv[1]) return false;
   try {
@@ -606,6 +659,7 @@ function isMainModule(): boolean {
 if (isMainModule()) {
   runEdiDemo()
     .then(() => runMultiStDemo())
+    .then(() => runFaultDemo())
     .then(() => {
       process.exit(0);
     })

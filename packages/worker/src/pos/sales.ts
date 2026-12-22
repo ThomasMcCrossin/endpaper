@@ -39,7 +39,7 @@ const saleSchema = z.strictObject({
   business_date: text(10),
   currency: z.literal("CAD"),
   store: z.strictObject({
-    name: text(200), address: z.array(text(400)).max(10), gst_hst_number: text(40),
+    name: text(200), address: z.array(text(400)).max(10), gst_hst_number: text(40), qst_number: text(40).optional(),
     province: z.enum(PROVINCES as [string, ...string[]]), time_zone: text(64).refine(isTimeZone),
   }),
   lines: z.array(z.strictObject({

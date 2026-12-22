@@ -19,6 +19,8 @@ export interface StoreProfile {
   name: string;
   address: string[];
   gst_hst_number: string;
+  /** Quebec stores only: printed on receipts beside the GST/HST number. */
+  qst_number?: string;
   province: Province;
   /** IANA zone, such as America/Vancouver. */
   time_zone: string;

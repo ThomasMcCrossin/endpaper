@@ -26,7 +26,8 @@ You provide both. They are documented in `src/types.ts`.
 
 ## Behaviour
 
-- Pages are in English without a prefix and in French under `/fr`. A French-only store has no prefix.
+- The store's primary language (`default_locale`) is served without a prefix. The other language, if any, is under `/en` or `/fr`. A single-language store has no prefix.
+- A French-first store with both languages redirects its old `/fr` addresses to the unprefixed ones.
 - The cart is a cookie of ISBNs, gift card amounts and quantities. Prices are read from the source on every render.
 - Catalogue pages are publicly cacheable and hold nothing about the visitor. Cart, checkout and order pages are not stored.
 - A hosted payment redirect is shown as a link on an interstitial page, because `form-action 'self'` blocks redirects after a form post.

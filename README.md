@@ -74,7 +74,7 @@ npm run edi:demo
 npm run check:oss
 ```
 
-`npm run edi:demo` runs synthetic purchase orders through the virtual partner transport, first one order and then two in a single interchange. It needs no credentials or network. `npm run check:oss` runs the repository clean-room and secret-hygiene guard.
+`npm run edi:demo` runs synthetic purchase orders through the virtual partner transport, first one order, then two in a single interchange, then one that the partner answers with deliberate mistakes. It needs no credentials or network. `npm run check:oss` runs the repository clean-room and secret-hygiene guard.
 
 To run the server and create a store, follow [`packages/worker`](./packages/worker/README.md).
 

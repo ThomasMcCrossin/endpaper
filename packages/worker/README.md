@@ -189,7 +189,7 @@ curl https://books.example.com/api/receiving -H "authorization: Bearer $OWNER_KE
 
 Publishing in the setup wizard opens the shop at `/`, in English and French. Before that, visitors see a closed page. It lists every item with an ISBN and a settled tax class. Items with none in stock are shown as special orders.
 
-There is no payment adapter yet, so orders are for pickup and paid at the till. They appear under **Online orders** in the admin, or `GET /api/shop/orders`; `POST /api/shop/orders/:id/close` with `{"outcome": "collected"}` or `"cancelled"` closes one. An order does not reserve stock, and nobody is emailed. Anyone can place one, so put a rate limit in front of `/checkout`. Limit `/search` and `/sitemap.xml` too: a search visits every match, and the sitemap up to 5,000 titles. The first two also exist under `/fr`.
+There is no payment adapter yet, so orders are for pickup and paid at the till. They appear under **Online orders** in the admin, or `GET /api/shop/orders`; `POST /api/shop/orders/:id/close` with `{"outcome": "collected"}` or `"cancelled"` closes one. An order does not reserve stock, and nobody is emailed. Anyone can place one, so put a rate limit in front of `/checkout`. Limit `/search` and `/sitemap.xml` too: a search visits every match, and the sitemap up to 5,000 titles. The first two also exist under `/fr`, and a Quebec store, which opens in French, has them under `/en` as well.
 
 Categories, events, gift cards, shipping, cover images and opening hours are not stored yet, so the shop leaves them out.
 

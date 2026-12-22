@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { Cents, CurrencyCode, IanaTimezone, IsoDate, IsoTimestamp, ProviderError } from "../src/common.ts";
 
 describe("shared primitives", () => {
-  it.each(["America/Toronto", "America/St_Johns", "America/Vancouver", "UTC"])("accepts timezone %s", (tz) => {
+  it.each(["America/Toronto", "America/St_Johns", "America/Vancouver", "America/Whitehorse", "UTC"])("accepts timezone %s", (tz) => {
     expect(IanaTimezone.parse(tz)).toBe(tz);
   });
 
