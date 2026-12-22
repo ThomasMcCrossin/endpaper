@@ -285,7 +285,7 @@ export function createStorefront(options: StorefrontOptions): Storefront {
     // The key in the cookie outlives a reload, so a retry after a lost response cannot place a second order.
     const kept = cartOrderKey(request.headers.get("cookie"));
     const submitted = form?.get("key") ?? "";
-    const key = ORDER_KEY.test(submitted) ? submitted : (kept ?? crypto.randomUUID());
+    let key = ORDER_KEY.test(submitted) ? submitted : (kept ?? crypto.randomUUID());
     const setCart: Record<string, string> =
       priced.capped || priced.dropped || (kept === null && priced.lines.length > 0)
         ? { "set-cookie": cartCookie(priced.cart, page.url, kept ?? key) }
@@ -329,6 +329,8 @@ export function createStorefront(options: StorefrontOptions): Storefront {
     const newTotal = form.get("total") !== String(totals.tax.total_cents);
     const newLines = form.get("cart") !== cartSnapshot(priced.lines);
     const changed = newTotal || newLines;
+    // This page is from before the cart changed, and an order may exist under its key. The cart has its own.
+    if (newLines && kept) key = kept;
     const changedNotices = [
       ...stockNotices,
       ...(newLines ? [t.orderChanged] : []),

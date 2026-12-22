@@ -322,6 +322,18 @@ describe("reloading checkout after a lost response", () => {
     expect((await load()).key).toBe(fields.key);
   });
 
+  it("goes on with the cart's own key when an older page shows a cart that has changed", async () => {
+    const shop = setup();
+    const { jar, keep, load } = browser(shop, cookie);
+    const old = await load();
+    keep(await shop.post("/cart", { action: "add", item: isbn(3), quantity: "1" }, jar));
+    const own = (await load()).key;
+    const again = await (await shop.post("/checkout", old, jar)).text();
+    expect(keys(shop)).toEqual([]);
+    expect(own).not.toBe(old.key);
+    expect(hidden(again, "key")).toBe(own);
+  });
+
   it("does not replace the cookie's key with the one from an older page", async () => {
     const shop = setup({ result: { status: "rejected", reason: "other" } });
     const { load } = browser(shop, cookie);
