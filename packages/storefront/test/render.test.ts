@@ -89,6 +89,41 @@ describe("pages", () => {
   });
 });
 
+describe("a store with blank details", () => {
+  const footerOf = (page: string) => /<footer[\s\S]*<\/footer>/.exec(page)![0];
+
+  it("leaves a full profile's footer as it was", async () => {
+    const body = await (await setup().get("/")).text();
+    expect(footerOf(body)).toContain(`<address>12 Example Lane<br>Sampleton, NS B0B 0B0
+<a href="tel:9025550142">902-555-0142</a><a href="mailto:hello@example.com">hello@example.com</a></address></div>
+<div class="flow"><h2>`);
+    expect(body).toContain("<title>Northern Leaf Books — An independent bookshop</title>");
+    expect(jsonLdOf(body)[0]!.address).toMatchObject({ streetAddress: "12 Example Lane", addressLocality: "Sampleton", postalCode: "B0B 0B0" });
+  });
+
+  it("prints no stray commas, empty links or empty blocks", async () => {
+    const blank = {
+      address: { street: "", city: "", province: "NS" as const, postal_code: "" },
+      phone: "", hours: [], tagline: { "en-CA": "", "fr-CA": "" },
+    };
+    const body = await (await setup({ store: blank }).get("/")).text();
+    const footer = footerOf(body);
+    expect(footer).toContain('<address>NS\n<a href="mailto:');
+    expect(footer).not.toContain("tel:");
+    expect(footer).not.toContain("hours");
+    expect(footer.match(/<h2>/g)).toHaveLength(1);
+    expect(body).toContain("<title>Northern Leaf Books</title>");
+    const data = jsonLdOf(body)[0]!;
+    expect(data).not.toHaveProperty("telephone");
+    expect(data.address).toEqual({ "@type": "PostalAddress", addressRegion: "NS", addressCountry: "CA" });
+  });
+
+  it("joins only the address parts it has", async () => {
+    const address = { street: "", city: "Sampleton", province: "NS" as const, postal_code: "" };
+    expect(footerOf(await (await setup({ store: { address } }).get("/")).text())).toContain("<address>Sampleton, NS\n");
+  });
+});
+
 describe("theme", () => {
   it.each(["#2f5d50", "#ffee00", "#000", "#fff", "#777777", "#0000ff"])("stays readable for %s", (accent) => {
     const css = themeCss(accent);

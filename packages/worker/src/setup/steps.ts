@@ -103,6 +103,10 @@ export function unpublish(ctx: TenantContext): SetupState {
 const line = (label: string, max: number) => z.string({ error: `Enter ${label}.` }).trim()
   .min(1, `Enter ${label}.`).max(max, `Use ${max} characters or fewer.`).regex(/^[^\u0000-\u001f\u007f]*$/, "Use one line of plain text.");
 
+/** A field the owner may leave out: missing, null or blank is null. */
+const optional = <T extends z.ZodType>(schema: T) =>
+  z.preprocess((v) => (typeof v === "string" ? v.trim() || null : v ?? null), schema.nullable());
+
 const profileSchema = z.object({
   store_name: line("the store's name", 120),
   legal_name: line("the legal business name", 160),
@@ -113,6 +117,15 @@ const profileSchema = z.object({
   province: z.enum(PROVINCES as [string, ...string[]], { error: "Choose the province or territory." }),
   timezone: z.string({ error: "Choose the store's timezone." }).refine(isIanaTimezone, "Choose the store's timezone."),
   contact_email: z.string({ error: "Enter a contact email address." }).trim().pipe(z.email("Enter a contact email address.")),
+  street: optional(line("the street address", 120)),
+  city: optional(line("the city or town", 80)),
+  // Canada Post never uses D, F, I, O, Q or U, nor W or Z first.
+  postal_code: optional(z.string({ error: "Enter a postal code such as A1A 1A1." }).toUpperCase()
+    .regex(/^[ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTV-Z] ?\d[ABCEGHJ-NPRSTV-Z]\d$/, "Enter a postal code such as A1A 1A1.")
+    .transform((v) => `${v.slice(0, 3)} ${v.slice(-3)}`)),
+  phone: optional(z.string({ error: "Enter a phone number." })
+    .regex(/^[\d+()\-. ]{7,40}$/, "Enter a phone number using digits, spaces and + ( ) - .")
+    .refine((v) => /^(\D*\d){7,15}\D*$/.test(v), "A phone number has 7 to 15 digits.")),
 });
 
 function saveProfile(ctx: TenantContext, input: unknown): void {

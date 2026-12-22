@@ -93,6 +93,10 @@ function stepBody(state: SetupState, step: SetupStep, form: FormState): SafeHtml
         textField(form, "mailbox_id", "EDI mailbox ID", { value: p?.mailbox_id ?? "", hint: "Usually S followed by your SAN." }),
         selectField(form, "province", "Province or territory", [["", "Choose one"], ...PROVINCES], { value: p?.province ?? "", hint: "Sets which sales tax you charge." }),
         selectField(form, "timezone", "Time zone", TIMEZONES.concat(p && !TIMEZONES.some(([z]) => z === p.timezone) ? [[p.timezone, p.timezone]] : []), { value: p?.timezone ?? "America/Toronto" }),
+        textField(form, "street", "Street address (optional)", { value: p?.street ?? "", hint: "Printed on receipts and shown in your online store." }),
+        textField(form, "city", "City or town (optional)", { value: p?.city ?? "" }),
+        textField(form, "postal_code", "Postal code (optional)", { value: p?.postal_code ?? "", wrap: "short" }),
+        textField(form, "phone", "Phone (optional)", { value: p?.phone ?? "", type: "tel" }),
         textField(form, "contact_email", "Contact email", { value: p?.contact_email ?? "", type: "email", autocomplete: "email", required: true }),
       ];
     }

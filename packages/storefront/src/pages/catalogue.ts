@@ -106,8 +106,9 @@ export function homePage(
 ): Document {
   const { store, t } = page;
   const logo = safeUrl(store.brand.logo?.url);
+  const tagline = page.text(store.tagline);
   return {
-    title: `${store.name} — ${page.text(store.tagline)}`,
+    title: tagline ? `${store.name} — ${tagline}` : store.name,
     description: page.text(store.description),
     path: "/",
     data: [
@@ -117,15 +118,15 @@ export function homePage(
         name: store.name,
         description: page.text(store.description),
         url: absoluteUrl(page, page.href("/")),
-        telephone: store.phone,
+        telephone: store.phone || undefined,
         email: store.email,
         ...(logo ? { logo: absoluteUrl(page, logo) } : {}),
         address: {
           "@type": "PostalAddress",
-          streetAddress: store.address.street,
-          addressLocality: store.address.city,
+          streetAddress: store.address.street || undefined,
+          addressLocality: store.address.city || undefined,
           addressRegion: store.address.province,
-          postalCode: store.address.postal_code,
+          postalCode: store.address.postal_code || undefined,
           addressCountry: "CA",
         },
         openingHoursSpecification: store.hours.map((h) => ({

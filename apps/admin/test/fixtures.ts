@@ -1,6 +1,6 @@
 import { SETUP_STEPS } from "../src/models.ts";
 import type {
-  EdiFileDetail, EdiOverview, InspectorView, OrderDetail, OutboundInterchange, Partner, SetupState, Shell, DirectoryEntry,
+  EdiFileDetail, EdiOverview, InspectorView, OrderDetail, OutboundInterchange, Partner, SetupState, Shell, ShopOrder, DirectoryEntry,
 } from "../src/index.ts";
 
 export const shell: Shell = { store_name: "Northern Leaf Books", path: "/admin/edi", published: true, attention_count: 0 };
@@ -86,6 +86,13 @@ export const file = (over: Partial<EdiFileDetail> = {}): EdiFileDetail => ({
   transactions: [{ id: "t1", file_id: "f2", st01: "855", st02: "0001", gs06: "17", status: "applied", hold_reason: null, reference: "NL-1042", po_numbers: ["NL-1042"], findings: [] }],
   obligations: [{ id: "a1", file_id: "f2", partner_id: "p1", group_code: "PR", group_control: "17", result: "A", accepted: 1, received: 1, status: "due", outbound_id: null, created_at: AT }],
   ...over,
+});
+
+export const shopOrder = (over: Partial<ShopOrder> = {}): ShopOrder => ({
+  id: "w1", reference: "W-12", status: "open", created_at: AT, closed_at: null,
+  customer: { name: "Robin Reader", email: "robin@example.test", phone: "555-010-0142" },
+  lines: [{ isbn13: "9780000000019", title: "The Lighthouse Keeper's Almanac", quantity: 2, unit_price_cents: 2499, amount_cents: 4998 }],
+  tax_cents: 250, total_cents: 5248, ...over,
 });
 
 export const directory: DirectoryEntry[] = [

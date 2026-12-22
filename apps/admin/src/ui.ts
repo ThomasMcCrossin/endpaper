@@ -28,6 +28,7 @@ const NAV: [string, string][] = [
   ["/admin/edi/shipments", "Shipments"],
   ["/admin/edi/invoices", "Invoices"],
   ["/admin/edi/partners", "Suppliers"],
+  ["/admin/shop/orders", "Online orders"],
   ["/admin/setup/profile", "Store setup"],
 ];
 
