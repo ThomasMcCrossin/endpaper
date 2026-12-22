@@ -24,7 +24,8 @@ export class NodeSqlDriver implements SqlDriver {
       for (const { detail } of plan) {
         const table = /^SCAN (\w+)/.exec(detail)?.[1];
         // An ordered index scan is fine under a LIMIT; without one it reads the whole table.
-        const bounded = / USING /.test(detail) && /\bLIMIT\b/i.test(query);
+        // A full-text MATCH (index name containing M) visits only its matches.
+        const bounded = (/ USING /.test(detail) && /\bLIMIT\b/i.test(query)) || / VIRTUAL TABLE INDEX \d+:\S*M/.test(detail);
         if (table && !SMALL_TABLES.has(table) && !bounded) throw new Error(`Full scan: ${detail}\n${query}`);
       }
     }

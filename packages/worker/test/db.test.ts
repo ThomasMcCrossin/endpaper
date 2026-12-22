@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { migrate } from "../src/db/migrations.ts";
+import { migrate, MIGRATIONS } from "../src/db/migrations.ts";
 import { putBytes, raiseCounter, readBytes, takeNumbers } from "../src/db/store.ts";
 import { testTenant } from "./support/tenant.ts";
 
@@ -7,7 +7,7 @@ describe("tenant database", () => {
   it("migrates once and again without change", () => {
     const { sql } = testTenant();
     migrate(sql);
-    expect(sql.get("SELECT version FROM schema_version WHERE id = 1")).toEqual({ version: 1 });
+    expect(sql.get("SELECT version FROM schema_version WHERE id = 1")).toEqual({ version: MIGRATIONS.length });
   });
   it("hands out each control number once and never goes back", () => {
     const { sql } = testTenant();
