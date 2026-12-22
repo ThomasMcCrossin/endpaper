@@ -57,11 +57,16 @@ Headers: `Content-Type: application/json`, `Idempotency-Key: <sale_id>`. The bod
 - A sale, its outbox entry, its receipt number and the cleared cart are written in one IndexedDB transaction. The screen says saved only after it commits.
 - If the browser closes the database, the till reopens it once. A sale that cannot be saved says whether to free storage, reload or retry.
 - A retry wait never exceeds 24 hours, and ends early if the device clock is moved back to before it was set.
-- No sale completes while the device clock is more than an hour earlier than the catalogue's `generated_at`, so an old tax rate cannot be used.
+- No sale completes while the device clock is more than an hour earlier than the catalogue's `generated_at`, so an old tax rate cannot be used. The till says so, blocks Pay and keeps the open sale until the clock is corrected. It warns, without blocking, when a fresh download shows the clock more than an hour ahead.
+- The Sales screen can save a copy of each sale that needs attention, or all of them in one file, as the exact JSON the till sends. The sales stay on the till.
 - Nothing is deleted before the server acknowledges it. Acknowledged sales are removed after 30 days.
 - A Web Lock stops two tabs sending at once. Without `navigator.locks` they may both send a sale; the server's idempotency key is what keeps it to one.
 - The till asks for persistent storage. A browser can refuse, and clearing site data deletes unsent sales.
 - Receipt numbers are `<register>-<sequence>`. The register id is random per device and is not checked against other devices.
+
+## Prices
+
+The till downloads the catalogue when it opens, on reconnect, on becoming visible with prices over an hour old, and every four hours. A background download that fails says nothing, and one is not applied while a payment is open. "Prices from" shows the age of what is in use. Scanning an item held for a tax decision says so instead of offering manual entry.
 
 ## Money
 
