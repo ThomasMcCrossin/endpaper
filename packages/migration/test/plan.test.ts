@@ -1,0 +1,222 @@
+import { describe, expect, it } from "vitest";
+import { applyPlan, emptySnapshot, planImport, PROFILE_NAMES, writeCsv, type ImportKind, type Plan } from "../src/index.ts";
+import { fixtureFiles, isbn, plan, random, shuffle } from "./helpers.ts";
+import { MemorySink } from "./support/memory-sink.ts";
+
+const codes = (p: Plan) => p.findings.filter((f) => f.severity === "error").map((f) => f.code);
+const apply = (p: Plan, sink: MemorySink, skip_bad_rows = false) => applyPlan(p, sink, { confirm_plan_id: p.plan_id, skip_bad_rows });
+
+const CATALOGUE = `ISBN,Title,Price,Format\n${isbn(1)},A,10.00,Paperback\n`;
+const INVENTORY = `ISBN,Qty,Location,Cost\n${isbn(1)},3,floor,4.00\n`;
+const CUSTOMERS = "ID,Card Code,Name\nC-1,CARD-1,Pat Placeholder\n";
+const CREDIT = "Customer ID,Balance\nC-1,25.00\n";
+const ALL = { catalogue: CATALOGUE, inventory: INVENTORY, customers: CUSTOMERS, store_credit: CREDIT };
+
+describe("planImport", () => {
+  it.each(PROFILE_NAMES)("imports the %s fixtures, then finds nothing left to do", async (profile) => {
+    const files = fixtureFiles(profile);
+    const first = await planImport({ files, options: { profile } });
+    expect(codes(first)).toEqual([]);
+    expect(first.updates).toEqual([]);
+    expect(new Set(first.creates.map((c) => c.entity))).toEqual(new Set(["catalogue", "inventory", "customers", "store_credit"]));
+    const sink = new MemorySink();
+    await apply(first, sink);
+    const second = await planImport({ files, options: { profile }, existing: sink.snapshot });
+    expect(second.operations).toEqual([]);
+    expect(codes(second)).toEqual([]);
+    expect(second.unchanged).toHaveLength(first.creates.length);
+  });
+
+  it("totals the generic fixtures from the source rows", async () => {
+    const p = await planImport({ files: fixtureFiles("generic") });
+    expect(p.totals).toEqual({ units_on_hand: 12, stock_value_cents: 9000, rows_without_cost: 0, store_credit_cents: 3250, rows_not_counted: 0 });
+  });
+
+  it("gives field-level before and after, and blank cells do not erase data", async () => {
+    const sink = new MemorySink();
+    await apply(await plan({ catalogue: `ISBN,Title,Price,Publisher,Format\n${isbn(1)},A,10.00,Invented House,Paperback\n` }), sink);
+    const p = await plan({ catalogue: `ISBN,Title,Price,Publisher\n${isbn(1)},A,12.00,\n` }, undefined, sink.snapshot);
+    expect(p.updates).toHaveLength(1);
+    expect(p.updates[0]!.after).toMatchObject({ publisher: "Invented House", format: "Paperback", tax_class: "book", price_cents: 1200 });
+    expect(p.updates[0]!.before).toMatchObject({ price_cents: 1000 });
+  });
+
+  it("withdraws consent on a blank cell, but not when the column is absent", async () => {
+    const sink = new MemorySink();
+    await apply(await plan({ customers: "ID,Name,Email,Newsletter\nC-1,A B,a@example.com,yes\n" }), sink);
+    const absent = await plan({ customers: "ID,Name\nC-1,A B\n" }, undefined, sink.snapshot);
+    expect(absent.operations).toEqual([]);
+    const blank = await plan({ customers: "ID,Name,Newsletter\nC-1,A B,\n" }, undefined, sink.snapshot);
+    expect(blank.updates[0]!.after).toMatchObject({ marketing_consent: false, email: "a@example.com" });
+  });
+
+  it("blocks stock for an unknown title and credit for an unknown customer", async () => {
+    const p = await plan({
+      catalogue: `ISBN,Title,Price\n${isbn(1)},A,bad\n`,
+      inventory: `ISBN,Qty\n${isbn(1)},3\n`,
+      store_credit: "Customer ID,Balance\nC-9,1.00\n",
+    });
+    expect(codes(p)).toEqual(["not_a_number", "unknown_title", "unknown_customer"]);
+    expect(p.operations).toEqual([]);
+  });
+
+  it("finds titles by SKU and customers by card code, including existing ones", async () => {
+    const sink = new MemorySink();
+    await apply(await plan({ catalogue: `ISBN,SKU,Title,Price\n${isbn(1)},S-1,A,1.00\n`, customers: CUSTOMERS }), sink);
+    const p = await plan({ inventory: "SKU,Qty\nS-1,2\n", store_credit: "Card Code,Balance\nCARD-1,3.00\n" }, undefined, sink.snapshot);
+    expect(codes(p)).toEqual([]);
+    expect(p.creates.map((c) => c.after)).toMatchObject([{ item: isbn(1), on_hand: 2 }, { customer: "C-1", balance_cents: 300 }]);
+  });
+
+  it("refuses to tie a SKU or card code to two records", async () => {
+    const p = await plan({
+      catalogue: `ISBN,SKU,Title,Price\n${isbn(1)},S-1,A,1.00\n${isbn(2)},S-1,B,1.00\n`,
+      customers: "ID,Card Code,Name\nC-1,CARD-1,A B\nC-2,CARD-1,C D\n",
+    });
+    expect(codes(p)).toEqual(["identifier_conflict", "identifier_conflict", "card_code_conflict", "card_code_conflict"]);
+    expect(p.operations).toEqual([]);
+  });
+
+  it("collapses identical rows and names both lines of conflicting ones", async () => {
+    const same = `${isbn(1)},A,1.00\n`;
+    const collapsed = await plan({ catalogue: `ISBN,Title,Price\n${same}${same}` });
+    expect(collapsed.creates).toHaveLength(1);
+    expect(collapsed.findings.map((f) => f.code)).toContain("duplicate_row");
+    const conflicting = await plan({ catalogue: `ISBN,Title,Price\n${same}${isbn(1)},A,2.00\n` });
+    expect(conflicting.operations).toEqual([]);
+    expect(conflicting.findings.find((f) => f.code === "conflicting_rows")!.message).toContain("Lines 2, 3");
+  });
+
+  it("does not merge two credit rows that differ in a column it does not import", async () => {
+    const p = await plan({ customers: CUSTOMERS, store_credit: "Customer ID,Certificate,Balance\nC-1,G1,25.00\nC-1,G2,25.00\n" });
+    expect(codes(p)).toEqual(["conflicting_rows"]);
+    expect(p.creates.filter((c) => c.entity === "store_credit")).toEqual([]);
+  });
+
+  it("catches one customer credited by id and by card", async () => {
+    const p = await plan({ customers: CUSTOMERS, store_credit: "Customer ID,Card Code,Balance\nC-1,,1.00\n,CARD-1,2.00\n" });
+    expect(codes(p)).toEqual(["conflicting_rows"]);
+  });
+
+  it("blocks opening balances on top of existing ones unless allowed", async () => {
+    const sink = new MemorySink();
+    await apply(await plan(ALL), sink);
+    const changed = { inventory: `ISBN,Qty,Location\n${isbn(1)},5,floor\n`, store_credit: "Customer ID,Balance\nC-1,30.00\n" };
+    const blocked = await plan(changed, undefined, sink.snapshot);
+    expect(codes(blocked)).toEqual(["existing_balance", "existing_balance"]);
+    expect(blocked.operations).toEqual([]);
+    const allowed = await plan(changed, { allow_existing_balances: true }, sink.snapshot);
+    expect(allowed.updates.map((u) => u.after)).toMatchObject([{ on_hand: 5 }, { balance_cents: 3000 }]);
+  });
+
+  it("blocks the same stock arriving under another location name", async () => {
+    const sink = new MemorySink();
+    await apply(await plan(ALL), sink);
+    const p = await plan({ inventory: `ISBN,Qty,Location\n${isbn(1)},3,shop\n` }, undefined, sink.snapshot);
+    expect(codes(p)).toEqual(["existing_balance"]);
+  });
+
+  it("gives the same plan id for any row order, and another for other content", async () => {
+    const header: Record<ImportKind, string[]> = {
+      catalogue: ["ISBN", "Title", "Price"],
+      inventory: ["ISBN", "Qty"],
+      customers: ["ID", "Name"],
+      store_credit: ["Customer ID", "Balance"],
+    };
+    const rows: Record<ImportKind, string[][]> = {
+      catalogue: Array.from({ length: 30 }, (_, i) => [isbn(i), `Title ${i}`, `${i}.25`]),
+      inventory: Array.from({ length: 30 }, (_, i) => [isbn(i), String(i)]),
+      customers: Array.from({ length: 30 }, (_, i) => [`C-${i}`, `Person ${i}`]),
+      store_credit: Array.from({ length: 30 }, (_, i) => [`C-${i}`, "1.00"]),
+    };
+    // Bad, duplicate and conflicting rows must not make the order matter.
+    rows.catalogue.push([isbn(1), "Title 1", "1.25"], [isbn(2), "Other", "9.00"], ["9.78E+12", "Sci", "1.00"]);
+    const build = (next?: () => number) =>
+      plan(Object.fromEntries(Object.entries(rows).map(([k, r]) => [k, writeCsv([header[k as ImportKind], ...(next ? shuffle(r, next) : r)])])));
+    const base = await build();
+    expect(base.plan_id).toMatch(/^[0-9a-f]{64}$/);
+    for (let seed = 1; seed <= 25; seed++) {
+      const other = await build(random(seed));
+      expect(other.plan_id, `seed ${seed}`).toBe(base.plan_id);
+      expect(other.operations.map((o) => o.after), `seed ${seed}`).toEqual(base.operations.map((o) => o.after));
+    }
+    rows.store_credit[0] = ["C-0", "1.01"];
+    expect((await build()).plan_id).not.toBe(base.plan_id);
+  });
+
+  it("rejects an out-of-range batch size", async () => {
+    await expect(plan(ALL, { batch_size: 0 })).rejects.toThrow(RangeError);
+  });
+
+  it("plans 100,000 rows in reasonable time", { timeout: 120_000 }, async () => {
+    const rows = Array.from({ length: 100_000 }, (_, i) => `${isbn(i)},Title ${i},12.99,Paperback`);
+    const started = Date.now();
+    const p = await plan({ catalogue: `ISBN,Title,Price,Format\n${rows.join("\n")}\n` });
+    expect(p.creates).toHaveLength(100_000);
+    expect(Date.now() - started).toBeLessThan(60_000);
+  });
+});
+
+describe("applyPlan", () => {
+  const many = { catalogue: `ISBN,Title,Price\n${Array.from({ length: 5 }, (_, i) => `${isbn(i)},T,1.00`).join("\n")}\n`, customers: CUSTOMERS };
+  const refused = (code: string) => ({ name: "ApplyRefused", code });
+
+  it("writes bounded batches with stable keys", async () => {
+    const p = await plan(many, { batch_size: 2 });
+    const sink = new MemorySink();
+    expect(await apply(p, sink)).toEqual({ batches_written: 4, batches_skipped: 0, operations_written: 6 });
+    expect(sink.batches.map((b) => [b.idempotency_key, b.entity, b.operations.length])).toEqual([
+      [`${p.plan_id}:0`, "catalogue", 2],
+      [`${p.plan_id}:1`, "catalogue", 2],
+      [`${p.plan_id}:2`, "catalogue", 1],
+      [`${p.plan_id}:3`, "customers", 1],
+    ]);
+  });
+
+  it("resumes an interrupted apply, and repeating a finished one writes nothing", async () => {
+    const p = await plan(many, { batch_size: 2 });
+    const sink = new MemorySink();
+    sink.failAfter = 2;
+    await expect(apply(p, sink)).rejects.toThrow("sink failed");
+    sink.failAfter = Infinity;
+    expect(await apply(p, sink)).toMatchObject({ batches_written: 2, batches_skipped: 2 });
+    expect(sink.snapshot.catalogue).toHaveLength(5);
+    expect(await apply(p, sink)).toMatchObject({ batches_written: 0, batches_skipped: 4 });
+  });
+
+  it("will not resume over data that changed in between", async () => {
+    const p = await plan(many, { batch_size: 2 });
+    for (const edit of [
+      (s: MemorySink) => (s.snapshot.catalogue[0]!.price_cents = 999),
+      (s: MemorySink) => s.snapshot.store_credit.push({ customer: "C-8", balance_cents: 1 }),
+    ]) {
+      const sink = new MemorySink();
+      sink.failAfter = 2;
+      await expect(apply(p, sink)).rejects.toThrow("sink failed");
+      sink.failAfter = Infinity;
+      edit(sink);
+      await expect(apply(p, sink)).rejects.toMatchObject(refused("snapshot_changed"));
+    }
+  });
+
+  it("refuses a wrong confirmation, an altered plan and a changed store", async () => {
+    const p = await plan(ALL);
+    const sink = new MemorySink();
+    await expect(applyPlan(p, sink, { confirm_plan_id: "nope" })).rejects.toMatchObject(refused("confirm_mismatch"));
+    const altered = structuredClone(p);
+    (altered.operations[0]!.after as { price_cents: number }).price_cents = 1;
+    await expect(apply(altered, sink)).rejects.toMatchObject(refused("plan_altered"));
+    const moved = new MemorySink({ ...emptySnapshot(), store_credit: [{ customer: "C-7", balance_cents: 1 }] });
+    await expect(apply(p, moved)).rejects.toMatchObject(refused("snapshot_changed"));
+    expect(sink.batches).toEqual([]);
+  });
+
+  it("refuses bad rows until told to skip them, and never skips a whole bad file", async () => {
+    const p = await plan({ catalogue: `${CATALOGUE}bad,,x,\n` });
+    const sink = new MemorySink();
+    await expect(apply(p, sink)).rejects.toMatchObject(refused("row_errors"));
+    expect(await apply(p, sink, true)).toMatchObject({ operations_written: 1 });
+    const fatal = await plan({ catalogue: CATALOGUE, inventory: "ISBN\n1\n" });
+    await expect(apply(fatal, new MemorySink(), true)).rejects.toMatchObject(refused("file_errors"));
+  });
+});
