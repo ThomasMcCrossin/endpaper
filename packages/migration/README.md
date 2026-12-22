@@ -47,12 +47,13 @@ The exact field names for `--map` are in `src/profiles.ts`.
 - A file that lacks a required column is not imported.
 - Money is read exactly to cents. More than two decimals is an error. A unit cost may have extra trailing zeros.
 - A negative price, cost or credit balance is an error. Negative stock is kept with a warning.
-- An ISBN-10 becomes an ISBN-13. An `ISBN` label, a `="..."` wrapper and other kinds of dash are removed first. A code that is clearly not an ISBN is kept as a SKU. A 12-digit code is treated as a UPC.
+- An ISBN-10 becomes an ISBN-13. An `ISBN`, `ISBN-10` or `ISBN-13` label, a `="..."` wrapper and other kinds of dash are removed first. A code that is clearly not an ISBN is kept as a SKU, with its own dashes and any label. A 12-digit code is treated as a UPC.
 - An ISBN that a spreadsheet turned into `9.78E+12` cannot be repaired. Export it again as text.
 - Marketing consent is true only for `yes`, `y`, `true`, `1` or `oui`. Blank is never consent.
 - Tax class comes from format, product type and ISBN. `needs_review` means someone has to decide. A tax class column is not imported.
-- On a later import, an item keeps its tax class while its format and product type are unchanged. If either changes, the class is worked out again and may become `needs_review`. An item at `needs_review` takes a newly settled class.
+- On a later import, an item keeps its tax class while its format and product type are unchanged. If either changes, the class is worked out again and may become `needs_review`. Filling in a blank one is not a change: the class stays, with a warning if the new detail suggests another. An item at `needs_review` takes a newly settled class.
 - A SKU does not match an item that has a different ISBN.
+- If an existing item's SKU is the ISBN cell as written (for example `ISBN 978...`) and no item has the cleaned code, the row is that item, with a warning. If both exist, the row is blocked.
 - A partial publication date, such as a year alone, is left blank with a warning.
 - Identical rows are counted once. Rows that conflict are errors. Stock and credit rows must be identical in every column to be counted once.
 

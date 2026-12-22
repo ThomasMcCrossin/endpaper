@@ -66,6 +66,8 @@ export interface ParsedRow<T> {
   record: T;
   /** The untouched cells, used to tell identical rows from rows that only parse alike. */
   raw: string[];
+  /** The ISBN cell, trimmed. An earlier import may have stored it whole as a SKU. */
+  isbn_cell?: string;
 }
 
 export interface RejectedRow {
@@ -183,17 +185,28 @@ const scientific = () =>
 
 // "ISBN", "ISBN-13:" and the like, only when a number follows.
 const ISBN_LABEL = /^ISBN(?:-?1[03](?=[\s:#])| 1[03](?=\s*[:#]))?[\s:#-]*(?=\d)/i;
+// A 10 or 13 that may belong to the label or begin the number.
+const LENGTH_LABEL = /^ISBN[\s-]*1[03][\s:#-]+/i;
+
+function stripLabel(text: string): string {
+  const rest = text.replace(LENGTH_LABEL, "");
+  // Only a whole, valid ISBN after it shows that the 10 or 13 was part of the label.
+  const whole = rest !== text && /^(\d{9}[\dX]|\d{13})$/i.test(rest.replace(/[\s-]/g, "")) && normalizeIsbn(rest) !== null;
+  return whole ? rest : text.replace(ISBN_LABEL, "");
+}
+
+/** Spreadsheets write ="978..." to keep a number as text. */
+export const unwrapCell = (text: string): string => text.trim().replace(/^="(.*)"$/s, "$1").trim();
 
 /** Reads a cell from an ISBN or barcode column. A non-ISBN code comes back as `sku`. */
 export function parseIdentifier(text: string): Parsed<ItemRef> {
-  // Spreadsheets write ="978..." to keep a number as text.
-  const unwrapped = text.trim().replace(/^="(.*)"$/s, "$1").trim();
-  const value = unwrapped.replace(/[\p{Pd}\u2212]/gu, "-").replace(ISBN_LABEL, "");
+  const unwrapped = unwrapCell(text);
+  const value = stripLabel(unwrapped.replace(/[\p{Pd}\u2212]/gu, "-"));
   if (SCIENTIFIC.test(value)) return scientific();
   if (/^\d{9,13}[.,]0+$/.test(value)) {
     return no("isbn_as_decimal", "The identifier was saved as a decimal number.", "Export again with this column formatted as text.");
   }
-  // A SKU keeps its own dashes.
+  // A SKU keeps its own characters.
   if (!/^\d[\d\s-]*[\dXx]$/.test(value)) return ok({ isbn13: null, sku: unwrapped });
   const compact = value.replace(/[\s-]/g, "").toUpperCase();
   // Twelve digits is a UPC. normalizeIsbn would read it as an ISBN-10 plus a price add-on.
@@ -210,7 +223,7 @@ export function parseIdentifier(text: string): Parsed<ItemRef> {
   if (/^(?:978\d|979[1-9])\d{9}$/.test(compact) || /^\d{9}[\dX]$/.test(compact)) {
     return no("isbn_checksum", `"${value}" looks like an ISBN but its check digit is wrong.`, "Check it against the book.");
   }
-  return ok({ isbn13: null, sku: value });
+  return ok({ isbn13: null, sku: unwrapped });
 }
 
 // A year, a year and month, or a month name and year. Zeros stand in for the unknown parts elsewhere.
@@ -451,7 +464,8 @@ export function parseFile<K extends ImportKind>(kind: K, input: FileInput, optio
       },
     };
     const record = PARSERS[kind](context);
-    if (record && codes.length === 0) file.rows.push({ line: row.line, record: record as RecordOf[K], raw: row.fields });
+    const isbn_cell = context.get("isbn");
+    if (record && codes.length === 0) file.rows.push({ line: row.line, record: record as RecordOf[K], raw: row.fields, ...(isbn_cell ? { isbn_cell } : {}) });
     else file.rejected.push({ line: row.line, raw: row.fields, codes });
 
     // Totals come straight from the cells, so a row rejected for another reason still counts.

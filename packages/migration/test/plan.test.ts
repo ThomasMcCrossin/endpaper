@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { applyPlan, emptySnapshot, planImport, PROFILE_NAMES, writeCsv, type ImportKind, type Plan } from "../src/index.ts";
+import { applyPlan, emptySnapshot, parseSnapshot, planImport, PROFILE_NAMES, writeCsv, type ImportKind, type Plan } from "../src/index.ts";
 import { fixtureFiles, isbn, plan, random, shuffle } from "./helpers.ts";
 import { MemorySink } from "./support/memory-sink.ts";
 
@@ -61,8 +61,23 @@ describe("planImport", () => {
     it("works the class out again when either changes, including needs_review", async () => {
       const format = await plan(row("Audiobook CD"), undefined, await chosen("Paperback", "book"));
       expect(format.updates[0]!.after).toMatchObject({ tax_class: "needs_review" });
-      const type = await plan(row("Paperback", "Calendar"), undefined, await chosen("Paperback", "book"));
+      const before = await chosen("Paperback", "book");
+      before.catalogue[0]!.product_type = "Book";
+      const type = await plan(row("Paperback", "Calendar"), undefined, before);
       expect(type.updates[0]!.after).toMatchObject({ tax_class: "standard" });
+    });
+
+    it("keeps a settled class when a blank field is only filled in, and says so if the facts disagree", async () => {
+      // As receiving leaves a book: no format or product type.
+      const agreeing = await plan(row("Paperback"), undefined, await chosen("", "book"));
+      expect(agreeing.findings.filter((f) => f.code === "tax_class_kept")).toEqual([]);
+      for (const [format, type] of [["Paperback", ""], ["", "Book"]] as const) {
+        const p = await plan(row(format, type), undefined, await chosen("", "standard"));
+        expect(p.updates[0]!.after).toMatchObject({ tax_class: "standard" });
+        const [warning] = p.findings.filter((f) => f.code === "tax_class_kept");
+        expect(warning).toMatchObject({ severity: "warning", file: "catalogue", line: 2 });
+        expect(warning!.message).toMatch(/Line 2.*"(book|needs_review)".*"standard"/);
+      }
     });
 
     it("gives an item still at needs_review a newly settled class", async () => {
@@ -81,6 +96,47 @@ describe("planImport", () => {
     const gained = await plan({ inventory: `ISBN,SKU,Qty\n${isbn(9)},S-2,4\n` }, undefined, sink.snapshot);
     expect(codes(gained)).toEqual([]);
     expect(gained.creates.map((c) => c.after)).toMatchObject([{ item: "sku:S-2", on_hand: 4 }]);
+  });
+
+  describe("re-importing an item whose SKU an earlier import stored as written", () => {
+    const earlier = (sku: string) =>
+      parseSnapshot({
+        catalogue: [{ isbn13: null, sku, title: "A", price_cents: 100, tax_class: "needs_review" }],
+        inventory: [{ item: `sku:${sku}`, location: "", on_hand: 3, unit_cost_cents: null }],
+      });
+    const files = (cell: string) => {
+      const quoted = `"${cell.replaceAll('"', '""')}"`;
+      return { catalogue: `ISBN,Title,Price\n${quoted},A,1.00\n`, inventory: `ISBN,Qty\n${quoted},3\n` };
+    };
+
+    it.each([
+      `ISBN ${isbn(1)}`,
+      `="${isbn(1)}"`,
+      `${isbn(1).slice(0, 3)}\u2013${isbn(1).slice(3)}`,
+      "12\u201334",
+      '="12345"',
+    ])("creates nothing and leaves stock alone for %j", async (cell) => {
+      const p = await plan(files(cell), undefined, earlier(cell));
+      expect(codes(p)).toEqual([]);
+      expect(p.operations).toEqual([]);
+      expect(p.unchanged.map((u) => u.entity)).toEqual(["catalogue", "inventory"]);
+    });
+
+    it("warns, in both files, that the SKU holds an ISBN", async () => {
+      const p = await plan(files(`ISBN ${isbn(1)}`), undefined, earlier(`ISBN ${isbn(1)}`));
+      expect(p.findings.filter((f) => f.code === "sku_holds_isbn")).toMatchObject([
+        { severity: "warning", file: "catalogue", line: 2 },
+        { severity: "warning", file: "inventory", line: 2 },
+      ]);
+    });
+
+    it("blocks when another item already has the ISBN", async () => {
+      const snapshot = earlier(`ISBN ${isbn(1)}`);
+      snapshot.catalogue.push({ ...snapshot.catalogue[0]!, isbn13: isbn(1), sku: null });
+      const p = await plan(files(`ISBN ${isbn(1)}`), undefined, snapshot);
+      expect(codes(p)).toEqual(["identifier_conflict", "identifier_conflict"]);
+      expect(p.operations).toEqual([]);
+    });
   });
 
   it("applies nothing from a file with an unclosed quote, even when skipping bad rows", async () => {

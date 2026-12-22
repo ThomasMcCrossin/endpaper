@@ -4,6 +4,7 @@ import { IMPORT_KINDS, type Finding, type ImportKind } from "./finding.ts";
 import {
   collapseDuplicates,
   parseFile,
+  unwrapCell,
   type CatalogueRecord,
   type CreditRecord,
   type CustomerRecord,
@@ -106,11 +107,16 @@ function mergeProvided<T extends object>(before: T | undefined, incoming: T): T 
 // The classifier ignores case and separators, so a change in only those is no change.
 const term = (value: string | null) => (value ?? "").toLowerCase().replace(/[ _-]+/g, "-");
 
-/** An export carries no tax class, so the one staff chose stands while the facts behind it do. */
-function keptTaxClass(before: CatalogueRecord, after: CatalogueRecord): CatalogueRecord["tax_class"] {
-  const same = term(before.format) === term(after.format) && term(before.product_type) === term(after.product_type);
-  if (same && before.tax_class !== "needs_review") return before.tax_class;
-  return classifyBookTax({ isbn: after.isbn13, format: after.format, product_type: after.product_type }).tax_class;
+/**
+ * An export carries no tax class, so the one staff chose stands while the facts behind it do.
+ * Filling in a blank is not a change; `disagrees` is the class those new facts would have given.
+ */
+function keptTaxClass(before: CatalogueRecord, after: CatalogueRecord): { tax_class: CatalogueRecord["tax_class"]; disagrees?: string } {
+  const fields = ["format", "product_type"] as const;
+  const differs = fields.filter((f) => term(before[f]) !== term(after[f]));
+  const worked = classifyBookTax({ isbn: after.isbn13, format: after.format, product_type: after.product_type }).tax_class;
+  if (before.tax_class === "needs_review" || differs.some((f) => term(before[f]) !== "")) return { tax_class: worked };
+  return { tax_class: before.tax_class, ...(differs.length > 0 && worked !== before.tax_class ? { disagrees: worked } : {}) };
 }
 
 export async function planImport({ files, existing = emptySnapshot(), options = {} }: PlanInput): Promise<Plan> {
@@ -201,8 +207,38 @@ export async function planImport({ files, existing = emptySnapshot(), options = 
     return isbnHit ?? skuHit ?? null;
   };
 
+  /**
+   * An earlier import may have stored the whole ISBN cell as a SKU (label, wrapper or dashes included).
+   * Such a row is that item, under its stored identifiers. Blocks and returns null if another item also matches.
+   */
+  const adopt = <T extends ItemRef>(entity: ImportKind, row: ParsedRow<T>): ParsedRow<T> | null => {
+    const { record, isbn_cell } = row;
+    const written = (isbn_cell ? [isbn_cell, unwrapCell(isbn_cell)] : []).find(
+      (sku) => sku !== record.isbn13 && sku !== record.sku && bySku.has(sku),
+    );
+    if (written === undefined) return row;
+    const key = bySku.get(written)!;
+    const hit = resolveItem(record);
+    if (hit === key) return row;
+    const isbn13 = isbnOf.get(key) ?? null;
+    if (hit !== null || sharedSkus.has(written) || (isbn13 !== null && record.isbn13 !== null && isbn13 !== record.isbn13)) {
+      block(entity, catalogueKey(record), [row], "identifier_conflict", "This ISBN and SKU are tied to different items.", "Make each SKU and ISBN point to one item.");
+      return null;
+    }
+    findings.push({
+      severity: "warning",
+      code: record.isbn13 ? "sku_holds_isbn" : "sku_as_written",
+      message: record.isbn13 ? "This item's SKU holds an ISBN, so the row was matched to it." : "This item's SKU is stored as the cell is written, so the row was matched to it.",
+      fix: "Correct the item's SKU.",
+      file: entity,
+      line: row.line,
+    });
+    return { ...row, record: { ...record, isbn13, sku: written } };
+  };
+  const adoptAll = <T extends ItemRef>(entity: ImportKind, rows: readonly ParsedRow<T>[]) => rows.flatMap((row) => adopt(entity, row) ?? []);
+
   if (parsed.catalogue) {
-    const rows = dedupe<CatalogueRecord>("catalogue", parsed.catalogue.rows, catalogueKey);
+    const rows = dedupe<CatalogueRecord>("catalogue", adoptAll("catalogue", parsed.catalogue.rows), catalogueKey);
     const skuUses = new Map<string, Set<string>>();
     for (const { record } of rows) {
       if (record.sku) skuUses.set(record.sku, (skuUses.get(record.sku) ?? new Set()).add(catalogueKey(record)));
@@ -225,7 +261,20 @@ export async function planImport({ files, existing = emptySnapshot(), options = 
         continue;
       }
       const after = mergeProvided<CatalogueRecord>(before, record);
-      if (before) after.tax_class = keptTaxClass(before, after);
+      if (before) {
+        const { tax_class, disagrees } = keptTaxClass(before, after);
+        after.tax_class = tax_class;
+        if (disagrees) {
+          findings.push({
+            severity: "warning",
+            code: "tax_class_kept",
+            message: `Line ${row.line}: these details suggest "${disagrees}", but the stored class "${tax_class}" was kept.`,
+            fix: "Decide which class is right and set it on the item.",
+            file: "catalogue",
+            line: row.line,
+          });
+        }
+      }
       commit("catalogue", before ? catalogueKey(before) : catalogueKey(record), row.line, before, after);
     }
     // Index again after planning, so one file row never matches another and replaced SKUs are forgotten.
@@ -288,7 +337,7 @@ export async function planImport({ files, existing = emptySnapshot(), options = 
 
   if (parsed.inventory) {
     const resolved: ParsedRow<InventoryEntry>[] = [];
-    for (const row of parsed.inventory.rows) {
+    for (const row of adoptAll("inventory", parsed.inventory.rows)) {
       const record: InventoryRecord = row.record;
       const item = resolveItem(record);
       if (item === null || item === false) {
