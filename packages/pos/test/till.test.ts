@@ -84,6 +84,9 @@ describe("price refresh", () => {
     // With no catalogue yet, the timer still waits its turn.
     expect(till.refreshDue("tick", { ...at(HOUR), catalogueAt: undefined })).toBe(false);
     expect(till.refreshDue("visible", { ...at(0), catalogueAt: undefined })).toBe(true);
+    // The device was ahead at the last try: setting its clock back asks again at once.
+    expect(till.refreshDue("tick", { ...at(-1), ahead: true })).toBe(true);
+    expect(till.refreshDue("tick", { ...at(1), ahead: true })).toBe(false);
   });
 
   it("never runs two at once, and counts a press that joins a background run", async () => {

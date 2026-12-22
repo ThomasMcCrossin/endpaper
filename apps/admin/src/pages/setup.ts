@@ -54,6 +54,8 @@ function providerSection(
   // A store's saved choice stays selectable, so the step can be saved without changing it.
   const usable = (o: ProviderOption) => o.kind === saved?.kind || (connected(o) && (keys || o.kind === "mock"));
   const kept = options.find((o) => o.kind === saved?.kind && !connected(o) && saved.has_credential);
+  // Its key boxes are not on the page, so an error on one has to be explained here.
+  const refused = kept?.fields.some((f) => f.secret && form.errors[`${group}.${f.name}`]);
   const chosen = form.values[`${group}.kind`] ?? saved?.kind ?? "mock";
   const fields = new Map<string, { field: ProviderField; kinds: number[]; choices: Set<string> }>();
   options.forEach((option, i) => {
@@ -72,6 +74,7 @@ function providerSection(
     (o, i) => html`<label class="check"><input type="radio" class="k${i}" name="${name}" value="${o.kind}"${o.kind === chosen ? raw(" checked") : ""}${usable(o) ? "" : raw(" disabled")}><span>${o.label}${connected(o) ? "" : html`<small>Not connected yet</small>`}</span></label>`,
   )}</div>
 ${kept ? html`<p class="hint">The keys you saved for ${kept.label} are kept while it stays selected.</p>` : ""}
+${refused ? html`<p class="field-error">The keys saved for ${kept!.label} are no longer accepted. Choose the practice service instead.</p>` : ""}
 ${[...fields].map(([key, { field, kinds, choices }]) => {
     const fieldName = `${group}.${key}`;
     const label = field.required ? field.label : `${field.label} (optional)`;
@@ -178,7 +181,9 @@ ${listed
 }
 
 function publishStep(state: SetupState, form: FormState): SafeHtml {
-  const steps = state.steps.filter((s) => s.step !== "publish");
+  // The till and online store cannot work without the number, though an older save may lack it.
+  const steps = state.steps.filter((s) => s.step !== "publish")
+    .map((s) => (s.step === "tax" && state.tax && !state.tax.gst_hst_number ? { ...s, complete: false } : s));
   const missing = steps.filter((s) => s.required && !s.complete);
   // Saved details for a service with no adapter do not make it work.
   const unconnected = Object.values(state.providers ?? {}).some((p) => !CONNECTED_PROVIDERS.has(p.kind));

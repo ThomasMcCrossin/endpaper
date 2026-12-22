@@ -365,6 +365,9 @@ describe("setup wizard for a brand-new store", () => {
       expect(page).not.toContain('name="payments.secret_key"');
       expect(page).toContain("keys you saved for Card processor are kept");
     }
+    // An error on a key that has no box here still has to say what to do.
+    const refused = setupPage(shell, setup({ providers: saved }), "providers", { values: {}, errors: { "payments.secret_key": "Check the secret key." } });
+    expect(refused).toContain("keys saved for Card processor are no longer accepted. Choose the practice service instead.");
     const state = setup({ providers: saved });
     for (const s of state.steps) s.complete = true;
     const list = setupPage(shell, state, "publish", noForm);
@@ -380,6 +383,18 @@ describe("setup wizard for a brand-new store", () => {
     // The attribute does nothing on a form marked novalidate.
     expect(page).not.toContain("novalidate");
     expect(setupPage(shell, setup(), "profile", noForm)).toContain("novalidate");
+  });
+
+  it("does not call sales tax done when an older save has no GST/HST number", () => {
+    const list = (gst_hst_number: string | null) => {
+      const state = setup({ tax: { gst_hst_number, provincial_tax_number: null, confirmed_at: "2026-12-14T15:00:00.000Z" } });
+      for (const s of state.steps) s.complete = s.step !== "publish";
+      return setupPage(shell, state, "publish", noForm);
+    };
+    expect(list(null)).toMatch(/Still needed<\/span><a href="\/admin\/setup\/tax"/);
+    expect(list(null)).not.toContain('action="/admin/setup/publish"');
+    expect(list("123456782RT0001")).toMatch(/Done<\/span><a href="\/admin\/setup\/tax"/);
+    expect(list("123456782RT0001")).toContain('action="/admin/setup/publish"');
   });
 
   it("lists directory suppliers plus one blank row", () => {

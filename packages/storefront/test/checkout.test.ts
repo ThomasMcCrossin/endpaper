@@ -209,6 +209,14 @@ describe("a store not registered for GST/HST", () => {
     expect(fields.total).toBe("2140");
     expect(await (await shop.get(`/books/${isbn(1)}`)).text()).toContain("plus tax (BC)");
   });
+
+  it.each(["BC", "NS"] as const)("notes no tax on a book in %s, where only GST/HST would apply", async (province) => {
+    const { store: over } = at(province);
+    const book = async (registered: boolean) =>
+      (await setup({ store: { ...over, gst_hst_registered: registered }, titles: [titles[0]!] }).get(`/books/${isbn(1)}`)).text();
+    expect(await book(false)).toContain("<small>no tax</small>");
+    expect(await book(true)).toContain(`plus tax (${province})`);
+  });
 });
 
 describe("gift cards with shipping", () => {

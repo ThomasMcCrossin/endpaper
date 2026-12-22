@@ -50,9 +50,11 @@ export type RefreshReason = "online" | "visible" | "tick";
 
 export function refreshDue(
   reason: RefreshReason,
-  at: { now: number; catalogueAt: string | undefined; triedAt: number },
+  at: { now: number; catalogueAt: string | undefined; triedAt: number; ahead?: boolean },
 ): boolean {
   if (reason === "online") return true;
+  // Another download confirms a corrected clock: one now earlier than the last try has been set back.
+  if (at.ahead && (reason === "visible" || at.now < at.triedAt)) return true;
   if (reason === "visible") return at.catalogueAt === undefined || at.now - Date.parse(at.catalogueAt) > HOUR_MS;
   // Either direction, so a moved clock cannot put the next try off.
   return Math.abs(at.now - at.triedAt) >= 4 * HOUR_MS;

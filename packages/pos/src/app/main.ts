@@ -707,8 +707,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
       triedAt = 0;
       return;
     }
-    // A corrected clock is only confirmed by another download.
-    if ((reason === "visible" && ahead) || till.refreshDue(reason, { now: Date.now(), catalogueAt, triedAt })) {
+    if (till.refreshDue(reason, { now: Date.now(), catalogueAt, triedAt, ahead })) {
       void refreshCatalogue(false);
     }
   }
