@@ -76,6 +76,7 @@ function entry(day: JournalDay): SafeHtml {
       })),
       { cells: [html`<strong>Total</strong>`, "", html`<strong>${totals.debits}</strong>`, html`<strong>${totals.credits}</strong>`] },
     ],
+    false, // Stacked on a phone, every line would show an empty debit or credit.
   );
 }
 
