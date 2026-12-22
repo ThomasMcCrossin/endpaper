@@ -14,14 +14,69 @@ const fact = (transaction_id: string, st01: string, isbn13: string | null, extra
   net_numerator: null, net_denominator: null, list_numerator: null, list_denominator: null, currency: null,
   residual_cents: st01 === "810" ? 0 : null, ...extra,
 });
+const counted = (...counts: [string, number][]) => new Map(counts);
 const codes = (result: ReturnType<typeof reconcile>) => result.exceptions.map((e) => e.code);
 
 describe("reconcile", () => {
-  it("is complete when everything ordered shipped and was billed", () => {
-    const result = reconcile({ order, lines: [line(1, A, 2)], facts: [
+  it("is complete when everything ordered shipped, was billed and was counted", () => {
+    const lines = [line(1, A, 2)], facts = [
       fact("t1", "855", A, { shipping: 2 }), fact("t2", "856", A, { shipped: 2 }), fact("t3", "810", A, { invoiced: 2 }),
-    ] });
+    ];
+    expect(reconcile({ order, lines, facts, received: counted([A, 2]) })).toEqual({ status: "complete", exceptions: [] });
+    // The documents alone never finish an order.
+    expect(reconcile({ order, lines, facts })).toEqual({ status: "invoiced", exceptions: [] });
+  });
+
+  it("is complete once counted with no documents at all", () => {
+    const lines = [line(1, A, 2), line(2, B, 1)];
+    expect(reconcile({ order, lines, facts: [], received: counted([A, 2], [B, 1]) })).toEqual({ status: "complete", exceptions: [] });
+    expect(reconcile({ order, lines, facts: [], received: counted([A, 2]) })).toEqual({ status: "sent", exceptions: [] });
+  });
+
+  it("is complete on a count and an invoice with no shipment notice", () => {
+    const result = reconcile({ order, lines: [line(1, A, 2)], facts: [fact("t1", "810", A, { invoiced: 2 })], received: counted([A, 2]) });
     expect(result).toEqual({ status: "complete", exceptions: [] });
+  });
+
+  it("is not complete on a shipment notice with nothing counted", () => {
+    const result = reconcile({ order, lines: [line(1, A, 2)], facts: [fact("t1", "856", A, { shipped: 2 })] });
+    expect(result).toEqual({ status: "shipping", exceptions: [] });
+  });
+
+  it("stays open while fewer are counted than shipped, and holds the bill to the count", () => {
+    const result = reconcile({ order, lines: [line(1, A, 5)], facts: [
+      fact("t1", "856", A, { shipped: 5 }), fact("t2", "810", A, { invoiced: 5 }),
+    ], received: counted([A, 3]) });
+    expect(result.status).toBe("invoiced");
+    expect(result.exceptions).toMatchObject([{ code: "INVOICED_OVER_SHIPPED", transaction_id: "t2", isbn13: A }]);
+    expect(result.exceptions[0]!.message).toContain("billed for 5 copies but 3 have been counted");
+  });
+
+  it("flags an invoice for more than was counted even when every ordered copy arrived", () => {
+    const result = reconcile({ order, lines: [line(1, A, 2)], facts: [
+      fact("t1", "856", A, { shipped: 3 }), fact("t2", "810", A, { invoiced: 3 }),
+    ], received: counted([A, 2]) });
+    expect(codes(result)).toEqual(["SHIPPED_OVER_ORDER", "INVOICED_OVER_SHIPPED"]);
+    expect(result.status).toBe("invoiced");
+  });
+
+  it("settles doubts about what will arrive with a full count", () => {
+    const result = reconcile({ order, lines: [line(1, A, 2), line(2, B, 1)], facts: [
+      fact("t1", "855", A, { shipping: 2 }), fact("t2", "856", A, { shipped: 3 }),
+    ], received: counted([A, 3], [B, 1]) });
+    expect(codes(result)).toEqual(["SHIPPED_OVER_ORDER", "SHIPPED_NOT_ACKNOWLEDGED", "NOT_ACKNOWLEDGED"]);
+    expect(result.status).toBe("complete");
+  });
+
+  it("stops calling copies backordered once they have arrived", () => {
+    const facts = [fact("t1", "855", A, { shipping: 1, backordered: 1 })], lines = [line(1, A, 2)];
+    expect(codes(reconcile({ order, lines, facts, received: counted([A, 1]) }))).toEqual(["BACKORDERED"]);
+    expect(reconcile({ order, lines, facts, received: counted([A, 2]) })).toEqual({ status: "complete", exceptions: [] });
+  });
+
+  it("needs no count when every copy is cancelled or substituted", () => {
+    const result = reconcile({ order, lines: [line(1, A, 2)], facts: [fact("t1", "855", A, { cancelled: 1, substituted: 1 })] });
+    expect(result.status).toBe("complete");
   });
 
   it("gives the same answer whatever order the shipment and invoice arrive in", () => {
@@ -32,6 +87,8 @@ describe("reconcile", () => {
     ];
     const forward = reconcile({ order, lines, facts });
     expect(reconcile({ order, lines, facts: [...facts].reverse() })).toEqual(forward);
+    const received = counted([A, 1]);
+    expect(reconcile({ order, lines, facts: [...facts].reverse(), received })).toEqual(reconcile({ order, lines, facts, received }));
     expect(codes(forward)).toEqual(["INVOICED_OVER_SHIPPED", "NOT_ACKNOWLEDGED", "NOT_ORDERED"]);
   });
 
@@ -52,7 +109,7 @@ describe("reconcile", () => {
   it("is complete when the rest was cancelled or substituted", () => {
     const result = reconcile({ order, lines: [line(1, A, 3)], facts: [
       fact("t1", "855", A, { shipping: 1, cancelled: 1, substituted: 1 }), fact("t2", "856", A, { shipped: 1 }), fact("t3", "810", A, { invoiced: 1 }),
-    ] });
+    ], received: counted([A, 1]) });
     expect(result.status).toBe("complete");
     expect(codes(result)).toEqual(["CANCELLED", "SUBSTITUTED"]);
   });
@@ -90,7 +147,10 @@ describe("reconcile", () => {
   it("marks a rejected order, and never moves a draft or frozen one", () => {
     const lines = [line(1, A, 1)];
     expect(reconcile({ order: { ...order, ack_result: "rejected" }, lines, facts: [] })).toMatchObject({ status: "rejected", exceptions: [{ code: "ORDER_REJECTED" }] });
+    // Books that arrived outrank the rejection, which a person still has to look at.
+    expect(reconcile({ order: { ...order, ack_result: "rejected" }, lines, facts: [], received: counted([A, 1]) }))
+      .toMatchObject({ status: "sent", exceptions: [{ code: "ORDER_REJECTED" }] });
     for (const status of ["draft", "frozen"] as const)
-      expect(reconcile({ order: { ...order, status }, lines, facts: [fact("t1", "856", A, { shipped: 1 })] }).status).toBe(status);
+      expect(reconcile({ order: { ...order, status }, lines, facts: [fact("t1", "856", A, { shipped: 1 })], received: counted([A, 1]) }).status).toBe(status);
   });
 });

@@ -1,0 +1,196 @@
+// Counting a delivery into stock. Only a person's count moves stock: a shipping notice says what should
+// be in the box, so it is shown as a hint and never added.
+import type { OpenOrder, OpenOrderLine, OrderStatus, Page, Receipt, ReceiptLine, ReceivingResult } from "@endpaper/admin";
+import { normalizeIsbn } from "@endpaper/edi";
+import { MAX_UNIT_CENTS } from "@endpaper/pos/sale";
+import { z } from "zod";
+import { addStock, getItem, putItem } from "./catalogue/items.ts";
+import { nowIso, type TenantContext } from "./context.ts";
+import { cursorId, type PageRequest, pageLimit, toPage } from "./db/store.ts";
+import { orderLines, type OrderRow, readOrderRow } from "./edi/orders.ts";
+import { invalid, parseInput } from "./edi/partners.ts";
+import { lineProgress, receivedCopies, recomputeOrder } from "./edi/reconcile.ts";
+import { AppError, conflict, notFound } from "./errors.ts";
+
+const NOTHING_COUNTED = "Enter how many copies you counted for at least one book.";
+const QUANTITY = "Enter a whole number of copies, from 1 to 999999.";
+const PRICE = "Enter a price such as 24.95.";
+
+const lineSchema = z.strictObject({
+  isbn13: z.string({ error: "Enter an ISBN." }).transform((value, check) => {
+    const isbn = normalizeIsbn(value);
+    if (isbn) return isbn;
+    check.addIssue({ code: "custom", message: "This is not a valid ISBN." });
+    return z.NEVER;
+  }),
+  quantity: z.int({ error: QUANTITY }).min(1, QUANTITY).max(999_999, QUANTITY),
+  title: z.string().trim().max(200, "Use 200 characters or fewer.").optional(),
+  price_cents: z.int({ error: PRICE }).min(0, PRICE).max(MAX_UNIT_CENTS, PRICE).optional(),
+  tax_class: z.enum(["book", "standard", "zero"], { error: "Choose a tax class." }).optional(),
+});
+const countSchema = z.strictObject({
+  command_id: z.string({ error: "This count has no form id." }).regex(/^[A-Za-z0-9_-]{1,64}$/, "This count has no usable form id."),
+  order_id: z.string().min(1).max(80).optional(),
+  reference: z.string().trim().max(200, "Use 200 characters or fewer.").nullable().default(null).transform((value) => value || null),
+  lines: z.array(lineSchema, { error: NOTHING_COUNTED }).min(1, NOTHING_COUNTED).max(2_000, "Count at most 2000 lines at a time."),
+});
+type CountLine = z.output<typeof lineSchema>;
+
+/** JSON with sorted keys, so the same count always reads the same. */
+const stable = (value: unknown): string =>
+  JSON.stringify(value, (_key, v: unknown) =>
+    v && typeof v === "object" && !Array.isArray(v) ? Object.fromEntries(Object.entries(v).sort(([a], [b]) => (a < b ? -1 : 1))) : v);
+
+/** One line per ISBN in the order first seen, remembering where that was in what was submitted. */
+function summed(lines: readonly CountLine[]): (CountLine & { at: number })[] {
+  const books = new Map<string, CountLine & { at: number }>();
+  lines.forEach((line, at) => {
+    const book = books.get(line.isbn13);
+    if (!book) return void books.set(line.isbn13, { ...line, at });
+    book.quantity += line.quantity;
+    book.title ||= line.title;
+    book.price_cents ??= line.price_cents;
+    book.tax_class ??= line.tax_class;
+  });
+  return [...books.values()];
+}
+
+/** Refuse an order whose books cannot be on a shelf yet, or are all there already. */
+function receivable(order: OrderRow): OrderRow {
+  const po = `PO ${order.po_number}`;
+  if (order.status === "draft" || order.status === "frozen") throw conflict("order_not_sent", `${po} has not gone to the supplier. Send it, or mark its file delivered, first.`);
+  if (order.status === "complete") throw conflict("order_complete", `${po} is complete. Record extra copies as a delivery without an order.`);
+  if (order.status === "rejected") throw conflict("order_rejected", `The supplier rejected ${po}, so nothing can be counted against it. Record books that came anyway as a delivery without an order.`);
+  return order;
+}
+
+/** A Canadian list price is what the book sells for; a net or foreign price is not. */
+const listPrice = (order: OrderRow | null, line: { price_basis: "SR" | "NT"; unit_price_cents: number } | undefined): number | null =>
+  line && line.price_basis === "SR" && order?.currency === "CAD" ? line.unit_price_cents : null;
+
+/** Add the counted copies to stock, once for each `command_id`. Everything is written or nothing is. */
+export function receiveCount(ctx: TenantContext, input: unknown): ReceivingResult {
+  if (Array.isArray((input as { lines?: unknown } | null)?.lines) && !(input as { lines: unknown[] }).lines.length) throw invalid("lines", NOTHING_COUNTED);
+  const data = parseInput(countSchema, input);
+  const body = stable(data);
+  return ctx.sql.tx((): ReceivingResult => {
+    // A replay is answered before the order is looked at: the first count may have completed it.
+    const stored = ctx.sql.get<{ body: string; result: string }>("SELECT body, result FROM receipts WHERE command_id = ?", data.command_id);
+    if (stored) {
+      if (stored.body !== body) throw conflict("idempotency_conflict", "This form was already used for a different count, so nothing was added. Start a new count.");
+      return { status: "already_recorded", receipt: JSON.parse(stored.result) as Receipt };
+    }
+    const order = data.order_id === undefined ? null : receivable(readOrderRow(ctx, data.order_id));
+    const ordered = new Map((order ? orderLines(ctx, order.id) : []).map((line) => [line.isbn13, line]));
+
+    // Every new book is checked before anything is written, so all the problems are reported together.
+    const fields: Record<string, string> = {};
+    const books = summed(data.lines).map((line) => {
+      if (getItem(ctx.sql, line.isbn13)) return { line, create: null };
+      const on = ordered.get(line.isbn13);
+      const title = line.title || on?.description;
+      const price_cents = line.price_cents ?? listPrice(order, on);
+      if (!title) fields[`lines.${line.at}.title`] = "This book is not in your catalogue. Enter its title.";
+      if (price_cents === null) fields[`lines.${line.at}.price_cents`] = "This book is not in your catalogue. Enter its selling price.";
+      return {
+        line,
+        create: title && price_cents !== null ? {
+          isbn13: line.isbn13, sku: null, title, contributors: null, publisher: null, format: null, product_type: null,
+          price_cents, tax_class: line.tax_class ?? "needs_review" as const, publication_date: null,
+        } : null,
+      };
+    });
+    if (Object.keys(fields).length) throw new AppError(422, "invalid", "Some books need a title or a price before they can be counted in.", fields);
+
+    const lines: ReceiptLine[] = books.map(({ line: { isbn13, quantity }, create }) => {
+      if (create) putItem(ctx.sql, isbn13, create);
+      addStock(ctx.sql, isbn13, quantity);
+      if (order) ctx.sql.run(
+        "INSERT INTO order_received (order_id, isbn13, received) VALUES (?, ?, ?) ON CONFLICT (order_id, isbn13) DO UPDATE SET received = received + excluded.received",
+        order.id, isbn13, quantity,
+      );
+      const item = getItem(ctx.sql, isbn13)!;
+      return { isbn13, title: item.title, quantity, on_hand: item.on_hand!, on_order: ordered.has(isbn13), added: create !== null, needs_review: item.tax_class === "needs_review" };
+    });
+    if (order) recomputeOrder(ctx, order.id);
+
+    const receipt: Receipt = {
+      id: ctx.id("rc"), command_id: data.command_id, order_id: order?.id ?? null, po_number: order?.po_number ?? null,
+      order_status: order ? readOrderRow(ctx, order.id).status : null, reference: data.reference,
+      unit_count: lines.reduce((sum, line) => sum + line.quantity, 0), lines, received_at: nowIso(ctx),
+    };
+    ctx.sql.run(
+      "INSERT INTO receipts (id, command_id, order_id, body, result, received_at) VALUES (?, ?, ?, ?, ?, ?)",
+      receipt.id, receipt.command_id, receipt.order_id, body, JSON.stringify(receipt), receipt.received_at,
+    );
+    return { status: "recorded", receipt };
+  });
+}
+
+type NamedOrderRow = OrderRow & { partner_name: string };
+const NAMED = "SELECT *, (SELECT name FROM partners WHERE partners.id = orders.partner_id) AS partner_name FROM orders";
+/** Written exactly as in the partial index, or SQLite will not use it. */
+const RECEIVABLE: readonly OrderStatus[] = ["sent", "acknowledged", "shipping", "invoiced"];
+const RECEIVABLE_SQL = `status IN (${RECEIVABLE.map((status) => `'${status}'`).join(", ")})`;
+
+function openOrder(ctx: TenantContext, row: NamedOrderRow): OpenOrder {
+  const progress = lineProgress(ctx, row.id);
+  const received = receivedCopies(ctx, row.id);
+  const noticed = ctx.sql.all<{ isbn13: string | null }>("SELECT isbn13 FROM order_facts WHERE order_id = ? AND st01 = '856'", row.id);
+  const hasNotice = noticed.length > 0;
+  const ordered = orderLines(ctx, row.id);
+
+  const view = (isbn13: string, on?: (typeof ordered)[number]): OpenOrderLine => {
+    const item = getItem(ctx.sql, isbn13);
+    const at = progress.get(isbn13);
+    const counted = received.get(isbn13) ?? 0;
+    return {
+      isbn13, title: on?.description || item?.title || "", ordered: on?.qty ?? 0, acknowledged: at?.acknowledged ?? null,
+      expected: hasNotice ? at?.shipped ?? 0 : null, received: counted,
+      outstanding: on ? Math.max(0, on.qty - counted - (at?.cancelled ?? 0) - (at?.substituted ?? 0)) : 0,
+      in_catalogue: item !== null, price_cents: item?.price_cents ?? listPrice(row, on),
+    };
+  };
+  const listed = new Set(ordered.map((line) => line.isbn13));
+  const extras = new Set([...noticed.flatMap(({ isbn13 }) => isbn13 ?? []), ...received.keys()].filter((isbn13) => !listed.has(isbn13)));
+  const lines = [...ordered.map((line) => view(line.isbn13, line)), ...[...extras].map((isbn13) => view(isbn13))];
+  const total = (of: (line: OpenOrderLine) => number): number => lines.reduce((sum, line) => sum + of(line), 0);
+
+  return {
+    id: row.id, partner_id: row.partner_id, partner_name: row.partner_name, po_number: row.po_number, order_date: row.order_date, status: row.status,
+    ordered: total((line) => line.ordered), expected: hasNotice ? total((line) => line.expected ?? 0) : null,
+    received: total((line) => line.received), outstanding: total((line) => line.outstanding),
+    shipments: ctx.sql.all<OpenOrder["shipments"][number]>(
+      `SELECT s.transaction_id, s.shipment_id, s.carton_count FROM transaction_orders o CROSS JOIN transactions t ON t.id = o.transaction_id
+       CROSS JOIN shipments s ON s.transaction_id = t.id WHERE o.order_id = ? AND t.status = 'applied' ORDER BY o.transaction_id`,
+      row.id,
+    ),
+    lines,
+  };
+}
+
+/** Orders with copies still to count, newest first. */
+export function listOpenOrders(ctx: TenantContext, request: PageRequest = {}): Page<OpenOrder> {
+  const limit = pageLimit({ limit: request.limit ?? 20 });
+  const rows = ctx.sql.all<NamedOrderRow>(
+    `${NAMED} INDEXED BY orders_receivable WHERE ${RECEIVABLE_SQL} AND id < ? AND EXISTS (
+       SELECT 1 FROM order_lines l LEFT JOIN order_received r ON r.order_id = l.order_id AND r.isbn13 = l.isbn13
+       WHERE l.order_id = orders.id AND coalesce(r.received, 0) < l.qty
+     ) ORDER BY id DESC LIMIT ?`,
+    cursorId(request), limit + 1,
+  );
+  return toPage(rows, limit, (row) => openOrder(ctx, row));
+}
+
+export function getOpenOrder(ctx: TenantContext, id: string): OpenOrder {
+  const row = ctx.sql.get<NamedOrderRow>(`${NAMED} WHERE id = ?`, id);
+  if (!row) throw notFound("The purchase order");
+  receivable(row);
+  return openOrder(ctx, row);
+}
+
+export function getReceipt(ctx: TenantContext, id: string): Receipt {
+  const row = ctx.sql.get<{ result: string }>("SELECT result FROM receipts WHERE id = ?", id);
+  if (!row) throw notFound("The receipt");
+  return JSON.parse(row.result) as Receipt;
+}

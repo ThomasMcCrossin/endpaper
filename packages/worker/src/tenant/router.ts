@@ -1,8 +1,8 @@
 // One store's HTTP surface: sign-in, the JSON API and the admin pages. Runs inside the store's own
 // Durable Object, so nothing here can name another store.
 import {
-  ADMIN_CSS, ADMIN_JS, brandCss, closedStorePage, errorPage, filePage, type FormState, inboundPage, invoicesPage, loginPage,
-  orderFormPage, orderPage, ordersPage, outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage,
+  ADMIN_CSS, ADMIN_JS, brandCss, closedStorePage, countPage, errorPage, filePage, type FormState, inboundPage, invoicesPage, loginPage,
+  openOrdersPage, orderFormPage, orderPage, ordersPage, outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, receiptPage,
   SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrdersPage,
 } from "@endpaper/admin";
 import { assertSameOrigin, authenticate, clearedCookie, sessionCookie, sessionToken, signIn, signOut } from "../auth.ts";
@@ -23,6 +23,7 @@ import { getSendHold } from "../edi/holds.ts";
 import { AppError, notFound } from "../errors.ts";
 import { errorJson, formTree, formValues, json, matchPath, MAX_FORM_BYTES, MAX_UPLOAD_BYTES, page, type Params, readBody, readForm, readJson, seeOther } from "../http.ts";
 import { posCatalogue } from "../pos/catalogue.ts";
+import { getOpenOrder, getReceipt, listOpenOrders } from "../receiving.ts";
 import { recordSale } from "../pos/sales.ts";
 import { getSetup } from "../setup/steps.ts";
 import { listShopOrders, orderPort } from "../shop/orders.ts";
@@ -68,6 +69,9 @@ const READS: readonly [string, Reader][] = [
   ["/edi/shipments/:id", (ctx, { id }) => getShipment(ctx, id!)],
   ["/edi/sscc/:sscc", (ctx, { sscc }) => ({ items: findBySscc(ctx, sscc!) })],
   ["/edi/invoices", (ctx, _params, url) => listInvoices(ctx, paging(url))],
+  ["/receiving/open", (ctx, _params, url) => listOpenOrders(ctx, paging(url))],
+  ["/receiving/open/:id", (ctx, { id }) => getOpenOrder(ctx, id!)],
+  ["/receiving/receipts/:id", (ctx, { id }) => getReceipt(ctx, id!)],
   ["/pos/catalogue", (ctx) => posCatalogue(ctx)],
   ["/catalogue/review", (ctx, _params, url) => {
     const { cursor, limit } = paging(url);
@@ -105,6 +109,13 @@ const SCREENS: readonly [string, Screen][] = [
   ["/edi/shipments", (ctx, shell, _params, url) => shipmentsPage(shell, listShipments(ctx, paging(url)))],
   ["/edi/shipments/:id", (ctx, shell, { id }) => shipmentPage(shell, getShipment(ctx, id!))],
   ["/edi/invoices", (ctx, shell, _params, url) => invoicesPage(shell, listInvoices(ctx, paging(url)))],
+  // The count form posts here, so a refused count is shown again from what was typed.
+  ["/receiving", (ctx, shell, _params, url, form) => (form === NO_FORM
+    ? openOrdersPage(shell, listOpenOrders(ctx, paging(url)))
+    : countPage(shell, { order: form.values.order_id ? getOpenOrder(ctx, form.values.order_id) : null, command_id: form.values.command_id || ctx.id("count"), form }))],
+  ["/receiving/new", (ctx, shell, _params, _url, form) => countPage(shell, { order: null, command_id: ctx.id("count"), form })],
+  ["/receiving/:id", (ctx, shell, { id }, _url, form) => countPage(shell, { order: getOpenOrder(ctx, id!), command_id: ctx.id("count"), form })],
+  ["/receiving/receipts/:id", (ctx, shell, { id }) => receiptPage(shell, getReceipt(ctx, id!))],
   ["/shop/orders", (ctx, shell, _params, url) => shopOrdersPage(shell, listShopOrders(ctx, shopFilter(url)), { all: url.searchParams.has("all") })],
   ["/setup/:step", (ctx, shell, { step }, _url, form) => {
     if (!SETUP_STEPS.includes(step as SetupStep)) throw notFound("That setup step");
@@ -175,7 +186,8 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
   if (!found) throw notFound("That address");
   const input = await readJson(request);
   if (typeof input !== "object" || input === null || Array.isArray(input)) throw new AppError(400, "bad_json", "Send a JSON object.");
-  return json((await found.value.run(ctx, found.params, input as Record<string, unknown>)).result);
+  const { result, status } = await found.value.run(ctx, found.params, input as Record<string, unknown>);
+  return json(result, status);
 }
 
 async function receive(ctx: TenantContext, bytes: Uint8Array, filename: string | null) {

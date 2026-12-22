@@ -1,8 +1,141 @@
-import { html, url, type SafeHtml } from "../html.ts";
-import { formatDate, money, plural, when } from "../format.ts";
-import type { Invoice, Page, ReceivingPack, Shipment, ShipmentDetail } from "../models.ts";
-import { emptyState, facts, layout, mark, pageHead, pager, section, table, type Shell } from "../ui.ts";
-import { matchStatusMark } from "../status.ts";
+import { html, raw, url, type SafeHtml } from "../html.ts";
+import { dollars, formatDate, money, plural, when } from "../format.ts";
+import type { Invoice, OpenOrder, OpenOrderLine, Page, Receipt, ReceivingPack, Shipment, ShipmentDetail } from "../models.ts";
+import {
+  emptyState, facts, formBlock, layout, linkButton, mark, orderLink, pageHead, pager, section, selectField, table, textField, type FormState, type Shell,
+} from "../ui.ts";
+import { matchStatusMark, orderStatusMark } from "../status.ts";
+
+// --- Counting deliveries into stock --------------------------------------------------------------
+
+const copies = (count: number): string => plural(count, "copy", "copies");
+const NO_NOTICE = html`<span class="muted">No notice</span>`;
+const TAX_CLASSES: [string, string][] = [["", "Tax: decide later"], ["book", "Book"], ["standard", "Standard rate"], ["zero", "Zero-rated"]];
+
+export function openOrdersPage(shell: Shell, page: Page<OpenOrder>): string {
+  return layout(shell, "Receive stock", [
+    pageHead("Receive stock", "Count the books in a delivery. Stock goes up only when you save a count.", linkButton("/admin/receiving/new", "Delivery without an order")),
+    page.items.length
+      ? table(
+          "Orders with books to count",
+          [{ label: "PO number" }, { label: "Supplier" }, { label: "Ordered on" }, { label: "Status" }, { label: "Ordered", numeric: true }, { label: "On shipping notice", numeric: true }, { label: "Counted", numeric: true }, { label: "Still to come", numeric: true }],
+          page.items.map((o) => ({
+            cells: [
+              html`<a href="${url`/admin/receiving/${o.id}`}">${o.po_number}</a>`, o.partner_name, formatDate(o.order_date), orderStatusMark(o.status),
+              o.ordered, o.expected ?? NO_NOTICE, o.received, o.outstanding,
+            ],
+          })),
+        )
+      : emptyState("No orders are waiting for books.", "An order appears here once it is sent, whether or not the supplier sends a shipping notice."),
+    pager("/admin/receiving", page.next_cursor),
+  ]);
+}
+
+/** Books not on the order are numbered from here, above any order line, so a line added meanwhile cannot shift them. */
+export const EXTRA_ROWS_FROM = 5_000;
+const BLANK_ROWS = 8;
+const EXTRA_ROWS = 4;
+
+/** `order` is null for a delivery without a purchase order. `command_id` makes saving the page twice count once. */
+export function countPage(shell: Shell, data: { order: OpenOrder | null; command_id: string; form: FormState }): string {
+  const { order, form } = data;
+  const typed = Object.entries(form.values).flatMap(([name, value]) => { const n = /^lines\.(\d+)\.isbn13$/.exec(name)?.[1]; return n ? [[Number(n), value] as const] : []; });
+  // Keep each typed count with its book, even if the order's list has changed since the page was opened.
+  const rowOf = new Map(typed.filter(([n]) => n < EXTRA_ROWS_FROM).map(([n, isbn]) => [isbn, n]));
+  let next = Math.max(-1, ...rowOf.values());
+
+  const orderLine = (line: OpenOrderLine) => {
+    const n = rowOf.get(line.isbn13) ?? (next += 1);
+    const at = (field: string) => `lines.${n}.${field}`;
+    const name = line.title || line.isbn13;
+    return {
+      cells: [
+        html`<div class="count-book">${line.title || "Untitled"}<small><code>${line.isbn13}</code></small>${line.ordered ? "" : mark("warn", "Not on the order")}${
+          line.in_catalogue ? "" : html`<p class="hint">New to your catalogue. Check these before you save.</p><div class="new-book">${[
+            textField(form, at("title"), `Title of ${name}`, { value: line.title, compact: true, wrap: "title" }),
+            textField(form, at("price"), `Selling price of ${name}`, { value: line.price_cents === null ? "" : dollars(line.price_cents).replace(/,/g, ""), compact: true, inputmode: "decimal" }),
+            selectField(form, at("tax_class"), `Sales tax on ${name}`, TAX_CLASSES, { compact: true }),
+          ]}</div>`
+        }</div>`,
+        line.ordered,
+        line.expected ?? NO_NOTICE,
+        line.received,
+        line.outstanding,
+        html`<input type="hidden" name="${at("isbn13")}" value="${line.isbn13}">${textField(form, at("quantity"), `Copies of ${name} counted now`, { compact: true, inputmode: "numeric", wrap: "count-now" })}`,
+      ],
+    };
+  };
+  const blank = (n: number, label: number): SafeHtml => {
+    const at = (field: string) => `lines.${n}.${field}`;
+    const called = (text: string) => `${text}, line ${label}`;
+    return html`<div class="line">${[
+      textField(form, at("isbn13"), called("ISBN"), { compact: true, inputmode: "numeric", wrap: "isbn" }),
+      textField(form, at("title"), called("Title"), { compact: true, wrap: "title" }),
+      textField(form, at("quantity"), called("Copies"), { compact: true, inputmode: "numeric", wrap: "qty" }),
+      selectField(form, at("tax_class"), called("Sales tax"), TAX_CLASSES, { compact: true, wrap: "basis" }),
+      textField(form, at("price"), called("Selling price"), { compact: true, inputmode: "decimal", wrap: "price" }),
+    ]}</div>`;
+  };
+  const from = order ? EXTRA_ROWS_FROM : 0;
+  const rows = Math.max(order ? EXTRA_ROWS : BLANK_ROWS, ...typed.filter(([n]) => n >= from).map(([n]) => n - from + 1));
+  const blanks = html`<fieldset id="f-lines" tabindex="-1" class="lines"><legend>${order ? "Books that are not on the order" : "Books"}</legend>
+<p class="hint">Title, tax and selling price are needed only for books that are new to your catalogue.</p>
+<div class="line line-head" aria-hidden="true"><span>ISBN</span><span>Title</span><span>Copies</span><span>Sales tax</span><span>Selling price</span></div>
+<div${order ? "" : raw(" data-lines")}>${Array.from({ length: rows }, (_, i) => blank(from + i, i + 1))}</div></fieldset>`;
+
+  const title = order ? `Count order ${order.po_number}` : "Delivery without an order";
+  return layout(shell, title, [
+    pageHead(title, order ? html`${orderStatusMark(order.status)} from ${order.partner_name}` : "For books that came without a purchase order in Endpaper.", order ? orderLink(order.id, "See the order") : null),
+    order ? facts([
+      ["Ordered", copies(order.ordered)],
+      ["On shipping notices", order.expected === null ? "No notice yet" : copies(order.expected)],
+      ["Counted", copies(order.received)],
+      ["Still to come", copies(order.outstanding)],
+      ...(order.shipments.length ? [["What is in each box", order.shipments.map((s, i) => html`${i ? ", " : ""}<a href="${url`/admin/edi/shipments/${s.transaction_id}`}">${s.shipment_id}</a> (${plural(s.carton_count, "carton")})`)] as [string, SafeHtml[]]] : []),
+    ]) : "",
+    formBlock(form, "/admin/receiving", [
+      html`<input type="hidden" name="command_id" value="${data.command_id}">${order ? html`<input type="hidden" name="order_id" value="${order.id}">` : ""}`,
+      order ? html`<p>Enter only the copies in front of you. Leave a book blank if it has not come. The shipping notice is the supplier's word, not a count.</p>${table(
+        "Books on the order",
+        [{ label: "Book" }, { label: "Ordered", numeric: true }, { label: "On notice", numeric: true }, { label: "Counted", numeric: true }, { label: "Still to come", numeric: true }, { label: "Count now" }],
+        order.lines.map(orderLine),
+      )}` : "",
+      blanks,
+      textField(form, "reference", "Packing slip number or note (optional)", { wrap: "short" }),
+      html`<p class="actions"><button class="primary">Add to stock</button> <a href="/admin/receiving">Cancel</a></p>`,
+    ], { guard: true }),
+  ]);
+}
+
+export function receiptPage(shell: Shell, receipt: Receipt): string {
+  const review = receipt.lines.some((l) => l.needs_review);
+  return layout(shell, "Count recorded", [
+    pageHead(
+      receipt.po_number ? `Counted for order ${receipt.po_number}` : "Counted delivery",
+      html`${copies(receipt.unit_count)} added to stock ${when(receipt.received_at)}`,
+      [receipt.order_id && receipt.order_status !== "complete" ? linkButton(url`/admin/receiving/${receipt.order_id}`, "Count more for this order") : null, linkButton("/admin/receiving", "Next delivery", true)],
+    ),
+    facts([
+      ["Order", receipt.order_id ? orderLink(receipt.order_id, receipt.po_number ?? "") : "None"],
+      ...(receipt.order_status ? [["Order status after this count", orderStatusMark(receipt.order_status)] as [string, SafeHtml]] : []),
+      ["Packing slip or note", receipt.reference ?? "None"],
+    ]),
+    review ? html`<p class="banner">Books marked “Tax not set” are in stock, but the till and online store will not offer them until their tax class is set.</p>` : "",
+    table(
+      "Books counted",
+      [{ label: "Book" }, { label: "Added", numeric: true }, { label: "In stock after", numeric: true }, { label: "Notes" }],
+      receipt.lines.map((l) => ({
+        flag: l.needs_review ? "warn" : undefined,
+        cells: [
+          html`${l.title || "Untitled"}<small><code>${l.isbn13}</code></small>`, l.quantity, l.on_hand,
+          html`${[l.added ? mark("ok", "New in catalogue") : "", l.needs_review ? mark("warn", "Tax not set") : "", receipt.order_id && !l.on_order ? mark("warn", "Not on the order") : ""].map((note) => (note ? html`<div>${note}</div>` : ""))}`,
+        ],
+      })),
+    ),
+  ]);
+}
+
+// --- What suppliers' documents say ---------------------------------------------------------------
 
 export function shipmentsPage(shell: Shell, page: Page<Shipment>): string {
   return layout(shell, "Shipments", [
