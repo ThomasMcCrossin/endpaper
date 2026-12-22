@@ -119,6 +119,7 @@ export function receiptPage(shell: Shell, receipt: Receipt): string {
       ["Order", receipt.order_id ? orderLink(receipt.order_id, receipt.po_number ?? "") : "None"],
       ...(receipt.order_status ? [["Order status after this count", orderStatusMark(receipt.order_status)] as [string, SafeHtml]] : []),
       ["Packing slip or note", receipt.reference ?? "None"],
+      ["Counted by", receipt.actor_name ?? "Not recorded"],
     ]),
     review ? html`<p class="banner">Books marked “Tax not set” are in stock, but the till and online store will not offer them until their tax class is set.</p>` : "",
     table(

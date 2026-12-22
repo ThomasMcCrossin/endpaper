@@ -9,7 +9,7 @@ import { type TenantContext, nowIso } from "../context.ts";
 import { cursorId, groupCounter, isaCounter, type PageRequest, pageLimit, putBytes, readBytes, readSetting, sha256, takeNumbers, toPage } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { getSendHold, restoresSettled } from "./holds.ts";
-import { edi850Order, orderLines, readOrderRow } from "./orders.ts";
+import { edi850Order, orderLines, type PreparedBefore, preparedBefore, readOrderRow } from "./orders.ts";
 import { getPartner, parseInput, storeIdentity } from "./partners.ts";
 import { NotSentError, openTransport } from "./transports.ts";
 
@@ -149,6 +149,9 @@ function draftsOf(ctx: TenantContext, partnerId: string, ids: string[]) {
     const order = readOrderRow(ctx, id);
     if (order.partner_id !== partnerId) throw conflict("wrong_partner", `PO ${order.po_number} is for another trading partner.`);
     if (order.status !== "draft") throw conflict("order_not_draft", `PO ${order.po_number} has already been prepared for sending.`);
+    const sent = readSetting<PreparedBefore>(ctx.sql, preparedBefore(id));
+    if (sent)
+      throw conflict("prepared_before_restore", `Before data was restored, this order was prepared for ${sent.supplier} as PO ${sent.po_number}, so they may have it. Ask them. If they have it, delete this draft. If not, give it a new PO number, then send it.`);
     return order;
   });
 }
@@ -264,11 +267,18 @@ function requireStatus(row: NamedRow, allowed: OutboundStatus[], action: string)
   if (!allowed.includes(row.status)) throw conflict("wrong_status", `This file is ${row.status}, so it cannot be ${action}.`);
 }
 
+/** A file moved by hand has no later check, so after a restore it waits for the hold to be released. */
+function requireNoRestore(ctx: TenantContext): void {
+  if (getSendHold(ctx)?.reason === "restore")
+    throw conflict("restore_hold", "Data was restored, so this supplier may already have this file. The owner must release the hold first.");
+}
+
 /** Put a file back in line, or hand it to a person when the partner's files are moved by hand. */
 function enqueue(ctx: TenantContext, row: NamedRow): void {
   const partner = getPartner(ctx, row.partner_id);
   requireActive(partner);
   const manual = partner.transport.kind === "manual";
+  if (manual) requireNoRestore(ctx);
   ctx.sql.run(
     "UPDATE outbound SET status = ?, next_attempt_at = ?, attempts = 0, last_error = NULL WHERE id = ?",
     manual ? "manual" : "queued", manual ? null : nowIso(ctx), row.id,
@@ -307,6 +317,7 @@ export function resolveUnknown(ctx: TenantContext, id: string, resolution: unkno
 export function markDelivered(ctx: TenantContext, id: string): OutboundInterchange {
   return change(ctx, id, (row) => {
     requireStatus(row, ["manual"], "marked delivered");
+    requireNoRestore(ctx);
     markSent(ctx, id);
   });
 }
@@ -464,14 +475,22 @@ export async function flushOutbound(ctx: TenantContext, limit = 10): Promise<Flu
   for (let i = 0; i < limit; i += 1) {
     const row = claim(ctx);
     if (!row) break;
-    let outcome: { error: unknown } | null = null;
+    // However long it takes, a restore waits for it: a file that arrives afterwards would be unknown here.
+    // Each send has its own name, since a file given up as unknown can be sent again while the first try still runs.
+    const job = ctx.id("send");
+    ctx.running.add(job);
     try {
-      if (!await transmit(ctx, row)) continue;
-    } catch (error) {
-      outcome = { error };
+      let outcome: { error: unknown } | null = null;
+      try {
+        if (!await transmit(ctx, row)) continue;
+      } catch (error) {
+        outcome = { error };
+      }
+      const kind = record(ctx, row, outcome);
+      if (kind) result[kind] += 1;
+    } finally {
+      ctx.running.delete(job);
     }
-    const kind = record(ctx, row, outcome);
-    if (kind) result[kind] += 1;
   }
   return result;
 }

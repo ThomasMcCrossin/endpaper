@@ -3,7 +3,7 @@ import { booksPage, type BooksView, type FormState, type JournalDay, type Journa
 
 const EVIL = `"'><script>alert(1)</script><img src=x onerror=alert(2)>`;
 const HASH = "a1b2c3d4e5f6".padEnd(64, "0");
-const shell: Shell = { store_name: "Northern Leaf Books", path: "/admin/books", published: true, attention_count: 0 };
+const shell: Shell = { store_name: "Northern Leaf Books", path: "/admin/books", published: true, attention_count: 0, actor: { name: "Owner", role: "owner" } };
 const revision = (over: Partial<JournalRevision> = {}): JournalRevision => ({
   business_date: "2026-12-21", revision: 1, status: "filed", batch_id: "b1", payload_sha256: HASH, reason: "End of day", filed_at: "2026-12-21T23:05:00Z", notice: null, ...over,
 });

@@ -3,7 +3,7 @@ import type {
   EdiFileDetail, EdiOverview, InspectorView, OrderDetail, OutboundInterchange, Partner, SetupState, Shell, ShopOrder, DirectoryEntry,
 } from "../src/index.ts";
 
-export const shell: Shell = { store_name: "Northern Leaf Books", path: "/admin/edi", published: true, attention_count: 0 };
+export const shell: Shell = { store_name: "Northern Leaf Books", path: "/admin/edi", published: true, attention_count: 0, actor: { name: "Owner", role: "owner" } };
 const AT = "2026-12-21T14:05:00Z";
 
 export const partner = (over: Partial<Partner> = {}): Partner => ({
@@ -22,7 +22,7 @@ export const outbound = (over: Partial<OutboundInterchange> = {}): OutboundInter
 
 export const order = (over: Partial<OrderDetail> = {}): OrderDetail => ({
   id: "r1", partner_id: "p1", partner_name: "Maple Book Distribution", po_number: "NL-1042", order_date: "2026-12-14", currency: "CAD",
-  status: "shipping", line_count: 3, unit_count: 12, exception_count: 2, outbound_id: "o1", created_at: AT, updated_at: AT,
+  actor_id: "st1", actor_name: "Robin Example", status: "shipping", line_count: 3, unit_count: 12, exception_count: 2, outbound_id: "o1", created_at: AT, updated_at: AT,
   backorder: "O", promo_code: null, cancel_after: "2027-01-15",
   lines: [
     { line_no: 1, isbn13: "9780000000019", description: "The Lighthouse Keeper's Almanac", price_basis: "SR", unit_price_cents: 2499, ordered: 6, acknowledged: 6, backordered: 0, cancelled: 0, substituted: 0, shipped: 6, invoiced: 6, received: 0 },

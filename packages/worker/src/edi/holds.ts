@@ -1,9 +1,10 @@
 // A send hold stops every transmission for the store.
 import type { SendHold } from "@endpaper/admin";
 import { z } from "zod";
+import { requireRole } from "../auth.ts";
 import { type TenantContext, nowIso } from "../context.ts";
 import { deleteSetting, groupCounter, isaCounter, raiseCounter, readSetting, takeNumbers, writeSetting } from "../db/store.ts";
-import { AppError } from "../errors.ts";
+import { AppError, conflict } from "../errors.ts";
 import { parseInput } from "./partners.ts";
 
 const KEY = "send_hold";
@@ -63,12 +64,14 @@ export function releaseSendHold(ctx: TenantContext, input: unknown = {}): void {
   ctx.sql.tx(() => {
     const hold = getSendHold(ctx);
     if (!hold) return;
+    // Only the owner can say that a restored store may trade again.
+    requireRole(ctx, hold.reason === "restore" ? "owner" : "manager");
     if (hold.reason === "restore") {
-      const partners = ctx.sql.all<{ id: string; name: string; status: string }>("SELECT id, name, status FROM partners ORDER BY id");
+      const partners = ctx.sql.all<{ id: string; name: string }>("SELECT id, name FROM partners ORDER BY id");
       const fields: Record<string, string> = {};
-      for (const { id, name, status } of partners) {
+      for (const { id, name } of partners) {
         // The backup may be older than a partner's first file, so having none here proves nothing.
-        if (numbers[id] === undefined && (status !== "setup" || ctx.sql.get("SELECT 1 FROM outbound WHERE partner_id = ? LIMIT 1", id)))
+        if (numbers[id] === undefined)
           fields[`last_control_numbers.${id}`] = `Ask ${name} for the last interchange control number (ISA13) they received from you.`;
       }
       for (const id of Object.keys(numbers)) {
@@ -86,4 +89,11 @@ export function releaseSendHold(ctx: TenantContext, input: unknown = {}): void {
     }
     deleteSetting(ctx.sql, KEY);
   });
+}
+
+/** Release the hold a restore placed, and no other. */
+export function releaseRestoreHold(ctx: TenantContext, input: unknown): void {
+  requireRole(ctx, "owner");
+  if (getSendHold(ctx)?.reason !== "restore") throw conflict("no_restore_hold", "Sending is not held because of a restore.");
+  releaseSendHold(ctx, input);
 }

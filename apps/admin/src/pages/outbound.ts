@@ -1,7 +1,7 @@
 import { html, url, type SafeHtml } from "../html.ts";
 import { byteSize, documentName, environmentName, when } from "../format.ts";
 import type { InspectorView, OutboundInterchange, OutboundStatus, Page } from "../models.ts";
-import { action, emptyState, environmentMark, facts, layout, linkButton, mark, pageHead, pager, section, table, type Shell } from "../ui.ts";
+import { action, canSee, emptyState, environmentMark, facts, layout, linkButton, mark, pageHead, pager, section, table, type Shell } from "../ui.ts";
 import { ackStatusMark, outboundStatusMark } from "../status.ts";
 import { inspector } from "./inspector.ts";
 
@@ -40,11 +40,15 @@ const EXPLAIN: Record<OutboundStatus, string> = {
   cancelled: "This file was never sent.",
 };
 
-function controls(o: OutboundInterchange): SafeHtml | "" {
+function controls(o: OutboundInterchange, manages: boolean): SafeHtml | "" {
   const base = url`/admin/edi/outbound/${o.id}`;
   const download = url`/admin/edi/files/${o.file_id}/raw`;
   const liveOrder = o.kind === "850" && o.environment === "production";
   const cancel = (label: string) => action(`${base}/cancel`, label, { tone: "danger" });
+  if (!manages) {
+    if (o.status === "manual") return html`<div class="actions">${linkButton(download, "Download file", true)}</div><p>A manager or the owner marks it delivered.</p>`;
+    return o.status === "frozen" || o.status === "failed" || o.status === "unknown" ? html`<p>A manager or the owner decides what happens next.</p>` : "";
+  }
   switch (o.status) {
     case "frozen":
       return html`${liveOrder ? html`<p class="real"><strong>This is a real order.</strong> Once released, ${o.partner_name} will ship and bill it.</p>` : ""}
@@ -69,10 +73,10 @@ function controls(o: OutboundInterchange): SafeHtml | "" {
   }
 }
 
-export function outboundDetailPage(shell: Shell, o: OutboundInterchange, view: InspectorView): string {
+export function outboundDetailPage(shell: Shell, o: OutboundInterchange, view: InspectorView | null): string {
   return layout(shell, `${documentName(o.kind)} to ${o.partner_name}`, [
     pageHead(`${documentName(o.kind)} to ${o.partner_name}`, html`${outboundStatusMark(o.status)} ${environmentMark(o.environment)} ${o.references.join(", ")}`),
-    html`<div class="status-block"><p>${EXPLAIN[o.status]}</p>${o.last_error ? html`<p>${mark("bad", "Last problem")} ${o.last_error}</p>` : ""}${controls(o)}</div>`,
+    html`<div class="status-block"><p>${EXPLAIN[o.status]}</p>${o.last_error ? html`<p>${mark("bad", "Last problem")} ${o.last_error}</p>` : ""}${controls(o, canSee(shell, "manager"))}</div>`,
     facts([
       ["Supplier's reply", ackStatusMark(o.ack_status)],
       ["Mode", environmentName(o.environment)],
@@ -90,7 +94,7 @@ export function outboundDetailPage(shell: Shell, o: OutboundInterchange, view: I
         ["ISA13 / GS06", html`<code>${o.isa13} / ${o.gs06}</code>`],
         ["SHA-256", html`<code class="hash">${o.sha256}</code>`],
       ]),
-      html`<p><a href="${url`/admin/edi/files/${o.file_id}/raw`}">Download raw file</a></p>`,
+      view ? html`<p><a href="${url`/admin/edi/files/${o.file_id}/raw`}">Download raw file</a></p>` : "",
     ]),
     section("Inside the file", inspector(view, url`/admin/edi/outbound/${o.id}`), "wire"),
   ]);

@@ -17,6 +17,37 @@ export interface Page<T> {
   next_cursor: string | null;
 }
 
+// --- People and backups ---------------------------------------------------------------------------
+
+/** Each role can do everything the ones after it can. */
+export const ROLES = ["owner", "manager", "associate"] as const;
+export type Role = (typeof ROLES)[number];
+
+export interface StaffMember {
+  id: string;
+  name: string;
+  email: string;
+  role: Role;
+  active: boolean;
+  created_at: string;
+  updated_at: string;
+  last_sign_in_at: string | null;
+}
+/** `sign_in_key` is returned once, when it is made. Only its hash is stored. */
+export interface StaffWithKey { staff: StaffMember; sign_in_key: string }
+
+/** Who made a record, with their name at the time. Both are null on records older than staff sign-in. */
+export interface Stamp { actor_id: string | null; actor_name: string | null }
+
+/** The deployment's scheduled copies, when it has somewhere to put them. */
+export interface BackupStatus {
+  scheduled: boolean;
+  last_at: string | null;
+  last_sha256: string | null;
+  last_error: string | null;
+  next_at: string | null;
+}
+
 // --- Trading partners --------------------------------------------------------------------------
 
 export interface SftpTransportSettings {
@@ -81,7 +112,7 @@ export interface DirectoryEntry {
  */
 export type OrderStatus = "draft" | "frozen" | "sent" | "acknowledged" | "shipping" | "invoiced" | "complete" | "rejected";
 
-export interface OrderSummary {
+export interface OrderSummary extends Stamp {
   id: string;
   partner_id: string;
   partner_name: string;
@@ -340,7 +371,7 @@ export interface ReceiptLine {
   needs_review: boolean;
 }
 /** One recorded count. It never changes, so sending the same command again returns the same receipt. */
-export interface Receipt {
+export interface Receipt extends Stamp {
   id: string;
   command_id: string;
   /** Null for a delivery without a purchase order. */

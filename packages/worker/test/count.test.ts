@@ -272,3 +272,31 @@ describe("counting a delivery", () => {
     expect(countInput(formTree(form)).lines).toEqual([counted[0], { isbn13: C, quantity: undefined }, counted[1], { isbn13: A, quantity: undefined }]);
   });
 });
+
+describe("who counted", () => {
+  const robin = { id: "staff_1", name: "Robin Example", role: "associate" } as const;
+  const sam = { id: "staff_2", name: "Sam Example", role: "manager" } as const;
+  const stamp = { actor_id: "staff_1", actor_name: "Robin Example" };
+  const nobody = { actor_id: null, actor_name: null };
+
+  it("stamps a receipt and keeps the first person on a replay", async () => {
+    const { ctx } = await setup();
+    add(ctx, A);
+    const input = { command_id: "stamped", lines: [{ isbn13: A, quantity: 1 }] };
+    const first = receiveCount({ ...ctx, actor: robin }, input);
+    expect(first.receipt).toMatchObject(stamp);
+    expect(receiveCount({ ...ctx, actor: sam }, input)).toMatchObject({ status: "already_recorded", receipt: stamp });
+    expect(getReceipt(ctx, first.receipt.id)).toMatchObject(stamp);
+  });
+
+  it("gives nulls when nobody is signed in, and for receipts stored without the fields", async () => {
+    const { ctx } = await setup();
+    add(ctx, A);
+    const input = { command_id: "unstamped", lines: [{ isbn13: A, quantity: 1 }] };
+    const { receipt } = receiveCount({ ...ctx, actor: null }, input);
+    expect(receipt).toMatchObject(nobody);
+    ctx.sql.run("UPDATE receipts SET result = json_remove(result, '$.actor_id', '$.actor_name') WHERE id = ?", receipt.id);
+    expect(getReceipt(ctx, receipt.id)).toMatchObject(nobody);
+    expect(receiveCount(ctx, input).receipt).toMatchObject(nobody);
+  });
+});

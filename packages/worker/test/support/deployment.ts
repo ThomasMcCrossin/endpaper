@@ -29,7 +29,10 @@ import { DurableObject } from "cloudflare:workers";
 import worker, { BusinessDO as Base, TenantRegistry } from "./index.ts";
 export { TenantRegistry };
 export class BusinessDO extends Base {
+  taken = [];
+  snapshots = SNAPSHOTS ? async ({ chunks, ...about }) => { this.taken.push({ ...about, text: await new Blob(chunks).text() }); } : null;
   async testSql(query, bindings) {
+    if (query === "SNAPSHOTS") return this.taken;
     if (query === "ALARM") { const at = await this.ctx.storage.getAlarm(); await this.alarm(); return [{ at }]; }
     return this.ctx.storage.sql.exec(query, ...bindings).toArray();
   }
@@ -43,9 +46,11 @@ export default {
   },
 };`;
 
-export async function deploy(): Promise<Deployment> {
+/** `snapshots` keeps scheduled backups in memory; read them with the query `SNAPSHOTS`. */
+export async function deploy(options: { snapshots?: boolean } = {}): Promise<Deployment> {
   const src = fileURLToPath(new URL("../../src/", import.meta.url));
   const bundle = await build({
+    define: { SNAPSHOTS: String(options.snapshots ?? false) },
     stdin: { contents: ENTRY, resolveDir: src, loader: "ts" },
     bundle: true, write: false, format: "esm", target: "es2022", conditions: ["workerd", "worker", "browser"], external: ["cloudflare:workers"],
   });

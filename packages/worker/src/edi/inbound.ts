@@ -251,7 +251,11 @@ export function waiveObligation(ctx: TenantContext, obligation_id: string): void
 export async function pollPartner(ctx: TenantContext, partner_id: string): Promise<{ fetched: number; duplicates: number; held: number; errors: string[] }> {
   const partner = getPartner(ctx, partner_id);
   if (partner.status !== "active") throw conflict("not_active", "Activate the trading partner before checking its mailbox.");
-  if (partner.transport.kind === "manual") throw conflict("manual_partner", "This partner has no mailbox to check. Upload its files instead.");
+  if (partner.transport.kind === "manual") {
+    // A check left over from when it had a mailbox would come due for ever.
+    ctx.sql.run("UPDATE partners SET next_poll_at = NULL WHERE id = ?", partner_id);
+    throw conflict("manual_partner", "This partner has no mailbox to check. Upload its files instead.");
+  }
 
   const out = { fetched: 0, duplicates: 0, held: 0, errors: [] as string[] };
   try {
