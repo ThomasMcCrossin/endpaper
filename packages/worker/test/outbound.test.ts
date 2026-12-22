@@ -1,11 +1,11 @@
-import type { SftpConnect } from "@endpaper/edi";
-import { parseX12 } from "@endpaper/edi";
-import { describe, expect, it } from "vitest";
+import type { EdiPutInput, SftpConnect } from "@endpaper/edi";
+import { NotSentError, parseX12, SftpEdiTransport } from "@endpaper/edi";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { putBytes, readBytes, writeSetting } from "../src/db/store.ts";
 import { placeSendHold, releaseSendHold } from "../src/edi/holds.ts";
 import { createOrder, getOrder } from "../src/edi/orders.ts";
 import {
-  cancelOutbound, flushOutbound, freezeOrders, getOutbound, listOutbound, markDelivered, markOutboundDelivered, nextWake, queueAck,
+  cancelOutbound, flushOutbound, freezeOrders, getOutbound, listOutbound, markDelivered, markOutboundDelivered, nextWake, noteMayHaveReached, queueAck,
   releaseOutbound, resolveUnknown, retryOutbound,
 } from "../src/edi/outbound.ts";
 import { activatePartner, createPartner, pausePartner, updatePartner } from "../src/edi/partners.ts";
@@ -85,7 +85,7 @@ describe("freezing orders", () => {
     const { ctx, freeze } = await setup();
     const [out] = await freeze("PO-1001");
     expect(wire(ctx, out!.file_id)).toBe(file(body("0001", "PO-1001")));
-    expect(out).toMatchObject({ kind: "850", status: "frozen", isa13: 1, gs06: 1, references: ["PO-1001"], filename: "850-S1000012-T000000001.edi" });
+    expect(out).toMatchObject({ kind: "850", status: "frozen", isa13: 1, gs06: 1, references: ["PO-1001"], filename: "850-S1000012-S2000024-T000000001.edi" });
     expect(out!.sha256).toMatch(/^[0-9a-f]{64}$/);
   });
 
@@ -346,7 +346,8 @@ describe("sending", () => {
     releaseSendHold(ctx, { last_control_numbers: { [partner.id]: 50 } });
     await expect(freezing).rejects.toMatchObject({ code: "changed" });
     expect(getOrder(ctx, id).status).toBe("draft");
-    expect((await freezeOrders(ctx, { partner_id: partner.id, order_ids: [id] }))[0]!.isa13).toBe(51);
+    // The draft may be in one of the files the backup lacks, so it now needs confirming.
+    expect((await freezeOrders(ctx, { partner_id: partner.id, order_ids: [id], confirm_not_received: true }))[0]!.isa13).toBe(51);
   });
 
   it("accepts a partner's document as proof of delivery, whatever we thought had happened", async () => {
@@ -427,5 +428,142 @@ describe("997 receipts", () => {
     const { ctx, partner } = await setup({ partner: { transport: { kind: "manual" }, credential: undefined } });
     owe(ctx, partner.id);
     expect((await queueAck(ctx, "ack_1")).status).toBe("manual");
+  });
+});
+
+describe("a file that may have arrived", () => {
+  const marks = (ctx: TestTenant) => ctx.sql.all("SELECT key FROM settings WHERE key >= 'edi.may_have_arrived:' AND key < 'edi.may_have_arrived;'");
+  /** A send that broke after the session opened, then queued to go again. */
+  async function doubted() {
+    const made = await setup();
+    const { id } = await made.queue();
+    made.remote.state.mode = "drop";
+    await flushOutbound(made.ctx);
+    resolveUnknown(made.ctx, id, "resend");
+    return { ...made, id };
+  }
+
+  it("is not cancelled until the supplier is said not to have it", async () => {
+    const { ctx, id } = await doubted();
+    throws(() => cancelOutbound(ctx, id), { status: 409, code: "may_have_arrived", message: expect.stringContaining("Maple Book Distribution") });
+    throws(() => cancelOutbound(ctx, id, { confirm_not_received: false }), { code: "may_have_arrived" });
+    throws(() => cancelOutbound(ctx, id, { confirm_not_received: "true" }), { status: 422 });
+    throws(() => cancelOutbound(ctx, id, null), { status: 422 });
+    expect(getOutbound(ctx, id).status).toBe("queued");
+    expect(cancelOutbound(ctx, id, { confirm_not_received: true }).status).toBe("cancelled");
+    expect(marks(ctx)).toEqual([]);
+  });
+
+  it("can be marked delivered while it waits to go again", async () => {
+    const { ctx, id } = await doubted();
+    expect(markDelivered(ctx, id).status).toBe("sent");
+    expect(marks(ctx)).toEqual([]);
+  });
+
+  it("stays marked when the partner becomes manual", async () => {
+    const { ctx, partner, id } = await doubted();
+    await updatePartner(ctx, partner.id, { transport: { kind: "manual" } });
+    throws(() => cancelOutbound(ctx, id), { code: "may_have_arrived" });
+  });
+
+  it("ends as unknown, not failed, when it runs out of attempts", async () => {
+    const { ctx, remote, id } = await doubted();
+    remote.state.mode = "refuse";
+    for (const minutes of [1, 5, 15, 60, 240]) {
+      expect(await flushOutbound(ctx)).toMatchObject({ retried: 1 });
+      later(ctx, minutes);
+    }
+    expect(await flushOutbound(ctx)).toEqual({ sent: 0, retried: 0, failed: 0, unknown: 1 });
+    expect(getOutbound(ctx, id)).toMatchObject({ status: "unknown", next_attempt_at: null, last_error: expect.stringContaining("may have this file") });
+  });
+
+  it("is marked when an interrupted send is given up on", async () => {
+    const { ctx, queue, remote } = await setup();
+    const { id } = await queue();
+    remote.state.mode = "hang";
+    void flushOutbound(ctx);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    later(ctx, 6);
+    await flushOutbound(ctx);
+    resolveUnknown(ctx, id, "resend");
+    throws(() => cancelOutbound(ctx, id), { code: "may_have_arrived" });
+  });
+});
+
+describe("a stop that arrives during the send", () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+  const transportDoes = (put: (input: EdiPutInput) => Promise<void>) => vi.spyOn(SftpEdiTransport.prototype, "put").mockImplementation(async (input) => {
+    await put(input);
+    return { id: "out:x", filename: input.filename, byte_length: 0, accepted_at: "" };
+  });
+
+  it.each([new NotSentError("Stopped."), new Error("socket closed")])("puts the file back once, whatever put throws: %s", async (thrown) => {
+    const { ctx, queue } = await setup();
+    const { id } = await queue();
+    const answers: boolean[] = [];
+    transportDoes(async (input) => {
+      answers.push(input.mayGo!());
+      placeSendHold(ctx, { reason: "operator", note: "Stop" });
+      answers.push(input.mayGo!(), input.mayGo!());
+      throw thrown;
+    });
+    expect(await flushOutbound(ctx)).toEqual({ sent: 0, retried: 0, failed: 0, unknown: 0 });
+    expect(answers).toEqual([true, false, false]);
+    expect(getOutbound(ctx, id)).toMatchObject({ status: "queued", attempts: 0, last_error: null });
+    expect(cancelOutbound(ctx, id).status).toBe("cancelled");
+  });
+
+  it("still records a failure nobody stopped as unknown", async () => {
+    const { ctx, queue } = await setup();
+    await queue();
+    transportDoes(async (input) => { input.mayGo!(); throw new Error("socket closed"); });
+    expect(await flushOutbound(ctx)).toMatchObject({ unknown: 1 });
+  });
+
+  it("gives up on a stuck send even under a hold, and wakes for nothing afterwards", async () => {
+    const { ctx, queue, remote } = await setup();
+    const stuck = await queue("PO-1");
+    remote.state.mode = "hang";
+    void flushOutbound(ctx);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const waiting = await queue("PO-2");
+    placeSendHold(ctx, { reason: "operator", note: "Stop" });
+    expect(nextWake(ctx)).toBe("2026-12-21T15:05:00.000Z");
+    later(ctx, 5);
+    expect(await flushOutbound(ctx)).toEqual({ sent: 0, retried: 0, failed: 0, unknown: 1 });
+    expect([getOutbound(ctx, stuck.id).status, getOutbound(ctx, waiting.id).status]).toEqual(["unknown", "queued"]);
+    expect(nextWake(ctx)).toBeNull();
+  });
+});
+
+describe("names and wake times", () => {
+  it("names the receiver, so two suppliers' files cannot collide", async () => {
+    const { ctx, order } = await setup();
+    const other = await createPartner(ctx, { name: "Other", san: "1697978", environment: "sandbox", transport: { kind: "manual" } });
+    const [theirs] = await freezeOrders(ctx, { partner_id: other.id, order_ids: [order("PO-1", other.id).id] });
+    expect(theirs!.filename).toBe("850-S1000012-S1697978-T000000001.edi");
+  });
+
+  // The transport reports a name already on the server as NotSentError; stood in for here.
+  it.each([[false, "failed"], [true, "unknown"]] as const)("retries a name already on the server, marked %s, and ends %s", async (marked, status) => {
+    const { ctx, queue } = await setup();
+    const { id } = await queue();
+    if (marked) noteMayHaveReached(ctx, id);
+    vi.spyOn(SftpEdiTransport.prototype, "put").mockRejectedValue(new NotSentError("That name already exists."));
+    for (const minutes of [1, 5, 15, 60, 240]) {
+      expect(await flushOutbound(ctx)).toMatchObject({ retried: 1 });
+      later(ctx, minutes);
+    }
+    expect(await flushOutbound(ctx)).toMatchObject({ [status]: 1 });
+    expect(getOutbound(ctx, id).status).toBe(status);
+    vi.restoreAllMocks();
+  });
+
+  it("does not wake to check a mailbox whose files a person moves", async () => {
+    const { ctx, partner } = await setup({ partner: { poll_minutes: 15 } });
+    expect(nextWake(ctx)).not.toBeNull();
+    await updatePartner(ctx, partner.id, { transport: { kind: "manual" } });
+    ctx.sql.run("UPDATE partners SET next_poll_at = ? WHERE id = ?", ctx.now().toISOString(), partner.id);
+    expect(nextWake(ctx)).toBeNull();
   });
 });
