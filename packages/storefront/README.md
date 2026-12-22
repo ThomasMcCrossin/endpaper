@@ -22,7 +22,7 @@ It serves a synthetic store from memory on `PORT`, or on a free port, and prints
 You provide both. They are documented in `src/types.ts`.
 
 - `StorefrontSource` reads the store profile, titles, categories, events and sitemap entries.
-- `OrderPort` takes a server-priced order. It answers accepted, redirect (https), already placed or rejected. A repeated idempotency key must never create a second order: the same order gets the first answer, a different one gets already placed. Only what the shopper submitted is compared, never the tax date. A rejection must not use up the key.
+- `OrderPort` takes a server-priced order. It answers accepted, redirect (https), already placed or rejected. A repeated idempotency key must never create a second order: the same order gets the first answer, a different one, or one whose first order is already closed, gets already placed. Only what the shopper submitted is compared, never the tax date. A rejection must not use up the key.
 
 ## Behaviour
 

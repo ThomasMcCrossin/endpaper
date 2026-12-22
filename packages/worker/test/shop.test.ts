@@ -220,9 +220,16 @@ describe("a checkout sent again", () => {
     restock(ctx, 0);
     ctx.at("2026-12-22T15:00:00.000Z");
     expect(await port.submit({ ...sent, locale: "fr-CA", total_cents: 1, tax: { ...sent.tax, date: "2026-12-22" }, lines: [{ ...line, unit_price_cents: 2500, amount_cents: 5000 }] })).toEqual(first);
-    closeShopOrder(ctx, orders(ctx)[0]!.id, "cancelled");
-    expect(await port.submit(sent)).toEqual(first);
     expect(orders(ctx)).toHaveLength(1);
+  });
+
+  it.each(["collected", "cancelled"])("is said to be the earlier order once that one is %s, and the next checkout makes a new one", async (outcome) => {
+    const { ctx, sent, port, post, fill } = await placed();
+    closeShopOrder(ctx, orders(ctx)[0]!.id, outcome);
+    expect(await port.submit(sent)).toEqual(earlier);
+    expect(orders(ctx)).toHaveLength(1);
+    const { cookie, fields } = await fill(2);
+    expect((await post("/checkout", fields, cookie)).headers.get("location")).toBe("/order-received?ref=W-2");
   });
 
   it("points to the first order when what was asked differs, before refusing anything else", async () => {
