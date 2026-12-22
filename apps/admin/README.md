@@ -9,4 +9,4 @@ The bookstore's admin screens: the EDI control plane and the setup wizard. Each 
 
 Screens follow the light or dark setting of the device and fit a phone. Status is always a shape and a word as well as a colour.
 
-Setup offers only the services that have an adapter, named in `CONNECTED_PROVIDERS` in `src/pages/setup.ts`. The rest show as "Not connected yet" and take no keys; a store that already saved one can keep it.
+Setup offers only the services that have an adapter, named in `CONNECTED_PROVIDERS` in `src/pages/setup.ts`. The rest show as "Not connected yet" and take no keys; a store that already saved one can keep it. If you host Endpaper with your own adapter, such as SMTP email, add its kind to that set.

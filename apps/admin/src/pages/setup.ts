@@ -25,8 +25,8 @@ const INTRO: Record<SetupStep, string> = {
   publish: "Check everything, then open your online store.",
 };
 
-/** Service kinds with a working adapter. A branch that ships one adds it here. */
-export const CONNECTED_PROVIDERS = new Set(["mock"]);
+/** Service kinds with a working adapter. Whoever ships or overrides one adds it here. */
+export const CONNECTED_PROVIDERS = new Set(["mock", "resend", "postmark"]);
 
 function taxTable(preview: TaxPreview): SafeHtml {
   const { book, merchandise } = preview;
