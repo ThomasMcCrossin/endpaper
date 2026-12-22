@@ -164,9 +164,11 @@ button:active, .button:active { transform: scale(0.98); }
 .form:has(.lines) { max-inline-size: 70rem; }
 .line { display: grid; grid-template-columns: 11rem minmax(0, 1fr) 5rem 8rem 7rem; gap: 0.4rem; align-items: start; margin-block-end: 0.4rem; }
 .line-head { font-size: 0.78rem; color: var(--muted); font-weight: 600; }
+.new-book > :first-child { grid-column: 1 / -1; }
+.new-book label { font-size: 0.75rem; }
 .count-now input { max-inline-size: 7rem; }
 .count-book { max-inline-size: 38rem; }
-.new-book { display: grid; grid-template-columns: minmax(0, 1fr) 6rem 11rem; gap: 0.4rem; margin-block-start: 0.35rem; }
+.new-book { display: grid; grid-template-columns: 7rem minmax(0, 10rem); gap: 0.4rem; margin-block-start: 0.35rem; }
 
 /* Conditional fields: everything stays visible where :has() is missing */
 .transport:not(:has(input[value="sftp"]:checked)) .sftp-fields { display: none; }
@@ -251,7 +253,6 @@ pre.raw { overflow: auto; max-block-size: 24rem; background: var(--sheet); borde
   .line { grid-template-columns: repeat(6, minmax(0, 1fr)); border-block-end: 1px solid var(--rule); padding-block-end: 0.6rem; }
   .line-head { display: none; }
   .new-book { grid-template-columns: minmax(0, 1fr); }
-  .new-book label.compact { position: static; width: auto; height: auto; clip-path: none; white-space: normal; font-size: 0.75rem; }
   .line .field { grid-column: span 2; }
   .line .isbn, .line .title { grid-column: 1 / -1; }
   .line label.compact { position: static; width: auto; height: auto; clip-path: none; white-space: normal; font-size: 0.75rem; }

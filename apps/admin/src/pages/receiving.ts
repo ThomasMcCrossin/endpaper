@@ -10,7 +10,7 @@ import { matchStatusMark, orderStatusMark } from "../status.ts";
 
 const copies = (count: number): string => plural(count, "copy", "copies");
 const NO_NOTICE = html`<span class="muted">No notice</span>`;
-const TAX_CLASSES: [string, string][] = [["", "Tax: decide later"], ["book", "Book"], ["standard", "Standard rate"], ["zero", "Zero-rated"]];
+const TAX_CLASSES: [string, string][] = [["", "Not set"], ["book", "Book"], ["standard", "Standard rate"], ["zero", "Zero-rated"]];
 
 export function openOrdersPage(shell: Shell, page: Page<OpenOrder>): string {
   return layout(shell, "Receive stock", [
@@ -51,10 +51,10 @@ export function countPage(shell: Shell, data: { order: OpenOrder | null; command
     return {
       cells: [
         html`<div class="count-book">${line.title || "Untitled"}<small><code>${line.isbn13}</code></small>${line.ordered ? "" : mark("warn", "Not on the order")}${
-          line.in_catalogue ? "" : html`<p class="hint">New to your catalogue. Check these before you save.</p><div class="new-book">${[
-            textField(form, at("title"), `Title of ${name}`, { value: line.title, compact: true, wrap: "title" }),
-            textField(form, at("price"), `Selling price of ${name}`, { value: line.price_cents === null ? "" : dollars(line.price_cents).replace(/,/g, ""), compact: true, inputmode: "decimal" }),
-            selectField(form, at("tax_class"), `Sales tax on ${name}`, TAX_CLASSES, { compact: true }),
+          line.in_catalogue ? "" : html`<p class="hint">New to your catalogue. Check these before you save.</p><div class="new-book" role="group" aria-label="${`Catalogue details for ${name}`}">${[
+            textField(form, at("title"), "Title", { value: line.title }),
+            textField(form, at("price"), "Selling price", { value: line.price_cents === null ? "" : dollars(line.price_cents).replace(/,/g, ""), inputmode: "decimal" }),
+            selectField(form, at("tax_class"), "Sales tax", TAX_CLASSES),
           ]}</div>`
         }</div>`,
         line.ordered,
