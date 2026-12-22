@@ -86,6 +86,15 @@ describe("damaged EAN with an add-on", () => {
     expect(normalizeIsbn("978000000300012")).toBeNull();
     expect(normalizeIsbn("978000000001912")).toBe("9780000000019");
   });
+
+  it("does the same for a 978 barcode cut to 12 digits", () => {
+    expect(normalizeIsbn("978000000300")).toBeNull();
+  });
+
+  it("does not read an unspaced UPC-A as an ISBN-10 with a two-digit add-on", () => {
+    expect(normalizeIsbn("012345678905")).toBeNull();
+    expect(normalizeIsbn("0123456789 05")).toBe("9780123456786");
+  });
 });
 
 describe("body segments the parser would reject", () => {

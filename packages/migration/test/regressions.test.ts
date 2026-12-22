@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { applyPlan, buildReport, parseFile, parseIdentifier, parseMoney, rejectedCsv, renderReportText } from "../src/index.ts";
+import {
+  applyPlan, buildReport, neutralizeFormula, parseFile, parseIdentifier, parseMoney, parseQuantity, parseSnapshot, planImport, rejectedCsv, renderReportText,
+} from "../src/index.ts";
 import { isbn, plan } from "./helpers.ts";
 import { MemorySink } from "./support/memory-sink.ts";
 
@@ -81,5 +83,36 @@ describe("bugs found while testing", () => {
     const text = renderReportText(buildReport(p)) + JSON.stringify(buildReport(p));
     expect(text).not.toContain("pat@example.com");
     expect(text).not.toContain("***77");
+  });
+
+  it("blocks credit for a card two existing customers share, in either snapshot order", async () => {
+    const people = ["C-1", "C-2"].map((source_id) => ({ source_id, card_code: "CARD-1", name: source_id }));
+    for (const customers of [people, [...people].reverse()]) {
+      const p = await plan({ store_credit: "Card Code,Balance\nCARD-1,25.00\n" }, undefined, parseSnapshot({ customers }));
+      expect(codes(p)).toEqual(["card_code_conflict"]);
+      expect(p.operations).toEqual([]);
+      const update = await plan({ customers: "ID,Card Code,Name\nC-1,CARD-1,New Name\n" }, undefined, parseSnapshot({ customers }));
+      expect(update.updates.map((u) => u.key)).toEqual(["C-1"]);
+    }
+  });
+
+  it("forgets a SKU once the catalogue replaces it, so planning again gives the same answer", async () => {
+    const existing = parseSnapshot({ catalogue: [{ isbn13: isbn(1), sku: "OLD", title: "A", price_cents: 100 }] });
+    const p = await plan({ catalogue: `ISBN,SKU,Title,Price\n${isbn(1)},NEW,A,1.00\n`, inventory: "SKU,Qty\nOLD,5\n" }, undefined, existing);
+    expect(codes(p)).toEqual(["unknown_title"]);
+  });
+
+  it("masks a personal-looking header in the column mapping", async () => {
+    const p = await planImport({ files: { customers: { data: "ID,pat@example.com\nC-1,Pat\n", mapping: { name: "pat@example.com" } } } });
+    expect(renderReportText(buildReport(p)) + JSON.stringify(buildReport(p))).not.toContain("pat@example.com");
+  });
+
+  it("neutralizes a formula behind a newline or byte-order mark", () => {
+    expect(neutralizeFormula("\n=1+1")).toBe("'\n=1+1");
+    expect(neutralizeFormula("\ufeff=1+1")).toBe("'\ufeff=1+1");
+  });
+
+  it("does not read a currency amount as a quantity", () => {
+    expect(parseQuantity("5 CAD").ok).toBe(false);
   });
 });

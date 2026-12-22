@@ -168,7 +168,7 @@ export function parseQuantity(text: string, locale?: MoneyLocale): Parsed<number
   if (!parsed.ok) {
     return parsed.code === "too_many_decimals" ? no("not_a_whole_number", "Quantity is not a whole number.", "Use whole units.") : parsed;
   }
-  return parsed.value % 100 === 0 && !text.includes("$") ? ok(parsed.value / 100) : no("not_a_whole_number", "Quantity is not a whole number.", "Use whole units.");
+  return parsed.value % 100 === 0 && !/\$|CAD/.test(text) ? ok(parsed.value / 100) : no("not_a_whole_number", "Quantity is not a whole number.", "Use whole units.");
 }
 
 // Spreadsheets write "E+"; without the plus, require a decimal so a SKU like 12E45 survives.

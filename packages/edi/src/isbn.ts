@@ -20,6 +20,8 @@ export function isbn10to13(s: string): string {
   return core + ((10 - (sum % 10)) % 10);
 }
 
+const isValidUpcA = (s: string) => [...s].reduce((a, ch, i) => a + Number(ch) * (i % 2 ? 1 : 3), 0) % 10 === 0;
+
 // Strip an optional 2- or 5-digit EAN add-on suffix (e.g. "9780143127741 51700") before
 // validating. Spaces and hyphens are ignored when measuring the compact form.
 function stripEanAddon(raw: string): string {
@@ -31,7 +33,9 @@ function stripEanAddon(raw: string): string {
     // A damaged 978/979 barcode must not become the ISBN-10 its first ten digits happen to spell.
     if (!/^97[89]/.test(compact) && allDigits(compact.slice(10)) && isValidIsbn10(compact.slice(0, 10))) return compact.slice(0, 10);
   }
-  if (compact.length === 12 && allDigits(compact.slice(10)) && isValidIsbn10(compact.slice(0, 10))) {
+  // Twelve unbroken digits that check out as a UPC-A are a UPC-A, and 978/979 is a cut-off barcode.
+  const barcode = /^97[89]/.test(compact) || (/^\d{12}$/.test(raw.trim()) && isValidUpcA(compact));
+  if (compact.length === 12 && !barcode && allDigits(compact.slice(10)) && isValidIsbn10(compact.slice(0, 10))) {
     return compact.slice(0, 10);
   }
   return compact;

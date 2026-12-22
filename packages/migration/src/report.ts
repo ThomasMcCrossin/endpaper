@@ -105,8 +105,9 @@ export function buildReport(plan: Plan, options: ReportOptions = {}): Report {
     totals: plan.totals,
     files: plan.files.map((file) => {
       if (reveal || !personal(file.kind)) return file;
-      const mapped = Object.keys(file.mapped).length;
-      return { ...file, header: maskHeadings(file.header, mapped), unmapped: maskHeadings(file.unmapped, mapped) };
+      const count = Object.keys(file.mapped).length;
+      const mapped = Object.fromEntries(Object.entries(file.mapped).map(([field, h]) => [field, PII_SHAPE.test(h) ? "***" : h]));
+      return { ...file, mapped, header: maskHeadings(file.header, count), unmapped: maskHeadings(file.unmapped, count) };
     }),
     codes,
     findings: findings.slice(0, max).map((f) => {
@@ -173,7 +174,7 @@ const PLAIN_NUMBER = /^[+-]?\$?\d[\d\s.,]*\$?$/;
 
 /** Stops a spreadsheet from running a cell as a formula. Plain numbers are left alone. */
 export function neutralizeFormula(value: string): string {
-  return /^[=+\-@\t\r]/.test(value) && !PLAIN_NUMBER.test(value) ? `'${value}` : value;
+  return /^[\s\ufeff]*[=+\-@]|^[\t\r]/.test(value) && !PLAIN_NUMBER.test(value) ? `'${value}` : value;
 }
 
 /** The rows that would not be imported, with their original values (not masked). */

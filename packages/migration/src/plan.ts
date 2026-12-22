@@ -213,15 +213,29 @@ export async function planImport({ files, existing = emptySnapshot(), options = 
       if (before && record.tax_class === "needs_review") after.tax_class = before.tax_class;
       commit("catalogue", before ? catalogueKey(before) : catalogueKey(record), row.line, before, after);
     }
-    // Index after planning so one file row never matches another.
-    for (const op of operations) if (op.entity === "catalogue") remember(op.key, op.after);
-    for (const u of unchanged) if (u.entity === "catalogue") remember(u.key, existingItems.get(u.key)!);
+    // Index again after planning, so one file row never matches another and replaced SKUs are forgotten.
+    const planned = new Map(existingItems);
+    for (const op of operations) if (op.entity === "catalogue") planned.set(op.key, op.after);
+    byIsbn.clear();
+    bySku.clear();
+    sharedSkus.clear();
+    for (const [key, item] of planned) remember(key, item);
   }
 
   const existingCustomers = indexSnapshot(existing, "customers");
   const customers = new Set(existingCustomers.keys());
   const cards = new Map<string, string>();
-  for (const c of existingCustomers.values()) if (c.card_code) cards.set(c.card_code, c.source_id);
+  const sharedCards = new Set<string>();
+  const indexCards = (people: Iterable<CustomerRecord>) => {
+    cards.clear();
+    sharedCards.clear();
+    for (const { card_code, source_id } of people) {
+      if (!card_code) continue;
+      if (cards.has(card_code)) sharedCards.add(card_code);
+      cards.set(card_code, source_id);
+    }
+  };
+  indexCards(existingCustomers.values());
 
   if (parsed.customers) {
     const rows = dedupe<CustomerRecord>("customers", parsed.customers.rows, (c) => c.source_id);
@@ -229,24 +243,20 @@ export async function planImport({ files, existing = emptySnapshot(), options = 
     for (const { record } of rows) if (record.card_code) cardUses.set(record.card_code, (cardUses.get(record.card_code) ?? 0) + 1);
     for (const row of rows) {
       const record = row.record;
-      const owner = record.card_code ? cards.get(record.card_code) : undefined;
-      if (record.card_code && (cardUses.get(record.card_code)! > 1 || (owner !== undefined && owner !== record.source_id))) {
+      const before = existingCustomers.get(record.source_id);
+      const owner = record.card_code && record.card_code !== before?.card_code ? cards.get(record.card_code) : undefined;
+      if (record.card_code && (cardUses.get(record.card_code)! > 1 || owner !== undefined)) {
         block("customers", record.source_id, [row], "card_code_conflict", "This card code belongs to more than one customer.", "Give each customer their own card code.");
         continue;
       }
-      const before = existingCustomers.get(record.source_id);
       const after = mergeProvided<CustomerRecord>(before, record);
       after.marketing_consent ??= false;
       commit("customers", record.source_id, row.line, before, after);
     }
-    for (const op of operations) {
-      if (op.entity !== "customers") continue;
-      customers.add(op.key);
-      if (op.before?.card_code && op.before.card_code !== op.after.card_code) cards.delete(op.before.card_code);
-    }
-    for (const op of operations) {
-      if (op.entity === "customers" && op.after.card_code) cards.set(op.after.card_code, op.key);
-    }
+    const planned = new Map(existingCustomers);
+    for (const op of operations) if (op.entity === "customers") planned.set(op.key, op.after);
+    for (const id of planned.keys()) customers.add(id);
+    indexCards(planned.values());
   }
 
   const allow = options.allow_existing_balances === true;
@@ -303,7 +313,12 @@ export async function planImport({ files, existing = emptySnapshot(), options = 
     for (const row of parsed.store_credit.rows) {
       const record: CreditRecord = row.record;
       const byId = record.customer_id && customers.has(record.customer_id) ? record.customer_id : undefined;
-      const byCard = record.card_code ? cards.get(record.card_code) : undefined;
+      const shared = record.card_code !== null && sharedCards.has(record.card_code);
+      if (shared && record.customer_id === null) {
+        block("store_credit", "", [row], "card_code_conflict", "This card code belongs to more than one customer.", "Name the customer id.");
+        continue;
+      }
+      const byCard = record.card_code && !shared ? cards.get(record.card_code) : undefined;
       const mismatch = record.customer_id !== null && byCard !== undefined && byCard !== record.customer_id;
       const customer = record.customer_id !== null ? byId : byCard;
       if (mismatch || customer === undefined) {
