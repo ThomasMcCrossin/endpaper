@@ -12,7 +12,7 @@ export interface Page {
   /** The request's route without the language prefix, e.g. "/books/…". */
   route: string;
   url: URL;
-  assets: { css: string; js: string };
+  assets: { css: string };
   text(value: LocalizedText): string;
   money(cents: number): string;
   /** A path in `locale` (default: the page's own). */

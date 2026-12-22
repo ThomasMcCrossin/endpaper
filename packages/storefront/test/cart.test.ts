@@ -109,13 +109,13 @@ describe("tax on the cart", () => {
     expect(card).toContain("TVQ 9,975\u00a0%");
   });
 
-  it("taxes shipping as standard goods when a gift card is in the cart", async () => {
+  it("taxes a gift card's share of shipping as standard, and the book's share as the book", async () => {
     const path = "/cart?fulfilment=shipping&province=ON";
     expect(await text(path, one)).not.toContain("HST 13%");
     const mixed = await text(path, `${one}.g2500:1`);
-    expect(mixed).toContain("HST 13% $1.56");
-    expect(mixed).toContain("HST 5% 13% less 8% book rebate $1.00");
-    expect(mixed).toContain("Total $59.56");
+    expect(mixed).toContain("HST 13% $0.87");
+    expect(mixed).toContain("HST 5% 13% less 8% book rebate $1.27");
+    expect(mixed).toContain("Total $59.14");
   });
 
   it("ignores a shipping request when the store does not ship", async () => {
@@ -155,5 +155,14 @@ describe("cart, found in review", () => {
       expect(page).toContain('content="noindex"');
       expect(page).not.toMatch(/rel="(canonical|alternate)"|og:url/);
     }
+  });
+});
+
+describe("cart controls", () => {
+  it("never reload the page on a change, only through the Update buttons", async () => {
+    const page = await (await setup().get("/cart?fulfilment=shipping", { cookie: `ep_cart=${isbn(1)}:1` })).text();
+    expect(page).not.toContain("data-autosubmit");
+    expect(page).toContain(">Update</button>");
+    expect(page).toContain(">Update total</button>");
   });
 });

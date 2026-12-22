@@ -156,16 +156,16 @@ describe("caching", () => {
     expect(checkout.headers.get("cache-control")).toBe("private, no-store");
   });
 
-  it("serves hashed immutable assets, with a small script", async () => {
+  it("serves a hashed immutable stylesheet and no script", async () => {
     const { get } = setup();
     const body = await (await get("/")).text();
     const paths = [...body.matchAll(/"(\/assets\/app\.[0-9a-f]{16}\.(?:css|js))"/g)].map((m) => m[1]!);
-    expect(paths).toHaveLength(2);
+    expect(paths).toHaveLength(1);
+    expect(body).not.toMatch(/<script(?! type="application\/ld\+json")/);
     for (const path of paths) {
       const response = await get(path);
       expect(response.status).toBe(200);
       expect(response.headers.get("cache-control")).toContain("immutable");
-      if (path.endsWith(".js")) expect((await response.text()).length).toBeLessThan(2048);
     }
   });
 });
