@@ -10,8 +10,12 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "build:till": "node ../pos/build.mjs --module src/pos-app.generated.ts",
+    "predev": "npm run build:till",
     "dev": "cf dev",
+    "precheck": "npm run build:till",
     "check": "cf deploy --dry-run",
+    "predeploy": "npm run build:till",
     "deploy": "cf deploy"
   },
   "dependencies": {

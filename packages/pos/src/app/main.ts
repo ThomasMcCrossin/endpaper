@@ -37,6 +37,9 @@ export async function start(options: AppOptions = {}): Promise<void> {
   let saving = false;
   let tendering = false;
   let waiting: ServiceWorker | null = null;
+  // What the last catalogue request said: the server wants a sign-in, or explained why it has none to give.
+  let signedOut = false;
+  let catalogueRefused = false;
 
   const money = (cents: number) => fmtCad(cents);
   const today = () => sale.storeDate(new Date(), profile!.time_zone);
@@ -583,6 +586,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
 
   async function renderStatus(): Promise<void> {
     const [pending, parked, state] = await Promise.all([store.outbox("pending"), store.outbox("parked"), store.syncState()]);
+    byId("sign-in").hidden = !(signedOut || state.blocked === "sign_in");
     byId("status").textContent = statusLine({
       online: navigator.onLine,
       blocked: state.blocked,
@@ -595,11 +599,26 @@ export async function start(options: AppOptions = {}): Promise<void> {
     try {
       const response = await fetch("/api/pos/catalogue", { cache: "no-store" });
       if (response.status === 401 || response.status === 403) {
+        signedOut = catalogueRefused = true;
+        void renderStatus();
         return alertUser("Sign in to download the catalogue.");
+      }
+      if (response.status === 409) {
+        const reply = (await response.json().catch(() => null)) as { message?: unknown } | null;
+        if (typeof reply?.message === "string") {
+          signedOut = false;
+          catalogueRefused = true;
+          void renderStatus();
+          return alertUser(reply.message);
+        }
       }
       if (!response.ok) throw new Error();
       await store.replaceCatalogue(parseCatalogue(await response.json()));
       profile = await store.profile();
+      if (catalogueRefused) alertUser("");
+      signedOut = catalogueRefused = false;
+      // Sales held for a sign-in can go now.
+      void drain();
       if (asked) announce("Catalogue updated.");
       render();
     } catch {
@@ -637,6 +656,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
     navigator.serviceWorker.addEventListener("controllerchange", () => location.reload(), { once: true });
     waiting.postMessage("activate");
   };
+  byId<HTMLAnchorElement>("sign-in").href = "/admin/login?next=till";
   byId("pay").onclick = () => show({ kind: "pay" });
   byId("clear").onclick = () => {
     if (open.cart.card) return alertUser("Resolve the card payment before clearing the sale.");

@@ -155,7 +155,9 @@ Some items cannot be given a tax class from the file, such as audiobooks. Neithe
 - The server works out the tax and the 5-cent cash rounding again. A sale that does not add up is refused, and the till keeps it for a person.
 - A sale is never refused because a price has changed, a title is unknown or stock has run out. The customer already has the book, so stock may go below zero. An item whose stock was never counted stays uncounted.
 
-This Worker does not serve the till app itself. It has to be on the same origin as these two addresses.
+The Worker serves the till app at `/pos/`; there is nothing else to host. The page opens without a sign-in, because it holds no store data and must load after a session has expired. When the server asks for one, the till links to `/admin/login?next=till`, which comes back to `/pos/`. The catalogue and the sales waiting to be sent stay on the device.
+
+The app is embedded in `src/pos-app.generated.ts`, which is committed. After changing anything it is built from (`packages/pos`, or what that imports), run `npm run build:till --workspace @endpaper/worker` and commit the result; a test fails until you do. `npm run dev`, `check` and `deploy` run it first.
 
 ## Online store
 

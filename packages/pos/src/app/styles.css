@@ -106,6 +106,16 @@ button:active:not(:disabled) { transform: scale(0.97); }
 
 #status { flex: 1 1 14rem; font-weight: 600; }
 .bar-actions { display: flex; gap: 0.5rem; margin-inline-start: auto; }
+.bar-actions > a {
+  display: flex;
+  align-items: center;
+  min-block-size: var(--tap);
+  padding-inline: 1rem;
+  background: var(--surface);
+  border: 1px solid var(--muted);
+  border-radius: 0.375rem;
+  color: inherit;
+}
 
 #alert {
   padding: 0.75rem;

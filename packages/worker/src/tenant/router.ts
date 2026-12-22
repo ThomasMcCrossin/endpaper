@@ -22,6 +22,7 @@ import { findBySscc, getShipment, listInvoices, listShipments } from "../edi/rec
 import { getSendHold } from "../edi/holds.ts";
 import { AppError, notFound } from "../errors.ts";
 import { errorJson, formTree, formValues, json, matchPath, MAX_FORM_BYTES, MAX_UPLOAD_BYTES, page, type Params, readBody, readForm, readJson, seeOther } from "../http.ts";
+import { posApp } from "../pos-app.ts";
 import { posCatalogue } from "../pos/catalogue.ts";
 import { recordSale } from "../pos/sales.ts";
 import { getSetup } from "../setup/steps.ts";
@@ -247,6 +248,7 @@ export async function handleTenant(ctx: TenantContext, request: Request): Promis
   try {
     if (url.pathname === "/admin/app.css") return asset(`${ADMIN_CSS}\n${brandCss(readSetting<{ accent: string }>(ctx.sql, "setup.brand")?.accent ?? "#1f4b3f")}`, "text/css");
     if (url.pathname === "/admin/app.js") return asset(ADMIN_JS, "text/javascript");
+    if (url.pathname === "/pos" || url.pathname.startsWith("/pos/")) return posApp(request);
     if (!isApi && url.pathname !== "/admin" && !url.pathname.startsWith("/admin/"))
       return await shop(ctx, request, url);
 
@@ -274,15 +276,21 @@ export async function handleTenant(ctx: TenantContext, request: Request): Promis
 }
 
 async function login(ctx: TenantContext, request: Request, signedIn: boolean): Promise<Response> {
-  if (request.method !== "POST") return signedIn ? seeOther("/admin") : page(loginPage({ store_name: storeName(ctx) }));
-  const key = (await readForm(request)).get("key");
+  // Only the literal `till`, never an address, so sign-in cannot be used to send someone elsewhere.
+  const nextPage = (value: unknown) => (value === "till" ? { next: "till" as const } : {});
+  const target = (next: { next?: "till" }) => (next.next ? "/pos/" : "/admin");
+  if (request.method !== "POST") {
+    const next = nextPage(new URL(request.url).searchParams.get("next"));
+    return signedIn ? seeOther(target(next)) : page(loginPage({ store_name: storeName(ctx), ...next }));
+  }
+  const form = await readForm(request), key = form.get("key"), next = nextPage(form.get("next"));
   try {
     const { token, expires_at } = await signIn(ctx, typeof key === "string" ? key.trim() : "");
-    const response = seeOther("/admin");
+    const response = seeOther(target(next));
     response.headers.append("set-cookie", sessionCookie(token, expires_at));
     return response;
   } catch (error) {
     if (!(error instanceof AppError)) throw error;
-    return page(loginPage({ store_name: storeName(ctx), error: error.message }), error.status);
+    return page(loginPage({ store_name: storeName(ctx), error: error.message, ...next }), error.status);
   }
 }
