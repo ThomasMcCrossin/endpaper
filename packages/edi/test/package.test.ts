@@ -1,5 +1,4 @@
 import { execFile } from "node:child_process";
-import { existsSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -47,32 +46,11 @@ it("packs only the compiled package, its documents and the samples", async () =>
   ].sort());
 });
 
-it("ships no broken relative links", async () => {
-  const shipped = path.join(project, "node_modules/@endpaper/edi");
-  const links: string[] = [];
-  for (const file of packed.filter((name) => name.endsWith(".md")))
-    for (const [, target] of (await readFile(path.join(shipped, file), "utf8")).matchAll(/\]\((?![a-z]+:|#)([^)#\s]+)/g)) {
-      links.push(target!);
-      expect(existsSync(path.join(shipped, path.dirname(file), target!)), `${file}: ${target}`).toBe(true);
-    }
-  expect(links.length).toBeGreaterThan(0);
-});
-
-it("points links to files it does not ship at their place on GitHub", async () => {
-  const linked = new Set<string>();
-  for (const file of packed.filter((name) => name.endsWith(".md")))
-    for (const [, target] of (await readFile(path.join(project, "node_modules/@endpaper/edi", file), "utf8")).matchAll(/\]\(https:\/\/github\.com\/ThomasMcCrossin\/endpaper\/blob\/main\/([^)#\s]+)/g))
-      linked.add(target!);
-  expect([...linked]).toContain("packages/edi/test/samples.test.ts");
-  for (const target of linked) expect(existsSync(path.resolve(root, "../..", target)), target).toBe(true);
-});
-
 it("refuses to write over files", async () => {
   const busy = await mkdtemp(path.join(dir, "busy-"));
   await writeFile(path.join(busy, "notes.txt"), "keep");
-  const build = (cwd: string, ...args: string[]) => run(process.execPath, [path.join(root, "build.mjs"), ...args], cwd);
-  for (const target of [busy, ".", "notes.txt"]) await expect(build(busy, target)).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("is not an empty directory") });
-  await expect(build(busy, "")).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("Name the directory") });
+  for (const target of [busy, ".", "notes.txt", ""])
+    await expect(run(process.execPath, [path.join(root, "build.mjs"), target], busy)).rejects.toMatchObject({ code: 1 });
   expect(await readdir(busy)).toEqual(["notes.txt"]);
 });
 

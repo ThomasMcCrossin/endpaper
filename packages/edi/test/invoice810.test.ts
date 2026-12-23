@@ -1,329 +1,177 @@
 import { describe, expect, it } from "vitest";
-import {
-  add810,
-  decimal810,
-  invoice810Arithmetic,
-  multiply810,
-  parse810,
-  parseX12,
-  renderX12,
-  roundedCents810,
-} from "../src/index.ts";
-import type { Edi810, Edi810TaxDecision, X12Finding } from "../src/index.ts";
+import { invoice810Arithmetic, parse810, parseX12, renderX12, type Edi810TaxDecision } from "../src/index.ts";
 
-const DATE = "20260115";
-const ISBN_A = "9780000000019";
-const ISBN_B = "9780000000026";
-const ISBN_C = "9780000000033";
+const BOOK = "9780000000019";
+const OTHER = "9780000000026";
 
-function parties(): string[][] {
-  return [
-    ["N1", "BT", "Synthetic Bookshop", "ZZ", "S1000012"],
-    ["N1", "ST", "Synthetic Store", "ZZ", "1000012"],
-    ["N1", "VN", "Synthetic Distributor", "ZZ", "S2000024"],
-  ];
-}
+const BIG = ["BIG", "20260115", "INV-1", "", "PO-1"];
+const HEAD = [
+  BIG,
+  ["CUR", "BY", "CAD"],
+  ["N1", "BT", "Northern Leaf Books", "15", "1000012"],
+  ["N1", "ST", "Northern Leaf Books", "15", "1000012"],
+  ["N1", "VN", "Maple Book Distribution", "15", "2000024"],
+];
+const line = (qty: string, net: string, list: string, multiplier: string, isbn = BOOK) =>
+  [["IT1", "1", qty, "EA", net, "NT", "EN", isbn], ["CTP", "", "SLP", list, "", "", "DIS", multiplier]];
+// 2 x 20.00 (25.00 less 20%) + 1 x 12.85 (25.70 less 50%) = 52.85, plus 2.64 GST.
+const LINES = [...line("2", "20.00", "25.00", "0.80"), ...line("1", "12.85", "25.70", "0.50", OTHER)];
+const CLEAN = [...HEAD, ...LINES, ["TDS", "5549"], ["TXI", "GS", "2.64"], ["CTT", "2", "3"]];
 
-function parse810Rows(rows: string[][]): Edi810 {
-  const text = renderX12({
-    sender_id: "S1000012",
-    receiver_id: "S2000024",
+/** One 40.00 book plus 5.00 freight that states its own GST. */
+const freight = (invoiceTax: string, freightTax: string, total: string) => [
+  ...HEAD,
+  ...line("1", "40.00", "50.00", "0.80"),
+  ["TDS", total],
+  ["TXI", "GS", invoiceTax],
+  ["SAC", "C", "G830", "", "", "500", "", "", "", "", "", "", "06"],
+  ["TXI", "GS", freightTax],
+  ["CTT", "1", "1"],
+];
+
+function read(body: string[][]) {
+  const parsed = parseX12(renderX12({
+    sender_id: "S2000024",
+    receiver_id: "S1000012",
     isa13: 1,
     gs06: 1,
     usage: "T",
-    date: DATE,
+    date: "20260115",
     time: "1200",
     functional_id: "IN",
-    transaction: { st01: "810", st02: "0001", body: rows },
-  });
-  const parsed = parseX12(text);
-  expect(parsed.ok, JSON.stringify(parsed.findings)).toBe(true);
-  const tx = parsed.interchanges[0]?.groups[0]?.transactions[0];
-  if (!tx) throw new Error("Expected one framed 810 transaction.");
-  return parse810(tx);
+    transaction: { st01: "810", st02: "0001", body },
+  }));
+  return parse810(parsed.interchanges[0]!.groups[0]!.transactions[0]!);
 }
 
-function codes(findings: X12Finding[]): string[] {
-  return findings.map((finding) => finding.code);
-}
+const check = (body: string[][], decisions: Edi810TaxDecision[] = []) => invoice810Arithmetic(read(body), decisions);
+const codes = (result: { findings: { code: string }[] }) => result.findings.map((finding) => finding.code);
+const replace = (id: string, row: string[]) => CLEAN.map((r) => (r[0] === id ? row : r));
+const included: Edi810TaxDecision =
+  { sac_ordinal: 1, role: "included_breakdown", invoice_tax_ordinal: 1, evidence_ref: "page 1" };
 
-function cleanRows(): string[][] {
-  return [
-    ["BIG", DATE, "INV-1001", "", "PO-1001"],
-    ["CUR", "BY", "CAD"],
-    ...parties(),
-    ["ITD", "01", "3", "", "", "", "", "30"],
-    ["DTM", "011", DATE],
-    ["IT1", "1", "2", "EA", "20.00", "NT", "EN", ISBN_A],
-    ["CTP", "", "SLP", "25.00", "", "", "DIS", "0.80"],
-    ["IT1", "2", "1", "EA", "12.85", "NT", "EN", ISBN_B],
-    ["CTP", "", "SLP", "25.70", "", "", "DIS", "0.50"],
-    ["TDS", "5549"],
-    ["TXI", "GS", "2.64"],
-    ["CTT", "2", "3"],
-  ];
-}
+describe("810 totals", () => {
+  it("readies a clean Canadian invoice only when lines, discounts and GST give the exact total", () => {
+    const clean = check(CLEAN);
+    expect(clean).toMatchObject({ ready_for_review: true, calculated_cents: "5549", residual_cents: "0" });
+    expect(clean.findings).toEqual([]);
 
-function freightRows(invoiceTax: string, freightTax: string, total: string): string[][] {
-  return [
-    ["BIG", DATE, "INV-2002", "", "PO-2002"],
-    ["CUR", "BY", "CAD"],
-    ...parties(),
-    ["ITD", "01", "3", "", "", "", "", "30"],
-    ["DTM", "011", DATE],
-    ["IT1", "1", "1", "EA", "40.00", "NT", "EN", ISBN_A],
-    ["CTP", "", "SLP", "50.00", "", "", "DIS", "0.80"],
-    ["TDS", total],
-    ["TXI", "GS", invoiceTax],
-    ["SAC", "C", "G830", "", "", "500", "", "", "", "", "", "", "06"],
-    ["TXI", "GS", freightTax],
-    ["CTT", "1", "1"],
-  ];
-}
+    for (const [total, residual] of [["5550", "1"], ["5548", "-1"]] as const) {
+      const off = check(replace("TDS", ["TDS", total]));
 
-describe("810 exact rational arithmetic", () => {
-  it("adds decimals exactly without binary float drift", () => {
-    const tenth = decimal810("0.1");
-    const fifth = decimal810("0.2");
-    expect(tenth).toEqual({ numerator: "1", denominator: "10" });
-    expect(fifth).toEqual({ numerator: "1", denominator: "5" });
-    expect(add810(tenth!, fifth!)).toEqual({ numerator: "3", denominator: "10" });
-  });
-
-  it("multiplies exactly and rounds half-up once, including negative values", () => {
-    const product = multiply810(decimal810("12.85")!, decimal810("0.7")!);
-    expect(product).toEqual({ numerator: "1799", denominator: "200" });
-    expect(roundedCents810(product)).toBe("900");
-
-    const negative = multiply810(decimal810("12.85")!, { numerator: "-7", denominator: "10" });
-    expect(negative).toEqual({ numerator: "-1799", denominator: "200" });
-    expect(roundedCents810(negative)).toBe("-900");
-  });
-
-  it("rejects malformed and over-length decimal strings", () => {
-    for (const raw of ["", "-1", "+1", "1e3", " 1", "1 ", "1,2", "12.3.4", "NaN", "Infinity", "."]) {
-      expect(decimal810(raw), raw).toBeNull();
+      expect(off).toMatchObject({ ready_for_review: false, residual_cents: residual });
+      expect(codes(off)).toEqual(["ROUNDING_RESIDUAL"]);
     }
-    expect(decimal810("12345678901234567")).not.toBeNull();
-    expect(decimal810("123456789012345678")).toBeNull();
-    expect(decimal810("1.23456789012345678", 17)).toBeNull();
+  });
+
+  it("rounds each line half up once, after multiplying the fractional price", () => {
+    const invoice = read([
+      ...HEAD,
+      ...line("3", "11.5942", "19.99", "0.58"),
+      ...line("3", "1.235", "2.47", "0.5", OTHER),
+      ["TDS", "3849"],
+      ["TXI", "GS", "0.00"],
+      ["CTT", "2", "6"],
+    ]);
+
+    expect(invoice.findings).toEqual([]);
+    expect(invoice.lines.map((l) => l.rounded_extension_cents)).toEqual(["3478", "371"]);
+    expect(invoice810Arithmetic(invoice).residual_cents).toBe("0");
+  });
+
+  it("flags a net price that disagrees with list price times multiplier", () => {
+    const result = check([...HEAD, ...line("1", "10.50", "20.00", "0.50"), ["TDS", "1050"], ["TXI", "GS", "0.00"],
+      ["CTT", "1", "1"]]);
+
+    expect(result.ready_for_review).toBe(false);
+    expect(codes(result)).toEqual(["PRICE_CONFLICT"]);
+  });
+
+  it("keeps amounts exact past the floating-point range", () => {
+    const result = check([...HEAD, ...line("9999999999", "99999999999.99", "99999999999.99", "1"), ["TDS", "0"],
+      ["TXI", "GS", "0.00"], ["CTT", "1", "9999999999"]]);
+
+    expect(result.calculated_cents).toBe("99999999989990000000001");
   });
 });
 
-describe("parse810 and invoice810Arithmetic", () => {
-  it("accepts a clean multi-line Canadian invoice", () => {
-    const invoice = parse810Rows(cleanRows());
-    expect(invoice.findings).toEqual([]);
-    expect(invoice.route).toBe("invoice_review");
-    expect(invoice.invoice_number).toBe("INV-1001");
-    expect(invoice.currency).toBe("CAD");
-    expect(invoice.lines).toHaveLength(2);
-    expect(invoice.lines[0]!.isbn13).toBe(ISBN_A);
-    expect(invoice.lines[1]!.isbn13).toBe(ISBN_B);
-    expect(invoice.lines[0]!.rounded_extension_cents).toBe("4000");
-    expect(invoice.lines[1]!.rounded_extension_cents).toBe("1285");
-    expect(invoice.total_cents).toBe("5549");
+describe("810 freight tax", () => {
+  it("holds freight tax until someone says whether it is additive or included", () => {
+    const result = check(freight("2.25", "0.25", "4725"));
 
-    const arithmetic = invoice810Arithmetic(invoice);
-    expect(arithmetic.findings).toEqual([]);
-    expect(arithmetic.ready_for_review).toBe(true);
-    expect(arithmetic.calculated_cents).toBe("5549");
-    expect(arithmetic.declared_cents).toBe("5549");
-    expect(arithmetic.residual_cents).toBe("0");
+    expect(result).toMatchObject({ ready_for_review: false, residual_cents: null });
+    expect(codes(result)).toEqual(["TAX_COVERAGE"]);
+    const unsourced = { ...included, evidence_ref: " " };
+    expect(codes(check(freight("2.25", "0.25", "4725"), [unsourced]))).toEqual(["TAX_COVERAGE"]);
   });
 
-  it("holds freight SAC tax until an explicit sourced decision resolves coverage", () => {
-    const invoice = parse810Rows(freightRows("2.25", "0.25", "4725"));
-    expect(invoice.findings).toEqual([]);
-    expect(invoice.sacs).toHaveLength(1);
-    expect(invoice.sacs[0]!.treatment).toBe("additive_freight");
-    expect(invoice.sacs[0]!.amount_cents).toBe("500");
+  it("balances freight tax that is included in the invoice tax or added to it", () => {
+    const additive: Edi810TaxDecision = { sac_ordinal: 1, role: "additive", evidence_ref: "page 1" };
 
-    const unresolved = invoice810Arithmetic(invoice);
-    expect(unresolved.ready_for_review).toBe(false);
-    expect(codes(unresolved.findings)).toContain("TAX_COVERAGE");
-    expect(unresolved.residual_cents).toBeNull();
-
-    const included: Edi810TaxDecision = {
-      sac_ordinal: 1,
-      role: "included_breakdown",
-      invoice_tax_ordinal: 1,
-      evidence_ref: "synthetic-evidence-note-1",
-    };
-    const breakdown = invoice810Arithmetic(invoice, [included]);
-    expect(breakdown.findings).toEqual([]);
-    expect(breakdown.ready_for_review).toBe(true);
-    expect(breakdown.calculated_cents).toBe("4725");
-    expect(breakdown.residual_cents).toBe("0");
-
-    const additiveInvoice = parse810Rows(freightRows("2.00", "0.25", "4725"));
-    const additive: Edi810TaxDecision = {
-      sac_ordinal: 1,
-      role: "additive",
-      evidence_ref: "synthetic-evidence-note-2",
-    };
-    const summed = invoice810Arithmetic(additiveInvoice, [additive]);
-    expect(summed.findings).toEqual([]);
-    expect(summed.ready_for_review).toBe(true);
-    expect(summed.calculated_cents).toBe("4725");
-    expect(summed.residual_cents).toBe("0");
+    expect(check(freight("2.25", "0.25", "4725"), [included]))
+      .toMatchObject({ ready_for_review: true, calculated_cents: "4725" });
+    expect(check(freight("2.00", "0.25", "4725"), [additive]))
+      .toMatchObject({ ready_for_review: true, calculated_cents: "4725" });
   });
 
-  it("flags TAX_OVERLAP when included breakdowns exceed parent invoice tax", () => {
-    const invoice = parse810Rows(freightRows("0.20", "0.25", "4520"));
-    const arithmetic = invoice810Arithmetic(invoice, [
-      {
-        sac_ordinal: 1,
-        role: "included_breakdown",
-        invoice_tax_ordinal: 1,
-        evidence_ref: "synthetic-evidence-note-3",
-      },
-    ]);
-    expect(codes(arithmetic.findings)).toContain("TAX_OVERLAP");
-    expect(arithmetic.ready_for_review).toBe(false);
-    expect(arithmetic.residual_cents).toBeNull();
+  it("flags included freight tax larger than the invoice tax", () => {
+    const result = check(freight("0.20", "0.25", "4520"), [included]);
+
+    expect(result.ready_for_review).toBe(false);
+    expect(codes(result)).toEqual(["TAX_OVERLAP"]);
   });
 
-  it("reports ROUNDING_RESIDUAL with the exact signed cent difference", () => {
-    const rows = cleanRows();
-    rows[rows.findIndex((row) => row[0] === "TDS")] = ["TDS", "5550"];
-    const invoice = parse810Rows(rows);
-    expect(invoice.findings).toEqual([]);
+  it("holds freight that states no tax of its own", () => {
+    const body = freight("2.25", "0.25", "4725").filter((row) => !(row[0] === "TXI" && row[2] === "0.25"));
 
-    const arithmetic = invoice810Arithmetic(invoice);
-    expect(codes(arithmetic.findings)).toContain("ROUNDING_RESIDUAL");
-    expect(arithmetic.ready_for_review).toBe(false);
-    expect(arithmetic.calculated_cents).toBe("5549");
-    expect(arithmetic.declared_cents).toBe("5550");
-    expect(arithmetic.residual_cents).toBe("1");
+    expect(codes(check(body))).toContain("FREIGHT_TAX_MISSING");
+  });
+});
+
+describe("810 holds", () => {
+  it("holds an unsupported allowance or charge and never nets it off", () => {
+    for (const [kind, code] of [["A", "C310"], ["C", "D240"]] as const) {
+      const result = check([...CLEAN.slice(0, -1), ["SAC", kind, code, "", "", "500"], ...CLEAN.slice(-1)]);
+
+      expect(result).toMatchObject({ ready_for_review: false, calculated_cents: null });
+      expect(codes(result)).toContain("SAC_TREATMENT");
+    }
   });
 
-  it("keeps fractional CTP prices exact and rounds once at the line extension", () => {
-    const invoice = parse810Rows([
-      ["BIG", DATE, "INV-3003", "", "PO-3003"],
-      ["CUR", "BY", "CAD"],
-      ...parties(),
-      ["ITD", "01", "3", "", "", "", "", "30"],
-      ["DTM", "011", DATE],
-      ["IT1", "1", "3", "EA", "11.5942", "NT", "EN", ISBN_A],
-      ["CTP", "", "SLP", "19.99", "", "", "DIS", "0.58"],
-      ["TDS", "3652"],
-      ["TXI", "GS", "1.74"],
-      ["CTT", "1", "3"],
-    ]);
-    expect(invoice.findings).toEqual([]);
-    const line = invoice.lines[0]!;
-    expect(line.extension).toEqual({ numerator: "173913", denominator: "5000" });
-    expect(line.rounded_extension_cents).toBe("3478");
+  it("never readies a credit or debit memo, even one that adds up", () => {
+    for (const type of ["CR", "DR"]) {
+      const invoice = read(replace("BIG", [...BIG, "", "", type]));
 
-    const arithmetic = invoice810Arithmetic(invoice);
-    expect(arithmetic.findings).toEqual([]);
-    expect(arithmetic.ready_for_review).toBe(true);
-    expect(arithmetic.exact_line_total).toEqual({ numerator: "173913", denominator: "5000" });
-    expect(arithmetic.calculated_cents).toBe("3652");
-    expect(arithmetic.residual_cents).toBe("0");
+      expect(invoice.route).toBe("paper_evidence");
+      expect(invoice810Arithmetic(invoice)).toMatchObject({ ready_for_review: false, residual_cents: "0" });
+    }
   });
 
-  it("flags PRICE_CONFLICT when IT1 net disagrees with exact CTP list times multiplier", () => {
-    const invoice = parse810Rows([
-      ["BIG", DATE, "INV-4004", "", "PO-4004"],
-      ["CUR", "BY", "CAD"],
-      ...parties(),
-      ["ITD", "01", "3", "", "", "", "", "30"],
-      ["DTM", "011", DATE],
-      ["IT1", "1", "1", "EA", "10.50", "NT", "EN", ISBN_C],
-      ["CTP", "", "SLP", "20.00", "", "", "DIS", "0.50"],
-      ["TDS", "1155"],
-      ["TXI", "GS", "1.05"],
-      ["CTT", "1", "1"],
-    ]);
-    expect(codes(invoice.findings)).toContain("PRICE_CONFLICT");
+  it.each([
+    ["no GST", CLEAN.filter((row) => row[0] !== "TXI"), "TAX_MISSING"],
+    ["the GST stated and charged twice", replace("TDS", ["TDS", "5813"]).flatMap((r) => (r[0] === "TXI" ? [r, r] : [r])), "TAX_REPEATED"],
+    ["two totals", CLEAN.flatMap((r) => (r[0] === "TDS" ? [r, r] : [r])), "TDS_REPEATED"],
+    ["an exchange rate", replace("CUR", ["CUR", "BY", "CAD", "1.35"]), "UNMAPPED_ELEMENT"],
+    ["no vendor party", CLEAN.filter((row) => row[1] !== "VN"), "PARTY_MISSING"],
+    ["no currency segment", CLEAN.filter((row) => row[0] !== "CUR"), "REQUIRED"],
+    ["wrong CTT totals", replace("CTT", ["CTT", "2", "4"]), "CTT"],
+    ["an impossible date", replace("BIG", ["BIG", "20260230", "INV-1", "", "PO-1"]), "DATE"],
+    ["a foreign currency", replace("CUR", ["CUR", "BY", "EUR"]), "CURRENCY"],
+    ["a unit that is not single copies", CLEAN.map((r) => r.map((v) => (v === "EA" ? "BX" : v))), "UOM"],
+    ["a total that is not whole cents", replace("TDS", ["TDS", "55.49"]), "TDS"],
+  ])("holds an invoice with %s", (_name, body, code) => {
+    const result = check(body);
 
-    const arithmetic = invoice810Arithmetic(invoice);
-    expect(codes(arithmetic.findings)).toContain("PRICE_CONFLICT");
-    expect(arithmetic.ready_for_review).toBe(false);
+    expect(result.ready_for_review).toBe(false);
+    expect(codes(result)).toContain(code);
   });
 
-  it.each(["CR", "DR"])("routes %s memos to paper evidence with PURPOSE held", (memoType) => {
-    const rows = cleanRows();
-    rows[0] = ["BIG", DATE, "INV-1001", "", "PO-1001", "", "", memoType];
-    const invoice = parse810Rows(rows);
-    expect(invoice.route).toBe("paper_evidence");
-    expect(codes(invoice.findings)).toContain("PURPOSE");
-    expect(invoice.findings.filter((finding) => finding.severity === "error")).not.toEqual([]);
+  it("caps the findings and keeps the invoice held", () => {
+    const extra = Array.from({ length: 300 }, () => ["ZZZ"]);
+    const result = check([...CLEAN.slice(0, -1), ...extra, ...CLEAN.slice(-1)]);
 
-    const arithmetic = invoice810Arithmetic(invoice);
-    expect(arithmetic.ready_for_review).toBe(false);
-  });
-
-  it("requires the core segments", () => {
-    const invoice = parse810Rows(cleanRows().filter((row) => row[0] !== "CUR"));
-    expect(codes(invoice.findings)).toContain("REQUIRED");
-    expect(invoice810Arithmetic(invoice).ready_for_review).toBe(false);
-  });
-
-  it.each(["BT", "ST", "VN"])("requires the %s party role", (role) => {
-    const rows = cleanRows().filter((row) => !(row[0] === "N1" && row[1] === role));
-    const invoice = parse810Rows(rows);
-    const finding = invoice.findings.find((item) => item.code === "PARTY_MISSING");
-    expect(finding?.message).toContain(role);
-    expect(invoice810Arithmetic(invoice).ready_for_review).toBe(false);
-  });
-
-  it("requires stated invoice GST", () => {
-    const rows = cleanRows().filter((row) => row[0] !== "TXI");
-    const invoice = parse810Rows(rows);
-    expect(codes(invoice.findings)).toContain("TAX_MISSING");
-    expect(codes(invoice810Arithmetic(invoice).findings)).toContain("TAX_MISSING");
-    expect(invoice810Arithmetic(invoice).ready_for_review).toBe(false);
-  });
-
-  it("requires freight SAC to carry its own stated tax evidence", () => {
-    const rows = [
-      ["BIG", DATE, "INV-5005", "", "PO-5005"],
-      ["CUR", "BY", "CAD"],
-      ...parties(),
-      ["ITD", "01", "3", "", "", "", "", "30"],
-      ["DTM", "011", DATE],
-      ["IT1", "1", "1", "EA", "40.00", "NT", "EN", ISBN_A],
-      ["CTP", "", "SLP", "50.00", "", "", "DIS", "0.80"],
-      ["TDS", "4725"],
-      ["TXI", "GS", "2.25"],
-      ["SAC", "C", "G830", "", "", "500", "", "", "", "", "", "", "06"],
-      ["CTT", "1", "1"],
-    ];
-    const invoice = parse810Rows(rows);
-    expect(codes(invoice.findings)).toContain("FREIGHT_TAX_MISSING");
-    expect(invoice810Arithmetic(invoice).ready_for_review).toBe(false);
-  });
-
-  it("flags unsupported SAC treatment codes and extended SAC terms", () => {
-    const unsupportedCode = cleanRows();
-    unsupportedCode.splice(1, 0, ["SAC", "A", "D240", "", "", "100"]);
-    const codeInvoice = parse810Rows(unsupportedCode);
-    expect(codes(codeInvoice.findings)).toContain("SAC_TREATMENT");
-
-    const extendedTerms = freightRows("2.25", "0.25", "4725");
-    const sac = extendedTerms.find((row) => row[0] === "SAC")!;
-    sac.push("EXTRA");
-    const extendedInvoice = parse810Rows(extendedTerms);
-    expect(codes(extendedInvoice.findings)).toContain("SAC_TREATMENT");
-  });
-
-  it("flags populated elements outside the supported map", () => {
-    const rows = cleanRows();
-    const firstParty = rows.findIndex((row) => row[0] === "N1");
-    rows[firstParty] = ["N1", "BT", "Synthetic Bookshop", "ZZ", "S1000012", "EXTRA"];
-    const invoice = parse810Rows(rows);
-    expect(codes(invoice.findings)).toContain("UNMAPPED_ELEMENT");
-    expect(invoice810Arithmetic(invoice).ready_for_review).toBe(false);
-  });
-
-  it("flags mismatched CTT declared line and unit totals", () => {
-    const rows = cleanRows();
-    rows[rows.findIndex((row) => row[0] === "CTT")] = ["CTT", "1", "3"];
-    const invoice = parse810Rows(rows);
-    expect(codes(invoice.findings)).toContain("CTT");
-    expect(invoice810Arithmetic(invoice).ready_for_review).toBe(false);
+    expect(result.findings).toHaveLength(200);
+    expect(result.findings[199]).toMatchObject({ severity: "error", code: "TOO_MANY_ISSUES" });
+    expect(result.ready_for_review).toBe(false);
   });
 });

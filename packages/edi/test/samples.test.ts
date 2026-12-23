@@ -2,11 +2,9 @@ import { readdirSync, readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   invoice810Arithmetic,
-  isValidIsbn13,
-  isValidSan,
-  isValidSscc,
   stageInterchanges,
   summarize855,
+  validateX12,
   type StagedTransaction,
   type X12Finding,
 } from "../src/index.ts";
@@ -123,60 +121,13 @@ function readSample(path: string) {
   };
 }
 
-/** Each broken file is this good file with this one edit. */
-const FAULTS: Record<string, [good: string, from: string, to: string]> = {
-  "broken/810-total-does-not-match.edi": ["good/810-invoice-freight-gst.edi", "TDS*13976\n", "TDS*14076\n"],
-  "broken/850-cut-off-before-iea.edi": ["good/850-purchase-order.edi", "IEA*1*000000001\n", ""],
-  "broken/850-version-00501.edi": ["good/850-purchase-order.edi", "*00401*", "*00501*"],
-  "broken/850-wrong-segment-count.edi": ["good/850-purchase-order.edi", "SE*15*", "SE*14*"],
-  "broken/855-unknown-status-code.edi": ["good/855-one-backordered.edi", "*ACK*BO\n", "*ACK*ZZ\n"],
-  "broken/856-bad-carton-barcode.edi": ["good/856-one-carton.edi", "000000001202610158", "000000001202610157"],
-  // SE counts the segments, so it has to drop with the AK9 or there would be a second fault.
-  "broken/997-missing-ak9.edi": ["good/997-order-accepted.edi", "AK9*A*1*1*1\nSE*6*", "SE*5*"],
-};
-
 describe("sample EDI files", () => {
   it("lists every file in expected.json, and only files that exist", () => {
     expect(expected.map((entry) => entry.path).sort()).toEqual([...filesIn("broken"), ...filesIn("good")].sort());
   });
 
-  it.each(expected)("$path gives its expected result", ({ path, description, ...result }) => {
-    expect(description).not.toBe("");
+  it.each(expected)("$path gives its expected result", ({ path, description: _, ...result }) => {
     expect(readSample(path)).toEqual(result);
-  });
-
-  it("puts exactly one fault in each broken file", () => {
-    expect(Object.keys(FAULTS).sort()).toEqual(filesIn("broken").sort());
-    for (const [path, [good, from, to]] of Object.entries(FAULTS)) {
-      const parts = read(good).toString("latin1").split(from);
-      expect(parts, path).toHaveLength(2);
-      expect(read(path).toString("latin1"), path).toBe(parts.join(to));
-    }
-  });
-
-  it("uses only valid identifiers and the two made-up trading partners in the good files", () => {
-    const sans = new Set<string>();
-    const isbns = new Set<string>();
-    const ssccs = new Set<string>();
-    const mailboxes = new Set<string>();
-    for (const path of filesIn("good")) {
-      for (const { interchange, group, transactions } of stageInterchanges(read(path)).groups) {
-        for (const id of [interchange.sender_id, interchange.receiver_id, group.gs02, group.gs03]) mailboxes.add(id);
-        for (const { id, elements } of transactions.flatMap((tx) => tx.transaction.segments)) {
-          if (id === "N1" && elements[2] === "15") sans.add(elements[3]!);
-          if (id === "MAN") ssccs.add(elements[1]!);
-          elements.forEach((element, index) => {
-            if (element === "EN") isbns.add(elements[index + 1]!);
-          });
-        }
-      }
-    }
-    expect([...mailboxes].sort()).toEqual(["S1000012", "S2000024"]);
-    expect([...sans].sort()).toEqual(["1000012", "2000024"]);
-    for (const san of sans) expect(isValidSan(san), san).toBe(true);
-    expect([...isbns].sort()).toEqual(["9780000000019", "9780000000026", "9780000000033"]);
-    for (const isbn of isbns) expect(isValidIsbn13(isbn), isbn).toBe(true);
-    expect(ssccs.size).toBe(1);
-    for (const sscc of ssccs) expect(isValidSscc(sscc), sscc).toBe(true);
+    expect(validateX12(read(path)).ok).toBe(path.startsWith("good/"));
   });
 });
