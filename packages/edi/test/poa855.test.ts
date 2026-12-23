@@ -186,6 +186,11 @@ describe("855 holds", () => {
     expect(totals("1", "2")).toEqual(["CTT02"]);
   });
 
+  it("warns when the currency is not CAD or USD", () => {
+    const rows = [...HEADER.filter((row) => row[0] !== "CUR"), po1(1), ack("AC"), ["CTT", "1", "1"]];
+    expect(codes(summarize(rows))).toEqual(["CUR"]);
+  });
+
   it("holds a missing or repeated BAK", () => {
     const rest = [po1(1), ack("AC"), ["CTT", "1", "1"]];
 

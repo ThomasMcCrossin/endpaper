@@ -132,6 +132,7 @@ describe("reading an 850", () => {
     expect(codes(without("CTT"))).toEqual(["NO_CTT"]);
     for (const party of ["BT", "ST", "VN"]) expect(codes(without("N1", party))).toEqual(["PARTY_MISSING"]);
     expect(codes(changed("CTT", 1, "3"))).toEqual(["CTT_COUNT"]);
+    expect(codes([...BODY, ["PID", "F", "", "", "", "Late"]])).toEqual(["AFTER_CTT"]);
     expect(codes(changed("CTT", 2, "9"))).toEqual(["CTT_UNITS"]);
   });
 

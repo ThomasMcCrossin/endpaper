@@ -90,10 +90,16 @@ describe("856 hierarchy", () => {
     expect(codes(parse([...HEAD, ...order("2", "PO-1"), ...pack("3", "1", "GM", SSCC)]))).toContain("HL_STRUCTURE");
   });
 
-  it("reports a missing BSN, PRF or MAN", () => {
-    for (const [id, code] of [["BSN", "MISSING_BSN"], ["PRF", "MISSING_PO"], ["MAN", "MISSING_MAN"]]) {
+  it("reports a missing BSN, ship date, PRF or MAN", () => {
+    for (const [id, code] of [["BSN", "MISSING_BSN"], ["DTM", "MISSING_SHIP_DATE"], ["PRF", "MISSING_PO"], ["MAN", "MISSING_MAN"]]) {
       expect(codes(parse(carton("GM", SSCC).filter((row) => row[0] !== id)))).toContain(code);
     }
+  });
+
+  it("reports a shipment that goes to another address first", () => {
+    const rows = carton("GM", SSCC);
+    const at = rows.findIndex((row) => row[0] === "PRF") + 1;
+    expect(codes(parse([...rows.slice(0, at), ["N1", "FS", "", "15", "2000024"], ...rows.slice(at)]))).toContain("CROSS_DOCK");
   });
 });
 
