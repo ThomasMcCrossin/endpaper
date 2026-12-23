@@ -1,0 +1,329 @@
+[
+  {
+    "path": "good/850-purchase-order.edi",
+    "description": "The bookstore orders 9 copies of 3 titles on PO-2026-1001.",
+    "document_types": [
+      "850"
+    ],
+    "po_numbers": [
+      "PO-2026-1001"
+    ],
+    "ok": true,
+    "findings": [],
+    "facts": {
+      "lines": 3,
+      "copies_ordered": 9
+    }
+  },
+  {
+    "path": "good/850-two-orders.edi",
+    "description": "One interchange carries two orders, PO-2026-1002 and PO-2026-1003.",
+    "document_types": [
+      "850"
+    ],
+    "po_numbers": [
+      "PO-2026-1002",
+      "PO-2026-1003"
+    ],
+    "ok": true,
+    "findings": [],
+    "facts": {
+      "lines": 3,
+      "copies_ordered": 9
+    }
+  },
+  {
+    "path": "good/997-order-accepted.edi",
+    "description": "The distributor confirms that the order file arrived and was accepted.",
+    "document_types": [
+      "997"
+    ],
+    "po_numbers": [],
+    "ok": true,
+    "findings": [],
+    "facts": {
+      "acknowledges_group": "PO",
+      "status": "accepted",
+      "counts": {
+        "included": 1,
+        "received": 1,
+        "accepted": 1
+      }
+    }
+  },
+  {
+    "path": "good/855-one-backordered.edi",
+    "description": "The distributor will ship 8 copies now and backorders 1.",
+    "document_types": [
+      "855"
+    ],
+    "po_numbers": [
+      "PO-2026-1001"
+    ],
+    "ok": true,
+    "findings": [
+      {
+        "reported_by": "summarize855",
+        "code": "DATES",
+        "severity": "warning",
+        "offset": null
+      },
+      {
+        "reported_by": "summarize855",
+        "code": "STATUS",
+        "severity": "warning",
+        "offset": null
+      },
+      {
+        "reported_by": "summarize855",
+        "code": "DATES",
+        "severity": "warning",
+        "offset": null
+      },
+      {
+        "reported_by": "summarize855",
+        "code": "DATES",
+        "severity": "warning",
+        "offset": null
+      }
+    ],
+    "facts": {
+      "copies_ordered": 9,
+      "copies_shipping": 8,
+      "copies_backordered": 1,
+      "held": false
+    }
+  },
+  {
+    "path": "good/856-one-carton.edi",
+    "description": "The distributor announces one carton holding 8 copies.",
+    "document_types": [
+      "856"
+    ],
+    "po_numbers": [
+      "PO-2026-1001"
+    ],
+    "ok": true,
+    "findings": [],
+    "facts": {
+      "sscc": "000000001202610158",
+      "sscc_valid": true,
+      "cartons": 1,
+      "copies_shipped": 8
+    }
+  },
+  {
+    "path": "good/810-invoice-freight-gst.edi",
+    "description": "The distributor bills the 8 shipped copies, plus freight and GST.",
+    "document_types": [
+      "810"
+    ],
+    "po_numbers": [
+      "PO-2026-1001"
+    ],
+    "ok": true,
+    "findings": [],
+    "facts": {
+      "lines_cents": 12060,
+      "freight_cents": 1250,
+      "gst_cents": 666,
+      "declared_cents": 13976,
+      "calculated_cents": 13976,
+      "residual_cents": 0,
+      "ready_for_review": true
+    }
+  },
+  {
+    "path": "broken/850-wrong-segment-count.edi",
+    "description": "The SE trailer says 14 segments but the order has 15.",
+    "document_types": [
+      "850"
+    ],
+    "po_numbers": [
+      "PO-2026-1001"
+    ],
+    "ok": false,
+    "findings": [
+      {
+        "reported_by": "stageInterchanges",
+        "code": "SE01",
+        "severity": "error",
+        "offset": 476
+      }
+    ],
+    "facts": {
+      "lines": 3,
+      "copies_ordered": 9
+    }
+  },
+  {
+    "path": "broken/850-cut-off-before-iea.edi",
+    "description": "The file ends before the IEA segment that closes the interchange.",
+    "document_types": [
+      "850"
+    ],
+    "po_numbers": [
+      "PO-2026-1001"
+    ],
+    "ok": false,
+    "findings": [
+      {
+        "reported_by": "stageInterchanges",
+        "code": "NO_IEA",
+        "severity": "error",
+        "offset": 0
+      }
+    ],
+    "facts": {
+      "lines": 3,
+      "copies_ordered": 9
+    }
+  },
+  {
+    "path": "broken/850-version-00501.edi",
+    "description": "The interchange says it is version 00501, which the package does not read.",
+    "document_types": [
+      "850"
+    ],
+    "po_numbers": [
+      "PO-2026-1001"
+    ],
+    "ok": false,
+    "findings": [
+      {
+        "reported_by": "stageInterchanges",
+        "code": "ISA12",
+        "severity": "error",
+        "offset": 0
+      }
+    ],
+    "facts": {
+      "lines": 3,
+      "copies_ordered": 9
+    }
+  },
+  {
+    "path": "broken/855-unknown-status-code.edi",
+    "description": "The status of one copy is ZZ, a code that is not on the list.",
+    "document_types": [
+      "855"
+    ],
+    "po_numbers": [
+      "PO-2026-1001"
+    ],
+    "ok": true,
+    "findings": [
+      {
+        "reported_by": "parse855",
+        "code": "UNKNOWN_ACK29",
+        "severity": "warning",
+        "offset": 656
+      },
+      {
+        "reported_by": "summarize855",
+        "code": "DATES",
+        "severity": "warning",
+        "offset": null
+      },
+      {
+        "reported_by": "summarize855",
+        "code": "STATUS",
+        "severity": "warning",
+        "offset": null
+      },
+      {
+        "reported_by": "summarize855",
+        "code": "DATES",
+        "severity": "warning",
+        "offset": null
+      },
+      {
+        "reported_by": "summarize855",
+        "code": "DATES",
+        "severity": "warning",
+        "offset": null
+      }
+    ],
+    "facts": {
+      "copies_ordered": 9,
+      "copies_shipping": 8,
+      "copies_backordered": 0,
+      "held": true
+    }
+  },
+  {
+    "path": "broken/856-bad-carton-barcode.edi",
+    "description": "The check digit of the carton barcode (SSCC) is wrong.",
+    "document_types": [
+      "856"
+    ],
+    "po_numbers": [
+      "PO-2026-1001"
+    ],
+    "ok": true,
+    "findings": [
+      {
+        "reported_by": "parse856",
+        "code": "SSCC",
+        "severity": "error",
+        "offset": 338
+      }
+    ],
+    "facts": {
+      "sscc": "000000001202610157",
+      "sscc_valid": false,
+      "cartons": 1,
+      "copies_shipped": 8
+    }
+  },
+  {
+    "path": "broken/810-total-does-not-match.edi",
+    "description": "The stated total is one dollar more than the lines, freight and GST add up to.",
+    "document_types": [
+      "810"
+    ],
+    "po_numbers": [
+      "PO-2026-1001"
+    ],
+    "ok": true,
+    "findings": [
+      {
+        "reported_by": "invoice810Arithmetic",
+        "code": "ROUNDING_RESIDUAL",
+        "severity": "error",
+        "offset": null
+      }
+    ],
+    "facts": {
+      "lines_cents": 12060,
+      "freight_cents": 1250,
+      "gst_cents": 666,
+      "declared_cents": 14076,
+      "calculated_cents": 13976,
+      "residual_cents": 100,
+      "ready_for_review": false
+    }
+  },
+  {
+    "path": "broken/997-missing-ak9.edi",
+    "description": "The AK9 segment, which gives the result for the whole group, is missing.",
+    "document_types": [
+      "997"
+    ],
+    "po_numbers": [],
+    "ok": true,
+    "findings": [
+      {
+        "reported_by": "parse997",
+        "code": "NO_AK9",
+        "severity": "error",
+        "offset": 155
+      }
+    ],
+    "facts": {
+      "acknowledges_group": "PO",
+      "status": null,
+      "counts": null
+    }
+  }
+]
