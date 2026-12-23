@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en-CA">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="__CSP__">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>EDI playground · Endpaper</title>
+<link rel="icon" href="data:,">
+<style>__STYLES__</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>EDI playground</h1>
+    <p>Open a book-trade EDI file and read, in plain English, what each line says and what is wrong with it.</p>
+    <p class="promise">Nothing you open here leaves this page.</p>
+  </header>
+
+  <noscript><p class="notice">This page needs JavaScript to read a file.</p></noscript>
+
+  <section class="inputs" aria-label="Open a file">
+    <div class="field">
+      <label for="sample">Try a sample</label>
+      <select id="sample"><option value="">Choose a sample file</option></select>
+    </div>
+    <div class="field">
+      <label for="file">Choose a file, or drop one on this page</label>
+      <input id="file" type="file">
+    </div>
+    <div class="field wide">
+      <label for="paste">Or paste the text of a file</label>
+      <textarea id="paste" rows="3" wrap="off" spellcheck="false" autocomplete="off" autocapitalize="off"></textarea>
+      <button id="check" type="button">Check pasted text</button>
+    </div>
+  </section>
+
+  <p id="status" role="status" aria-live="polite"></p>
+
+  <div id="results" hidden>
+    <section aria-labelledby="summary-title">
+      <h2 id="summary-title">Summary</h2>
+      <p id="verdict"></p>
+      <div id="notes"></div>
+      <div id="documents"></div>
+      <div id="about"></div>
+      <pre id="preview" class="raw" tabindex="0" aria-label="Start of the file" hidden></pre>
+    </section>
+
+    <section id="problems" aria-labelledby="problems-title">
+      <h2 id="problems-title">Problems and notes</h2>
+      <ol id="problem-list"></ol>
+      <button id="more-problems" type="button" hidden></button>
+    </section>
+
+    <section id="file-lines" aria-labelledby="lines-title">
+      <h2 id="lines-title" tabindex="-1">The file, line by line</h2>
+      <div class="pager"><button type="button">Previous lines</button><span></span><button type="button">Next lines</button></div>
+      <ol id="lines"></ol>
+      <div class="pager"><button type="button">Previous lines</button><span></span><button type="button">Next lines</button></div>
+    </section>
+  </div>
+</main>
+<script id="app-script">__SCRIPT__</script>
+</body>
+</html>
