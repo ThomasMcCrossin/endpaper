@@ -16,6 +16,9 @@
   "engines": {
     "node": ">=22.19.0"
   },
+  "bin": {
+    "endpaper": "./src/cli.ts"
+  },
   "exports": {
     ".": "./src/index.ts",
     "./isbn": "./src/isbn.ts"

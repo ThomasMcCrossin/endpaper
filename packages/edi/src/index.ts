@@ -7,6 +7,8 @@ export * from "./asn856.ts";
 export * from "./invoice810.ts";
 export * from "./fa997.ts";
 export * from "./interchange.ts";
+export * from "./inspect.ts";
+export * from "./validate.ts";
 export * from "./distributors.ts";
 export * from "./transports/types.ts";
 export * from "./transports/outbound.ts";
