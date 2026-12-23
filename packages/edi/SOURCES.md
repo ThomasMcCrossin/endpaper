@@ -22,7 +22,7 @@ Not supported:
 
 - Other versions, including the 003060 files most US suppliers use, and 005010. `stageInterchanges` reports them as errors and the 997 rejects the group.
 - The cross-dock and returns variants of the BookNet guides.
-- Books identified only by UPC, and stores identified by anything but a SAN. The guides allow both.
+- Books identified only by UPC, and 850 or 855 stores identified by anything but a SAN. The guides allow both.
 - Other documents, such as 820 (remittance), 860 and 865 (order changes). They are reported as unsupported.
 
 ## Documents
@@ -48,7 +48,7 @@ PubNet's public [X12 best practices for point-of-sale providers](https://info.pu
 | --- | --- | --- |
 | The 850 always sends `AC` in `BEG07` | Require it | Some suppliers on older systems do not answer without it |
 | Stores and suppliers are named by SAN, with no street address | Prefer the SAN, and have no address segments in the 850 | Suppliers ignore a street address and use the one they hold for the SAN |
-| `CA` on a carton is the shipper's own number, unless the partner's profile says it is an SSCC | Define `CA` that way | Some suppliers send other numbers under `CA` |
+| `CA` on a carton is the shipper's own number, unless the caller tells `parse856` it is an SSCC | Define `CA` that way | Some suppliers send other numbers under `CA` |
 
 Other advice on that page is the reason for these rules:
 
