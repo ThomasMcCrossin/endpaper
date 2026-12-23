@@ -32,6 +32,15 @@ describe("validateX12", () => {
     }
   });
 
+  it("fails a document type it cannot read", () => {
+    expect(errors(order.replace("ST*850*", "ST*860*"))).toMatchObject([{ code: "UNSUPPORTED_DOCUMENT" }]);
+  });
+
+  it("counts copies sent separately apart from those shipping", () => {
+    const [document] = check(sample("good/855-one-backordered.edi").replace("*ACK*BO", "*ACK*WI")).documents;
+    expect(document!.facts).toMatchObject({ copies_ordered: 9, copies_shipping: 8, copies_backordered: 0, copies_separate: 1 });
+  });
+
   it("fails an 855 that covers fewer copies than were ordered", () => {
     const short = sample("good/855-one-backordered.edi").replace("ACK*IA*4*", "ACK*IA*3*");
     expect(check(short).ok).toBe(false);

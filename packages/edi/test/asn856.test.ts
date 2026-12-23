@@ -78,6 +78,8 @@ describe("856 hierarchy", () => {
     expect(codes(orders)).toEqual(["DUPLICATE_HL", "UNRESOLVED_PO"]);
     expect(orders.items[0]!.po_number).toBeNull();
     expect(codes(cartons)).toContain("DUPLICATE_HL");
+    // Both cartons are on the one order, so there is no doubt about the PO.
+    expect(cartons.items.map((i) => i.po_number)).toEqual(["PO-1", "PO-1"]);
     expect(cartons.packs.flatMap((p) => p.item_occurrences)).toEqual([]);
   });
 

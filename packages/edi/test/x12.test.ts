@@ -87,6 +87,10 @@ describe("refusing a damaged file", () => {
     expect(codes(write().replace("IEA*1*000001001\n", ""))).toEqual(["NO_IEA"]);
   });
 
+  it("reports a line that falls outside its transaction", () => {
+    expect(codes(write().replace("GE*1*77\n", "PO1*1\nGE*1*77\n"))).toEqual(["OUTSIDE_ST"]);
+  });
+
   it("damages only the transaction that has no SE", () => {
     const staged = stageInterchanges(bytes(three().replace("SE*3*0002\n", "")));
     expect(staged.ok).toBe(false);
@@ -145,6 +149,10 @@ describe("refusing a damaged file", () => {
 });
 
 describe("writing", () => {
+  it("addresses the file under the partner's own qualifier", () => {
+    expect(parseX12(write({ receiver_qualifier: "14" })).interchanges[0]!.receiver_qualifier).toBe("14");
+  });
+
   it("leaves out empty elements at the end of a segment", () => {
     expect(withBody([["NTE", "", "HELLO", "", ""]])).toContain("\nNTE**HELLO\n");
   });

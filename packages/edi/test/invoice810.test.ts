@@ -79,7 +79,10 @@ describe("810 totals", () => {
     expect(invoice810Arithmetic(invoice).residual_cents).toBe("0");
   });
 
-  it("flags a net price that disagrees with list price times multiplier", () => {
+  it("flags a net price that disagrees with list price times multiplier, but not one rounded to the cent", () => {
+    // 19.99 x 0.60 is 11.994.
+    expect(check([...HEAD, ...line("1", "11.99", "19.99", "0.60"), ["TDS", "1199"], ["TXI", "GS", "0.00"], ["CTT", "1", "1"]]))
+      .toMatchObject({ ready_for_review: true, findings: [] });
     const result = check([...HEAD, ...line("1", "10.50", "20.00", "0.50"), ["TDS", "1050"], ["TXI", "GS", "0.00"],
       ["CTT", "1", "1"]]);
 
@@ -119,6 +122,14 @@ describe("810 freight tax", () => {
 
     expect(result.ready_for_review).toBe(false);
     expect(codes(result)).toEqual(["TAX_OVERLAP"]);
+  });
+
+  it("holds provincial freight tax that no invoice tax can include", () => {
+    const body = freight("2.25", "0.25", "4725");
+    const result = check([...body.slice(0, -1), ["TXI", "SP", "0.35"], ...body.slice(-1)], [included]);
+
+    expect(result.ready_for_review).toBe(false);
+    expect(codes(result)).toEqual(["TAX_PARENT"]);
   });
 
   it("holds freight that states no tax of its own", () => {

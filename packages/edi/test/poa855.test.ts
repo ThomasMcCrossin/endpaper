@@ -8,6 +8,7 @@ import {
   summarize855,
   type X12Interchange,
 } from "../src/index.ts";
+import { CBISAC_ACK_CODES } from "../src/ack-codes.ts";
 
 const BOOK = "9780000000019";
 const OTHER = "9780000000026";
@@ -87,6 +88,15 @@ describe("855 quantities", () => {
     ]);
   });
 
+  it("counts every status code the way its description tells the store", () => {
+    for (const { code, meaning } of CBISAC_ACK_CODES.values()) {
+      if (["AN", "BC", "IS"].includes(code)) continue; // These name another book; see substitutes.
+      const counts = oneLine(1, ack(code)).counts;
+      expect(counts.cancelled, code).toBe(meaning.startsWith("Not coming") ? 1 : 0);
+      expect(counts.backordered, code).toBe(/owed/i.test(meaning) ? 1 : 0);
+    }
+  });
+
   it("splits one line into part shipped, part backordered and part cancelled", () => {
     const summary = oneLine(10, ack("AC", { qty: 3 }), ack("BO", { qty: 5, date: "20260301" }),
       ack("OP", { status: "IR", qty: 1 }), ack("AS"));
@@ -130,6 +140,15 @@ describe("855 substitutes", () => {
     expect(summary.lines[0]).toMatchObject({
       qty_shipping: 0, qty_cancelled: 2, qty_substituted: 2, substitute_isbns: [OTHER],
     });
+  });
+
+  it("does not count a new edition as the ordered book coming when the supplier gives no ISBN for it", () => {
+    for (const code of ["AN", "BC", "IS"])
+      expect(oneLine(2, ack(code, { qty: 2 })).lines[0], code).toMatchObject({ qty_shipping: 0, qty_backordered: 0, qty_substituted: 2 });
+  });
+
+  it("does not take the supplier's own item number for another book", () => {
+    expect(oneLine(2, ack("AC", { qty: 2, sub: ["VN", "MB-4471"] })).lines[0]).toMatchObject({ qty_shipping: 2, qty_cancelled: 0 });
   });
 
   it("does not call the ordered book a substitute when sent under a substitute qualifier", () => {
@@ -191,18 +210,22 @@ describe("855 holds", () => {
     expect(codes(summarize(rows))).toEqual(["CUR"]);
   });
 
-  it("holds a missing or repeated BAK", () => {
+  it("holds a missing BAK or CTT, and a second order number, currency, party or price", () => {
     const rest = [po1(1), ack("AC"), ["CTT", "1", "1"]];
+    const price = (list: string) => ["CTP", "", "SLP", list, "", "", "DIS", "0.6"];
 
     expect(summarize([...HEADER.slice(1), ...rest]).hold_codes).toContain("NO_BAK");
-    expect(summarize([...HEADER, ["BAK", "00", "AC", "PO-2002"], ...rest]).hold_codes).toEqual(["BAK_REPEATED"]);
+    expect(summarize([...HEADER, ...rest.slice(0, 2)]).hold_codes).toEqual(["NO_CTT"]);
+    for (const row of [["BAK", "00", "AC", "PO-2002"], ["CUR", "BY", "USD"], ["N1", "ST", "Elsewhere", "15", VENDOR_SAN]])
+      expect(summarize([...HEADER, row, ...rest]).hold_codes).toEqual([`${row[0]}_REPEATED`]);
+    expect(oneLine(1, price("20.00"), price("30.00"), ack("AC")).hold_codes).toEqual(["CTP_REPEATED"]);
   });
 
   it("holds a follow-up acknowledgement so restated quantities are not added twice", () => {
-    const bak = ["BAK", "04", "AC", "PO-1001", "20260115"];
-
-    expect(summarize([bak, ...HEADER.slice(1), po1(1), ack("AC"), ["CTT", "1", "1"]]).hold_codes)
-      .toEqual(["CHANGE_855"]);
+    for (const kind of [["04", "AC"], ["00", "AE"]]) {
+      const bak = ["BAK", ...kind, "PO-1001", "20260115"];
+      expect(summarize([bak, ...HEADER.slice(1), po1(1), ack("AC"), ["CTT", "1", "1"]]).hold_codes).toEqual(["CHANGE_855"]);
+    }
   });
 
   it("holds a line for another order, naming two books or not counted in single copies", () => {
@@ -211,6 +234,7 @@ describe("855 holds", () => {
     expect(hold([...po1(1), "PO", "PO-2002"])).toEqual(["MULTI_PO"]);
     expect(hold([...po1(1), "EN", OTHER])).toEqual(["ID_CONFLICT"]);
     expect(hold(["PO1", "1", "1", "BX", "10.00", "NT", "EN", BOOK])).toEqual(["UNIT"]);
+    expect(oneLine(1, ack("AC").map((v) => (v === "UN" ? "BX" : v))).hold_codes).toEqual(["UNIT"]);
   });
 });
 

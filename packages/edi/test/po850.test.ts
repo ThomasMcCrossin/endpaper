@@ -134,6 +134,18 @@ describe("reading an 850", () => {
     expect(codes(changed("CTT", 1, "3"))).toEqual(["CTT_COUNT"]);
     expect(codes([...BODY, ["PID", "F", "", "", "", "Late"]])).toEqual(["AFTER_CTT"]);
     expect(codes(changed("CTT", 2, "9"))).toEqual(["CTT_UNITS"]);
+    expect(codes([...BODY.filter((row) => !["PO1", "PID", "CTT"].includes(row[0]!)), ["CTT", "0", "0"]])).toEqual(["NO_LINES"]);
+  });
+
+  it("reports a second order number, currency, cancel date or address", () => {
+    for (const row of [["BEG", "00", "SA", "PO-2", "", "20260115"], ["CUR", "SE", "USD"], ["DTM", "001", "20260301"], ["N1", "ST", "", "15", "1000012"]])
+      expect(codes([...BODY.slice(0, 8), row, ...BODY.slice(8)])).toEqual([`${row[0]}_REPEATED`]);
+  });
+
+  it("reports a currency, SAN or SAN qualifier it cannot rely on", () => {
+    expect(codes(changed("CUR", 2, "EUR"))).toEqual(["CURRENCY"]);
+    expect(codes(changed("N1", 4, "1000013"))).toEqual(["N1_SAN"]);
+    expect(codes(changed("N1", 3, "92"))).toEqual(["N1_QUALIFIER"]);
   });
 
   it("reports two identifiers that name different books and takes neither", () => {
@@ -142,7 +154,9 @@ describe("reading an 850", () => {
     expect(parsed.lines[0]!.isbn13).toBeNull();
   });
 
-  it("reports a malformed quantity, price or unit on a line", () => {
+  it("reports a line with no ISBN, or a malformed quantity, unit, price or price basis", () => {
+    expect(codes(changed("PO1", 6, "VN"))).toEqual(["NO_ISBN"]);
+    expect(codes(changed("PO1", 5, "XX"))).toEqual(["PO105"]);
     expect(codes(changed("PO1", 2, "1.5"))).toEqual(["PO102", "CTT_UNITS"]);
     expect(codes(changed("PO1", 3, "CS"))).toEqual(["PO103"]);
     expect(codes(changed("PO1", 4, "12.345"))).toEqual(["PO104"]);

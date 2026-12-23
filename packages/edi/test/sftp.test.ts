@@ -129,6 +129,12 @@ describe("sending over SFTP", () => {
     }
   });
 
+  it("counts a delivered file as sent even if the connection fails to close", async () => {
+    const server = new FakeServer();
+    server.failOn = "close";
+    await expect(transport(connector(server)).put({ filename: "order.edi", payload: order() })).resolves.toMatchObject({ filename: "order.edi" });
+  });
+
   it("leaves nothing visible when told to stop before the rename", async () => {
     for (const [allowed, ops] of [[0, ["close"]], [1, ["exists", "write", "close"]]] as const) {
       const server = new FakeServer();
@@ -156,6 +162,14 @@ describe("sending over SFTP", () => {
 });
 
 describe("the SFTP session", () => {
+  it("connects to the partner's own port", async () => {
+    const ports: number[] = [];
+    const connect: SftpConnect = (connection) => (ports.push(connection.port), connector(new FakeServer())(connection));
+    await transport(connect, { port: 2222 }).list();
+    await transport(connect).list();
+    expect(ports).toEqual([2222, 22]);
+  });
+
   it("touches no file unless the host key is verified, and always closes", async () => {
     for (const fingerprint of [`SHA256:${"B".repeat(43)}`, null]) {
       const server = new FakeServer();
@@ -221,6 +235,12 @@ describe("collecting over SFTP", () => {
     expect(server.text("/archive/a.edi.2")).toBe("new a.edi");
     expect(server.text("/rejected/b.edi")).toBe("new b.edi");
     await expect(mailbox.settle("in:a.edi", { outcome: "accepted" })).rejects.toThrow(/already settled/);
+
+    // A partner with no rejected folder gets it in the archive.
+    const { rejected: _, ...folders } = FOLDERS;
+    server.files.set("/in/c.edi", encode("new c.edi"));
+    await transport(connector(server), { folders }).settle("in:c.edi", { outcome: "rejected" });
+    expect(server.text("/archive/c.edi")).toBe("new c.edi");
   });
 
   it("refuses bad configuration", () => {
