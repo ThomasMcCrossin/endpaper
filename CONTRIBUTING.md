@@ -34,6 +34,7 @@ Never include real bookstore data, real customer PII, real supplier pricing tabl
 - Add or update tests for protocol and business logic.
 - Run `npm run typecheck`, `npm test`, and `npm run check:oss` locally.
 - Update the relevant documentation when behavior changes.
+- For an EDI rule, name its public source in [`packages/edi/SOURCES.md`](./packages/edi/SOURCES.md) and describe it in your own words.
 
 ## Licensing and CLA
 
