@@ -22,6 +22,7 @@ Not supported:
 
 - Other versions, including the 003060 files most US suppliers use, and 005010. `stageInterchanges` reports them as errors and the 997 rejects the group.
 - The cross-dock and returns variants of the BookNet guides.
+- Books identified only by UPC, and stores identified by anything but a SAN. The guides allow both.
 - Other documents, such as 820 (remittance), 860 and 865 (order changes). They are reported as unsupported.
 
 ## Documents
@@ -41,17 +42,18 @@ The BookNet Canada guides are all on its [EDI documentation page](https://bookne
 
 ## Habits of real trading partners
 
-PubNet's public [X12 best practices for point-of-sale providers](https://info.pubnet.org/support/technical-docs/x12-best-practices-pos/) explain how suppliers treat these files. For three codes that BookNet Canada's guides define, that page settled how the package uses them:
+PubNet's public [X12 best practices for point-of-sale providers](https://info.pubnet.org/support/technical-docs/x12-best-practices-pos/) describe how suppliers treat these files in practice. Some of its advice explains a rule that BookNet Canada's guides already set:
 
-- The 850 always sends `AC` in `BEG07`, because some suppliers do not answer without it.
-- The simple backorder setting sends `O` in `CSH01`.
-- `CA` on a carton is the shipper's own number, unless the partner's profile says it is an SSCC.
+| Rule | BookNet Canada's guides | What PubNet's page adds |
+| --- | --- | --- |
+| The 850 always sends `AC` in `BEG07` | Require it | Some suppliers on older systems do not answer without it |
+| Stores and suppliers are named by SAN, with no street address | Prefer the SAN, and have no address segments in the 850 | Suppliers ignore a street address and use the one they hold for the SAN |
+| `CA` on a carton is the shipper's own number, unless the partner's profile says it is an SSCC | Define `CA` that way | Some suppliers send other numbers under `CA` |
 
-These rules come from that page alone:
+Other advice on that page is the reason for these rules:
 
 - An ISBN may appear only once in an 850, and a quantity of zero is refused.
 - A purchase order number can be held to a supplier's shorter limit.
-- No street addresses are sent. Suppliers find the store by its SAN.
 - Acknowledged lines are matched to the order by ISBN, not by line number.
 
 One file carries one functional group because PubNet refuses more, with [error 8999](https://info.pubnet.org/support/technical-docs/ftp-error-codes).
@@ -75,7 +77,7 @@ These are safety limits and design decisions, not rules from a guide:
 - refusing to write an 850 line with a zero or unknown price; PubNet's page suggests leaving a zero price out
 - the four effects a line status can have: `shipping`, `backordered`, `cancelled` and `separate`
 
-One choice is stricter than the guides. BookNet Canada allows an invoice total to differ from its lines, taxes and shipping by one cent per line, for rounding. Endpaper works in exact fractions, rounds once per line, and holds an invoice with any difference for a person to check.
+Invoice totals are checked more strictly than the guides ask. BookNet Canada allows an invoice total to differ from its lines, taxes and shipping by one cent per line, for rounding. Endpaper works in exact fractions, rounds once per line, and holds an invoice with any difference for a person to check.
 
 ## Adding or changing a rule
 
