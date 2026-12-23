@@ -127,7 +127,7 @@ describe("CBISAC ACK code catalog", () => {
   it("holds 54 v3.5 codes with representative effects across all four outcomes", () => {
     expect(CBISAC_ACK_CODES.size).toBe(54);
 
-    expect(CBISAC_ACK_CODES.get("AC")).toMatchObject({ effect: "shipping", meaning: "Shipping" });
+    expect(CBISAC_ACK_CODES.get("AC")).toMatchObject({ effect: "shipping", meaning: "Will ship" });
     expect(CBISAC_ACK_CODES.get("AN")).toMatchObject({ effect: "shipping", simple: "AC" });
     expect(CBISAC_ACK_CODES.get("AX")).toMatchObject({ effect: "shipping", simple: "AC" });
 
@@ -139,7 +139,7 @@ describe("CBISAC ACK code catalog", () => {
     expect(CBISAC_ACK_CODES.get("IR")).toMatchObject({ effect: "cancelled" });
     expect(CBISAC_ACK_CODES.get("KP")).toMatchObject({ effect: "cancelled", simple: "OP" });
 
-    expect(CBISAC_ACK_CODES.get("WI")).toMatchObject({ effect: "separate", meaning: "Shipping separately - non-returnable" });
+    expect(CBISAC_ACK_CODES.get("WI")).toMatchObject({ effect: "separate", meaning: "Sent on its own, and can't be returned" });
   });
 
   it("lists the three credit-hold codes and the two v3.6 draft codes separately", () => {

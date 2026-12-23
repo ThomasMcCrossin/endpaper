@@ -18,7 +18,7 @@ npm run check:oss
 
 To check for terms of your own, such as a customer or host name, list them one per line in `.oss-hygiene.local` at the repository root. Git ignores that file, and the check reports where a term appears without printing it.
 
-## Clean-room data policy
+## Sample data policy
 
 Endpaper is a public repository. Every test, fixture, sample, and commit must use synthetic data:
 
@@ -34,6 +34,7 @@ Never include real bookstore data, real customer PII, real supplier pricing tabl
 - Add or update tests for protocol and business logic.
 - Run `npm run typecheck`, `npm test`, and `npm run check:oss` locally.
 - Update the relevant documentation when behavior changes.
+- For an EDI rule, name its public source in [`packages/edi/SOURCES.md`](./packages/edi/SOURCES.md) and describe it in your own words.
 
 ## Licensing and CLA
 

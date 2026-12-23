@@ -59,7 +59,7 @@ EDI parsing, exact-rational invoice reconciliation, tax calculation, and receivi
 
 Any optional AI/LLM extraction or assistance is strictly opt-in and off by default. It is an accelerator at the edge of the system, never a prerequisite to run a bookstore, and never the authority for financial or inventory state.
 
-## Security and clean-room hygiene
+## Security and repository hygiene
 
 - Input bounds are enforced at protocol boundaries: maximum byte size, segment limits, and strict field validation.
 - All monetary arithmetic is exact-rational; no IEEE-754 floating-point accumulation for totals or line extensions.

@@ -1,9 +1,8 @@
 // CBISAC 004010 850 purchase order, the transaction body only. Pure: no I/O.
 //
-// Rules from the ratified CBISAC 850 profile and POS best practices:
-// - BEG*00*SA*<po>**<CCYYMMDD>**AC; AC is not strictly required but older vendor systems will not
-//   acknowledge without it.
-// - CUR*SE*<CAD|USD> is mandatory. CSH carries the backorder rule (the binary setting sends O).
+// Rules from BookNet Canada's 850 guide and PubNet's best practices; SOURCES.md links to both:
+// - BEG*00*SA*<po>**<CCYYMMDD>**AC; some older supplier systems do not acknowledge without the AC.
+// - CUR*SE*<CAD|USD> is mandatory. CSH carries the caller's backorder rule.
 // - N1 BT/ST/VN carry bare SANs with qualifier 15, never the S-prefixed mailbox id. Suppliers route
 //   by the ship-to SAN; address segments are ignored, so none are sent.
 // - PO1 uses EN (ISBN-13), an explicit unit of measure and a positive known price with its basis.

@@ -52,4 +52,4 @@ To run the server and create a store, follow [`packages/worker`](./packages/work
 
 Endpaper is licensed under the GNU Affero General Public License v3.0 (`AGPL-3.0-only`). See [`LICENSE`](./LICENSE) for the full text.
 
-For how the system fits together, read [`ARCHITECTURE.md`](./ARCHITECTURE.md). For development setup, clean-room rules, and contribution licensing, read [`CONTRIBUTING.md`](./CONTRIBUTING.md). For vulnerability reporting, read [`SECURITY.md`](./SECURITY.md).
+For how the system fits together, read [`ARCHITECTURE.md`](./ARCHITECTURE.md). For development setup, sample-data rules, and contribution licensing, read [`CONTRIBUTING.md`](./CONTRIBUTING.md). For vulnerability reporting, read [`SECURITY.md`](./SECURITY.md).
