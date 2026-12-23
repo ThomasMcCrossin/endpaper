@@ -135,4 +135,12 @@ describe("integrated card terminal", () => {
     await checkCard(next.update, next.terminal, "a");
     expect(next.cart()).toMatchObject({ card: { attempt_id: "b", status: "pending" }, tenders: [] });
   });
+
+  it("records what the cashier read on a terminal that cannot answer", async () => {
+    const t = setup({ start: "throw" });
+    await chargeCard(t.update, t.terminal, "a", 1130);
+    const approved = sale.resolveCardByHand(t.cart(), "a", { approved: true, approval_ref: "Z9" });
+    expect(sale.buildSale(approved, context())).toMatchObject({ ok: true, sale: { tenders: [{ amount_cents: 1130 }] } });
+    expect(sale.resolveCardByHand(t.cart(), "a", { approved: false })).toMatchObject({ card: null, tenders: [] });
+  });
 });

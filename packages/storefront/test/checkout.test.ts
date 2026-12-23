@@ -87,6 +87,13 @@ describe("checkout", () => {
     });
   });
 
+  it("does not order when the shopper only asks for a new total", async () => {
+    const shop = setup();
+    const { load, post } = browser(shop);
+    expect((await post("/checkout", { ...(await load()), intent: "update" })).status).toBe(200);
+    expect(shop.orders.submitted).toHaveLength(0);
+  });
+
   it("does not order when a price or the items have changed since the page was shown", async () => {
     const shop = setup();
     const { load, post } = browser(shop);

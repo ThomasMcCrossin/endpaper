@@ -118,21 +118,28 @@ describe("planning an import", () => {
   });
 
   it("matches an item an earlier import stored under its ISBN cell as written", async () => {
-    const cell = `ISBN ${BOOK_A}`;
-    const existing = parseSnapshot({
-      catalogue: [{ sku: cell, title: "A", price_cents: 100 }],
-      inventory: [{ item: `sku:${cell}`, location: "", on_hand: 3 }],
-    });
-    const files = { catalogue: `ISBN,Title,Price\n${cell},A,1.00\n`, inventory: `ISBN,Qty\n${cell},3\n` };
-    const p = await plan(files, existing);
-    expect(errorCodes(p)).toEqual([]);
-    expect(p.operations).toEqual([]);
-    expect(p.unchanged.map((u) => u.entity)).toEqual(["catalogue", "inventory"]);
+    for (const cell of [`ISBN ${BOOK_A}`, '="12345"']) {
+      const item = { sku: cell, title: "A", price_cents: 100 };
+      const inventory = [{ item: `sku:${cell}`, location: "", on_hand: 3 }];
+      const quoted = `"${cell.replaceAll('"', '""')}"`;
+      const files = { catalogue: `ISBN,Title,Price\n${quoted},A,1.00\n`, inventory: `ISBN,Qty\n${quoted},3\n` };
+      const p = await plan(files, parseSnapshot({ catalogue: [item], inventory }));
+      expect(errorCodes(p), cell).toEqual([]);
+      expect(p.operations, cell).toEqual([]);
+      expect(p.unchanged.map((u) => u.entity), cell).toEqual(["catalogue", "inventory"]);
+    }
+    const label = `ISBN ${BOOK_A}`;
+    const both = parseSnapshot({ catalogue: [{ sku: label, title: "A", price_cents: 100 }, { isbn13: BOOK_A, title: "A", price_cents: 100 }] });
+    const unclear = await plan({ catalogue: `ISBN,Title,Price\n${label},A,2.00\n` }, both);
+    expect(errorCodes(unclear)).toEqual(["identifier_conflict"]);
+    expect(unclear.operations).toEqual([]);
 
     const placeholder = parseSnapshot({ catalogue: [{ sku: "N/A", title: "Other", price_cents: 200 }] });
     const own = await plan({ catalogue: "ISBN,SKU,Title,Price\nN/A,TOTE-1,Tote,25.00\n" }, placeholder);
     expect(own.updates).toEqual([]);
     expect(own.creates.map((c) => c.after)).toMatchObject([{ sku: "TOTE-1", title: "Tote" }]);
+    const book = await plan({ catalogue: `ISBN,SKU,Title,Price\nN/A,${BOOK_A},A Novel,25.00\n` }, placeholder);
+    expect(book.updates).toEqual([]);
   });
 
   it("counts identical rows once and reports rows that disagree", async () => {
@@ -196,6 +203,13 @@ describe("planning an import", () => {
     });
     expect(errorCodes(p)).toEqual(["unknown_title", "unknown_customer"]);
     expect(p.operations).toEqual([]);
+  });
+
+  it("does not put stock on an item under a SKU the same import replaces", async () => {
+    const store = await storeWith({ catalogue: `ISBN,SKU,Title,Price\n${BOOK_A},OLD,A,10.00\n` });
+    const p = await plan({ catalogue: `ISBN,SKU,Title,Price\n${BOOK_A},NEW,A,10.00\n`, inventory: "SKU,Qty\nOLD,3\n" }, store.snapshot);
+    expect(errorCodes(p)).toEqual(["unknown_title"]);
+    expect(p.operations.map((op) => op.entity)).toEqual(["catalogue"]);
   });
 
   it("gives one plan id for any row order and another for other content", async () => {

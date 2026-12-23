@@ -43,6 +43,13 @@ describe("books page", () => {
     expect(filing(day())).not.toContain("confirm_provisional");
   });
 
+  it("a filed day that has since changed says so and leads to the correction", () => {
+    const page = render(day({ ...filed, changed_since_filed: true }));
+    expect(page).toContain("changed after this day was filed");
+    expect(page).toContain('href="/admin/books?date=2026-12-21&amp;draft=1"');
+    expect(render(day(filed))).not.toContain("changed after this day was filed");
+  });
+
   it("the webhook secret is never written back", () => {
     const page = render(day(), { values: { secret: "s3cret-value" }, errors: { secret: "Use a longer secret." } });
     expect(page).toContain('name="secret" type="password" value=""');

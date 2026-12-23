@@ -178,6 +178,15 @@ describe("actions offered", () => {
     expect(posts(filePage(shell, unread, view()))).toEqual(["/admin/edi/files/f2/dismiss"]);
   });
 
+  it("an online order's buttons record what they say", () => {
+    const page = shopOrdersPage(shell, { next_cursor: null, items: [{
+      id: "s1", reference: "W-1", status: "open", created_at: AT, closed_at: null, customer: { name: "Pat", email: "pat@example.com" },
+      lines: [], tax_cents: 0, total_cents: 0,
+    }] }, { all: false });
+    const buttons = page.matchAll(/action="\/admin\/shop\/orders\/s1\/close"[^>]*><input type="hidden" name="outcome" value="(\w+)"><button[^>]*>([^<]*)/g);
+    expect([...buttons].map((m) => [m[2], m[1]])).toEqual([["Collected", "collected"], ["Cancel order", "cancelled"]]);
+  });
+
   it("releasing a live order says it is real", () => {
     expect(outboundDetailPage(shell, outbound(), view())).toContain("This is a real order.");
     expect(outboundDetailPage(shell, outbound({ environment: "sandbox" }), view())).not.toContain("real order");
@@ -233,6 +242,22 @@ describe("forms", () => {
     const login = loginPage({ store_name: "Northern Leaf Books", error: "That key did not work." });
     expect(login).toContain('<a href="#f-key">That key did not work.</a>');
     expect(login).toContain('name="key" type="password" value=""');
+  });
+
+  it("a box unticked before an error comes back unticked", () => {
+    const ticked = (values: Record<string, string>) =>
+      partnerFormPage(shell, { partner: partner(), directory, form: { values, errors: {} } }).includes('name="auto_997" value="true" checked');
+    expect(ticked({})).toBe(true);
+    expect(ticked({ environment: "production" })).toBe(false);
+  });
+
+  it("each sales tax choice saves the class it names", () => {
+    const page = taxReviewPage(shell, { next_cursor: null, items: [{
+      id: 1, key: "k1", isbn13: null, sku: "MUG-1", title: "Mug", contributors: null, publisher: null, format: null, product_type: null,
+      price_cents: 900, tax_class: "needs_review", publication_date: null, on_hand: 1,
+    }] }, noForm);
+    const choices = [...page.matchAll(/<option value="(\w+)">([^<]*)/g)].map((m) => [m[2], m[1]]);
+    expect(choices).toEqual([["Book", "book"], ["Standard rate", "standard"], ["Zero-rated", "zero"]]);
   });
 
   it("restoring needs a file and the store name, and a new staff key is shown", () => {
@@ -329,6 +354,8 @@ describe("counting and ordering", () => {
     const counts = [...page.matchAll(/name="lines\.\d+\.quantity" type="text" value="([^"]*)"/g)].map((m) => m[1]);
     expect(counts).toEqual(["", "", "", "", "", ""]);
     expect(page).toContain('<input type="hidden" name="command_id" value="c1">');
+    // A book new to the catalogue is saved at the price shown here.
+    expect(page).toMatch(/name="lines\.1\.price" type="text" value="32\.00"/);
   });
 
   it("a typed count stays with its book when the order's list has moved", () => {

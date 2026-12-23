@@ -105,12 +105,12 @@ describe("reading records", () => {
     expect(file.findings).toMatchObject([{ code: "tax_needs_review", line: 3 }]);
   });
 
-  it("refuses a negative price or cost, and negative or over-precise credit", () => {
+  it("refuses a negative price or cost, and negative, over-precise or blank credit", () => {
     expect(parse("catalogue", `ISBN,Title,Price\n${BOOK_A},A,-1.00\n`).rejected[0]!.codes).toEqual(["negative_amount"]);
     expect(parse("inventory", `ISBN,Qty,Cost\n${BOOK_A},1,-1.00\n`).rejected[0]!.codes).toEqual(["negative_amount"]);
-    const credit = parse("store_credit", "Customer ID,Balance\nC-1,-5.00\nC-2,1.005\n");
+    const credit = parse("store_credit", "Customer ID,Balance\nC-1,-5.00\nC-2,1.005\nC-3,\n");
     expect(credit.rows).toEqual([]);
-    expect(credit.rejected.map((r) => r.codes)).toEqual([["negative_amount"], ["too_many_decimals"]]);
+    expect(credit.rejected.map((r) => r.codes)).toEqual([["negative_amount"], ["too_many_decimals"], ["balance_missing"]]);
   });
 
   it("totals stock from every source row, even rejected ones, and counts what it cannot add", () => {
