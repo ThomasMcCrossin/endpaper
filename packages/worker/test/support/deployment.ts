@@ -1,9 +1,37 @@
 // The whole Worker in the real Workers runtime: bundled as it deploys, run by Miniflare. No network.
+import type { CatalogueSnapshot } from "@endpaper/pos/catalogue";
+import {
+  addCashTender, addItem, buildSale, cartTotals, emptyCart, settle, storeDate, type SaleDocument,
+} from "@endpaper/pos/sale";
 import { build } from "esbuild";
 import { fileURLToPath } from "node:url";
 import { Miniflare } from "miniflare";
 
 export const PLATFORM_TOKEN = "test-platform-token";
+export const PROFILE = {
+  store_name: "Northern Leaf Books", legal_name: "Northern Leaf Books Ltd.", san: "1000012", mailbox_id: "S1000012",
+  province: "NS", timezone: "America/Halifax", contact_email: "owner@northern-leaf.test",
+  street: "12 Example Lane", city: "Halifax", postal_code: "B3H 1A1",
+};
+
+/** The body of a reply that succeeded. */
+export function ok(reply: Reply): any {
+  if (reply.status >= 300) throw new Error(`${reply.status} ${reply.text}`);
+  return reply.body;
+}
+
+/** One title paid in cash, as the till builds it. */
+export function ringUp(catalogue: CatalogueSnapshot, isbn: string): SaleDocument {
+  const item = catalogue.items.find((i) => i.isbn === isbn)!, { store } = catalogue;
+  const { sku, title, price_cents, tax_class } = item;
+  const line = { sku, isbn, barcode: item.barcode ?? null, title, unit_cents: price_cents, tax_class };
+  const cart = addItem(emptyCart(), line), sold_at = new Date("2026-12-21T16:00:00.000Z");
+  const total = cartTotals(cart, store.province, storeDate(sold_at, store.time_zone)).total_cents;
+  const tendered = addCashTender(cart, settle(total, [{ kind: "cash", tendered_cents: 0 }]).cash_due_cents);
+  const built = buildSale(tendered, { sale_id: crypto.randomUUID(), register_id: "R1", receipt_number: "R1-1", sold_at, store });
+  if (!built.ok) throw new Error(JSON.stringify(built.error));
+  return built.sale;
+}
 
 export interface Reply { status: number; body: any; text: string; headers: Headers; rowsRead: number }
 export interface Store {
@@ -19,7 +47,7 @@ export interface Deployment {
   fetch(url: string, init?: RequestInit): Promise<Reply>;
   platform(method: string, path: string, body?: unknown): Promise<Reply>;
   store(name: string, hostname: string): Promise<Store>;
-  /** Run SQL inside one store's database, or `ALARM` to fire its alarm now. Test build only. */
+  /** Run SQL inside one store's database, `ALARM` to fire its alarm now, `UNSET` to drop it. Test build only. */
   sql(store: Store, query: string, ...bindings: (string | number | null)[]): Promise<Record<string, unknown>[]>;
   dispose(): Promise<void>;
 }
@@ -33,6 +61,7 @@ export class BusinessDO extends Base {
   snapshots = SNAPSHOTS ? async ({ chunks, ...about }) => { this.taken.push({ ...about, text: await new Blob(chunks).text() }); } : null;
   async testSql(query, bindings) {
     if (query === "SNAPSHOTS") return this.taken;
+    if (query === "UNSET") { await this.ctx.storage.deleteAlarm(); return []; }
     if (query === "PURGE") { await this.purge(); return []; }
     if (query === "ALARM") { const at = await this.ctx.storage.getAlarm(); await this.alarm(); return [{ at }]; }
     return this.ctx.storage.sql.exec(query, ...bindings).toArray();
@@ -73,7 +102,7 @@ export async function deploy(options: { snapshots?: boolean; credentialKey?: str
     const response = await mf.dispatchFetch(url, { redirect: "manual", ...init } as never) as unknown as Response;
     const text = await response.text();
     let body: unknown = null;
-    if (response.headers.get("content-type")?.startsWith("application/json")) body = JSON.parse(text);
+    if (text && response.headers.get("content-type")?.startsWith("application/json")) body = JSON.parse(text);
     return { status: response.status, body, text, headers: response.headers, rowsRead: Number(response.headers.get("x-endpaper-rows-read") ?? 0) };
   };
   const platform = (method: string, path: string, body?: unknown) => send(`https://platform.test/platform${path}`, {
