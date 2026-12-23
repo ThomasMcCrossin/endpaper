@@ -18,7 +18,7 @@ npm run check:oss
 
 To check for terms of your own, such as a customer or host name, list them one per line in `.oss-hygiene.local` at the repository root. Git ignores that file, and the check reports where a term appears without printing it.
 
-## Clean-room data policy
+## Sample data policy
 
 Endpaper is a public repository. Every test, fixture, sample, and commit must use synthetic data:
 

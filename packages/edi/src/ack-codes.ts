@@ -72,7 +72,7 @@ export const CBISAC_ACK_CODES: ReadonlyMap<string, AckCode> = new Map(rows.map((
 /** Statuses that cite a credit hold on the buyer's account: shipping (AH), owed (BH) or cancelled (KH). */
 export const CREDIT_HOLD_CODES: readonly string[] = ["AH", "BH", "KH"];
 
-/** In the v3.6 draft only: known, but a profile must opt in before they mean anything. */
+/** In the v3.6 draft only: known by name, but never applied to a line. */
 export const CBISAC_DRAFT_ACK_CODES: ReadonlyMap<string, string> = new Map([
   ["MB", "Owed: a managed title (v3.6 draft)"],
   ["MC", "Not coming: a managed title (v3.6 draft)"],

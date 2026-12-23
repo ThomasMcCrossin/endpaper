@@ -41,15 +41,18 @@ The BookNet Canada guides are all on its [EDI documentation page](https://bookne
 
 ## Habits of real trading partners
 
-These rules are not in the 4010 guides. They come from PubNet's public [X12 best practices for point-of-sale providers](https://info.pubnet.org/support/technical-docs/x12-best-practices-pos/):
+PubNet's public [X12 best practices for point-of-sale providers](https://info.pubnet.org/support/technical-docs/x12-best-practices-pos/) explain how suppliers treat these files. For three codes that BookNet Canada's guides define, that page settled how the package uses them:
 
-- The 850 always asks for an acknowledgement with `AC` in `BEG07`.
-- An ISBN may appear only once in an 850, and zero prices and quantities are refused.
+- The 850 always sends `AC` in `BEG07`, because some suppliers do not answer without it.
+- The simple backorder setting sends `O` in `CSH01`.
+- `CA` on a carton is the shipper's own number, unless the partner's profile says it is an SSCC.
+
+These rules come from that page alone:
+
+- An ISBN may appear only once in an 850, and a quantity of zero is refused.
 - A purchase order number can be held to a supplier's shorter limit.
 - No street addresses are sent. Suppliers find the store by its SAN.
-- The simple backorder setting sends `O` in `CSH01`.
 - Acknowledged lines are matched to the order by ISBN, not by line number.
-- `CA` on a carton is the shipper's own number unless the partner's profile says it is an SSCC.
 
 One file carries one functional group because PubNet refuses more, with [error 8999](https://info.pubnet.org/support/technical-docs/ftp-error-codes).
 
@@ -61,16 +64,18 @@ One file carries one functional group because PubNet refuses more, with [error 8
 | ISBN-10 and ISBN-13 | `isbn.ts` | International ISBN Agency, [*ISBN Users' Manual*](https://www.isbn-international.org/content/isbn-users-manual/29) |
 | SSCC-18 on cartons | `asn856.ts` | GS1, [Serial Shipping Container Code](https://www.gs1.org/standards/id-keys/sscc) |
 
-Each distributor's SAN and document list cites its own public page in `distributors.ts`.
+Each distributor's SAN and document list in `distributors.ts` cites the public page it came from, which is not always the distributor's own.
 
 ## Endpaper's own choices
 
-No guide sets these. They are safety limits and design decisions, and the comments beside them say why:
+These are safety limits and design decisions, not rules from a guide:
 
 - limits on file size, segments and findings
 - holding a document for a person when it has an error, instead of guessing
-- exact fractions for invoice arithmetic, rounded once per line
+- refusing to write an 850 line with a zero or unknown price; PubNet's page suggests leaving a zero price out
 - the four effects a line status can have: `shipping`, `backordered`, `cancelled` and `separate`
+
+One choice is stricter than the guides. BookNet Canada allows an invoice total to differ from its lines, taxes and shipping by one cent per line, for rounding. Endpaper works in exact fractions, rounds once per line, and holds an invoice with any difference for a person to check.
 
 ## Adding or changing a rule
 
