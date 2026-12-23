@@ -8,7 +8,6 @@ import {
   IsoDate,
   IsoTimestamp,
   NonNegativeCents,
-  ProviderError,
 } from "./common.ts";
 
 export const SHIPPING_PROVIDER_KINDS = ["canada_post", "freightcom", "clickship", "mock"] as const;
@@ -64,28 +63,6 @@ export function normalizeCanadianPostalCode(input: string): string | null {
   const compact = input.trim().toUpperCase().replace(/[\s-]+/g, "");
   if (compact.length !== 6 || !CANADIAN_POSTAL_PATTERN.test(compact)) return null;
   return `${compact.slice(0, 3)} ${compact.slice(3)}`;
-}
-
-export function jurisdictionForPostalCode(postal: string): CanadianJurisdiction | null {
-  const normalized = normalizeCanadianPostalCode(postal);
-  if (normalized === null) return null;
-  const first = normalized[0]!;
-  if (first === "A") return "NL";
-  if (first === "B") return "NS";
-  if (first === "C") return "PE";
-  if (first === "E") return "NB";
-  if (first === "G" || first === "H" || first === "J") return "QC";
-  if (first === "K" || first === "L" || first === "M" || first === "N" || first === "P") return "ON";
-  if (first === "R") return "MB";
-  if (first === "S") return "SK";
-  if (first === "T") return "AB";
-  if (first === "V") return "BC";
-  if (first === "Y") return "YT";
-  if (first === "X") {
-    const fsa = normalized.slice(0, 3);
-    return fsa === "X0A" || fsa === "X0B" || fsa === "X0C" ? "NU" : "NT";
-  }
-  return null;
 }
 
 export type PoBoxReason = "po_box" | "rural_route" | "general_delivery";
@@ -261,12 +238,6 @@ export function eligibleRates(
 ): RateQuote[] {
   const poBox = isPoBoxAddress(to);
   return quotes.filter((quote) => !poBox || quote.delivers_to_po_box);
-}
-
-export function assertDeliverable(quote: RateQuote, to: ShippingAddress | string): void {
-  if (isPoBoxAddress(to) && !quote.delivers_to_po_box) {
-    throw new ProviderError("unsupported", quote.carrier, "carrier cannot deliver to a PO box");
-  }
 }
 
 export const BookLabelRequest = z.strictObject({

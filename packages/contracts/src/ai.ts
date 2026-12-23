@@ -84,32 +84,6 @@ export const StoreProfile = z.strictObject({
 });
 export type StoreProfile = z.infer<typeof StoreProfile>;
 
-// C0/C1 controls plus Unicode line/paragraph separators; runs become a single space.
-const CONTROL_OR_LINE_BREAK = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g;
-
-function singleLine(value: string): string {
-  return value.replace(CONTROL_OR_LINE_BREAK, " ").trim();
-}
-
-export function renderStoreContext(profile: StoreProfile): string {
-  const parsed = StoreProfile.parse(profile);
-  const lines = [
-    `Store: ${singleLine(parsed.store_name)}`,
-    `Locale: ${singleLine(parsed.locale)}`,
-    `Timezone: ${singleLine(parsed.timezone)}`,
-    `Jurisdiction: ${singleLine(parsed.jurisdiction)}`,
-  ];
-  const append = (label: string, value: string | undefined): void => {
-    if (value === undefined) return;
-    const clean = singleLine(value);
-    if (clean.length > 0) lines.push(`${label}: ${clean}`);
-  };
-  append("Website", parsed.website);
-  append("Tone", parsed.tone);
-  append("About", parsed.about);
-  return lines.join("\n");
-}
-
 export const LlmMessage = z.strictObject({
   role: z.enum(["user", "assistant"]),
   content: z.string(),
