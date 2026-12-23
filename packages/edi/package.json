@@ -26,7 +26,9 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "demo": "tsx src/demo.ts"
+    "demo": "tsx src/demo.ts",
+    "build": "node build.mjs",
+    "pack": "node build.mjs && npm pack ./dist"
   },
   "devDependencies": {
     "fast-check": "^4.3.0"
