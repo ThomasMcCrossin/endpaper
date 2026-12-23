@@ -11,6 +11,7 @@ The EDI foundation of [Endpaper](../../README.md): X12 framing, book-trade docum
 - Interchanges carrying several transaction sets: `stageInterchanges` gives each ST/SE its own control numbers, purchase order references and errors, `acknowledgeGroup` builds the 997 that accepts or rejects each one, and `correlate997` ties a partner's 997 back to what you sent
 - Pluggable `EdiTransport` interface with two implementations: `SftpEdiTransport`, and an in-memory `VirtualPartnerTransport` for local development and tests
 - Directory of distributors that supply Canadian bookstores, with `matchCanadianDistributor` for names as they appear on orders and invoices
+- [Sample files](samples/README.md): good and broken 850, 855, 856, 810 and 997 files with the expected result for each
 
 ## Sources and supported versions
 
