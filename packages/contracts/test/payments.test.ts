@@ -102,6 +102,27 @@ describe("payment attempts", () => {
     }
   });
 
+  it("stores a payment the provider reports as failed or unknown that way", async () => {
+    for (const status of ["failed", "unknown"] as const) {
+      const { store, row } = memoryStore();
+      await runPaymentAttempt(store, input, async () => ({ status }));
+      expect(row()?.status).toBe(status);
+    }
+  });
+
+  it("never calls the provider for anything but a positive whole number of cents", async () => {
+    let calls = 0;
+    for (const amount_cents of [0, -2500, 10.5]) {
+      const { store } = memoryStore();
+      const call = async (): Promise<PaymentCallOutcome> => {
+        calls += 1;
+        return { status: "succeeded" };
+      };
+      await expect(runPaymentAttempt(store, { ...input, amount_cents }, call)).rejects.toThrow();
+    }
+    expect(calls).toBe(0);
+  });
+
   it("keeps a pending payment open with its provider reference", async () => {
     for (const status of ["pending", "requires_action"] as const) {
       const { store, row } = memoryStore();

@@ -80,10 +80,11 @@ describe("cart tax", () => {
   });
 
   it("keeps gross minus rebate equal to the tax collected down to one cent", () => {
-    const [ten, eleven] = cart("NS", [["book", 10], ["book", 11]]).lines;
+    const { lines: [ten, eleven], components } = cart("NS", [["book", 10], ["book", 11]]);
 
     expect(amounts(ten!)).toEqual([1, 0, 1]);
     expect(amounts(eleven!)).toEqual([2, 1, 1]);
+    expect(components).toMatchObject([{ base_cents: 21, gross_cents: 3, rebate_cents: 1, collected_cents: 2 }]);
   });
 
   it("adds repeated lines and shipping into components that match the cart totals", () => {
@@ -214,6 +215,8 @@ describe("tax on partial returns", () => {
       const parts = refunds("NS", "book", 4995, returns).map(amounts);
       expect([0, 1, 2].map((field) => sum(parts.map((part) => part[field]!)))).toEqual([-699, -449, -250]);
     }
+    const [half] = refunds("NS", "book", 2000, [1000]);
+    expect(half).toMatchObject({ base_cents: -1000, components: [{ base_cents: -1000 }] });
   });
 
   it("does not refund a tax the store never collected", () => {
