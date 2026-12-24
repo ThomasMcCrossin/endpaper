@@ -55,8 +55,8 @@ The exact field names for `--map` are in `src/profiles.ts`.
 - A SKU does not match an item that has a different ISBN.
 - If an existing item's SKU is the ISBN cell as written (for example `ISBN 978...`) and no item has the cleaned code, the row is that item, with a warning. If both exist, the row is blocked. A valid ISBN written with only digits, spaces and hyphens is not compared with SKUs.
 - If an item is stored by its SKU alone and the row has that SKU with a labelled ISBN, the item is updated and the ISBN is not added, with a warning.
-- When the ISBN column holds something else, such as `N/A` or a UPC, and the row has its own SKU, only the SKU is used. That includes an ISBN written in the SKU column.
-- A placeholder such as `N/A` or `none` in the SKU column is ignored, with a warning, when the row has an ISBN.
+- When the ISBN column holds something else, such as `N/A` or a UPC, and the row has its own SKU, only the SKU is used.
+- A placeholder such as `N/A` or `none` in the ISBN or SKU column is ignored, with a warning, when the other column holds a real code.
 - A partial publication date, such as a year alone, is left blank with a warning.
 - Identical rows are counted once. Rows that conflict are errors. Stock and credit rows must be identical in every column to be counted once.
 

@@ -85,13 +85,15 @@ describe("planning an import", () => {
     expect(gains.creates.map((c) => c.after)).toMatchObject([{ item: "sku:S-2", on_hand: 4 }]);
   });
 
-  it("never matches a placeholder beside an ISBN to an item with that SKU", async () => {
-    const store = await storeWith({ catalogue: "SKU,Title,Price\nN/A,Bookmark,2.00\n" });
-    for (const row of [`N/A,${BOOK_A},4`, `${BOOK_A},N/A,4`]) {
+  it("never matches a placeholder beside a real code to an item with that SKU", async () => {
+    const store = await storeWith({ catalogue: "SKU,Title,Price\nN/A,Bookmark,2.00\n#N/A,Pin,2.00\n" });
+    for (const row of [`N/A,${BOOK_A},4`, `${BOOK_A},N/A,4`, `${BOOK_A},#N/A,4`, "000000001905,N/A,4"]) {
       const p = await plan({ inventory: `ISBN,SKU,Qty\n${row}\n` }, store.snapshot);
       expect(errorCodes(p), row).toEqual(["unknown_title"]);
       expect(p.operations, row).toEqual([]);
     }
+    const kit = await plan({ catalogue: `UPC,SKU,Title,Price\n000000001905,${BOOK_A},Kit,9.00\n` });
+    expect(kit.creates.map((c) => c.after)).toMatchObject([{ isbn13: BOOK_A, sku: "000000001905" }]);
   });
 
   it("refuses to choose when an identifier could mean two records", async () => {
