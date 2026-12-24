@@ -85,6 +85,15 @@ describe("planning an import", () => {
     expect(gains.creates.map((c) => c.after)).toMatchObject([{ item: "sku:S-2", on_hand: 4 }]);
   });
 
+  it("never matches a placeholder beside an ISBN to an item with that SKU", async () => {
+    const store = await storeWith({ catalogue: "SKU,Title,Price\nN/A,Bookmark,2.00\n" });
+    for (const row of [`N/A,${BOOK_A},4`, `${BOOK_A},N/A,4`]) {
+      const p = await plan({ inventory: `ISBN,SKU,Qty\n${row}\n` }, store.snapshot);
+      expect(errorCodes(p), row).toEqual(["unknown_title"]);
+      expect(p.operations, row).toEqual([]);
+    }
+  });
+
   it("refuses to choose when an identifier could mean two records", async () => {
     const fresh = await plan({
       catalogue: `ISBN,SKU,Title,Price\n${BOOK_A},S-1,A,1.00\n${BOOK_B},S-1,B,1.00\n`,

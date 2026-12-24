@@ -275,6 +275,9 @@ interface RowContext {
 
 const optional = (row: RowContext, field: string): string | null => row.get(field) || null;
 
+// Text people write for "no SKU". Beside an ISBN it must not match an item that happens to have it as its SKU.
+const PLACEHOLDER = /^(?:n\s*[./]?\s*a\.?|none|null|nil|unknown|tb[ad]|0+|[^\p{L}\p{N}]+)$/iu;
+
 function itemRef(row: RowContext): ItemRef | null {
   let isbn13: string | null = null;
   let other: string | null = null;
@@ -290,16 +293,21 @@ function itemRef(row: RowContext): ItemRef | null {
     row.take("sku", scientific());
     return null;
   }
-  if (sku && !isbn13 && /^97[89]\d{10}$/.test(sku) && normalizeIsbn(sku)) {
-    isbn13 = sku;
-    sku = null;
-  }
+  // This comes before an ISBN in the SKU column is moved; otherwise the ISBN cell's text would become the SKU.
   if (other) {
     if (sku) row.warn("isbn", "not_an_isbn", "The ISBN cell is not an ISBN and was ignored in favour of the SKU.", "Check the value.");
     else {
       row.warn("isbn", "not_an_isbn", "This is not an ISBN and was kept as a SKU.", "Check the value.");
       sku = other;
     }
+  }
+  if (sku && !isbn13 && /^97[89]\d{10}$/.test(sku) && normalizeIsbn(sku)) {
+    isbn13 = sku;
+    sku = null;
+  }
+  if (isbn13 && sku && PLACEHOLDER.test(sku)) {
+    row.warn("sku", "not_a_sku", "The SKU cell is a placeholder and was ignored in favour of the ISBN.", "Leave the cell blank.");
+    sku = null;
   }
   if (!isbn13 && !sku) return row.error(barcode ? "isbn" : "sku", "identifier_missing", "The row has no ISBN or SKU.", "Add one.");
   return { isbn13, sku };
