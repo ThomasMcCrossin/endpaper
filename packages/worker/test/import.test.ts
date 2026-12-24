@@ -77,6 +77,15 @@ describe("import", () => {
     expect(getItem(ctx.sql, ISBN)?.on_hand).toBe(3);
   });
 
+  it("applies a file again after the data has gone back to what it was", async () => {
+    const ctx = testTenant();
+    await load(ctx, form({ catalogue, inventory: stock(4) }));
+    for (const count of [9, 4, 9]) {
+      expect(await load(ctx, form({ inventory: stock(count) }, recount))).toMatchObject({ already_applied: false });
+      expect(getItem(ctx.sql, ISBN)?.on_hand).toBe(count);
+    }
+  });
+
   it("rolls back a whole batch when one record changed, and ignores a repeated batch", async () => {
     const ctx = testTenant();
     const two = (a: number, b: number) => `isbn,on hand\n${ISBN},${a}\n9780000000026,${b}\n`;

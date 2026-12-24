@@ -158,6 +158,14 @@ describe("the order lifecycle", () => {
     expect(listInvoices(ctx).items[0]!.match).toBe("exceptions");
   });
 
+  it("books each copy in a shipping notice to the order it names", async () => {
+    const ctx = tenant();
+    const { ids, bytes } = await order(ctx, await partner(ctx), { "PO-1": [[A, 2], [B, 1]], "PO-2": [[B, 1]] });
+    const notice = edit((await answers(bytes))["856"], (t) => t.replace(`*EN*${B}\n`, `*EN*${B}*PO*PO-2\n`));
+    await upload(ctx, notice);
+    expect(ids.map((id) => getOrder(ctx, id).lines.map((line) => line.shipped))).toEqual([[2, 0], [2]]);
+  });
+
   it("flags an invoice line billed against no order of ours", async () => {
     const ctx = tenant();
     const { id, bytes } = await order(ctx, await partner(ctx), { "PO-1": [[A, 2], [B, 1]] });
@@ -211,6 +219,13 @@ describe("files and documents that are held", () => {
     const file = await upload(ctx, edit(docs["855"], (t) => t.replace(/IEA\*1\*\d+/, "IEA*1*000000999")));
     expect(getFile(ctx, file.file_id)).toMatchObject({ status: "held", transactions: [], obligations: [] });
     expect(getOrder(ctx, id).lines[0]!.acknowledged).toBeNull();
+  });
+
+  it("holds a shipping notice whose totals do not add up", async () => {
+    const { ctx, id, docs } = await ordered();
+    const file = await upload(ctx, edit(docs["856"], (t) => t.replace("CTT*4*2", "CTT*4*3")));
+    expect(only(ctx, file.file_id).status).toBe("held");
+    expect(getOrder(ctx, id).lines[0]!.shipped).toBe(0);
   });
 
   it("holds an unknown sender, then files it once the partner exists", async () => {

@@ -131,6 +131,14 @@ describe("restore", () => {
     expect(await hashNow(other)).toBe(backup.sha256);
   });
 
+  it("brings back every row of a large table", async () => {
+    const ctx = testTenant();
+    for (let i = 0; i < 1_200; i += 1) addStaff(ctx, `staff_${i}`, `s${i}@example.com`);
+    const other = testTenant();
+    await restoreBackup(other, (await exportBackup(ctx)).chunks, BLANK);
+    expect(other.sql.get("SELECT COUNT(*) AS n FROM staff")).toEqual({ n: 1_200 });
+  });
+
   it("changes nothing for a damaged, foreign, newer or unconfirmed file", async () => {
     const { ctx } = await store();
     const text = textOf((await exportBackup(ctx)).chunks);

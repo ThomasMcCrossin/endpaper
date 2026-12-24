@@ -71,8 +71,11 @@ describe("staff and backups", () => {
       expect((await as("Robin").post(path)).status, path).toBe(403);
     expect((await as("Robin").post("/edi/hold", { reason: "restore" })).status).toBe(403);
     expect((await as("Robin").get("/pos/sales")).status).toBe(403);
-    const page = await app.fetch(`${store.origin}/admin/staff`, { headers: { authorization: `Bearer ${keys.Sam}` } });
-    expect(page.status).toBe(403);
+    const authorization = `Bearer ${keys.Sam}`;
+    for (const page of ["books", "backups", "staff", "edi/partners", "setup/profile"])
+      expect((await app.fetch(`${store.origin}/admin/${page}`, { headers: { authorization } })).status, page).toBe(403);
+    const form = { method: "POST", headers: { authorization, origin: store.origin }, body: new URLSearchParams() };
+    expect((await app.fetch(`${store.origin}/admin/edi/partners/${partner}/pause`, form)).status).toBe(403);
   });
 
   it("refuses a request still arriving when its sender's access is taken away", async () => {
@@ -117,6 +120,8 @@ describe("staff and backups", () => {
     await app.sql(store, "ALARM");
     ok(await store.post("/edi/flush"));
     expect(await sending()).toMatchObject({ status: "queued", attempts: 0 });
+    // Nobody can take the file by hand either, as the supplier may already have it.
+    expect((await as("Sam").get(`/edi/files/${file.file_id}/raw`)).status).toBe(409);
 
     await owner.submit("/admin/edi/restore-hold/release", { [`last_control.${partner}`]: String(file.isa13) });
     expect(await sending()).toMatchObject({ status: "unknown" }); // the supplier has it, so a person decides

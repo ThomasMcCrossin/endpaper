@@ -100,6 +100,15 @@ describe("till sales", () => {
     expect(listSales(ctx).items).toMatchObject([{ id: doc.sale_id, flag: null, actor_id: ctx.actor!.id }]);
   });
 
+  it("takes stock of what was sold, whether it goes by an ISBN, a SKU or both", () => {
+    const ctx = store();
+    add(ctx, { isbn13: "9780000000026", sku: "NL-26" });
+    const items = [ISBN, "sku:NL-TOTE", "9780000000026"];
+    ctx.sql.tx(() => { for (const item of items) putStock(ctx.sql, { item, location: "floor", on_hand: 5, unit_cost_cents: null }); });
+    post(ctx, ring(ctx));
+    expect(items.map((item) => getItem(ctx.sql, item)!.on_hand)).toEqual([4, 4, 4]);
+  });
+
   it("takes stock across locations and lets it go negative when oversold", () => {
     const ctx = store();
     ctx.sql.tx(() => {

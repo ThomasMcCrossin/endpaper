@@ -181,8 +181,8 @@ describe("sending", () => {
     expect(remote.state.files.size).toBe(1);
     expect(getOutbound(ctx, out!.id)).toMatchObject({ status: "sent", attempts: 1 });
     expect(getOrder(ctx, id).status).toBe("sent");
-    throws(() => releaseOutbound(ctx, out!.id), { status: 409 });
-    throws(() => cancelOutbound(ctx, out!.id), { status: 409 });
+    for (const again of [releaseOutbound, retryOutbound, cancelOutbound]) throws(() => again(ctx, out!.id), { status: 409 });
+    throws(() => resolveUnknown(ctx, out!.id, "resend"), { status: 409 });
   });
 
   it("turns an interrupted send into unknown and never resends it by itself", async () => {
@@ -271,13 +271,17 @@ describe("sending", () => {
     expect(remote.state.files.size).toBe(0);
     writeSetting(ctx, "tenant", { status: "active" });
 
-    // Arriving while the connection opens, a hold or an edit puts the claimed file back.
+    // Arriving while the connection opens, a hold, a pause or an edit puts the claimed file back.
     let flushing = flushOutbound(ctx);
     expect(getOutbound(ctx, id).status).toBe("sending");
     placeSendHold(ctx, { reason: "operator", note: "Stop" });
     await flushing;
     expect(getOutbound(ctx, id)).toMatchObject({ status: "queued", attempts: 0 });
     releaseSendHold(ctx);
+    flushing = flushOutbound(ctx);
+    pausePartner(ctx, partner.id);
+    expect(await flushing).toMatchObject({ sent: 0 });
+    activatePartner(ctx, partner.id);
     flushing = flushOutbound(ctx);
     await updatePartner(ctx, partner.id, { documents: ["855"] });
     expect(await flushing).toMatchObject({ sent: 0 });

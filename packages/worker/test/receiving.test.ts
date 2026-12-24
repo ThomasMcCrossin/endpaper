@@ -77,7 +77,9 @@ describe("counting a delivery", () => {
     const { ctx, sent } = await setup();
     add(ctx, A, 1);
     const id = sent([[A, 3]]);
-    expect(count(ctx, [{ isbn13: A, quantity: 2 }], id).receipt).toMatchObject({ order_status: "sent", unit_count: 2 });
+    // One book counted on two lines.
+    const twice = [{ isbn13: A, quantity: 1 }, { isbn13: A, quantity: 1 }];
+    expect(count(ctx, twice, id).receipt).toMatchObject({ order_status: "sent", unit_count: 2 });
     expect(getOpenOrder(ctx, id)).toMatchObject({ received: 2, outstanding: 1 });
     expect(count(ctx, [{ isbn13: A, quantity: 1 }], id).receipt.order_status).toBe("complete");
     expect(onHand(ctx, A)).toBe(4);
@@ -138,11 +140,13 @@ describe("counting a delivery", () => {
     const [line] = count(ctx, [{ isbn13: A, quantity: 1 }], sent([[A, 2]])).receipt.lines;
     expect(line).toMatchObject({ added: true, needs_review: true, title: "Ordered book" });
     expect(getItem(ctx.sql, A)).toMatchObject({ price_cents: 2000, tax_class: "needs_review", on_hand: 1 });
-    // What the store pays is not what the book sells for.
-    const net = sent([], { lines: [{ isbn13: B, qty: 1, unit_price_cents: 1100, price_basis: "NT", description: "Ordered book" }] });
-    throws(() => count(ctx, [{ isbn13: B, quantity: 1 }], net), {
-      status: 422, fields: { "lines.0.price_cents": expect.any(String) },
-    });
+    // What the store pays, or a US list price, is not what the book sells for.
+    for (const [price_basis, currency] of [["NT", "CAD"], ["SR", "USD"]]) {
+      const id = sent([], { currency, lines: [{ isbn13: B, qty: 1, unit_price_cents: 1100, price_basis, description: "Ordered book" }] });
+      throws(() => count(ctx, [{ isbn13: B, quantity: 1 }], id), {
+        status: 422, fields: { "lines.0.price_cents": expect.any(String) },
+      });
+    }
   });
 
   it("refuses a typed price that differs from the catalogue's", async () => {
