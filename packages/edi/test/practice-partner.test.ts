@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  build850Body, build997Body, inboundUsageAccepted, parse810, parse855, parse856, parse997, renderX12Group,
+  build850Body, build997Body, inboundUsageAccepted, NotSentError, parse810, parse855, parse856, parse997, renderX12Group,
   stageInterchanges, summarize855, VirtualPartnerTransport, type Edi850Order, type VirtualPartnerConfig,
 } from "../src/index.ts";
 
@@ -104,6 +104,13 @@ describe("practice partner", () => {
     const mailbox = partner();
     await expect(send(mailbox, file([order("PO-1"), order("PO-1")]))).rejects.toThrow(/Duplicate PO number/);
     await expect(send(mailbox, file([order("PO-1")], "P"))).rejects.toThrow(/ISA15 is 'P'/);
+    expect(mailbox.getHistory()).toEqual([]);
+  });
+
+  it("stores nothing when mayGo says no", async () => {
+    const mailbox = partner();
+    const stopped = mailbox.put({ filename: "850.edi", payload: file([order("PO-1")]), mayGo: () => false });
+    await expect(stopped).rejects.toThrow(NotSentError);
     expect(mailbox.getHistory()).toEqual([]);
   });
 
