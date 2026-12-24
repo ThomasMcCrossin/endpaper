@@ -275,6 +275,9 @@ interface RowContext {
 
 const optional = (row: RowContext, field: string): string | null => row.get(field) || null;
 
+// Text people and spreadsheets write for "no code": N/A, #N/A, none, 0, --.
+const isPlaceholder = (text: string) => /^(?:na|none|null|nil|unknown|tb[ad]|0*)$/i.test(text.replace(/[^\p{L}\p{N}]/gu, ""));
+
 function itemRef(row: RowContext): ItemRef | null {
   let isbn13: string | null = null;
   let other: string | null = null;
@@ -289,6 +292,14 @@ function itemRef(row: RowContext): ItemRef | null {
   if (sku && SCIENTIFIC.test(sku)) {
     row.take("sku", scientific());
     return null;
+  }
+  // Beside a real identifier, a placeholder must not match an item that happens to have it as its SKU.
+  if (other && sku && isPlaceholder(other)) {
+    row.warn("isbn", "not_an_isbn", "The ISBN cell is not an ISBN and was ignored in favour of the SKU.", "Check the value.");
+    other = null;
+  } else if (barcode && sku && isPlaceholder(sku)) {
+    row.warn("sku", "not_a_sku", "The SKU cell is a placeholder and was ignored in favour of the ISBN cell.", "Leave the cell blank.");
+    sku = null;
   }
   if (sku && !isbn13 && /^97[89]\d{10}$/.test(sku) && normalizeIsbn(sku)) {
     isbn13 = sku;

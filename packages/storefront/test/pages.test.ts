@@ -69,7 +69,11 @@ describe("hostile and broken catalogue data", () => {
   it("prints nothing stray for blank store details", async () => {
     const address = { street: "", city: "", province: "NS" as const, postal_code: "" };
     const blank = { address, phone: "", hours: [], tagline: { "en-CA": "" } };
-    const page = await setup({ store: blank }).text("/");
+    const shop = setup({ store: blank });
+    const event = await shop.text(EVENT);
+    expect(event).toContain("<dt>Where</dt><dd>Northern Leaf Books</dd>");
+    expect(event).toContain('"address":"NS"');
+    const page = await shop.text("/");
     expect(page).toContain("<address>NS\n<a href=\"mailto:");
     expect(page).not.toContain("tel:");
     expect(page).not.toContain('class="hours"');
