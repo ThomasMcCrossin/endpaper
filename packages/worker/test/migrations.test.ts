@@ -1,0 +1,83 @@
+import { describe, expect, it } from "vitest";
+import { migrate, MIGRATIONS } from "../src/db/migrations.ts";
+import { Sql } from "../src/db/sql.ts";
+import { putBytes, raiseCounter, readBytes, takeNumbers } from "../src/db/store.ts";
+import { NodeSqlDriver, testTenant } from "./support/tenant.ts";
+
+/** A database as the code at schema `version` left it. */
+function databaseAt(version: number): Sql {
+  const sql = new Sql(new NodeSqlDriver());
+  sql.run("CREATE TABLE schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");
+  for (const statements of MIGRATIONS.slice(0, version)) for (const statement of statements) sql.run(statement);
+  sql.run("INSERT INTO schema_version (id, version) VALUES (1, ?)", version);
+  return sql;
+}
+function plan(sql: Sql, id: string, appliedAt: string | null, batches = 1): void {
+  sql.run("INSERT INTO import_plans (id, status, created_at, applied_at) VALUES (?, ?, 'x', ?)", id, appliedAt ? "applied" : "planned", appliedAt);
+  for (let i = 0; i < batches; i += 1) sql.run("INSERT INTO import_batches (plan_id, idempotency_key) VALUES (?, ?)", id, `${id}-${i}`);
+}
+const importedAt = (sql: Sql) => sql.get<{ value: string }>("SELECT value FROM settings WHERE key = 'stock.imported_at'")?.value;
+
+describe("tenant database migrations", () => {
+  it("run once, and again without change", () => {
+    const { sql } = testTenant();
+    migrate(sql);
+    migrate(sql);
+    expect(sql.get("SELECT version FROM schema_version WHERE id = 1")).toEqual({ version: MIGRATIONS.length });
+  });
+
+  it("record when the latest applied import set stock, keeping what was there", () => {
+    const sql = databaseAt(5);
+    plan(sql, "a", "2026-12-10T09:00:00.000Z");
+    plan(sql, "b", "2026-12-12T11:30:00.250Z", 2);
+    plan(sql, "c", "2026-12-11T09:00:00.000Z");
+    migrate(sql);
+    expect(importedAt(sql)).toBe("\"2026-12-12T11:30:00.250Z\"");
+    expect(sql.all("SELECT id FROM import_plans ORDER BY id /* every row */")).toEqual([{ id: "a" }, { id: "b" }, { id: "c" }]);
+  });
+
+  it("record no import time when an import was only previewed", () => {
+    const sql = databaseAt(6);
+    plan(sql, "a", null, 0);
+    migrate(sql);
+    expect(importedAt(sql)).toBeUndefined();
+  });
+
+  it("take the time of the upgrade for an interrupted import", () => {
+    const sql = databaseAt(6);
+    plan(sql, "a", "2020-01-01T00:00:00.000Z");
+    plan(sql, "b", null);
+    migrate(sql);
+    // Within a minute of now, not the 2020 time of the import that finished.
+    expect(Math.abs(Date.parse(JSON.parse(importedAt(sql)!) as string) - Date.now())).toBeLessThan(60_000);
+  });
+
+  it("leave an already recorded import time as it is", () => {
+    const sql = databaseAt(6);
+    sql.run("INSERT INTO settings (key, value, updated_at) VALUES ('stock.imported_at', '\"2026-12-05\"', 'x')");
+    plan(sql, "a", "2026-12-12T11:30:00.000Z");
+    migrate(sql);
+    expect(importedAt(sql)).toBe("\"2026-12-05\"");
+  });
+});
+
+describe("tenant storage", () => {
+  it("hands out each control number once and never goes back", () => {
+    const { sql } = testTenant();
+    expect(takeNumbers(sql, "a")).toBe(1);
+    expect(takeNumbers(sql, "a", 3)).toBe(2);
+    raiseCounter(sql, "a", 2);
+    expect(takeNumbers(sql, "a")).toBe(5);
+    raiseCounter(sql, "a", 100);
+    expect(takeNumbers(sql, "a")).toBe(101);
+  });
+
+  it("stores more bytes than one SQLite value can hold", () => {
+    const { sql } = testTenant();
+    const bytes = Uint8Array.from({ length: 2_500_001 }, (_, i) => i % 251);
+    putBytes(sql, "f", bytes);
+    expect(Buffer.compare(readBytes(sql, "f"), bytes)).toBe(0);
+    const { largest } = sql.get<{ largest: number }>("SELECT max(length(bytes)) AS largest FROM blob_chunks WHERE owner_id = 'f'")!;
+    expect(largest).toBeLessThanOrEqual(2_000_000);
+  });
+});

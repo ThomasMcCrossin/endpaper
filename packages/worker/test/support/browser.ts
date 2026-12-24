@@ -50,6 +50,10 @@ export class Browser {
     return reply;
   }
   visit(path: string): Promise<Reply> { return this.request(path); }
+  async signIn(key: string): Promise<Reply> {
+    await this.visit("/admin/login");
+    return this.submit("/admin/login", { key });
+  }
 
   /** Submit the form on this page that posts to `target`. A list ticks exactly those checkboxes. `press` names a button by its label. */
   submit(target: string, values: Record<string, string | string[] | boolean> = {}, press?: string): Promise<Reply> {
@@ -77,20 +81,12 @@ export class Browser {
     return this.request(target, { method: "POST", body: body.toString(), headers: { origin: this.origin, "content-type": "application/x-www-form-urlencoded" } });
   }
 
-  async upload(target: string, filename: string, contents: string): Promise<Reply> {
+  async upload(target: string, filename: string, contents: string, fields: Record<string, string> = {}): Promise<Reply> {
     if (!this.html.includes(`action="${target}"`)) throw new Error(`No upload form on ${this.path}`);
     const edge = "----endpaper-test";
-    const body = `--${edge}\r\ncontent-disposition: form-data; name="file"; filename="${filename}"\r\ncontent-type: application/octet-stream\r\n\r\n${contents}\r\n--${edge}--\r\n`;
+    const part = (disposition: string, value: string) => `--${edge}\r\ncontent-disposition: form-data; ${disposition}\r\n\r\n${value}\r\n`;
+    const body = part(`name="file"; filename="${filename}"\r\ncontent-type: application/octet-stream`, contents) +
+      Object.entries(fields).map(([name, value]) => part(`name="${name}"`, value)).join("") + `--${edge}--\r\n`;
     return this.request(target, { method: "POST", body, headers: { origin: this.origin, "content-type": `multipart/form-data; boundary=${edge}` } });
-  }
-  /** What a page says about one field. */
-  errorFor(name: string): string | undefined {
-    const id = `f-${name.replace(/[^A-Za-z0-9_-]/g, "-")}`;
-    const found = new RegExp(`id="${id}-error">([^<]*)<`).exec(this.html)?.[1];
-    return found === undefined ? undefined : decode(found);
-  }
-  valueOf(target: string, name: string): string | undefined {
-    const form = [...this.html.matchAll(/<form\b[^>]*>[\s\S]*?<\/form>/g)].map(([markup]) => markup).find((markup) => markup.includes(`action="${target}"`));
-    return form && controls(form).find((control) => control.name === name && control.on)?.value;
   }
 }
