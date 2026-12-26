@@ -147,6 +147,7 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
 
   const ordered = new Set(lines.map((line) => line.isbn13));
   const inOrder = [...lines].sort((a, b) => a.line_no - b.line_no);
+  const anyCounted = [...received.values()].some((n) => n > 0);
   const excess = countedOver(inOrder, progress, received);
   let unexplained = false; // more counted than due, and no shipping notice says that many shipped
   let counted = inOrder.length > 0; // nothing is left to count
@@ -176,10 +177,19 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
 
     for (const fact of sorted) {
       if (fact.st01 !== "810" || fact.isbn13 !== isbn) continue;
-      // Once copies are counted the bill is checked against them alone: a shipment notice may never come.
-      if (arrived > 0) {
+      // Once any copies on the order are counted the bill is checked against the count alone:
+      // a shipment notice may never come, and uncounted lines stay blank on the receiving screen.
+      if (anyCounted) {
         if (p.invoiced > arrived)
-          say("INVOICED_OVER_SHIPPED", `billed for ${p.invoiced} copies but ${arrived} have been counted. Do not pay for the rest unless they arrive.`, fact.transaction_id);
+          say(
+            "INVOICED_OVER_SHIPPED",
+            arrived > 0
+              ? `billed for ${p.invoiced} copies but ${arrived} have been counted. Do not pay for the rest unless they arrive.`
+              : p.invoiced === 1
+                ? "billed for 1 copy, but none have been counted yet. Do not pay until it arrives."
+                : `billed for ${p.invoiced} copies, but none have been counted yet. Do not pay until they arrive.`,
+            fact.transaction_id,
+          );
       } else if (p.invoiced > 0 && p.shipped === 0)
         say("INVOICED_NOT_SHIPPED", `billed for ${p.invoiced} copies with no shipment notice. Do not pay until the books arrive.`, fact.transaction_id);
       else if (p.shipped > 0 && p.invoiced > p.shipped)
@@ -208,7 +218,7 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
 
   let status: OrderStatus;
   if (order.status === "draft" || order.status === "frozen") status = order.status;
-  else if (order.ack_result === "rejected" && !sorted.length && ![...received.values()].some((n) => n > 0)) status = "rejected";
+  else if (order.ack_result === "rejected" && !sorted.length && !anyCounted) status = "rejected";
   else if (counted && !unexplained && exceptions.every((e) => SETTLED.has(e.code))) status = "complete";
   else status = has810 ? "invoiced" : has856 ? "shipping" : has855 ? "acknowledged" : "sent";
   return { status, exceptions, counted };
