@@ -91,6 +91,18 @@ export function heldMessage(item: NeedsReviewItem): string {
   return `Tax class not set: ${item.title || item.sku}. A manager must set it before it can be sold.`;
 }
 
+/** Explains 5-cent Canadian cash rounding when cash due differs from the exact balance owed. */
+export function cashRoundingNote(
+  cashDue: number,
+  owing: number,
+  money: (cents: number) => string,
+): string | null {
+  const diff = cashDue - owing;
+  if (diff === 0) return null;
+  const delta = diff > 0 ? `+${money(diff)}` : `−${money(-diff)}`;
+  return `Includes ${delta} cash rounding (card pays ${money(owing)}).`;
+}
+
 const ADVICE: Record<NotSaved["advice"], string> = {
   free_storage: "Keep this screen open, free some storage, and try again.",
   reload: "Reload the till, then try again. The open sale is kept.",

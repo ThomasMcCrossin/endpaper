@@ -24,6 +24,7 @@ export const ADMIN_CSS = `
   -webkit-text-size-adjust: 100%;
 }
 body { margin: 0; min-height: 100svh; background: var(--paper); color: var(--ink); font: 0.9375rem/1.5 var(--sans); border-block-start: 4px solid var(--brand); }
+[hidden] { display: none !important; }
 h1, h2, h3 { font-family: var(--serif); line-height: 1.2; text-wrap: balance; margin: 0; }
 h1 { font-size: clamp(1.5rem, 1.2rem + 1.2vw, 2rem); font-weight: 600; }
 h2 { font-size: 1.2rem; font-weight: 600; margin-block-end: 0.6rem; }
@@ -94,7 +95,7 @@ section > * + *:not(h2) { margin-block-start: 0.75rem; }
 .env.production { background: var(--ink); color: var(--paper); border-color: var(--ink); }
 
 /* Tables */
-.table-box { overflow-x: auto; }
+.table-box { position: relative; overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; background: var(--sheet); font-variant-numeric: tabular-nums; }
 th { text-align: start; font-size: 0.78rem; color: var(--muted); font-weight: 600; border-block-end: 1.5px solid var(--ink); padding: 0.4rem 0.6rem; vertical-align: bottom; }
 td { border-block-end: 1px solid var(--rule); padding: 0.45rem 0.6rem; vertical-align: top; }
@@ -145,7 +146,7 @@ legend { font-weight: 600; padding-inline: 0.3rem; }
 .field-error { font-size: 0.85rem; color: var(--bad); font-weight: 600; }
 .field-error::before { content: "✕ "; }
 .error-summary h2 { font-size: 1.05rem; }
-button, .button { display: inline-block; font: 600 0.9rem/1.2 var(--sans); padding: 0.55rem 0.95rem; border: 1px solid var(--edge); border-radius: 2px; background: var(--sheet); color: var(--ink); cursor: pointer; text-decoration: none; touch-action: manipulation; }
+button, .button { display: inline-flex; align-items: center; justify-content: center; font: 600 0.9rem/1.2 var(--sans); padding: 0.55rem 0.95rem; border: 1px solid var(--edge); border-radius: 2px; background: var(--sheet); color: var(--ink); cursor: pointer; text-decoration: none; touch-action: manipulation; }
 button.primary, .button.primary { background: var(--brand); color: var(--brand-ink); border-color: var(--brand); }
 button.danger { color: var(--bad); border-color: var(--bad); }
 button:active, .button:active { transform: scale(0.98); }
@@ -238,9 +239,16 @@ pre.raw { overflow: auto; max-block-size: 24rem; background: var(--sheet); borde
   .store { margin-block-end: 0.35rem; }
   .signout { margin-block-start: 0.35rem; }
 }
+@media (max-width: 60rem), (pointer: coarse) {
+  .rail a { min-block-size: 44px; align-items: center; }
+  .steps li a { display: inline-flex; align-items: center; min-block-size: 44px; }
+  button, .button, input:not([type="checkbox"]):not([type="radio"]), select { min-block-size: 44px; }
+  .check { min-block-size: 44px; padding-block: 0.6rem; align-items: start; }
+  .stop summary, .rawbox summary { padding-block: 0.65rem; min-block-size: 44px; }
+}
 @media (max-width: 44rem) {
   table.reflow, table.reflow tbody, table.reflow tr, table.reflow td { display: block; width: 100%; }
-  table.reflow thead { position: absolute; width: 1px; height: 1px; overflow: clip; clip-path: inset(50%); }
+  table.reflow thead { display: block; position: absolute; width: 1px; height: 1px; overflow: clip; clip-path: inset(50%); white-space: nowrap; }
   table.reflow tr { border-block-end: 1.5px solid var(--edge); padding-block: 0.35rem; }
   table.reflow td { display: grid; grid-template-columns: 7rem minmax(0, 1fr); column-gap: 0.75rem; border: 0; padding-block: 0.15rem; text-align: start; overflow-wrap: anywhere; justify-items: start; }
   table.reflow td::before { content: attr(data-label); color: var(--muted); font-size: 0.78rem; grid-row: span 3; }
@@ -254,9 +262,10 @@ pre.raw { overflow: auto; max-block-size: 24rem; background: var(--sheet); borde
   .line { grid-template-columns: repeat(6, minmax(0, 1fr)); border-block-end: 1px solid var(--rule); padding-block-end: 0.6rem; }
   .line-head { display: none; }
   .new-book { grid-template-columns: minmax(0, 1fr); }
-  .line .field { grid-column: span 2; }
+  .line .field { grid-column: span 2; align-self: stretch; }
   .line .isbn, .line .title { grid-column: 1 / -1; }
-  .line label.compact { position: static; width: auto; height: auto; clip-path: none; white-space: normal; font-size: 0.75rem; }
+  .line label.compact { position: static; width: auto; height: auto; clip-path: none; white-space: normal; font-size: 0.75rem; line-height: 1.2; }
+  .line .field:not(.isbn):not(.title) label.compact { min-block-size: 2.4em; display: flex; align-items: flex-end; }
   .seg { grid-template-columns: 4.25rem minmax(0, 1fr); }
   .seg-at { padding-inline: 0.3rem; }
   .d1 .seg-body, .d2 .seg-body { padding-inline-start: 0.6rem; }

@@ -184,7 +184,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
     const form = h(
       "form",
       { className: "form", noValidate: true },
-      h("h3", { className: "wide" }, code ? `Manual entry for ${code}` : "Manual entry"),
+      h("h2", { className: "wide" }, code ? `Manual entry for ${code}` : "Manual entry"),
       h("label", { className: "wide" }, "Description", title),
       h("label", {}, "Price", price),
       h("label", {}, "Tax class", tax),
@@ -517,8 +517,10 @@ export async function start(options: AppOptions = {}): Promise<void> {
       void tender((c) => sale.addStandaloneCardTender(c, cents, approval.value));
     };
 
+    const roundingNote = till.cashRoundingNote(cashDue, owing, money);
+    nodes.push(h("p", { className: "due" }, `Cash due ${money(cashDue)}`));
+    if (roundingNote) nodes.push(h("p", { className: "line-meta" }, roundingNote));
     nodes.push(
-      h("p", { className: "due" }, `Cash due ${money(cashDue)}`),
       h("div", { className: "quick" }, ...sale.quickCashAmounts(cashDue).map((cents, i) =>
         h("button", { type: "button", className: i === 0 ? "primary" : "", onclick: () => void tender((c) => sale.addCashTender(c, cents)) },
           i === 0 ? `Exact ${money(cents)}` : money(cents)),

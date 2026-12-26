@@ -122,7 +122,7 @@ main{flex:1;padding-block:var(--space)}
 .product{display:flex;flex-wrap:wrap;align-items:flex-start;gap:var(--space)}
 .product>.cover{flex:0 1 18rem;margin-inline:auto}
 .product>.details{flex:999 1 20rem}
-.product h1+p{font:italic 1.2rem/1.35 var(--serif);color:var(--muted)}
+.product .subtitle{font:italic 1.2rem/1.35 var(--serif);color:var(--muted)}
 .facts{display:grid;grid-template-columns:minmax(0,auto) minmax(0,1fr);gap:0.25rem 1.5rem}
 .facts dt{color:var(--muted)}
 
@@ -154,6 +154,8 @@ button:hover,.button:hover{filter:brightness(1.1)}
 .line>.what{flex:1 1 14rem}
 .line form{display:flex;flex-wrap:wrap;align-items:flex-end;gap:0.5rem}
 .line .price{margin-inline-start:auto}
+.aside .line{align-items:baseline}
+.aside .line>.what{flex:1 1 10rem}
 .field{display:flex;flex-direction:column;gap:0.25rem;max-inline-size:28rem}
 .field input,.field select{inline-size:100%}
 fieldset{border:0;border-block-start:1px solid var(--line);padding:0.75rem 0 0;margin:0;display:flex;flex-direction:column;gap:0.75rem}

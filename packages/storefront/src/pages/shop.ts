@@ -64,7 +64,7 @@ export function cartPage(page: Page, view: CartView): Document {
     const name = lineName(page, item);
     const max = item.kind === "book" ? maxQuantity(item.title) : 99;
     return html`<li class="line">
-<div class="what">${item.kind === "book" ? html`<a href="${page.href(`/books/${item.key}`)}">${name}</a>` : html`<span>${name}</span>`}</div>
+<div class="what">${item.kind === "book" ? html`<a class="tap" href="${page.href(`/books/${item.key}`)}">${name}</a>` : html`<span>${name}</span>`}</div>
 <form method="post" action="${action}"><input type="hidden" name="action" value="update">${estimate}<input type="hidden" name="item" value="${item.key}">
 <label class="field">${t.quantity}<input type="number" name="quantity" value="${item.quantity}" min="0" max="${max}" aria-label="${t.quantityFor(name)}"></label>
 <button class="secondary" type="submit">${t.update}</button></form>
@@ -132,7 +132,7 @@ ${errorFields.length > 0 ? html`<div class="errors" role="alert" tabindex="-1" a
 ${view.notices.map((notice) => html`<p class="notice" role="alert">${notice}</p>`)}
 ${store.features.shipping ? null : html`<p class="prose">${t.pickupUnpaid}</p>`}
 <div class="columns summary-first">
-<form class="primary stack" method="post" action="${page.href("/checkout")}">
+<form class="primary stack" method="post" action="${page.href("/checkout")}" novalidate>
 <input type="hidden" name="key" value="${view.idempotency_key}">
 <input type="hidden" name="cart" value="${cartSnapshot(view.lines)}">
 <input type="hidden" name="total" value="${view.totals.tax.total_cents}">
