@@ -211,4 +211,29 @@ describe("checkout", () => {
     await post("/checkout", await load());
     expect(shop.orders.submitted[0]!.total_cents).toBe(Number(total));
   });
+
+  it("uses novalidate on checkout so French submissions reach server-rendered French errors", async () => {
+    const shop = setup();
+    const { jar, post } = browser(shop);
+    const page = await (await shop.get("/fr/checkout", jar)).text();
+    expect(page).toContain('<form class="primary stack" method="post" action="/fr/checkout" novalidate>');
+    expect(page).toContain('id="name" name="name" type="text" autocomplete="name" value="" required');
+    expect(page).toContain('id="email" name="email" type="email" autocomplete="email" value="" required');
+
+    const bad = await post("/fr/checkout", {
+      key: hidden(page, "key"),
+      total: hidden(page, "total"),
+      cart: hidden(page, "cart"),
+      name: "",
+      email: "",
+      phone: "",
+      fulfilment: "pickup",
+      intent: "order",
+    });
+    const errorPage = await bad.text();
+    expect(bad.status).toBe(422);
+    expect(errorPage).toContain('class="errors" role="alert"');
+    expect(errorPage).toContain('id="name-error"');
+    expect(errorPage).toContain('id="email-error"');
+  });
 });

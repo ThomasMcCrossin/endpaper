@@ -28,7 +28,9 @@ export function createDevServer(dist: string): Server {
       res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
       res.end(JSON.stringify(body));
     };
-    if (pathname === "/api/pos/catalogue" && req.method === "GET") return json(200, syntheticCatalogue());
+    if (pathname === "/api/pos/catalogue" && req.method === "GET") {
+      return json(200, { ...syntheticCatalogue(), generated_at: new Date().toISOString() });
+    }
     if (pathname === "/api/pos/sales" && req.method === "POST") {
       const chunks: Buffer[] = [];
       let size = 0;

@@ -86,7 +86,7 @@ export function layout(shell: Shell, title: string, body: Child): string {
     )}</ul></nav>
 <form method="post" action="/admin/logout" class="signout"><p class="muted">${shell.actor.name}</p><button>Sign out</button></form>
 </header>
-<main id="main">
+<main id="main" tabindex="-1">
 ${shell.published || !canSee(shell, "owner") ? "" : html`<p class="banner">Your online store is not published yet. <a href="/admin/setup/publish">Finish store setup</a></p>`}
 ${shell.notice ? html`<p class="notice ${shell.notice.kind === "ok" ? "ok" : "bad"}" role="${shell.notice.kind === "ok" ? "status" : "alert"}">${shell.notice.kind === "ok" ? "Done: " : "Problem: "}${shell.notice.text}</p>` : ""}
 ${body}

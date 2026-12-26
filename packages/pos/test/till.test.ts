@@ -1,3 +1,4 @@
+import { fmtCad } from "@endpaper/domain";
 import { expect, it, vi } from "vitest";
 import * as sale from "../src/sale.ts";
 import * as till from "../src/till.ts";
@@ -62,4 +63,10 @@ it("never runs two price refreshes at once", async () => {
   await first;
   void refresh(false);
   expect(run).toHaveBeenCalledTimes(2);
+});
+
+it("explains 5-cent cash rounding only when cash due differs from what is owed", () => {
+  expect(till.cashRoundingNote(1000, 1000, fmtCad)).toBeNull();
+  expect(till.cashRoundingNote(1005, 1003, fmtCad)).toBe("Includes +$0.02 cash rounding (card pays $10.03).");
+  expect(till.cashRoundingNote(1000, 1002, fmtCad)).toBe("Includes −$0.02 cash rounding (card pays $10.02).");
 });
