@@ -142,6 +142,16 @@ export function addStock(sql: Sql, key: string, quantity: number): void {
   putStock(sql, { ...shelf, on_hand: shelf.on_hand + quantity });
 }
 
+/**
+ * Put returned copies back on the fullest shelf. An item that was never counted stays uncounted,
+ * as a sale leaves it. Call inside a transaction.
+ */
+export function returnStock(sql: Sql, key: string, quantity: number): void {
+  if (quantity <= 0) return;
+  const shelf = sql.get<InventoryEntry>("SELECT item, location, on_hand, unit_cost_cents FROM inventory WHERE item = ? ORDER BY on_hand DESC, location LIMIT 1", key);
+  if (shelf) putStock(sql, { ...shelf, on_hand: shelf.on_hand + quantity });
+}
+
 // --- Items whose tax class a person must settle -------------------------------------------------
 
 const TAX_CLASSES = ["book", "standard", "zero"] as const;

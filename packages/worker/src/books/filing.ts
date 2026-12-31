@@ -65,19 +65,22 @@ export async function fileJournal(ctx: TenantContext, input: unknown): Promise<{
   if (answered) return answered;
 
   if (isProvisional(ctx, date) && confirm_provisional !== true) {
-    const message = "Today is not over yet. Confirm that you want to file it now; later sales will need a new revision.";
+    const message = "Today is not over yet. Confirm that you want to file it now; later sales and refunds will need a new revision.";
     throw new AppError(409, "day_not_over", message, { confirm_provisional: message });
   }
-  const { batch, sale_count } = await buildJournal(ctx, date, true);
+  const { batch, sale_count, refund_count } = await buildJournal(ctx, date, true);
   if (draft_sha256 !== undefined && draft_sha256 !== await computePayloadSha256({ ...batch, final: false })) {
     throw conflict("amounts_changed", "The amounts changed since you opened this day, so nothing was filed. Check them again, then file.");
   }
   return ctx.sql.tx(() => {
     const raced = replay();
     if (raced) return raced;
-    // Otherwise a slower filing could store fewer sales as the newer revision.
-    if (ctx.sql.get<{ count: number }>("SELECT count(*) AS count FROM sales WHERE business_date = ?", date)!.count !== sale_count) {
-      throw conflict("sales_arrived", "More sales arrived while this day was being filed. Check the amounts, then file it again.");
+    // Otherwise a slower filing could store fewer sales or refunds as the newer revision.
+    if (
+      ctx.sql.get<{ count: number }>("SELECT count(*) AS count FROM sales WHERE business_date = ?", date)!.count !== sale_count
+      || ctx.sql.get<{ count: number }>("SELECT count(*) AS count FROM refunds WHERE business_date = ?", date)!.count !== refund_count
+    ) {
+      throw conflict("sales_arrived", "More sales or refunds arrived while this day was being filed. Check the amounts, then file it again.");
     }
     const latest = readFiled(ctx, date, null)?.filing;
     if (latest?.payload_sha256 === batch.payload_sha256) {

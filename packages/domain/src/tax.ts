@@ -347,6 +347,9 @@ function withoutKinds(rule: TaxRule, not_collected: readonly TaxKind[] = []): Ta
  * Tax to refund when part of a sold line comes back: the tax on what was still held before this
  * return, less the tax on what is kept after it. Successive returns therefore add up to the
  * original tax exactly. Amounts in are positive; the result is negative, like a return line.
+ *
+ * A rebate rounded on its own can grow as the amount shrinks, so the line's rebate is shared out in
+ * proportion instead and gross is collected plus that share. No part of a return then changes sign.
  */
 export function computeReturnTax(input: {
   amount_cents: number;
@@ -368,12 +371,29 @@ export function computeReturnTax(input: {
 
   const rule = withoutKinds(input.rule, input.not_collected);
   const tax_class = input.tax_class;
-  const held = computeLineTax({ amount_cents: amount_cents - before_cents, tax_class, rule });
-  const kept = computeLineTax({
-    amount_cents: amount_cents - before_cents - return_cents,
-    tax_class,
-    rule,
-  });
+  const full = computeLineTax({ amount_cents, tax_class, rule });
+  const taxStillOn = (net_cents: number): LineTax => {
+    const at = computeLineTax({ amount_cents: net_cents, tax_class, rule });
+    const components = at.components.map((component, index) => {
+      // Half up, in integers; a line of nothing has no rebate to share.
+      const rebate_cents =
+        amount_cents === 0
+          ? 0
+          : Number(
+              (2n * BigInt(full.components[index]!.rebate_cents) * BigInt(net_cents) + BigInt(amount_cents)) /
+                (2n * BigInt(amount_cents)),
+            );
+      return { ...component, rebate_cents, gross_cents: component.collected_cents + rebate_cents };
+    });
+    return {
+      ...at,
+      components,
+      gross_cents: components.reduce((sum, c) => addCents(sum, c.gross_cents), 0),
+      rebate_cents: components.reduce((sum, c) => addCents(sum, c.rebate_cents), 0),
+    };
+  };
+  const held = taxStillOn(amount_cents - before_cents);
+  const kept = taxStillOn(amount_cents - before_cents - return_cents);
 
   return {
     tax_class,

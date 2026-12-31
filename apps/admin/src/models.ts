@@ -476,7 +476,7 @@ export interface JournalBatchView {
 }
 export interface JournalDay {
   date: string;
-  /** The day is not over at the store, so more sales may come. */
+  /** The day is not over at the store, so more sales or refunds may come. */
   provisional: boolean;
   /** What `batch` is: the live draft, or one filed revision. */
   status: JournalStatus;
