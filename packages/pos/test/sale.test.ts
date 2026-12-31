@@ -140,7 +140,7 @@ describe("integrated card terminal", () => {
     const t = setup({ start: "throw" });
     await chargeCard(t.update, t.terminal, "a", 1130);
     const approved = sale.resolveCardByHand(t.cart(), "a", { approved: true, approval_ref: "Z9" });
-    expect(sale.buildSale(approved, context())).toMatchObject({ ok: true, sale: { tenders: [{ amount_cents: 1130 }] } });
+    expect(sale.buildSale(approved, context())).toMatchObject({ ok: true, sale: { tenders: [{ kind: "card", amount_cents: 1130, approval_ref: "Z9", terminal: "integrated" }] } });
     expect(sale.resolveCardByHand(t.cart(), "a", { approved: false })).toMatchObject({ card: null, tenders: [] });
   });
 });
