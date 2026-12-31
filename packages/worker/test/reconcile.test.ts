@@ -74,6 +74,23 @@ describe("reconcile", () => {
     });
   });
 
+  it("accepts counted substitutes billed under the ordered ISBN, but no more than were counted or substituted", () => {
+    const lines = [line(1, A, 3), line(2, B, 1)];
+    const facts = [
+      fact("t1", "855", A, { shipping: 1, substituted: 2 }), fact("t1", "855", B, { ordinal: 1, shipping: 1 }),
+      fact("t2", "810", A, { invoiced: 3 }), fact("t2", "810", B, { ordinal: 1, invoiced: 1 }),
+    ];
+    const at = (...counts: [string, number][]) => reconcile({ order, lines, facts, received: counted(...counts) });
+    const held = (result: ReturnType<typeof reconcile>) =>
+      result.exceptions.filter((e) => e.code === "INVOICED_OVER_SHIPPED").map((e) => e.isbn13);
+    const paid = at([A, 1], [B, 1], [C, 2]);
+    expect([held(paid), paid.status]).toEqual([[], "complete"]);
+    expect(held(at([A, 1], [B, 1]))).toEqual([A]);
+    expect(held(at([A, 1], [B, 1], [C, 1]))).toEqual([A]);
+    // Extra replacement copies cover neither an unsubstituted copy of A nor the missing B.
+    expect(held(at([C, 5]))).toEqual([A, B]);
+  });
+
   it("settles backordered, cancelled and substituted copies", () => {
     const lines = [line(1, A, 4)];
     const facts = [fact("t1", "855", A, { shipping: 1, backordered: 1, cancelled: 1, substituted: 1 })];

@@ -149,6 +149,9 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
   const inOrder = [...lines].sort((a, b) => a.line_no - b.line_no);
   const anyCounted = [...received.values()].some((n) => n > 0);
   const excess = countedOver(inOrder, progress, received);
+  // A substitute may be billed under the ordered ISBN but counted under its own, which is not on the order.
+  // Each such copy stands for one billed copy only.
+  let replacements = [...received].reduce((sum, [isbn13, count]) => sum + (ordered.has(isbn13) ? 0 : count), 0);
   let unexplained = false; // more counted than due, and no shipping notice says that many shipped
   let counted = inOrder.length > 0; // nothing is left to count
   inOrder.forEach((line, at) => {
@@ -175,16 +178,21 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
       say("COUNTED_OVER_ORDER", `${arrived} copies have been counted but ${extra.due} ${extra.due === 1 ? "is" : "are"} due. If that was a typing mistake, cancel the count and enter it again. If the extra copies are really there, cancel it, count what was ordered, and record the rest as a delivery without an order.`);
     }
 
+    // What was counted for this line, with the substitutes that stand for billed copies still missing.
+    const stoodIn = Math.max(0, Math.min(replacements, p.substituted, line.qty, p.invoiced - arrived));
+    replacements -= stoodIn;
+    const have = arrived + stoodIn;
+
     for (const fact of sorted) {
       if (fact.st01 !== "810" || fact.isbn13 !== isbn) continue;
       // Once any copies on the order are counted the bill is checked against the count alone:
       // a shipment notice may never come, and uncounted lines stay blank on the receiving screen.
       if (anyCounted) {
-        if (p.invoiced > arrived)
+        if (p.invoiced > have)
           say(
             "INVOICED_OVER_SHIPPED",
-            arrived > 0
-              ? `billed for ${p.invoiced} copies but ${arrived} have been counted. Do not pay for the rest unless they arrive.`
+            have > 0
+              ? `billed for ${p.invoiced} copies but ${have} have been counted. Do not pay for the rest unless they arrive.`
               : p.invoiced === 1
                 ? "billed for 1 copy, but none have been counted yet. Do not pay until it arrives."
                 : `billed for ${p.invoiced} copies, but none have been counted yet. Do not pay until they arrive.`,
