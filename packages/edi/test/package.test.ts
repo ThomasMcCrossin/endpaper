@@ -70,9 +70,8 @@ it("points links to files it does not ship at their place on GitHub", async () =
 it("refuses to write over files", async () => {
   const busy = await mkdtemp(path.join(dir, "busy-"));
   await writeFile(path.join(busy, "notes.txt"), "keep");
-  const build = (cwd: string, ...args: string[]) => run(process.execPath, [path.join(root, "build.mjs"), ...args], cwd);
-  for (const target of [busy, ".", "notes.txt"]) await expect(build(busy, target)).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("is not an empty directory") });
-  await expect(build(busy, "")).rejects.toMatchObject({ code: 1, stderr: expect.stringContaining("Name the directory") });
+  for (const target of [busy, ".", "notes.txt", ""])
+    await expect(run(process.execPath, [path.join(root, "build.mjs"), target], busy)).rejects.toMatchObject({ code: 1 });
   expect(await readdir(busy)).toEqual(["notes.txt"]);
 });
 

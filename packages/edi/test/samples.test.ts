@@ -7,6 +7,7 @@ import {
   isValidSscc,
   stageInterchanges,
   summarize855,
+  validateX12,
   type StagedTransaction,
   type X12Finding,
 } from "../src/index.ts";
@@ -140,9 +141,9 @@ describe("sample EDI files", () => {
     expect(expected.map((entry) => entry.path).sort()).toEqual([...filesIn("broken"), ...filesIn("good")].sort());
   });
 
-  it.each(expected)("$path gives its expected result", ({ path, description, ...result }) => {
-    expect(description).not.toBe("");
+  it.each(expected)("$path gives its expected result", ({ path, description: _, ...result }) => {
     expect(readSample(path)).toEqual(result);
+    expect(validateX12(read(path)).ok).toBe(path.startsWith("good/"));
   });
 
   it("puts exactly one fault in each broken file", () => {
