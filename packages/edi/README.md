@@ -71,6 +71,47 @@ Interchange 000000001 from S1000012 to S2000024, test, 2026-10-15 14:30
 
 The same checks are available in code as `validateX12(bytes)`.
 
+## Use it in another project
+
+The package is not on npm yet. Pack it from a clone of this repository:
+
+```bash
+npm install
+npm run edi:pack
+```
+
+This writes `packages/edi/endpaper-edi-0.1.0.tgz`. In your own project, install that file, with the path changed to where your clone is:
+
+```bash
+npm install ../endpaper/packages/edi/endpaper-edi-0.1.0.tgz
+npx endpaper edi validate node_modules/@endpaper/edi/samples/good/850-purchase-order.edi
+```
+
+Save this as `read-order.mjs` and run `node read-order.mjs`:
+
+```js
+import { readFileSync } from "node:fs";
+import { stageInterchanges } from "@endpaper/edi";
+
+const bytes = readFileSync("node_modules/@endpaper/edi/samples/good/850-purchase-order.edi");
+const { ok, transactions } = stageInterchanges(bytes);
+console.log(ok ? "The envelope is sound." : "The envelope has problems.");
+for (const { st01, po_references, document } of transactions) {
+  console.log(st01, po_references.join(", "));
+  if (document.type === "850") console.log(`${document.value.lines.length} lines`);
+}
+```
+
+It prints:
+
+```text
+The envelope is sound.
+850 PO-2026-1001
+3 lines
+```
+
+The same import works in TypeScript with `NodeNext` or `Bundler` module resolution. `@endpaper/edi/isbn` holds the ISBN helpers on their own.
+
 ## Connecting over SFTP
 
 `SftpEdiTransport` holds the folder, naming and settlement rules. You supply the function that opens an SFTP session, so the package needs no SSH library and never sees a password or key.

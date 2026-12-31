@@ -10,3 +10,4 @@ coverage/
 .vitest/
 .cloudflare/
 .oss-hygiene.local
+*.tgz
