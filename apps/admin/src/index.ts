@@ -7,6 +7,7 @@ export { ADMIN_JS } from "./script.ts";
 export { overviewPage } from "./pages/overview.ts";
 export { partnersPage, partnerFormPage } from "./pages/partners.ts";
 export { ordersPage, orderFormPage, orderPage, type OrderFilter } from "./pages/orders.ts";
+export { reorderPage } from "./pages/reorder.ts";
 export { outboundPage, outboundDetailPage } from "./pages/outbound.ts";
 export { inboundPage, filePage } from "./pages/inbound.ts";
 export { inspector } from "./pages/inspector.ts";

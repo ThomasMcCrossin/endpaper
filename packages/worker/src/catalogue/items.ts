@@ -55,19 +55,19 @@ export function toRecord(item: CatalogueItem): CatalogueRecord {
 }
 
 /** Create or replace one item. Call inside a transaction. */
-export function putItem(sql: Sql, key: string, record: CatalogueRecord): void {
+export function putItem(sql: Sql, key: string, record: CatalogueRecord, createdAt: string | null = null): void {
   const before = getItem(sql, key);
   const values = [
     record.isbn13, record.sku, record.title, record.contributors === null ? null : JSON.stringify(record.contributors), record.publisher,
     record.format, record.product_type, record.price_cents, record.tax_class, record.publication_date,
   ];
   const { id } = sql.get<{ id: number }>(
-    `INSERT INTO catalogue_items (key, isbn13, sku, title, contributors, publisher, format, product_type, price_cents, tax_class, publication_date)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO catalogue_items (key, isbn13, sku, title, contributors, publisher, format, product_type, price_cents, tax_class, publication_date, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT (key) DO UPDATE SET isbn13 = excluded.isbn13, sku = excluded.sku, title = excluded.title, contributors = excluded.contributors,
        publisher = excluded.publisher, format = excluded.format, product_type = excluded.product_type, price_cents = excluded.price_cents,
        tax_class = excluded.tax_class, publication_date = excluded.publication_date RETURNING id`,
-    key, ...values,
+    key, ...values, createdAt,
   )!;
   const was = before !== null && isListed(before), is = isListed(record);
   if (was) sql.run("DELETE FROM catalogue_search WHERE rowid = ?", id);

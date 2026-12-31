@@ -2,7 +2,7 @@
 // Durable Object, so nothing here can name another store.
 import {
   ADMIN_CSS, ADMIN_JS, backupsPage, booksPage, type BooksView, brandCss, closedStorePage, countPage, errorPage, filePage, type FormState, inboundPage, invoicesPage, loginPage,
-  openOrdersPage, orderFormPage, orderPage, ordersPage, outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, receiptPage, receiptsPage,
+  openOrdersPage, orderFormPage, orderPage, ordersPage, outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, receiptPage, receiptsPage, reorderPage,
   type OrderStatus, type Role, SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrderDetailPage, shopOrdersPage, staffMemberPage, staffPage, taxReviewPage,
 } from "@endpaper/admin";
 import { assertSameOrigin, authenticate, clearedCookie, requireRole, sessionCookie, sessionToken, signIn, signOut } from "../auth.ts";
@@ -22,6 +22,7 @@ import { getOrder, listOrders } from "../edi/orders.ts";
 import { flushOutbound, getOutbound, listOutbound } from "../edi/outbound.ts";
 import { directory, getPartner, invalid, listPartners } from "../edi/partners.ts";
 import { findBySscc, getShipment, listInvoices, listShipments } from "../edi/receiving.ts";
+import { getReorderRun, getReorderView, listReorderRules } from "../edi/reorder.ts";
 import { getSendHold } from "../edi/holds.ts";
 import { AppError, conflict, MethodError, notFound, RateLimitError } from "../errors.ts";
 import { errorJson, formTree, formValues, json, matchPath, MAX_FORM_BYTES, MAX_RESTORE_FORM_BYTES, MAX_UPLOAD_BYTES, page, type Params, readBody, readChunks, readForm, readJson, seeOther } from "../http.ts";
@@ -131,6 +132,9 @@ const READS: readonly Row<Reader>[] = [
   ["/edi/partners/:id", (ctx, { id }) => getPartner(ctx, id!), "associate"],
   ["/edi/orders", (ctx, _params, url) => listOrders(ctx, { ...orderFilter(url), ...paging(url) } as Parameters<typeof listOrders>[1]), "associate"],
   ["/edi/orders/:id", (ctx, { id }) => getOrder(ctx, id!), "associate"],
+  ["/edi/reorder", (ctx, _params, url) => getReorderView(ctx, url.searchParams.get("run")), "associate"],
+  ["/edi/reorder/runs/:id", (ctx, { id }) => getReorderRun(ctx, id!), "associate"],
+  ["/edi/reorder/rules", (ctx) => ({ items: listReorderRules(ctx) }), "associate"],
   ["/edi/lookup/:isbn", (ctx, { isbn }) => {
     const isbn13 = normalizeIsbn(isbn!);
     if (!isbn13) throw invalid("isbn", "This is not a valid ISBN.");
@@ -228,6 +232,7 @@ const SCREENS: readonly Row<Screen>[] = [
     const filter = orderFilter(url);
     return ordersPage(shell, listOrders(ctx, { ...filter, ...paging(url) } as Parameters<typeof listOrders>[1]), filter, listPartners(ctx));
   }, "associate"],
+  ["/edi/reorder", (ctx, shell, _params, url, form) => reorderPage(shell, getReorderView(ctx, url.searchParams.get("run")), { command_id: ctx.id("rr"), form }), "associate"],
   ["/edi/orders/new", (ctx, shell, _params, _url, form) => orderFormPage(shell, {
     order: null, partners: listPartners(ctx), form, next_po: suggestedPoNumber(ctx, form.values.partner_id),
     // An error on the id means it is spent: keeping it would refuse every later save of what is typed.
@@ -500,6 +505,9 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
 }
 /** Where a failed button came from: `/edi/outbound/x/release` -> its detail page. */
 function backTo(path: string): string {
+  const reorderRun = matchPath("/edi/reorder/runs/:id/lines", path) ?? matchPath("/edi/reorder/runs/:id/drafts", path);
+  if (reorderRun) return `/admin/edi/reorder?run=${reorderRun.id}`;
+  if (path.startsWith("/edi/reorder")) return "/admin/edi/reorder";
   const parent = path.split("/").slice(0, -1).join("/");
   return find(SCREENS, parent) ? `/admin${parent}` : parent.startsWith("/shop/orders") ? "/admin/shop/orders" : parent.startsWith("/books") ? "/admin/books" : parent.startsWith("/edi/orders") ? "/admin/edi/orders" : parent.startsWith("/edi/transactions") ? "/admin/edi/inbound" : "/admin/edi";
 }

@@ -115,7 +115,7 @@ export function countPage(shell: Shell, data: { order: OpenOrder | null; command
       : "",
     order && cancelledOpen > 0
       ? html`<div class="banner"><p><strong>The supplier's file says ${copies(cancelledOpen)} ${cancelledOpen === 1 ? "is" : "are"} cancelled.</strong> Endpaper does not close copies by itself. Closing here updates Endpaper only and sends nothing to ${order.partner_name}.</p>
-<form method="post" action="${url`/admin/edi/orders/${order.id}/close`}" class="inline"><input type="hidden" name="command_id" value="${data.close_command_id ?? `sc-${order.id}`}"><input type="hidden" name="reason" value="cancelled_by_supplier"><input type="hidden" name="mode" value="supplier_cancelled"><button class="primary">Close ${copies(cancelledOpen)} cancelled by supplier</button></form></div>`
+<form method="post" action="${url`/admin/edi/orders/${order.id}/close`}" class="actions"><input type="hidden" name="command_id" value="${data.close_command_id ?? `sc-${order.id}`}"><input type="hidden" name="reason" value="cancelled_by_supplier"><input type="hidden" name="mode" value="supplier_cancelled"><button class="primary">Close ${copies(cancelledOpen)} cancelled by supplier</button></form></div>`
       : "",
     formBlock(form, "/admin/receiving", [
       html`<input type="hidden" name="command_id" value="${data.command_id}">${order ? html`<input type="hidden" name="order_id" value="${order.id}">` : ""}`,

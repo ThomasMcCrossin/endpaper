@@ -241,7 +241,7 @@ ${manages ? html`<p>Ask about ${poLabel(order.po_number)}. If they have it, dele
     ]),
     canCloseStatus && cancelledOpen > 0
       ? html`<div class="banner"><p><strong>The supplier's file says ${copies(cancelledOpen)} ${cancelledOpen === 1 ? "is" : "are"} cancelled.</strong> Endpaper does not close copies by itself. Closing here updates Endpaper only and sends nothing to ${order.partner_name}.</p>
-<form method="post" action="${base}/close" class="inline"><input type="hidden" name="command_id" value="${supplierCloseId}"><input type="hidden" name="reason" value="cancelled_by_supplier"><input type="hidden" name="mode" value="supplier_cancelled"><button class="primary">Close ${copies(cancelledOpen)} cancelled by supplier</button></form></div>`
+<form method="post" action="${base}/close" class="actions"><input type="hidden" name="command_id" value="${supplierCloseId}"><input type="hidden" name="reason" value="cancelled_by_supplier"><input type="hidden" name="mode" value="supplier_cancelled"><button class="primary">Close ${copies(cancelledOpen)} cancelled by supplier</button></form></div>`
       : "",
     order.exceptions.length
       ? section(
@@ -276,7 +276,7 @@ ${manages ? html`<p>Ask about ${poLabel(order.po_number)}. If they have it, dele
     ),
     canCloseStatus && (openUnits > 0 || closedUnits > 0)
       ? section(
-          openUnits > 0 ? "Close open copies" : "Closed copies",
+          openUnits > 0 ? "Close open copies" : "Reopen closed copies",
           html`<p class="muted">Closing copies here does not tell the supplier, and Endpaper sends nothing. Contact ${order.partner_name} if they might still ship.</p>${
             openUnits > 0
               ? html`<form method="post" action="${base}/close" class="form">
@@ -285,7 +285,7 @@ ${manages ? html`<p>Ask about ${poLabel(order.po_number)}. If they have it, dele
 <div class="field"><label for="f-close-line">Which copies</label><select id="f-close-line" name="line_isbn"><option value="">All remaining open copies (${openUnits})</option>${openLines.map(
                   (l) => html`<option value="${l.isbn13}">Line ${l.line_no} · ${l.description || l.isbn13} (${lineOpen(l)} open)</option>`,
                 )}</select></div>
-<div class="field"><label for="f-close-reason">Reason</label><select id="f-close-reason" name="reason" required>${Object.entries(CLOSE_REASON_LABEL).map(
+<div class="field"><label for="f-close-reason">Reason</label><select id="f-close-reason" name="reason" required><option value="">Choose a reason</option>${Object.entries(CLOSE_REASON_LABEL).map(
                   ([value, label]) => html`<option value="${value}">${label}</option>`,
                 )}</select></div>
 </div>
@@ -316,7 +316,7 @@ ${manages ? html`<p>Ask about ${poLabel(order.po_number)}. If they have it, dele
       : "",
     closures.length
       ? section(
-          "Close-short record",
+          "Closed copies",
           html`<ol class="timeline">${closures.map(
             (c) => html`<li><span class="muted">${when(c.created_at)}</span><span>${closureText(c)}</span>${mark(c.kind === "close" ? "off" : "wait", c.kind === "close" ? "Closed" : "Reopened")}</li>`,
           )}</ol>`,

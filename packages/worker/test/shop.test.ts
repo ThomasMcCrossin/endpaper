@@ -78,6 +78,9 @@ function upgradeFromV11(ctx: TestTenant) {
     "ALTER TABLE catalogue_items DROP COLUMN held",
     "DROP INDEX shop_orders_active", "DROP INDEX shop_orders_active_created", "DROP INDEX shop_orders_flagged",
     "ALTER TABLE shop_orders DROP COLUMN ready_at", "ALTER TABLE shop_orders DROP COLUMN stock_short_at",
+    // The reorder step comes after the one under test, so take it back too.
+    "DROP TABLE reorder_run_drafts", "DROP TABLE reorder_run_lines", "DROP TABLE reorder_runs", "DROP TABLE reorder_rules",
+    "DROP INDEX receipts_received", "ALTER TABLE partners DROP COLUMN min_order_cents", "ALTER TABLE catalogue_items DROP COLUMN created_at",
     "UPDATE schema_version SET version = 11",
   ]) ctx.sql.run(statement);
   migrate(ctx.sql);

@@ -16,6 +16,7 @@ import { type PreparedForm, prepareOrderForm, previewOrder } from "../edi/order-
 import { createOrderOnce, deleteOrder, reopenRejected, updateOrder } from "../edi/orders.ts";
 import { cancelOutbound, flushOutbound, freezeOrders, getOutbound, markDelivered, queueAck, releaseOutbound, resolveUnknown, retryOutbound } from "../edi/outbound.ts";
 import { activatePartner, confirmSan, createPartner, getPartner, pausePartner, updatePartner } from "../edi/partners.ts";
+import { createReorderDrafts, setReorderRule, startReorderRun, updateReorderRunLines } from "../edi/reorder.ts";
 import { receiveCount, voidReceipt } from "../receiving.ts";
 import { publish, saveStep, unpublish } from "../setup/steps.ts";
 import { emailConfigured } from "../notifications/deliver.ts";
@@ -74,6 +75,14 @@ async function sendNow(ctx: TenantContext): Promise<string> {
   return parts.join(" ") || "Nothing was due to be sent.";
 }
 
+function parseOptionalCents(raw: unknown): unknown {
+  const s = text(raw).trim();
+  if (!s) return null;
+  const cents = x12ToCents(plainPrice(s));
+  // Pass unreadable text through so Zod rejects with 422 instead of clearing an existing minimum.
+  return cents === null ? s : cents;
+}
+
 export function partnerInput(tree: FormTree): Input {
   const transport = typeof tree.transport === "object" && !Array.isArray(tree.transport) ? tree.transport : {};
   const { distributor_id, credential, mailbox_id, qualifier } = tree;
@@ -85,6 +94,7 @@ export function partnerInput(tree: FormTree): Input {
     supports_multi_st: isOn(tree.supports_multi_st), auto_997: isOn(tree.auto_997), documents: list(tree.documents),
     ...(tree.max_po_length ? { max_po_length: number(tree.max_po_length) } : {}),
     poll_minutes: tree.poll_minutes ? number(tree.poll_minutes) : null,
+    min_order_cents: parseOptionalCents(tree.min_order),
   };
 }
 
@@ -202,6 +212,90 @@ function reopenShortInput(tree: FormTree): Input {
   };
 }
 
+function reorderQuantities(tree: FormTree): Record<string, unknown> | undefined {
+  const raw = tree.qty && typeof tree.qty === "object" && !Array.isArray(tree.qty) ? tree.qty : {};
+  const present = tree.present && typeof tree.present === "object" && !Array.isArray(tree.present) ? tree.present : {};
+  const keys = new Set([...Object.keys(present), ...Object.keys(raw)]);
+  if (!keys.size) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const isbn of keys) {
+    // A cleared input is omitted by formTree; when `present.<isbn>` is set, blank means 0 copies.
+    out[isbn] = Object.hasOwn(raw, isbn) ? number(raw[isbn]) : 0;
+  }
+  return out;
+}
+
+function reorderStartInput(tree: FormTree): Input {
+  const quantities = reorderQuantities(tree);
+  const submitAction = text(tree.submit_action);
+  const partnerId = text(tree.partner_id);
+  const draftPartner = submitAction.startsWith("draft:")
+    ? submitAction.slice("draft:".length)
+    : submitAction === "draft" && partnerId
+      ? partnerId
+      : "";
+  const draftAll = submitAction === "draft_all" || isOn(tree.draft_all);
+  return {
+    ...(text(tree.command_id) ? { command_id: text(tree.command_id) } : {}),
+    ...(tree.lookback_weeks !== undefined ? { lookback_weeks: number(tree.lookback_weeks) } : {}),
+    ...(tree.cover_weeks !== undefined ? { cover_weeks: number(tree.cover_weeks) } : {}),
+    ...(quantities ? { quantities } : {}),
+    ...(text(tree.skip_isbn) ? { skip_isbn: text(tree.skip_isbn) } : {}),
+    ...(draftPartner ? { draft_partner_id: draftPartner } : {}),
+    ...(draftAll ? { draft_all: true } : {}),
+    ...(tree.confirm_unsent_overlap !== undefined ? { confirm_unsent_overlap: list(tree.confirm_unsent_overlap) } : {}),
+  };
+}
+
+function reorderLinesInput(tree: FormTree): Input {
+  const quantities = reorderQuantities(tree);
+  const skip = text(tree.skip_isbn);
+  const unskip = text(tree.unskip_isbn);
+  const assignIsbn = text(tree.assign_isbn);
+  const assignPartner = text(tree.assign_partner_id);
+  if (assignIsbn && !assignPartner) {
+    throw new AppError(422, "invalid", "Choose a supplier.", { assign_partner_id: "Choose a supplier." });
+  }
+  return {
+    ...(quantities ? { quantities } : {}),
+    ...(skip ? { skip: [skip] } : {}),
+    ...(unskip ? { unskip: [unskip] } : {}),
+    ...(assignIsbn && assignPartner ? { assign: { isbn13: assignIsbn, partner_id: assignPartner, remember: true } } : {}),
+  };
+}
+
+function reorderDraftsInput(tree: FormTree): Input {
+  const quantities = reorderQuantities(tree);
+  return {
+    ...(text(tree.partner_id) ? { partner_id: text(tree.partner_id) } : {}),
+    ...(quantities ? { quantities } : {}),
+    ...(tree.confirm_unsent_overlap !== undefined ? { confirm_unsent_overlap: list(tree.confirm_unsent_overlap) } : {}),
+  };
+}
+
+function reorderRuleInput(tree: FormTree): Input {
+  const mode = text(tree.mode);
+  const isbn13 = text(tree.isbn13);
+  const runId = text(tree.run_id);
+  const base = { isbn13, ...(runId ? { run_id: runId } : {}) };
+  if (mode === "clear_all") return { ...base, never_suggest: false, min_stock: null, partner_id: null };
+  if (mode === "never_suggest") return { ...base, never_suggest: true, min_stock: null };
+  if (mode === "clear_min") return { ...base, min_stock: null };
+  if (mode === "assign") {
+    const partnerId = text(tree.partner_id);
+    if (!partnerId) throw new AppError(422, "invalid", "Choose a supplier.", { partner_id: "Choose a supplier." });
+    return { ...base, partner_id: partnerId };
+  }
+  const minRaw = text(tree.min_stock);
+  const partnerId = text(tree.partner_id);
+  return {
+    ...base,
+    never_suggest: false,
+    min_stock: minRaw ? number(minRaw) : null,
+    partner_id: partnerId || null,
+  };
+}
+
 const lastNumbers = (tree: FormTree): Input => ({
   last_control_numbers: Object.fromEntries(Object.entries(typeof tree.last_control === "object" && !Array.isArray(tree.last_control) ? tree.last_control : {})
     .map(([id, value]) => [id, number(value)])),
@@ -237,8 +331,8 @@ export const ACTIONS: readonly Action[] = [
   { path: "/staff/:id/deactivate", run: async (ctx, { id }) => { const saved = await setStaffActive(ctx, id!, false); return done(saved, `/admin/staff/${id}`, `${saved.name} is signed out and can no longer sign in.`); } },
   { path: "/staff/:id/activate", run: async (ctx, { id }) => { const saved = await setStaffActive(ctx, id!, true); return done(saved, `/admin/staff/${id}`, `${saved.name} is active again. Issue a new key so they can sign in.`); } },
 
-  { path: "/edi/partners/new", form: partnerInput, run: async (ctx, _params, input) => { const made = await createPartner(ctx, input); return done(made, `/admin/edi/partners/${made.id}`, `${made.name} is saved. Activate it when you are ready to send.`); } },
-  { path: "/edi/partners/:id", form: partnerInput, run: async (ctx, { id }, input) => { const saved = await updatePartner(ctx, id!, input); return done(saved, `/admin/edi/partners/${id}`, "Saved."); } },
+  { path: "/edi/partners/new", form: partnerInput, formErrors: (_tree, fields) => Object.fromEntries(Object.entries(fields).map(([k, v]) => [k === "min_order_cents" ? "min_order" : k, v])), run: async (ctx, _params, input) => { const made = await createPartner(ctx, input); return done(made, `/admin/edi/partners/${made.id}`, `${made.name} is saved. Activate it when you are ready to send.`); } },
+  { path: "/edi/partners/:id", form: partnerInput, formErrors: (_tree, fields) => Object.fromEntries(Object.entries(fields).map(([k, v]) => [k === "min_order_cents" ? "min_order" : k, v])), run: async (ctx, { id }, input) => { const saved = await updatePartner(ctx, id!, input); return done(saved, `/admin/edi/partners/${id}`, "Saved."); } },
   { path: "/edi/partners/:id/confirm-san", run: async (ctx, { id }) => done(await confirmSan(ctx, id!), `/admin/edi/partners/${id}`, "The SAN is marked as confirmed.") },
   { path: "/edi/partners/:id/activate", run: async (ctx, { id }) => done(await activatePartner(ctx, id!), `/admin/edi/partners/${id}`, "This supplier is active.") },
   { path: "/edi/partners/:id/pause", run: async (ctx, { id }) => done(await pausePartner(ctx, id!), `/admin/edi/partners/${id}`, "This supplier is paused. Nothing will be sent to it.") },
@@ -287,6 +381,67 @@ export const ACTIONS: readonly Action[] = [
         ? "This reopen was already recorded, so nothing changed again."
         : `Reopened ${plural(result.closure.unit_count, "copy", "copies")}.`;
       return { ...done(result, `/admin/edi/orders/${id}`, notice), status: replayed ? 200 : 201 };
+    },
+  },
+  {
+    path: "/edi/reorder/runs", access: "associate", form: reorderStartInput,
+    run: (ctx, _params, input) => {
+      const outcome = startReorderRun(ctx, input);
+      const next = `/admin/edi/reorder?run=${outcome.run.id}`;
+      const notice = outcome.created.length
+        ? `Created draft ${outcome.created.map((o) => o.po_number).join(", ")}. Nothing has been sent.`
+        : outcome.existing.length
+          ? `Draft ${outcome.existing.map((o) => o.po_number).join(", ")} was already created from this run, so nothing was ordered again.`
+          : input.skip_isbn
+            ? "Skipped for this run."
+            : `Reorder run ready (${outcome.run.lookback_weeks}-week sales, ${outcome.run.cover_weeks}-week cover).`;
+      return { ...done(outcome, next, notice), status: outcome.replayed ? 200 : 201 };
+    },
+  },
+  {
+    path: "/edi/reorder/runs/:id/lines", access: "associate", form: reorderLinesInput,
+    run: (ctx, { id }, input) => {
+      const run = updateReorderRunLines(ctx, id!, input);
+      const notice = input.assign
+        ? "Supplier assigned for this title."
+        : Array.isArray(input.skip) && input.skip.length
+          ? "Skipped for this run."
+          : Array.isArray(input.unskip) && input.unskip.length
+            ? "Included in this run again."
+            : "Quantities saved.";
+      return done(run, `/admin/edi/reorder?run=${id}`, notice);
+    },
+  },
+  {
+    path: "/edi/reorder/runs/:id/drafts", access: "associate", form: reorderDraftsInput,
+    run: (ctx, { id }, input) => {
+      const result = createReorderDrafts(ctx, id!, input);
+      const createdList = result.created.map((o) => o.po_number).join(", ");
+      const existingList = result.existing.map((o) => o.po_number).join(", ");
+      const deletedNote = result.skipped_deleted.length
+        ? ` Skipped ${result.skipped_deleted.join(", ")} because its earlier draft from this run was deleted.`
+        : "";
+      const notice = (result.created.length && result.existing.length
+        ? `Created draft ${createdList}. Already had ${existingList} from this run.`
+        : result.created.length
+          ? `Created draft ${createdList}. Nothing has been sent — review and send from Orders.`
+          : `Draft ${existingList} was already created from this run, so nothing was ordered again.`) + deletedNote;
+      return { ...done(result, `/admin/edi/reorder?run=${id}`, notice), status: result.created.length ? 201 : 200 };
+    },
+  },
+  {
+    path: "/edi/reorder/rules", access: "associate", form: reorderRuleInput,
+    run: (ctx, _params, input) => {
+      const result = setReorderRule(ctx, input);
+      const next = typeof input.run_id === "string" && input.run_id ? `/admin/edi/reorder?run=${input.run_id}` : "/admin/edi/reorder";
+      const notice = !result.rule
+        ? "Title rule cleared."
+        : result.rule.never_suggest
+          ? `Marked ${result.rule.title ?? result.rule.isbn13} as never suggest.`
+          : result.rule.min_stock !== null
+            ? `Saved rule for ${result.rule.title ?? result.rule.isbn13}: always keep at least ${result.rule.min_stock}.`
+            : `Saved supplier for ${result.rule.title ?? result.rule.isbn13}.`;
+      return done(result, next, notice);
     },
   },
 

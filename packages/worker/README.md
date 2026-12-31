@@ -160,6 +160,7 @@ The admin pages and the JSON API under `/api` run the same actions. The API take
 | Overview and queue of work for a person | `GET /api/edi/overview` |
 | Suppliers | `/api/edi/partners`, `/api/edi/directory`; `POST /api/edi/partners/:id/{confirm-san,activate,pause,poll}` |
 | Orders | `/api/edi/orders`; `POST /api/edi/orders/freeze` turns drafts into an 850 file |
+| Friday Reorder | `GET /api/edi/reorder`; `POST /api/edi/reorder/runs`; `POST /api/edi/reorder/runs/:id/{lines,drafts}`; `GET/POST /api/edi/reorder/rules` |
 | Entering orders | `GET /api/edi/lookup/:isbn`; `POST /api/edi/orders/preview` with `{text, currency?}` reads a pasted list and writes nothing |
 | Sending | `/api/edi/outbound`; `POST /api/edi/outbound/:id/{release,cancel,retry,delivered,resolve}`; `POST /api/edi/flush` |
 | Receiving files | `POST /api/edi/inbound?filename=` with the raw file; `GET /api/edi/inbound` |

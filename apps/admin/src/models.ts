@@ -97,6 +97,8 @@ export interface Partner {
   auto_997: boolean;
   /** Null checks the mailbox only when someone asks. */
   poll_minutes: number | null;
+  /** Optional minimum order amount in CAD cents, shown on Friday Reorder. */
+  min_order_cents?: number | null;
   status: PartnerStatus;
   /** When the owner confirmed the SAN with the distributor. Required before production. */
   san_confirmed_at: string | null;
@@ -679,6 +681,141 @@ export interface TaxReviewItem {
   tax_class: string;
   publication_date: string | null;
   on_hand: number | null;
+}
+
+// --- Friday Reorder ----------------------------------------------------------------------------
+
+export interface ReorderSettings {
+  lookback_weeks: number;
+  cover_weeks: number;
+}
+
+export type ReorderFlagKind =
+  | "stock_never_counted"
+  | "negative_stock"
+  | "bulk_sale"
+  | "partial_stock"
+  | "added_recently"
+  | "in_draft_order"
+  | "no_price";
+
+export interface ReorderFlag {
+  kind: ReorderFlagKind;
+  message: string;
+}
+
+export interface ReorderTitleRule {
+  isbn13: string;
+  title: string | null;
+  never_suggest: boolean;
+  min_stock: number | null;
+  partner_id: string | null;
+  partner_name: string | null;
+  updated_at: string;
+  updated_by_id: string | null;
+  updated_by_name: string | null;
+}
+
+export type ReorderSupplierWarningKind = "bill_problem" | "late_delivery" | "cancelled_copies";
+
+export interface ReorderSupplierWarning {
+  kind: ReorderSupplierWarningKind;
+  label: string;
+  detail: string;
+  href: string;
+}
+
+export interface ReorderLine {
+  isbn13: string;
+  title: string;
+  publisher: string | null;
+  partner_id: string | null;
+  partner_source: "title_rule" | "last_ordered" | "none";
+  gross_sold: number;
+  returned: number;
+  net_sold: number;
+  on_hand: number | null;
+  held: number;
+  free_to_sell: number;
+  on_order: number;
+  min_stock: number | null;
+  min_stock_by: string | null;
+  suggested_qty: number;
+  order_qty: number;
+  skipped: boolean;
+  unit_cost_cents: number | null;
+  list_price_cents: number | null;
+  draft_price_basis: "NT" | "SR" | null;
+  draft_price_cents: number | null;
+  reason: string;
+  flags: ReorderFlag[];
+  draft_order_id: string | null;
+}
+
+export interface ReorderDraftLink {
+  partner_id: string;
+  order_id: string;
+  po_number: string | null;
+  status: OrderStatus | "deleted";
+  created_at: string;
+}
+
+export interface ReorderSupplierGroup {
+  partner: Pick<Partner, "id" | "name" | "environment" | "status" | "min_order_cents">;
+  lines: ReorderLine[];
+  active_title_count: number;
+  skipped_title_count: number;
+  total_copies: number;
+  known_cost_cents: number;
+  unknown_cost_count: number;
+  missing_price_count: number;
+  warnings: ReorderSupplierWarning[];
+  draft: ReorderDraftLink | null;
+}
+
+export interface ReorderRunSummary extends Stamp {
+  id: string;
+  lookback_weeks: number;
+  cover_weeks: number;
+  as_of_date: string;
+  window_start_date: string;
+  status: "open" | "drafted" | "closed";
+  title_count: number;
+  draft_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReorderRun extends Stamp {
+  /** Null when computed as a read-only preview before any run is saved. */
+  id: string | null;
+  lookback_weeks: number;
+  cover_weeks: number;
+  as_of_date: string;
+  window_start_date: string;
+  history_start_date: string | null;
+  history_days: number;
+  sales_count: number;
+  non_isbn_sold_count: number;
+  status: "preview" | "open" | "drafted" | "closed";
+  created_at: string;
+  updated_at: string;
+  suppliers: ReorderSupplierGroup[];
+  unassigned: ReorderLine[];
+  total_active_titles: number;
+  total_skipped_titles: number;
+  total_copies: number;
+  known_cost_cents: number;
+  unknown_cost_count: number;
+}
+
+export interface ReorderView {
+  settings: ReorderSettings;
+  today: string;
+  run: ReorderRun;
+  partners: Pick<Partner, "id" | "name" | "environment" | "status" | "min_order_cents">[];
+  rules: ReorderTitleRule[];
+  recent_runs: ReorderRunSummary[];
 }
 
 // --- Setup wizard ------------------------------------------------------------------------------
