@@ -15,8 +15,10 @@ import { assertOutbound, payloadBytes } from "./outbound.ts";
 import type {
   VirtualPartnerFaultInjection, VirtualPartnerFaultName, VirtualPartnerRunRecord,
 } from "./run-record.ts";
-import type {
-  EdiPutInput, EdiPutResult, EdiSettleInput, EdiTransport, EdiTransportCapabilities, EdiTransportObject,
+import { SEND_STOPPED } from "./sftp.ts";
+import {
+  type EdiPutInput, type EdiPutResult, type EdiSettleInput, type EdiTransport, type EdiTransportCapabilities, type EdiTransportObject,
+  NotSentError,
 } from "./types.ts";
 
 /** Read-only inspection view of every object the simulator has seen (pending, settled, outbound). */
@@ -322,6 +324,8 @@ export class VirtualPartnerTransport implements EdiTransport {
     if (group.transactions.some((transaction) => transaction.st01 !== documentType)) {
       throw new Error("A functional group cannot mix transaction types.");
     }
+    // Asked once: nothing below waits, so the answer cannot change before the file is stored.
+    if (input.mayGo?.() === false) throw new NotSentError(SEND_STOPPED);
 
     let outbound: StoredRecord;
     if (documentType === "850") {
