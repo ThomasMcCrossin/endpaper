@@ -19,6 +19,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./catalogue": "./src/catalogue.ts",
+    "./refund": "./src/refund.ts",
     "./sale": "./src/sale.ts",
     "./scan": "./src/scan.ts"
   },

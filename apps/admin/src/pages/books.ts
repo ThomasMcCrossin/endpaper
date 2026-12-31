@@ -49,8 +49,8 @@ function summary(day: JournalDay, date: string): SafeHtml {
   const { batch, collected_orders: collected } = day;
   const one = collected.count === 1;
   return html`<p>${day.status === "filed" ? mark("ok", `Filed, revision ${day.revision}`) : mark("wait", "Draft (not filed)")} ${formatDate(date)}</p>
-${day.changed_since_filed ? html`<p class="banner">Sales or store settings changed after this day was filed. What is filed has not changed. Filing again adds a corrected revision.${day.status === "filed" ? html` <a href="${url`/admin/books?date=${date}&draft=1`}">See the day as it is now and file it</a>` : ""}</p>` : ""}
-${day.provisional ? html`<p>This day is not over yet, so more sales may come.</p>` : ""}
+${day.changed_since_filed ? html`<p class="banner">Sales, refunds or store settings changed after this day was filed. What is filed has not changed. Filing again adds a corrected revision.${day.status === "filed" ? html` <a href="${url`/admin/books?date=${date}&draft=1`}">See the day as it is now and file it</a>` : ""}</p>` : ""}
+${day.provisional ? html`<p>This day is not over yet, so more sales or refunds may come.</p>` : ""}
 ${collected.count > 0 ? html`<p>${plural(collected.count, "online order")} (${money(collected.total_cents)}) ${one ? "was" : "were"} collected this day. ${
     one ? "It is paid at the till, so it is already in the till sales. Check that it was rung up." : "They are paid at the till, so they are already in the till sales. Check that they were rung up."
   }</p>` : ""}
@@ -90,7 +90,7 @@ function filingForm(day: JournalDay, date: string, commandId: string, form: Form
   const correction = day.revisions.length > 0;
   return section(correction ? "File a corrected revision" : "File this day", formBlock(form, "/admin/books/journal/file", [
     html`<input type="hidden" name="date" value="${date}"><input type="hidden" name="command_id" value="${commandId}"><input type="hidden" name="draft_sha256" value="${day.batch.payload_sha256}">
-<p>Filing saves the entry above. A filed revision never changes. If sales arrive later, file again to add a corrected one.</p>`,
+<p>Filing saves the entry above. A filed revision never changes. If sales or refunds arrive later, file again to add a corrected one.</p>`,
     textField(form, "reason", "Reason", correction ? {} : { value: "End of day" }),
     day.provisional
       ? checkbox("confirm_provisional", "The day is not over. File it anyway.", form.values.confirm_provisional === "true", "true", html` id="${fieldId("confirm_provisional")}"`)
@@ -140,7 +140,7 @@ export function booksPage(shell: Shell, view: BooksView, ids: { command_id: stri
   // With no filing form on screen, its errors still have to be said somewhere.
   const stray = canFile ? [] : [errors.filing.message, ...Object.values(errors.filing.errors)].filter(Boolean);
   return layout(shell, "Books", [
-    pageHead("Books", "A day's till sales as one balanced entry for BorealBooks."),
+    pageHead("Books", "A day's till sales and refunds as one balanced entry for BorealBooks."),
     stray.length ? html`<div class="error-summary" role="alert">${stray.map((text) => html`<p>${text}</p>`)}</div>` : "",
     html`<form method="get" action="/admin/books" class="form">${textField(emptyForm(), "date", "Day", { type: "date", value: date })}<p class="actions"><button>Show day</button></p></form>`,
     day === null

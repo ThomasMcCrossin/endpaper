@@ -59,6 +59,24 @@ describe("tenant database migrations", () => {
     migrate(sql);
     expect(importedAt(sql)).toBe("\"2026-12-05\"");
   });
+
+  it("upgrade from V7 to V8, keeping sales and indexing receipt and refund lookups", () => {
+    const sql = databaseAt(7);
+    sql.run(
+      `INSERT INTO sales (
+        command_id, register_id, receipt_number, sold_at, business_date,
+        tax_cents, total_cents, body, received_at, actor_id, actor_name, flag
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      "sale-v7", "TILL-1", "TILL-1-42", "2026-12-20T18:00:00.000Z", "2026-12-20",
+      100, 2100, "{}", "2026-12-20T18:00:01.000Z", "staff_1", "Casey", null,
+    );
+    migrate(sql);
+    expect(sql.get("SELECT version FROM schema_version WHERE id = 1")).toEqual({ version: MIGRATIONS.length });
+    expect(sql.all("SELECT command_id, receipt_number, total_cents FROM sales WHERE receipt_number = ?", "TILL-1-42"))
+      .toEqual([{ command_id: "sale-v7", receipt_number: "TILL-1-42", total_cents: 2100 }]);
+    expect(sql.all("SELECT command_id FROM refunds WHERE sale_id = ?", "sale-v7")).toEqual([]);
+    expect(sql.all("SELECT command_id FROM refunds WHERE business_date = ?", "2026-12-20")).toEqual([]);
+  });
 });
 
 describe("tenant storage", () => {

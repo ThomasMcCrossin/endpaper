@@ -13,7 +13,7 @@ npm run build --workspace @endpaper/pos   # writes packages/pos/dist/
 
 ## Server contract
 
-The server must implement two endpoints. [`@endpaper/worker`](../worker/README.md#till) does; `test/support/receiver.ts` is a small reference for the second.
+The server must implement four endpoints. [`@endpaper/worker`](../worker/README.md#till) does; `test/support/receiver.ts` is a small reference for `POST /api/pos/sales`.
 
 ### `GET /api/pos/catalogue`
 
@@ -54,6 +54,21 @@ Headers: `Content-Type: application/json`, `Idempotency-Key: <sale_id>`. The bod
 - `408`, `425`, `429`, other `409`, `5xx`: retried with backoff. `Retry-After` is honoured.
 - Any other `4xx`: the sale is parked for a person, with `message` shown. Later sales still go.
 
+### `GET /api/pos/sales/lookup?receipt_number=…`
+
+Returns the stored sale matching `receipt_number`, every prior refund against it, and what copies, amounts and per-card balances remain refundable. Answers `404` when no sale matches, or `409` (`ambiguous_receipt`) with candidate `sale_id`s when two registers issued the same receipt number (retry with `&sale_id=…`).
+
+### `POST /api/pos/refunds`
+
+Headers: `Content-Type: application/json`, `Idempotency-Key: <refund_id>`. The body is one `endpaper.pos_refund_request/1` document (`RefundRequest` in `src/refund.ts`). Refunds are **online only** and are never queued in IndexedDB: the server must check what was already refunded on the sale before recording another refund.
+
+- Returning copies in pieces uses the original sale's discounted amounts and tax rules (`computeReturnTax`) so successive partial refunds add up to the exact sale total.
+- 5-cent cash rounding applies only to the non-card remainder when cash is refunded.
+- Card refunds record the terminal approval code and can never exceed what that card paid on the original sale.
+- Card money goes back to the card: across all refunds, cash cannot exceed the sale's cash part (`cash_part_cents`, the total less what cards paid), in exact cents before rounding. A signed-in manager or owner can give more, and the refund records `card_money_as_cash_cents`; anyone else gets `409 cash_needs_manager`. A till can warn before using the card terminal with `cardMoneyAsCash(saleCash(refundable), cents_to_be_paid_in_cash)`, and passes `manager` to `buildRefundRequest` when one is signed in. The server decides from the sign-in.
+- Each line records `restock_quantity` (`0..quantity`); un-restocked copies are damaged and stay off the shelf.
+- Replaying the same `Idempotency-Key` with the same body answers `200 {"refund_id": "...", "status": "already_accepted", "refund": ...}`; a different body answers `409 idempotency_conflict`; exceeding remaining copies or card limits answers `409`.
+
 ## How sales are kept
 
 - A sale, its outbox entry, its receipt number and the cleared cart are written in one IndexedDB transaction. The screen says saved only after it commits.
@@ -82,7 +97,8 @@ A new version waits. The Update button appears when the cart is empty. If every 
 
 ## Not built
 
-- Returns, refunds, voids of completed sales
+- Till screen UI for refunds (rules, receipt model, online client and server contract are in `src/refund.ts`)
+- Refunds without a receipt, refunds to store credit, or separate sale voids (a mistaken sale is undone by refunding all of it)
 - Gift cards, store credit, deposits, special orders
 - Customer accounts, tax-exempt customers, sales to another province
 - Stock levels

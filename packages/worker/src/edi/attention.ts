@@ -122,9 +122,13 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
     kind: "sale_flagged", ...flagged(row.flag, `receipt ${row.receipt_number} of ${row.business_date}`),
     ref_id: row.command_id, partner_name: null, since: row.received_at,
   }));
-  take(lateDays(ctx), ({ date, since }) => ({
-    kind: "books_changed", title: `More sales arrived for ${date} after it was filed`,
-    detail: "As when a till was offline. The filed journal is short by them, so check the day and file it again.",
+  take(lateDays(ctx), ({ date, since, sales, refunds }) => ({
+    kind: "books_changed",
+    title: !refunds ? `More sales arrived for ${date} after it was filed`
+      : sales ? `More sales and refunds arrived for ${date} after it was filed`
+      : `Refunds were recorded for ${date} after it was filed`,
+    detail: !refunds ? "As when a till was offline. The filed journal is short by them, so check the day and file it again."
+      : "The filed journal does not include them, so check the day and file it again.",
     ref_id: date, partner_name: null, since,
   }));
   // Those three statuses share a partial index, which SQLite uses only when its whole condition is repeated.

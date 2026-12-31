@@ -4,6 +4,7 @@ import {
   buildPostingBatch, canadianTaxDrafts, IsoDate, type PostingBatch, type PostingDraft,
 } from "@endpaper/contracts";
 import { computeCartTax, type Province, type TaxClass, type TaxComponentAmount, taxRuleFor } from "@endpaper/domain";
+import type { RefundDocument } from "@endpaper/pos/refund";
 import type { SaleDocument } from "@endpaper/pos/sale";
 import type { TenantContext } from "../context.ts";
 import { readSetting } from "../db/store.ts";
@@ -16,6 +17,7 @@ import { localDate } from "../setup/tax-preview.ts";
 export interface Journal {
   batch: PostingBatch;
   sale_count: number;
+  refund_count: number;
   collected_orders: { count: number; total_cents: number };
 }
 
@@ -25,6 +27,9 @@ type Component = TaxComponentAmount & { tax_class: JournalTaxClass; rule: string
 const REVENUE_MEMOS: Record<TaxClass, string> = {
   book: "Sales of books", standard: "Sales of other goods", zero: "Zero-rated sales", exempt: "Tax-exempt sales",
 };
+const REFUND_REVENUE_MEMOS: Record<TaxClass, string> = {
+  book: "Refunds of books", standard: "Refunds of other goods", zero: "Refunds of zero-rated sales", exempt: "Refunds of tax-exempt sales",
+};
 
 export function requireDate(date: string): void {
   if (!IsoDate.safeParse(date).success) throw invalid("date", "Enter the date as YYYY-MM-DD.");
@@ -32,7 +37,7 @@ export function requireDate(date: string): void {
 
 const timezoneOf = (ctx: TenantContext): string | null => readSetting<StoreProfile>(ctx.sql, "setup.profile")?.timezone ?? null;
 
-/** The day is the store's today, so more sales may come. */
+/** The day is the store's today, so more sales or refunds may come. */
 export function isProvisional(ctx: TenantContext, date: string): boolean {
   const timezone = timezoneOf(ctx);
   return timezone !== null && date === localDate(ctx.now(), timezone);
@@ -91,7 +96,7 @@ function saleTax(sale: SaleDocument): Component[] {
     { ...component, tax_class: "mixed", rule: `${sale.store.province}@${component.rate_tenths_bp / 1000}%` }));
 }
 
-function drafts(sales: readonly SaleDocument[]): PostingDraft[] {
+function drafts(sales: readonly SaleDocument[], refunds: readonly RefundDocument[]): PostingDraft[] {
   let cash = 0, card = 0, rounding = 0;
   const revenue = new Map<TaxClass, number>();
   const taxes = new Map<string, Component>();
@@ -104,6 +109,18 @@ function drafts(sales: readonly SaleDocument[]): PostingDraft[] {
     rounding += sale.totals.cash_rounding_cents;
     for (const line of sale.lines) revenue.set(line.tax_class, (revenue.get(line.tax_class) ?? 0) + line.net_cents);
     for (const c of saleTax(sale)) addInto(taxes, `${c.tax_class}|${c.kind}|${c.jurisdiction}|${c.rule}`, c);
+  }
+  let refundCash = 0, refundCard = 0, refundRounding = 0;
+  const refundRevenue = new Map<TaxClass, number>();
+  const refundTaxes = new Map<string, Component>();
+  for (const refund of refunds) {
+    for (const tender of refund.tenders) {
+      if (tender.kind === "cash") refundCash += tender.amount_cents;
+      else refundCard += tender.amount_cents;
+    }
+    refundRounding += refund.totals.cash_rounding_cents;
+    for (const line of refund.lines) refundRevenue.set(line.tax_class, (refundRevenue.get(line.tax_class) ?? 0) + line.net_cents);
+    for (const c of refund.totals.tax_breakdown) addInto(refundTaxes, `${c.tax_class}|${c.kind}|${c.jurisdiction}|${c.rule}`, c);
   }
   const all: PostingDraft[] = [
     { id: "sales:cash", role: "till_cash", side: "debit", cents: cash, memo: "Cash taken at the till, after change" },
@@ -118,6 +135,18 @@ function drafts(sales: readonly SaleDocument[]): PostingDraft[] {
         gross_cents: c.gross_cents, rebate_cents: c.rebate_cents, collected_cents: c.collected_cents,
       }],
     })),
+    { id: "refunds:cash", role: "till_cash", side: "credit", cents: refundCash, memo: "Cash refunded at the till" },
+    { id: "refunds:card", role: "processor_clearing", side: "credit", cents: refundCard, memo: "Card refunds issued at the till" },
+    { id: "refunds:rounding", role: "rounding", side: "debit", cents: refundRounding, memo: "Cash rounding on refunds" },
+    ...[...refundRevenue].map(([tax_class, cents]): PostingDraft => (
+      { id: `refunds:revenue:${tax_class}`, role: "revenue", side: "debit", cents, category: tax_class, memo: REFUND_REVENUE_MEMOS[tax_class] })),
+    ...[...refundTaxes.values()].flatMap((c) => canadianTaxDrafts({
+      id_prefix: "refunds", side: "credit", tax_class: c.tax_class,
+      components: [{
+        tax_kind: c.kind, jurisdiction: c.jurisdiction, rule: c.rule, base_cents: -c.base_cents,
+        gross_cents: -c.gross_cents, rebate_cents: -c.rebate_cents, collected_cents: -c.collected_cents,
+      }],
+    })),
   ];
   return all.sort((a, b) => (a.id < b.id ? -1 : 1));
 }
@@ -126,6 +155,8 @@ export async function buildJournal(ctx: TenantContext, date: string, final: bool
   const { source_tenant, legal_entity_ref, timezone } = setup(ctx, date);
   const sales = ctx.sql.all<{ body: string }>("SELECT body FROM sales WHERE business_date = ?", date)
     .map((row) => JSON.parse(row.body) as SaleDocument);
+  const refunds = ctx.sql.all<{ body: string }>("SELECT body FROM refunds WHERE business_date = ?", date)
+    .map((row) => JSON.parse(row.body) as RefundDocument);
   // Online orders take no payment and are rung up at the till when collected, so they are counted here
   // for the owner to see but left out of the journal, which would otherwise hold them twice.
   const collected = ctx.sql.get<{ count: number; total_cents: number }>(
@@ -133,9 +164,9 @@ export async function buildJournal(ctx: TenantContext, date: string, final: bool
        FROM shop_orders INDEXED BY shop_orders_collected WHERE status = 'collected' AND closed_at >= ? AND closed_at < ?`,
     localInstant(date, 0, timezone).toISOString(), localInstant(nextDate(date), 0, timezone).toISOString(),
   )!;
-  const batch = await buildPostingBatch(drafts(sales), {
+  const batch = await buildPostingBatch(drafts(sales, refunds), {
     system: "endpaper", kind: "daily_journal", tenant: source_tenant, legal_entity_ref, business_date: date, timezone, final,
   });
   if (!batch.totals.balanced) throw new Error(`The journal for ${date} does not balance: ${batch.totals.difference}.`);
-  return { batch, sale_count: sales.length, collected_orders: collected };
+  return { batch, sale_count: sales.length, refund_count: refunds.length, collected_orders: collected };
 }

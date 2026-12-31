@@ -27,6 +27,7 @@ import { AppError, conflict, MethodError, notFound } from "../errors.ts";
 import { errorJson, formTree, formValues, json, matchPath, MAX_FORM_BYTES, MAX_RESTORE_FORM_BYTES, MAX_UPLOAD_BYTES, page, type Params, readBody, readChunks, readForm, readJson, seeOther } from "../http.ts";
 import { posApp } from "../pos-app.ts";
 import { posCatalogue } from "../pos/catalogue.ts";
+import { getRefund, listRefunds, lookupSaleForRefund, recordRefund } from "../pos/refunds.ts";
 import { getOpenOrder, getReceipt, listOpenOrders, listReceipts, stockImportedSince } from "../receiving.ts";
 import { listSales, recordSale } from "../pos/sales.ts";
 import { getSetup } from "../setup/steps.ts";
@@ -121,6 +122,14 @@ const READS: readonly Row<Reader>[] = [
   ["/receiving/receipts/:id", (ctx, { id }) => getReceipt(ctx, id!), "associate"],
   ["/pos/catalogue", (ctx) => posCatalogue(ctx), "associate"],
   ["/pos/sales", (ctx, _params, url) => listSales(ctx, paging(url)), "manager"],
+  ["/pos/sales/lookup", (ctx, _params, url) => {
+    const found = lookupSaleForRefund(ctx, { receipt_number: url.searchParams.get("receipt_number"), sale_id: url.searchParams.get("sale_id") });
+    return found.kind === "found"
+      ? found.lookup
+      : json({ error: "ambiguous_receipt", message: "More than one sale has that receipt number. Choose the sale to refund.", sales: found.sales }, 409);
+  }, "associate"],
+  ["/pos/refunds", (ctx, _params, url) => listRefunds(ctx, { sale_id: url.searchParams.get("sale_id") || undefined, ...paging(url) }), "manager"],
+  ["/pos/refunds/:id", (ctx, { id }) => getRefund(ctx, id!), "associate"],
   ["/catalogue/review", (ctx, _params, url) => listNeedsReview(ctx, paging(url)), "manager"],
   ["/shop/orders", (ctx, _params, url) => listShopOrders(ctx, shopFilter(url)), "associate"],
   // The owner alone, like every row that names no role.
@@ -268,7 +277,7 @@ function checkMethod(request: Request, read: Match, write: Match, what: string):
   if (!methods.includes(request.method)) throw new MethodError(methods);
 }
 const only = (request: Request, ...methods: string[]): void => { if (!methods.includes(request.method)) throw new MethodError(methods); };
-const API_UPLOADS = ["/edi/inbound", "/pos/sales", "/admin/backup/restore", "/import/preview"];
+const API_UPLOADS = ["/edi/inbound", "/pos/sales", "/pos/refunds", "/admin/backup/restore", "/import/preview"];
 
 async function api(ctx: TenantContext, request: Request, url: URL): Promise<Response> {
   const path = url.pathname.slice("/api".length);
@@ -285,6 +294,10 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
   }
   if (path === "/pos/sales") {
     const { status, body } = await recordSale(ctx, request.headers.get("idempotency-key"), await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES)));
+    return json(body, status);
+  }
+  if (path === "/pos/refunds") {
+    const { status, body } = await recordRefund(ctx, request.headers.get("idempotency-key"), await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES)));
     return json(body, status);
   }
   if (path === "/admin/backup/restore") {

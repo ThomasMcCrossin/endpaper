@@ -251,7 +251,24 @@ const V7 = [
     ON CONFLICT (key) DO NOTHING`,
 ];
 
-export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7];
+const V8 = [
+  // Look up a stored sale by its printed receipt number to start a refund.
+  `CREATE INDEX sales_receipt ON sales (receipt_number)`,
+  // One row per refund, keyed by the till's idempotency key (`command_id`). `request_body` is the request
+  // for replay comparison; `body` is the stored RefundDocument JSON.
+  `CREATE TABLE refunds (
+    command_id TEXT PRIMARY KEY, refund_number TEXT NOT NULL UNIQUE, sale_id TEXT NOT NULL, receipt_number TEXT NOT NULL,
+    refunded_at TEXT NOT NULL, business_date TEXT NOT NULL, tax_cents INTEGER NOT NULL, total_cents INTEGER NOT NULL,
+    reason TEXT NOT NULL, request_body TEXT NOT NULL, body TEXT NOT NULL, received_at TEXT NOT NULL,
+    actor_id TEXT, actor_name TEXT
+  )`,
+  // All refunds against one sale, for computing what is still refundable.
+  `CREATE INDEX refunds_sale ON refunds (sale_id)`,
+  // One day's refunds, for its journal and filing.
+  `CREATE INDEX refunds_day ON refunds (business_date, received_at)`,
+];
+
+export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8];
 
 export function migrate(sql: Sql): void {
   sql.run("CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");

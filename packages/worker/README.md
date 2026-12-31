@@ -85,8 +85,8 @@ The owner adds people under **Staff** in the admin. Each gets a personal sign-in
 
 | Role | May |
 |---|---|
-| `associate` | Read orders, files, deliveries and supplier settings, never passwords; write draft orders; count deliveries and read past counts; use the till; close online orders; stop all sending |
-| `manager` | Also prepare, release, retry and cancel files, start sending again, deal with held files and receipts owed, settle tax classes, cancel delivery counts, list till sales |
+| `associate` | Read orders, files, deliveries and supplier settings, never passwords; write draft orders; count deliveries and read past counts; use the till (sales, receipt lookup, refunds); close online orders; stop all sending |
+| `manager` | Also prepare, release, retry and cancel files, start sending again, deal with held files and receipts owed, settle tax classes, cancel delivery counts, list till sales and refunds |
 | `owner` | Also staff, adding and changing suppliers, setup, imports, bookkeeping, backups, and releasing the hold after a restore |
 
 A request beyond someone's role answers 403. A route that names no role is the owner's alone. The key from the operator API always works as an owner, and issuing a new one signs everyone out.
@@ -100,7 +100,7 @@ A request beyond someone's role answers 403. A route that names no role is the o
 
 A role change or deactivation applies to the person's next request. People are deactivated, never deleted.
 
-Every purchase order, delivery count and till sale stores `actor_id` and `actor_name`: who made it, with their name at the time. They are returned with orders and count receipts, and by `GET /api/pos/sales`. They are null on records from before staff sign-in. A till sale carries whoever was signed in when it reached the server, so on a shared till that was offline this can be someone other than the cashier.
+Every purchase order, delivery count, till sale and refund stores `actor_id` and `actor_name`: who made it, with their name at the time. They are returned with orders, count receipts, `GET /api/pos/sales`, and refunds. They are null on records from before staff sign-in. A till sale carries whoever was signed in when it reached the server, so on a shared till that was offline this can be someone other than the cashier.
 
 ## Backups
 
@@ -117,7 +117,7 @@ curl "https://books.example.com/api/admin/backup/restore?confirm=Northern%20Leaf
 - A backup says which store its records are from. For another store's, as when a lost store is set up again under a new one, `confirm` must be `<store name> from another store`; the name alone is refused with 409 `other_store`. A backup from before this was recorded needs `<store name> from this store` or `<store name> from another store`, or is refused with 409 `store_unknown`. After another store's backup is restored, the records count as that store's, so its later backups need only the name.
 - The file is checked before anything changes, and it is all restored or none of it is. A backup from an older version is brought up to date; one from a newer version is refused.
 - All sending stops in the same step. See [After restoring a backup](#after-restoring-a-backup).
-- Current sign-in keys, control numbers, used PO numbers, the last online order number and, for this store's own backup, [filed journals](#books) are kept. An order sent since the backup comes back as sent, without its file. Where that is not certain, it comes back as a draft that will not go out until you have asked the supplier and given it a new PO number. So are stored passwords and API keys, except where the backup changes the server or service they are for; enter those again. People found only in the backup come back deactivated, so an old backup never restores access that was taken away.
+- Current sign-in keys, control numbers, used PO numbers, the last online order number, the last refund number and, for this store's own backup, [filed journals](#books) are kept. Note that restoring an older backup replaces sales and refunds recorded after that backup was taken, so copies refunded after the backup become refundable again unless re-checked; the refund counter still moves forward so no `R-N` number is repeated. An order sent since the backup comes back as sent, without its file. Where that is not certain, it comes back as a draft that will not go out until you have asked the supplier and given it a new PO number. So are stored passwords and API keys, except where the backup changes the server or service they are for; enter those again. People found only in the backup come back deactivated, so an old backup never restores access that was taken away.
 - In a new store, enter supplier passwords and API keys again and issue new staff keys.
 
 To keep copies automatically, subclass the store object and say where they go. A store in use is copied about once a day, and an idle one not at all. Without this, no copies are kept.
@@ -244,6 +244,17 @@ Some items cannot be given a tax class from the file, such as audiobooks. Neithe
 
 The Worker serves the till app at `/pos/`; there is nothing else to host. The page opens without a sign-in, because it holds no store data and must load after a session has expired. When the server asks for one, the till links to `/admin/login?next=till`, which comes back to `/pos/`. The catalogue and the sales waiting to be sent stay on the device.
 
+### Refunds
+
+Refunds are online only and always reference a stored sale. Any signed-in staff member can look up a receipt (`GET /api/pos/sales/lookup?receipt_number=…`), record a refund (`POST /api/pos/refunds` with `Idempotency-Key`), and read a refund by ID or refund number (`GET /api/pos/refunds/:id`). Managers and owners can list refunds (`GET /api/pos/refunds`).
+
+- Each refund gets a monotonic store-wide number (`R-1`, `R-2`, …) that never repeats across a backup restore, and records the original sale's receipt number, who processed it, when, and why.
+- Amounts come from what was actually paid on that sale (with its discount and that day's tax rates, not today's prices or rates). Returning a sale in pieces always adds up to the exact original total.
+- Cash refunds apply 5-cent rounding only to the non-card remainder; card refunds record the terminal approval reference and can never exceed what that card paid on the original sale.
+- Card money goes back to the card. Across all refunds on a sale, cash cannot exceed the part of the sale not paid by card, compared in exact cents before rounding. A signed-in manager or owner can give more, for a lost or cancelled card; the refund then records `card_money_as_cash_cents`. Anyone else gets `409 cash_needs_manager`. The role comes from the sign-in, never from the request.
+- Returned copies go back on the fullest shelf only for `restock_quantity`; damaged copies stay off the shelf. Uncounted items remain uncounted.
+- Validation and insertion run in one SQLite transaction: replaying the same `Idempotency-Key` returns `200 already_accepted`, while two tills racing on the last copy let one succeed (`201`) and return `409` with a clear message to the other. A mistaken sale is undone by refunding all copies.
+
 The app is embedded in `src/pos-app.generated.ts`, which is committed. After changing anything it is built from (`packages/pos`, or what that imports), run `npm run build:till --workspace @endpaper/worker` and commit the result; a test fails until you do. `npm run dev`, `check` and `deploy` run it first.
 
 ## Receiving deliveries
@@ -286,7 +297,7 @@ Categories, events, gift cards, shipping, cover images and opening hours are not
 
 ## Books
 
-With the BorealBooks export turned on in the setup wizard, each day's till sales become one balanced `books.posting_batch/1` journal. The owner checks and files it under **Books** in the admin, and BorealBooks collects it with the owner key, or the key of someone with the owner role.
+With the BorealBooks export turned on in the setup wizard, each day's till sales and refunds become one balanced `books.posting_batch/1` journal. The owner checks and files it under **Books** in the admin, and BorealBooks collects it with the owner key, or the key of someone with the owner role.
 
 | Request | What it does |
 |---|---|
@@ -300,7 +311,8 @@ With the BorealBooks export turned on in the setup wizard, each day's till sales
 | `POST /api/books/webhook` | `{"url", "secret"}` for signed `journal.filed` notices. A blank `url` turns them off. |
 
 - The plain answer is the contract's batch and nothing else, because a reader checks its hash and refuses unknown fields. Its `final` field is true only when filed. The `x-journal-status`, `x-journal-revision` and `x-journal-payload-sha256` headers say the same, and `format=envelope` puts the status in the JSON in words.
-- A filed revision never changes. If a till that was offline sends a sale later, the page says so, as does the overview's list once that day is over, and filing again adds the next revision.
+- A filed revision never changes. If a till that was offline sends a sale later, or a refund is recorded for a day already filed, the page says so, as does the overview's list once that day is over, and filing again adds the next revision.
+- Refunds on a day appear on that day's journal with reversed debit/credit signs for revenue, each tax component, POS rebates, cash, card, and cash rounding.
 - A filed day cannot be filed again under a different store identifier or legal entity, because BorealBooks would count it twice.
 - Repeating a filing with the same `command_id` returns the first answer. Filing before the day is over needs `"confirm_provisional": true`.
 - Lines name what the money is, such as `till_cash` or `tax_component`. BorealBooks decides which accounts they go to.
@@ -324,7 +336,7 @@ The wizard saves the choices. The adapters that take payments and ship parcels a
 
 ## What it costs to run
 
-Durable Objects bill each SQLite row visited. Lists and most shop pages read one page from an index, the list of orders to count also reads each listed order's lines, a shop search visits its matches, the work queue reads only open items, a journal reads one day's sales, and a store with nothing due has no alarm. One with an email service wakes at least once a day. An import preview, an import and a till catalogue download each read the whole catalogue. Answers from an active store carry `x-endpaper-rows-read`; the health check, the operator API, redirects to HTTPS and answers for an unknown, suspended or closed store do not. The tests fail a query that scans a table that grows.
+Durable Objects bill each SQLite row visited. Lists and most shop pages read one page from an index, the list of orders to count also reads each listed order's lines, a shop search visits its matches, the work queue reads only open items, a journal reads one day's sales and refunds, and a store with nothing due has no alarm. One with an email service wakes at least once a day. An import preview, an import and a till catalogue download each read the whole catalogue. Answers from an active store carry `x-endpaper-rows-read`; the health check, the operator API, redirects to HTTPS and answers for an unknown, suspended or closed store do not. The tests fail a query that scans a table that grows.
 
 ## Tests
 
