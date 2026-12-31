@@ -199,6 +199,7 @@ function openOrder(ctx: TenantContext, row: NamedOrderRow): OpenOrder {
     const counted = received.get(isbn13) ?? 0;
     return {
       isbn13, title: on?.description || item?.title || "", ordered: on?.qty ?? 0, acknowledged: at?.acknowledged ?? null,
+      backordered: at?.backordered ?? 0, cancelled: at?.cancelled ?? 0, substituted: at?.substituted ?? 0,
       expected: hasNotice ? at?.shipped ?? 0 : null, received: counted,
       outstanding: on ? Math.max(0, on.qty - counted - (at?.cancelled ?? 0) - (at?.substituted ?? 0)) : 0,
       in_catalogue: found.length > 0, price_cents: item?.price_cents ?? (found.length ? null : listPrice(row, on)),

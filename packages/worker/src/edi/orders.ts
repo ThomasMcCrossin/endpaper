@@ -248,11 +248,15 @@ export function getOrder(ctx: TenantContext, id: string): OrderDetail {
   const row = ctx.sql.get<NamedOrderRow>(`${NAMED} WHERE id = ?`, id);
   if (!row) throw notFound("The purchase order");
   const progress = lineProgress(ctx, id), received = receivedCopies(ctx, id);
-  const documents = ctx.sql.all<{ transaction_id: string; file_id: string; st01: string; reference: string; status: TransactionStatus; received_at: string }>(
-    `SELECT t.id AS transaction_id, t.file_id, t.st01, t.reference, t.status, t.received_at
-     FROM transaction_orders o CROSS JOIN transactions t ON t.id = o.transaction_id WHERE o.order_id = ? ORDER BY o.transaction_id`,
+  const documents: OrderDocument[] = ctx.sql.all<{
+    transaction_id: string; file_id: string; st01: string; reference: string; status: TransactionStatus; received_at: string; has_shipment: number;
+  }>(
+    `SELECT t.id AS transaction_id, t.file_id, t.st01, t.reference, t.status, t.received_at,
+       (s.transaction_id IS NOT NULL) AS has_shipment
+     FROM transaction_orders o CROSS JOIN transactions t ON t.id = o.transaction_id
+     LEFT JOIN shipments s ON s.transaction_id = t.id WHERE o.order_id = ? ORDER BY o.transaction_id`,
     id,
-  ) satisfies OrderDocument[];
+  ).map(({ has_shipment, ...doc }) => ({ ...doc, ...(doc.st01 === "856" ? { has_shipment: has_shipment === 1 } : {}) }));
   return {
     ...summary(row, mayHaveBeenSent(ctx)),
     backorder: row.backorder, promo_code: row.promo_code, cancel_after: row.cancel_after,

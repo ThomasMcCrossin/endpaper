@@ -241,7 +241,7 @@ pre.raw { overflow: auto; max-block-size: 24rem; background: var(--sheet); borde
 }
 @media (max-width: 60rem), (pointer: coarse) {
   .rail a { min-block-size: 44px; align-items: center; }
-  .steps li a { display: inline-flex; align-items: center; min-block-size: 44px; }
+  .steps li a { display: inline-flex; align-items: center; gap: 0.35rem; min-block-size: 44px; }
   button, .button, input:not([type="checkbox"]):not([type="radio"]), select { min-block-size: 44px; }
   .check { min-block-size: 44px; padding-block: 0.6rem; align-items: start; }
   .stop summary, .rawbox summary { padding-block: 0.65rem; min-block-size: 44px; }

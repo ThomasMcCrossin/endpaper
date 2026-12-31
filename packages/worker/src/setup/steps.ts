@@ -10,7 +10,7 @@ import { isValidSan } from "@endpaper/edi";
 import { z } from "zod";
 import { type TenantContext, nowIso } from "../context.ts";
 import { deleteSetting, readSetting, writeSetting } from "../db/store.ts";
-import { directory, findPartnerByMailbox, invalid, listPartners, parseInput, type PreparedPartner, preparePartner } from "../edi/partners.ts";
+import { activatePartner, directory, findPartnerByMailbox, getPartner, invalid, listPartners, parseInput, type PreparedPartner, preparePartner } from "../edi/partners.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { deleteCredential, hasCredential, readCredential, sealCredential } from "../vault.ts";
 import {
@@ -317,7 +317,11 @@ async function saveSuppliers(ctx: TenantContext, input: unknown): Promise<void> 
     // Sending the same form twice adds nothing.
     if (existing && existing.san === partner.san && existing.distributor_id === partner.distributor_id
       && (partner.distributor_id !== null || existing.name === partner.name)) return;
-    at(index, () => partner.insert());
+    const id = at(index, () => partner.insert());
+    if (partner.environment === "sandbox" && readSetting(ctx.sql, "setup.profile")
+      && getPartner(ctx, id).transport.kind === "virtual") {
+      activatePartner(ctx, id);
+    }
   }));
 }
 

@@ -1,5 +1,5 @@
 import { html, url } from "../html.ts";
-import { byteSize, documentName, when } from "../format.ts";
+import { byteSize, documentName, poLabel, when } from "../format.ts";
 import { type AckObligation, type EdiFileDetail, type EdiFileSummary, type EdiTransactionSummary, type InspectorView, NOT_STORED, type Page } from "../models.ts";
 import { action, canSee, emptyState, facts, layout, mark, pageHead, pager, section, table, type Shell } from "../ui.ts";
 import { fileStatusMark, obligationStatusMark, transactionStatusMark } from "../status.ts";
@@ -37,11 +37,12 @@ export function inboundPage(shell: Shell, page: Page<EdiFileSummary>): string {
 
 function transaction(t: EdiTransactionSummary, manages: boolean) {
   const base = url`/admin/edi/transactions/${t.id}`;
+  const canApply = ["997", "855", "856", "810"].includes(t.st01) && !/arrived damaged|cannot read|Record it by hand/i.test(t.hold_reason ?? "");
   return html`<li class="doc${t.status === "held" ? " flag-warn" : ""}">
 <div class="doc-head"><h3>${documentName(t.st01)} ${t.reference}</h3>${transactionStatusMark(t.status)}</div>
-<p class="muted">ST02 <code>${t.st02}</code>, GS06 <code>${t.gs06}</code>${t.po_numbers.length ? `, for PO ${t.po_numbers.join(", ")}` : ""}</p>
-${t.hold_reason ? html`<p><strong>Held:</strong> ${t.hold_reason}</p>` : ""}${findingList(t.findings)}
-${manages && t.status === "held" ? html`<div class="actions">${action(`${base}/apply`, "Apply this document", { tone: "primary" })}${action(`${base}/dismiss`, "Dismiss this document")}</div>` : ""}</li>`;
+<p class="muted">ST02 <code>${t.st02}</code>, GS06 <code>${t.gs06}</code>${t.po_numbers.length ? `, for ${t.po_numbers.map(poLabel).join(", ")}` : ""}</p>
+${t.hold_reason ? (t.status === "held" ? html`<p><strong>Held:</strong> ${t.hold_reason}</p>` : html`<p class="muted">${t.hold_reason}</p>`) : ""}${findingList(t.findings)}
+${manages && t.status === "held" ? html`<div class="actions">${canApply ? action(`${base}/apply`, "Apply this document", { tone: "primary" }) : ""}${action(`${base}/dismiss`, "Dismiss this document")}</div>` : ""}</li>`;
 }
 
 const RESULT = { A: "Everything accepted", P: "Partly accepted", R: "Rejected" } as const;

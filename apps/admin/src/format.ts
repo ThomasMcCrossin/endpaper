@@ -42,3 +42,8 @@ export const DOCUMENT_NAMES: Record<DocumentType, string> = {
 export const documentName = (code: string): string => `${(DOCUMENT_NAMES as Record<string, string>)[code] ?? "Document"} (${code})`;
 
 export const environmentName = (environment: Environment): string => (environment === "production" ? "Live" : "Practice");
+
+export const poLabel = (po: string): string => {
+  const trimmed = po.trim();
+  return /^PO\b/i.test(trimmed) ? trimmed : `PO ${trimmed}`;
+};

@@ -167,6 +167,8 @@ export interface OrderDocument {
   reference: string;
   status: TransactionStatus;
   received_at: string;
+  /** False for an applied 856 cancellation notice that has no shipment record. */
+  has_shipment?: boolean;
 }
 
 export interface OrderDetail extends OrderSummary {
@@ -286,7 +288,9 @@ export interface EdiFileDetail extends EdiFileSummary {
 
 export interface ReceivingItem {
   isbn13: string | null;
+  title?: string | null;
   po_number: string | null;
+  order_id?: string | null;
   quantity: number | null;
   /** False when the order it names does not list this ISBN. */
   ordered: boolean;
@@ -316,6 +320,7 @@ export interface ShipmentDetail extends Shipment {
 
 export interface Invoice {
   transaction_id: string;
+  file_id?: string;
   partner_id: string;
   partner_name: string;
   environment: Environment;
@@ -323,6 +328,8 @@ export interface Invoice {
   invoice_date: string;
   currency: string | null;
   po_numbers: string[];
+  /** Orders in this store that the invoice names, when known. */
+  orders?: { id: string; po_number: string }[];
   total_cents: number | null;
   /** Declared total less the total worked out from lines, freight and tax. Null when it cannot be. */
   residual_cents: number | null;
@@ -339,6 +346,9 @@ export interface OpenOrderLine {
   /** 0 for a book that a shipping notice or a count names but the order does not. */
   ordered: number;
   acknowledged: number | null;
+  backordered?: number;
+  cancelled?: number;
+  substituted?: number;
   /** Copies the shipping notices (856) list. A hint only: null when no notice has come for this order. */
   expected: number | null;
   /** Copies counted so far. */

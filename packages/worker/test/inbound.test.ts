@@ -320,8 +320,8 @@ describe("live and practice partners", () => {
       const file = partner_id ? await collect(ctx, bytes, partner_id) : await upload(ctx, bytes);
       return getFile(ctx, file.file_id);
     };
-    // A live partner still being set up has been sent nothing, so it cannot be the one answering.
-    expect(await reply("PO-0", "P")).toMatchObject({ status: "processed", partner_id: sandbox.id });
+    // A file marked live is the live side's, even while that side is still being set up.
+    expect(await reply("PO-0", "P")).toMatchObject({ status: "processed", partner_id: production.id });
     confirmSan(ctx, production.id);
     activatePartner(ctx, production.id);
     expect(await reply("PO-1", "P")).toMatchObject({ status: "processed", partner_id: production.id });

@@ -1,8 +1,8 @@
 import { html, raw, url, type SafeHtml } from "../html.ts";
-import { documentName, dollars, environmentName, formatDate, money, plural, when } from "../format.ts";
-import type { ExceptionCode, OrderDetail, OrderLine, OrderSummary, Page, Partner } from "../models.ts";
+import { documentName, dollars, environmentName, formatDate, money, plural, poLabel, when } from "../format.ts";
+import type { Environment, ExceptionCode, OrderDetail, OrderException, OrderLine, OrderSummary, Page, Partner } from "../models.ts";
 import {
-  action, canSee, emptyState, facts, formBlock, layout, linkButton, mark, orderLink, pageHead, pager, section, selectField, table, textArea, textField,
+  action, canSee, emptyState, environmentMark, facts, formBlock, layout, linkButton, mark, orderLink, pageHead, pager, section, selectField, table, textArea, textField,
   type FormState, type Shell,
 } from "../ui.ts";
 import { ORDER_STATUS, orderStatusMark, transactionStatusMark } from "../status.ts";
@@ -116,7 +116,7 @@ export function orderFormPage(shell: Shell, data: { order: OrderDetail | null; p
       textField(form, "order_date", "Order date", { value: order?.order_date ?? "", type: "date" }),
       selectField(form, "currency", "Currency", [["CAD", "Canadian dollars"], ["USD", "US dollars"]], { value: order?.currency ?? "CAD" }),
       html`</div><div class="row">`,
-      selectField(form, "backorder", "If a title is out of stock", [["O", "Backorder it, including titles not yet published (O)"], ["Y", "Backorder it if out of stock (Y)"], ["B", "Backorder new titles only (B)"], ["N", "Do not backorder (N)"]], { value: order?.backorder ?? "O" }),
+      selectField(form, "backorder", "If a title is out of stock", [["O", "Backorder out-of-stock and upcoming titles"], ["Y", "Backorder if out of stock"], ["B", "Backorder upcoming titles only"], ["N", "Do not backorder"]], { value: order?.backorder ?? "O" }),
       textField(form, "promo_code", "Promotion code (optional)", { value: order?.promo_code ?? "" }),
       textField(form, "cancel_after", "Cancel if not shipped by (optional)", { value: order?.cancel_after ?? "", type: "date" }),
       html`</div>`,
@@ -150,10 +150,25 @@ const EXCEPTIONS: Record<ExceptionCode, string> = {
   CURRENCY_MISMATCH: "Wrong currency",
 };
 
-export function orderPage(shell: Shell, order: OrderDetail): string {
+function exceptionLabel(e: OrderException, order: OrderDetail): string {
+  if (e.code === "INVOICED_OVER_SHIPPED") {
+    if (/none have been counted/i.test(e.message)) return "Billed, not counted yet";
+    if (/have been counted/i.test(e.message)) return "Billed more than counted";
+    if (order.lines.some((l) => l.received > 0)) {
+      const line = e.isbn13 ? order.lines.find((l) => l.isbn13 === e.isbn13) : undefined;
+      if (line && line.received === 0) return "Billed, not counted yet";
+      return "Billed more than counted";
+    }
+  }
+  return EXCEPTIONS[e.code];
+}
+
+export function orderPage(shell: Shell, order: OrderDetail, options?: { environment?: Environment }): string {
   const base = url`/admin/edi/orders/${order.id}`;
   const outbound = order.outbound_id ? url`/admin/edi/outbound/${order.outbound_id}` : null;
   const manages = canSee(shell, "manager");
+  const practice = options?.environment === "sandbox";
+  const receivable = !practice && (order.status === "sent" || order.status === "acknowledged" || order.status === "shipping" || order.status === "invoiced");
   const actions = [
     order.status === "draft" ? linkButton(`${base}/edit`, "Edit order") : null,
     manages && order.status === "draft" && !order.may_have_been_sent ? action("/admin/edi/orders/freeze", "Prepare to send", { tone: "primary", hidden: { partner_id: order.partner_id, order_ids: order.id } }) : null,
@@ -161,15 +176,16 @@ export function orderPage(shell: Shell, order: OrderDetail): string {
     manages && order.status === "rejected" ? action(`${base}/reopen`, "Reopen as draft", { tone: "primary" }) : null,
     order.status === "frozen" && outbound ? linkButton(outbound, manages ? "Review and release" : "See the file waiting to go", manages) : null,
     order.status !== "frozen" && outbound ? linkButton(outbound, "See the sent file") : null,
-    order.status !== "draft" && order.status !== "frozen" ? linkButton(url`/admin/receiving/receipts?order_id=${order.id}`, "Counts for this order") : null,
+    receivable ? linkButton(url`/admin/receiving/${order.id}`, "Count delivery", true) : null,
+    !practice && order.status !== "draft" && order.status !== "frozen" ? linkButton(url`/admin/receiving/receipts?order_id=${order.id}`, "Counts for this order") : null,
   ];
   const differs = new Set(order.exceptions.map((e) => e.isbn13).filter(Boolean));
   const short = (n: number) => (n ? html`<strong>${n}</strong>` : html`<span class="muted">0</span>`);
 
   return layout(shell, `Order ${order.po_number}`, [
-    pageHead(`Order ${order.po_number}`, html`${orderStatusMark(order.status)} to ${order.partner_name}`, actions.some(Boolean) ? actions : null),
+    pageHead(`Order ${order.po_number}`, html`${orderStatusMark(order.status)}${options?.environment ? html` ${environmentMark(options.environment)}` : ""} to ${order.partner_name}`, actions.some(Boolean) ? actions : null),
     order.may_have_been_sent ? html`<div class="real"><p><strong>The supplier may already have this order.</strong> They have files from you that the restored backup does not. Sending it again can mean a double order.</p>
-${manages ? html`<p>Ask about PO ${order.po_number}. If they have it, delete this draft.</p>
+${manages ? html`<p>Ask about ${poLabel(order.po_number)}. If they have it, delete this draft.</p>
 <form method="post" action="/admin/edi/orders/freeze"><input type="hidden" name="partner_id" value="${order.partner_id}"><input type="hidden" name="order_ids" value="${order.id}"><label class="check"><input type="checkbox" name="confirm_not_received" value="true" required><span>The supplier told me they did not receive it</span></label><button class="danger">Prepare to send</button></form>` : html`<p>A manager or the owner decides what happens next.</p>`}</div>` : "",
     facts([
       ["Ordered on", formatDate(order.order_date)],
@@ -183,7 +199,7 @@ ${manages ? html`<p>Ask about PO ${order.po_number}. If they have it, delete thi
       ? section(
           `What is different (${order.exceptions.length})`,
           html`<ul class="exceptions">${order.exceptions.map(
-            (e) => html`<li>${mark(e.code === "ORDER_REJECTED" ? "bad" : "warn", EXCEPTIONS[e.code])}<p>${e.message}${e.isbn13 ? html` <code>${e.isbn13}</code>` : ""}</p></li>`,
+            (e) => html`<li>${mark(e.code === "ORDER_REJECTED" ? "bad" : "warn", exceptionLabel(e, order))}<p>${e.message}${e.isbn13 && !e.message.includes(e.isbn13) ? html` <code>${e.isbn13}</code>` : ""}</p></li>`,
           )}</ul>`,
         )
       : "",
@@ -191,7 +207,7 @@ ${manages ? html`<p>Ask about PO ${order.po_number}. If they have it, delete thi
       "Titles",
       table(
         "Order lines",
-        [{ label: "Title" }, { label: "Price", numeric: true }, { label: "Ordered", numeric: true }, { label: "Confirmed", numeric: true }, { label: "Backordered", numeric: true }, { label: "Cancelled", numeric: true }, { label: "Substituted", numeric: true }, { label: "Shipped", numeric: true }, { label: "Billed", numeric: true }],
+        [{ label: "Title" }, { label: "Price", numeric: true }, { label: "Ordered", numeric: true }, { label: "Confirmed", numeric: true }, { label: "Backordered", numeric: true }, { label: "Cancelled", numeric: true }, { label: "Substituted", numeric: true }, { label: "Shipped", numeric: true }, { label: "Counted", numeric: true }, { label: "Billed", numeric: true }],
         order.lines.map((l) => ({
           flag: differs.has(l.isbn13) ? "warn" : undefined,
           cells: [
@@ -203,6 +219,7 @@ ${manages ? html`<p>Ask about PO ${order.po_number}. If they have it, delete thi
             short(l.cancelled),
             short(l.substituted),
             l.shipped,
+            l.received,
             l.invoiced,
           ],
         })),
@@ -212,7 +229,7 @@ ${manages ? html`<p>Ask about PO ${order.po_number}. If they have it, delete thi
       "Paper trail",
       order.documents.length
         ? html`<ol class="timeline">${[...order.documents].sort((a, b) => a.received_at.localeCompare(b.received_at)).map(
-            (d) => html`<li><span class="muted">${when(d.received_at)}</span><a href="${url`/admin/edi/files/${d.file_id}`}">${documentName(d.st01)} ${d.reference}</a>${transactionStatusMark(d.status)}</li>`,
+            (d) => html`<li><span class="muted">${when(d.received_at)}</span><span><a href="${url`/admin/edi/files/${d.file_id}`}">${documentName(d.st01)} ${d.reference}</a>${d.st01 === "856" && d.status === "applied" && d.has_shipment !== false ? html` · <a href="${url`/admin/edi/shipments/${d.transaction_id}`}">See boxes</a>` : ""}</span>${transactionStatusMark(d.status)}</li>`,
           )}</ol>`
         : emptyState("No replies from the supplier yet.", order.status === "draft" ? (manages ? "Prepare the order to send it." : "A manager or the owner sends it.") : "Their confirmation, shipping notice and invoice will be listed here."),
     ),
