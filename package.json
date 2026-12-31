@@ -22,6 +22,7 @@
   "scripts": {
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "vitest run",
+    "endpaper": "node packages/edi/src/cli.ts",
     "edi:demo": "tsx packages/edi/src/demo.ts",
     "check:oss": "node scripts/check-oss-hygiene.mjs"
   },
