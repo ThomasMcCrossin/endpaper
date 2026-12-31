@@ -15,11 +15,15 @@ import { hasRole } from "../auth.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { resolveLine } from "./catalogue.ts";
 import { openDrawerId } from "./drawers.ts";
+import { applyRefundStoredValue, resolveRefundStoredValueTenders, validateAndPrepareGiftCardReturns } from "./stored-value.ts";
 
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).refine((value) => !/^R-\d+$/i.test(value), "Refund ID cannot use the server refund number format.");
 const saleIdRe = z.string().regex(/^[A-Za-z0-9-]{1,64}$/);
 const cents = z.int();
 const maxAmount = MAX_UNIT_CENTS * MAX_QUANTITY;
+
+const svId = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
+const customerIdRe = z.string().trim().min(1).max(120);
 
 const refundTenderSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("cash"), amount_cents: cents.min(0).max(maxAmount) }),
@@ -29,6 +33,13 @@ const refundTenderSchema = z.discriminatedUnion("kind", [
     approval_ref: z.string().max(200),
     terminal: z.enum(["standalone", "integrated"]),
     original_tender_index: z.int().min(0).max(99).optional(),
+  }),
+  z.strictObject({
+    kind: z.literal("stored_value"),
+    amount_cents: cents.min(1).max(maxAmount),
+    original_tender_index: z.int().min(0).max(99).optional(),
+    account_id: svId.optional(),
+    customer_id: customerIdRe.optional(),
   }),
 ]);
 
@@ -238,9 +249,15 @@ export function recordRefund(
       throw conflict("exceeds_remaining", "This refund exceeds the amount left on the sale.");
     }
 
+    // Check unused gift-card return rules before touching balances or stock.
+    const giftCardClawbacks = validateAndPrepareGiftCardReturns(ctx, sale, computed.lines);
+
+    // Resolve stored-value refund tenders (returning to original stored value / replacement, or named customer store credit).
+    const resolvedTenders = resolveRefundStoredValueTenders(ctx, sale, request.tenders);
+
     // Read the role again here: it may have changed while the request was arriving.
     const manager = hasRole(ctx.current ? ctx.current() : ctx.actor, "manager");
-    const settled = settleRefund(computed.total_cents, request.tenders, state.cards, saleCash(state), manager);
+    const settled = settleRefund(computed.total_cents, resolvedTenders, state.cards, saleCash(state), manager);
     if (!settled.ok) {
       const err = settled.error;
       if (err.kind === "card_exceeds_paid") {
@@ -254,12 +271,18 @@ export function recordRefund(
       if (err.kind === "card_exceeds_total") {
         throw new AppError(422, "card_exceeds_total", "Card refunds exceed the refund total.");
       }
+      if (err.kind === "stored_value_exceeds_total") {
+        throw new AppError(422, "stored_value_exceeds_total", "Stored value refunds exceed the refund total.");
+      }
+      if (err.kind === "stored_value_first") {
+        throw conflict("stored_value_first", err.message);
+      }
       // 409, not 403: the till reads 403 as being signed out.
       if (err.kind === "cash_needs_manager") throw conflict("cash_needs_manager", err.message);
       if (err.kind === "card_ambiguous") {
         throw badRefund("Choose which card payment on the sale to refund to.");
       }
-      if (err.kind === "bad_cash" || err.kind === "bad_card") {
+      if (err.kind === "bad_cash" || err.kind === "bad_card" || err.kind === "bad_stored_value") {
         throw badRefund(err.message);
       }
       throw new AppError(422, "tenders_mismatch", err.kind === "tenders_mismatch" ? err.message : "The refund payments do not match the refund total.");
@@ -301,7 +324,11 @@ export function recordRefund(
       ...(settled.settlement.card_money_as_cash_cents !== undefined && {
         card_money_as_cash_cents: settled.settlement.card_money_as_cash_cents,
       }),
+      ...(settled.settlement.stored_value_as_cash_cents !== undefined && {
+        stored_value_as_cash_cents: settled.settlement.stored_value_as_cash_cents,
+      }),
     };
+    applyRefundStoredValue(ctx, doc, giftCardClawbacks);
     const storedBody = JSON.stringify(doc);
     ctx.sql.run(
       `INSERT INTO refunds (
@@ -316,6 +343,7 @@ export function recordRefund(
     // A $0 refund changes no money in the day's journal, just like a $0 sale.
     if (doc.totals.total_cents !== 0) noteLateRefund(ctx, doc.business_date);
     for (const line of doc.lines) {
+      if (line.stored_value) continue;
       if (line.restock_quantity > 0) {
         const item = resolveLine(ctx.sql, line);
         if (item !== null) returnStock(ctx.sql, item, line.restock_quantity);

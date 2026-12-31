@@ -10,6 +10,7 @@ import type { Sql } from "../db/sql.ts";
 import { putBytes, readBytes, writeSetting } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { readForm } from "../http.ts";
+import { importStoreCreditBalance } from "../pos/stored-value.ts";
 import { allItems, getItem, putItem, putStock, STOCK_IMPORTED, toRecord } from "./items.ts";
 
 const PAGE = 2_000;
@@ -20,7 +21,7 @@ export const MAX_IMPORT_ROWS = 25_000;
 const CUSTOMER_COLUMNS = ["source_id", "card_code", "name", "email", "phone", "address", "city", "province", "postal_code", "marketing_consent"] as const;
 const CUSTOMERS = `SELECT ${CUSTOMER_COLUMNS.join(", ")} FROM customers`;
 const INVENTORY = "SELECT item, location, on_hand, unit_cost_cents FROM inventory";
-const CREDIT = "SELECT customer, balance_cents FROM store_credit";
+const CREDIT = "SELECT customer_id AS customer, balance_cents FROM stored_value_accounts WHERE kind = 'store_credit'";
 
 type CustomerRow = Omit<CustomerRecord, "marketing_consent"> & { marketing_consent: number | null };
 const toCustomer = (row: CustomerRow): CustomerRecord => ({ ...row, marketing_consent: row.marketing_consent === null ? null : row.marketing_consent === 1 });
@@ -54,7 +55,7 @@ function snapshot(sql: Sql, wanted?: Wanted): Snapshot {
   const customers = pages<CustomerRow>((last) => sql.all<CustomerRow>(`${CUSTOMERS} WHERE source_id > ? ORDER BY source_id LIMIT ?`, last?.source_id ?? "", PAGE),
     (row) => !match || match.customer(row)).map(toCustomer);
   const people = new Set(customers.map((c) => c.source_id));
-  const store_credit = pages<CreditEntry>((last) => sql.all<CreditEntry>(`${CREDIT} WHERE customer > ? ORDER BY customer LIMIT ?`, last?.customer ?? "", PAGE),
+  const store_credit = pages<CreditEntry>((last) => sql.all<CreditEntry>(`${CREDIT} AND customer_id > ? ORDER BY customer_id LIMIT ?`, last?.customer ?? "", PAGE),
     (row) => !match || people.has(row.customer) || match.named(row.customer));
   return { catalogue, inventory, customers, store_credit };
 }
@@ -72,11 +73,12 @@ function current(sql: Sql, op: Operation): object | null {
       return row && toCustomer(row);
     }
     case "store_credit":
-      return sql.get<CreditEntry>(`${CREDIT} WHERE customer = ?`, op.key);
+      return sql.get<CreditEntry>(`${CREDIT} AND customer_id = ?`, op.key);
   }
 }
 
-function write(sql: Sql, op: Operation): void {
+function write(ctx: TenantContext, op: Operation, planId: string): void {
+  const { sql } = ctx;
   switch (op.entity) {
     case "catalogue": return putItem(sql, op.key, op.after);
     case "inventory": return putStock(sql, op.after);
@@ -89,10 +91,7 @@ function write(sql: Sql, op: Operation): void {
       );
     }
     case "store_credit":
-      return sql.run(
-        "INSERT INTO store_credit (customer, balance_cents) VALUES (?, ?) ON CONFLICT (customer) DO UPDATE SET balance_cents = excluded.balance_cents",
-        op.after.customer, op.after.balance_cents,
-      );
+      return importStoreCreditBalance(ctx, op.after.customer, op.after.balance_cents, planId);
   }
 }
 
@@ -141,7 +140,7 @@ export function importSink(ctx: TenantContext, guard?: ReturnType<typeof stockGu
         if (sql.get("SELECT 1 FROM import_batches WHERE plan_id = ? AND idempotency_key = ?", batch.plan_id, batch.idempotency_key)) return;
         for (const op of batch.operations) {
           if (!same(current(sql, op), op.before) || (op.entity === "inventory" && !guard?.(sql, op.after.item))) throw changed();
-          write(sql, op);
+          write(ctx, op, batch.plan_id);
         }
         // So that cancelling an earlier delivery count asks before it takes copies off what the import set.
         if (batch.operations.some((op) => op.entity === "inventory")) writeSetting(ctx, STOCK_IMPORTED, nowIso(ctx));

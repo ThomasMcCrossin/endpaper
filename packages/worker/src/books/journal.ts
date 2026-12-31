@@ -8,6 +8,7 @@ import type { RefundDocument } from "@endpaper/pos/refund";
 import type { SaleDocument } from "@endpaper/pos/sale";
 import type { TenantContext } from "../context.ts";
 import { type DrawerJournal, drawerDay } from "../pos/drawers.ts";
+import { storedValueDay, type StoredValueJournalDay } from "../pos/stored-value.ts";
 import { readSetting } from "../db/store.ts";
 import { invalid } from "../edi/partners.ts";
 import { conflict } from "../errors.ts";
@@ -20,6 +21,7 @@ export interface Journal {
   sale_count: number;
   refund_count: number;
   drawer: DrawerJournal;
+  stored_value: StoredValueJournalDay;
   collected_orders: { count: number; total_cents: number };
 }
 
@@ -98,35 +100,50 @@ function saleTax(sale: SaleDocument): Component[] {
     { ...component, tax_class: "mixed", rule: `${sale.store.province}@${component.rate_tenths_bp / 1000}%` }));
 }
 
-function drafts(sales: readonly SaleDocument[], refunds: readonly RefundDocument[], drawer: DrawerJournal): PostingDraft[] {
-  let cash = 0, card = 0, rounding = 0;
+function drafts(
+  sales: readonly SaleDocument[],
+  refunds: readonly RefundDocument[],
+  drawer: DrawerJournal,
+  storedValue: StoredValueJournalDay,
+): PostingDraft[] {
+  let cash = 0, card = 0, svRedeemed = 0, svIssued = 0, rounding = 0;
   const revenue = new Map<TaxClass, number>();
   const taxes = new Map<string, Component>();
   for (const sale of sales) {
     cash -= sale.change_cents;
     for (const tender of sale.tenders) {
       if (tender.kind === "cash") cash += tender.tendered_cents;
+      else if (tender.kind === "stored_value") svRedeemed += tender.amount_cents;
       else card += tender.amount_cents;
     }
     rounding += sale.totals.cash_rounding_cents;
-    for (const line of sale.lines) revenue.set(line.tax_class, (revenue.get(line.tax_class) ?? 0) + line.net_cents);
+    for (const line of sale.lines) {
+      if (line.stored_value) svIssued += line.net_cents;
+      else revenue.set(line.tax_class, (revenue.get(line.tax_class) ?? 0) + line.net_cents);
+    }
     for (const c of saleTax(sale)) addInto(taxes, `${c.tax_class}|${c.kind}|${c.jurisdiction}|${c.rule}`, c);
   }
-  let refundCash = 0, refundCard = 0, refundRounding = 0;
+  let refundCash = 0, refundCard = 0, refundSvIssued = 0, refundSvClawback = 0, refundRounding = 0;
   const refundRevenue = new Map<TaxClass, number>();
   const refundTaxes = new Map<string, Component>();
   for (const refund of refunds) {
     for (const tender of refund.tenders) {
       if (tender.kind === "cash") refundCash += tender.amount_cents;
+      else if (tender.kind === "stored_value") refundSvIssued += tender.amount_cents;
       else refundCard += tender.amount_cents;
     }
     refundRounding += refund.totals.cash_rounding_cents;
-    for (const line of refund.lines) refundRevenue.set(line.tax_class, (refundRevenue.get(line.tax_class) ?? 0) + line.net_cents);
+    for (const line of refund.lines) {
+      if (line.stored_value) refundSvClawback += line.net_cents;
+      else refundRevenue.set(line.tax_class, (refundRevenue.get(line.tax_class) ?? 0) + line.net_cents);
+    }
     for (const c of refund.totals.tax_breakdown) addInto(refundTaxes, `${c.tax_class}|${c.kind}|${c.jurisdiction}|${c.rule}`, c);
   }
   const all: PostingDraft[] = [
     { id: "sales:cash", role: "till_cash", side: "debit", cents: cash, memo: "Cash taken at the till, after change" },
     { id: "sales:card", role: "processor_clearing", side: "debit", cents: card, memo: "Card payments taken at the till" },
+    { id: "sales:stored_value_redeem", role: "stored_value_redeem", side: "debit", cents: svRedeemed, memo: "Gift cards and store credit redeemed at the till" },
+    { id: "sales:stored_value_issue", role: "stored_value_issue", side: "credit", cents: svIssued, category: "gift_card", memo: "Gift cards sold and topped up" },
     { id: "sales:rounding", role: "rounding", side: "credit", cents: rounding, memo: "Cash rounding" },
     ...[...revenue].map(([tax_class, cents]): PostingDraft => (
       { id: `sales:revenue:${tax_class}`, role: "revenue", side: "credit", cents, category: tax_class, memo: REVENUE_MEMOS[tax_class] })),
@@ -146,6 +163,8 @@ function drafts(sales: readonly SaleDocument[], refunds: readonly RefundDocument
     { id: "drawer:over:short", role: "cash_over_short", side: "credit", cents: drawer.over_cents, memo: "Till cash over or short" },
     { id: "refunds:cash", role: "till_cash", side: "credit", cents: refundCash, memo: "Cash refunded at the till" },
     { id: "refunds:card", role: "processor_clearing", side: "credit", cents: refundCard, memo: "Card refunds issued at the till" },
+    { id: "refunds:stored_value_issue", role: "stored_value_issue", side: "credit", cents: refundSvIssued, memo: "Refunds issued to gift cards and store credit" },
+    { id: "refunds:stored_value_clawback", role: "stored_value_issue", side: "debit", cents: refundSvClawback, category: "gift_card", memo: "Unused gift cards returned" },
     { id: "refunds:rounding", role: "rounding", side: "debit", cents: refundRounding, memo: "Cash rounding on refunds" },
     ...[...refundRevenue].map(([tax_class, cents]): PostingDraft => (
       { id: `refunds:revenue:${tax_class}`, role: "revenue", side: "debit", cents, category: tax_class, memo: REFUND_REVENUE_MEMOS[tax_class] })),
@@ -156,6 +175,12 @@ function drafts(sales: readonly SaleDocument[], refunds: readonly RefundDocument
         gross_cents: -c.gross_cents, rebate_cents: -c.rebate_cents, collected_cents: -c.collected_cents,
       }],
     })),
+    // Manual stored-value adjustments and provincial small-balance gift card cash payouts.
+    { id: "stored_value:adjust:liability", role: "stored_value_issue", side: "credit", cents: storedValue.net_adjustment_cents, memo: "Manual stored-value adjustments" },
+    { id: "stored_value:adjust:offset", role: "stored_value_adjustment", side: "debit", cents: storedValue.net_adjustment_cents, memo: "Manual stored-value adjustments" },
+    { id: "stored_value:cash_out:redeem", role: "stored_value_redeem", side: "debit", cents: storedValue.cash_out_exact_cents, memo: "Small-balance gift card cash payouts" },
+    { id: "stored_value:cash_out:cash", role: "till_cash", side: "credit", cents: storedValue.cash_out_cash_cents, memo: "Cash paid out for small gift card balances" },
+    { id: "stored_value:cash_out:rounding", role: "rounding", side: "debit", cents: storedValue.cash_out_rounding_cents, memo: "Cash rounding on small-balance gift card payouts" },
   ];
   return all.sort((a, b) => (a.id < b.id ? -1 : 1));
 }
@@ -174,9 +199,10 @@ export async function buildJournal(ctx: TenantContext, date: string, final: bool
     localInstant(date, 0, timezone).toISOString(), localInstant(nextDate(date), 0, timezone).toISOString(),
   )!;
   const drawer = drawerDay(ctx, date);
-  const batch = await buildPostingBatch(drafts(sales, refunds, drawer), {
+  const stored_value = storedValueDay(ctx, date);
+  const batch = await buildPostingBatch(drafts(sales, refunds, drawer, stored_value), {
     system: "endpaper", kind: "daily_journal", tenant: source_tenant, legal_entity_ref, business_date: date, timezone, final,
   });
   if (!batch.totals.balanced) throw new Error(`The journal for ${date} does not balance: ${batch.totals.difference}.`);
-  return { batch, sale_count: sales.length, refund_count: refunds.length, drawer, collected_orders: collected };
+  return { batch, sale_count: sales.length, refund_count: refunds.length, drawer, stored_value, collected_orders: collected };
 }

@@ -49,7 +49,7 @@ function summary(day: JournalDay, date: string): SafeHtml {
   const { batch, collected_orders: collected } = day;
   const one = collected.count === 1;
   return html`<p>${day.status === "filed" ? mark("ok", `Filed, revision ${day.revision}`) : mark("wait", "Draft (not filed)")} ${formatDate(date)}</p>
-${day.changed_since_filed ? html`<p class="banner">Sales, refunds, cash drawers or store settings changed after this day was filed. What is filed has not changed. Filing again adds a corrected revision.${day.status === "filed" ? html` <a href="${url`/admin/books?date=${date}&draft=1`}">See the day as it is now and file it</a>` : ""}</p>` : ""}
+${day.changed_since_filed ? html`<p class="banner">Sales, refunds, cash drawers, gift cards, store credit or store settings changed after this day was filed. What is filed has not changed. Filing again adds a corrected revision.${day.status === "filed" ? html` <a href="${url`/admin/books?date=${date}&draft=1`}">See the day as it is now and file it</a>` : ""}</p>` : ""}
 ${day.provisional ? html`<p>This day is not over yet, so more sales or refunds may come.</p>` : ""}
 ${collected.count > 0 ? html`<p>${plural(collected.count, "online order")} (${money(collected.total_cents)}) ${one ? "was" : "were"} collected this day. ${
     one ? "It is paid at the till, so it is already in the till sales. Check that it was rung up." : "They are paid at the till, so they are already in the till sales. Check that they were rung up."
@@ -90,7 +90,7 @@ function filingForm(day: JournalDay, date: string, commandId: string, form: Form
   const correction = day.revisions.length > 0;
   return section(correction ? "File a corrected revision" : "File this day", formBlock(form, "/admin/books/journal/file", [
     html`<input type="hidden" name="date" value="${date}"><input type="hidden" name="command_id" value="${commandId}"><input type="hidden" name="draft_sha256" value="${day.batch.payload_sha256}">
-<p>Filing saves the entry above. A filed revision never changes. If sales or refunds arrive later, or a cash drawer changes, file again to add a corrected one.</p>
+<p>Filing saves the entry above. A filed revision never changes. If sales or refunds arrive later, or a cash drawer, gift card or store credit balance changes, file again to add a corrected one.</p>
 ${day.listed_to_file_again && !day.changed_since_filed ? html`<p>This day is listed to be filed again, but its amounts match what was filed. Filing checks that and takes it off the list.</p>` : ""}`,
     textField(form, "reason", "Reason", correction ? {} : { value: "End of day" }),
     day.provisional

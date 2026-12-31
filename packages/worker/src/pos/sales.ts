@@ -3,8 +3,9 @@
 import type { Page, Stamp, StoreProfile, TaxSettings } from "@endpaper/admin";
 import { applyRateTenthsBp, computeLineTax, type Province, PROVINCES, TAX_RULES, type TaxClass, taxRuleFor } from "@endpaper/domain";
 import {
-  assertApprovalRef, buildSale, lineAmounts, MAX_QUANTITY, MAX_UNIT_CENTS, SALE_SCHEMA, settle, storeDate, type Cart, type SaleDocument,
+  assertApprovalRef, buildSale, lineAmounts, MAX_QUANTITY, MAX_UNIT_CENTS, SALE_SCHEMA, settle, storeDate, type Cart, type SaleDocument, type StoredValueTender, type Tender,
 } from "@endpaper/pos/sale";
+import type { GiftCardSlipData } from "@endpaper/pos/stored-value";
 import { z } from "zod";
 import { noteLateSale } from "../books/late-sales.ts";
 import { takeStock } from "../catalogue/items.ts";
@@ -14,6 +15,7 @@ import { AppError, conflict } from "../errors.ts";
 import { gstRegistered } from "../setup/steps.ts";
 import { MAX_TITLE, resolveLine } from "./catalogue.ts";
 import { noteDrawerSale } from "./drawers.ts";
+import { applySaleStoredValue, issuedCardsForSale } from "./stored-value.ts";
 
 const id = z.string().regex(/^[A-Za-z0-9-]{1,64}$/);
 const text = (max: number) => z.string().max(max);
@@ -31,9 +33,26 @@ const discount = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("percent"), percent: z.int().min(0).max(100) }),
   z.strictObject({ kind: z.literal("cents"), cents: price }),
 ]);
+const svId = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/);
+const storedValueLine = z.strictObject({
+  action: z.enum(["issue", "top_up"]),
+  account_id: svId.optional(),
+  account_number: text(40).optional(),
+  code_last4: z.string().regex(/^[0-9A-Z]{4}$/).optional(),
+});
 const tender = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("cash"), tendered_cents: cents }),
   z.strictObject({ kind: z.literal("card"), amount_cents: cents, approval_ref: text(200), terminal: z.enum(["standalone", "integrated"]) }),
+  z.strictObject({
+    kind: z.literal("stored_value"),
+    account_id: svId,
+    account_number: text(40),
+    stored_value_kind: z.enum(["gift_card", "store_credit"]),
+    code_last4: z.string().regex(/^[0-9A-Z]{4}$/).nullable(),
+    customer_name: text(200).nullable(),
+    amount_cents: cents,
+    code_token: z.string().regex(/^svt_[0-9a-f]{32}$/).optional(),
+  }),
 ]);
 const saleSchema = z.strictObject({
   schema: z.literal(SALE_SCHEMA),
@@ -49,7 +68,8 @@ const saleSchema = z.strictObject({
   }),
   lines: z.array(z.strictObject({
     line_id: id, sku: text(64).nullable(), isbn: text(32).nullable(), barcode: text(64).nullable(), title: text(MAX_TITLE),
-    unit_cents: price, tax_class: z.enum(["book", "standard", "zero", "exempt"]), quantity: z.int().min(1).max(MAX_QUANTITY),
+    unit_cents: price, tax_class: z.enum(["book", "standard", "zero", "exempt"]), stored_value: storedValueLine.optional(),
+    quantity: z.int().min(1).max(MAX_QUANTITY),
     discount: discount.nullable(), discount_cents: cents, net_cents: cents, tax_cents: cents, note: text(200),
   })).min(1).max(5_000),
   totals: z.strictObject({
@@ -75,9 +95,25 @@ function same(a: unknown, b: unknown): boolean {
 }
 
 function checkTenders(sale: SaleDocument): void {
+  let hasStoredValueLine = false;
+  sale.lines.forEach((line, i) => {
+    if (!line.stored_value) return;
+    hasStoredValueLine = true;
+    if (line.tax_class !== "zero") throw badSale(`lines.${i}.tax_class`);
+    if (line.quantity !== 1) throw badSale(`lines.${i}.quantity`);
+    if (line.discount !== null || line.discount_cents !== 0) throw badSale(`lines.${i}.discount`);
+    if (line.net_cents < 100 || line.tax_cents !== 0) throw badSale(`lines.${i}.unit_cents`);
+    if (line.stored_value.action === "top_up" && !line.stored_value.account_id) throw badSale(`lines.${i}.stored_value.account_id`);
+  });
+  let hasStoredValueTender = false;
   sale.tenders.forEach((paid, i) => {
     if (paid.kind === "cash") {
       if (paid.tendered_cents < 0 || paid.tendered_cents % 5 !== 0) throw badSale(`tenders.${i}.tendered_cents`);
+      return;
+    }
+    if (paid.kind === "stored_value") {
+      hasStoredValueTender = true;
+      if (paid.amount_cents <= 0) throw badSale(`tenders.${i}.amount_cents`);
       return;
     }
     if (paid.amount_cents <= 0) throw badSale(`tenders.${i}.amount_cents`);
@@ -85,20 +121,41 @@ function checkTenders(sale: SaleDocument): void {
     if (paid.terminal === "integrated" && !CARD_NUMBER.test(paid.approval_ref)) return;
     try { assertApprovalRef(paid.approval_ref); } catch { throw badSale(`tenders.${i}.approval_ref`); }
   });
+  if (hasStoredValueLine && hasStoredValueTender) {
+    throw conflict("stored_value_cannot_buy_gift_card", "Gift cards cannot be purchased or topped up using a gift card or store credit.");
+  }
 }
 
 /** Ring the sale up again with the till's own code. Anything that comes out differently is refused. */
 function addsUp(sale: SaleDocument): boolean {
+  const plainTenders: Tender[] = [];
+  const storedValueTenders: StoredValueTender[] = [];
+  for (const t of sale.tenders) {
+    if (t.kind === "stored_value") storedValueTenders.push(t);
+    else plainTenders.push(t);
+  }
   const cart: Cart = {
     lines: sale.lines.map(({ line_id, discount_cents: _discount, net_cents: _net, tax_cents: _tax, ...line }) => ({ id: line_id, ...line })),
-    note: sale.note, tenders: sale.tenders, card: null, next_line: sale.lines.length + 1,
+    note: sale.note,
+    tenders: plainTenders,
+    ...(storedValueTenders.length > 0 ? { stored_value_tenders: storedValueTenders } : {}),
+    card: null,
+    next_line: sale.lines.length + 1,
   };
   try {
     const built = buildSale(cart, {
       sale_id: sale.sale_id, register_id: sale.register_id, receipt_number: sale.receipt_number,
       sold_at: new Date(sale.sold_at), store: sale.store,
     });
-    return built.ok && same(built.sale, sale);
+    if (!built.ok) return false;
+    // Tender order in the sale document may interleave cash/card/stored_value; compare totals and multiset of tenders.
+    const sameOrder = same(built.sale, sale);
+    if (sameOrder) return true;
+    const { tenders: _bt, ...builtHead } = built.sale;
+    const { tenders: _st, ...saleHead } = sale;
+    const sorted = (ts: readonly SaleDocument["tenders"][number][]) =>
+      [...ts].map((t) => JSON.stringify(t)).sort();
+    return same(builtHead, saleHead) && same(sorted(built.sale.tenders), sorted(sale.tenders));
   } catch (error) {
     if (error instanceof RangeError) return false;
     throw error;
@@ -172,7 +229,7 @@ function addsUpAtOwnRates(sale: SaleDocument): boolean {
     if (total(lines, (line) => line.tax_cents) !== tax || totals.tax_cents !== tax || totals.subtotal_cents !== subtotal
       || totals.discount_cents !== total(amounts, (a) => a.discount_cents) || totals.total_cents !== subtotal + tax) return false;
     const paid = settle(totals.total_cents, sale.tenders);
-    return paid.card_cents <= totals.total_cents && paid.remaining_cents === 0
+    return paid.card_cents + paid.stored_value_cents <= totals.total_cents && paid.remaining_cents === 0
       && totals.cash_rounding_cents === paid.cash_rounding_cents && sale.change_cents === paid.change_cents;
   } catch (error) {
     if (error instanceof RangeError) return false;
@@ -191,7 +248,7 @@ function offSettings(ctx: TenantContext, { store }: SaleDocument): boolean {
 
 export function recordSale(
   ctx: TenantContext, key: string | null, bytes: Uint8Array,
-): { status: 200 | 201; body: { sale_id: string; status: "accepted" | "already_accepted" } } {
+): { status: 200 | 201; body: { sale_id: string; status: "accepted" | "already_accepted"; issued_cards?: GiftCardSlipData[] } } {
   let body: string, json: unknown;
   try {
     // A byte order mark is kept, so what is stored is exactly what was sent.
@@ -209,7 +266,11 @@ export function recordSale(
     const stored = ctx.sql.get<{ body: string }>("SELECT body FROM sales WHERE command_id = ?", key);
     if (!stored) return null;
     if (stored.body !== body) throw conflict("idempotency_conflict", "A different sale is already stored under this sale number.");
-    return { status: 200 as const, body: { sale_id: key, status: "already_accepted" as const } };
+    const cards = issuedCardsForSale(ctx.sql, key);
+    return {
+      status: 200 as const,
+      body: { sale_id: key, status: "already_accepted" as const, ...(cards.length > 0 ? { issued_cards: cards } : {}) },
+    };
   };
   // A stored sale is answered before it is checked, so a replay still succeeds after the checks or tax rules change.
   const answered = replay();
@@ -232,6 +293,7 @@ export function recordSale(
     if (offSettings(ctx, sale)) flag = "store_settings";
     // `future_dated` outranks both: the date decides the day the sale is booked to and which tax rules it was checked against.
     if (Date.parse(sale.sold_at) - ctx.now().getTime() > HOUR_MS) flag = "future_dated";
+    const issuedCards = applySaleStoredValue(ctx, sale);
     ctx.sql.run(
       "INSERT INTO sales (command_id, register_id, receipt_number, sold_at, business_date, tax_cents, total_cents, body, received_at, actor_id, actor_name, flag) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       sale.sale_id, sale.register_id, sale.receipt_number, sale.sold_at, sale.business_date, sale.totals.tax_cents, sale.totals.total_cents, body, nowIso(ctx), ctx.actor?.id ?? null, ctx.actor?.name ?? null, flag,
@@ -240,10 +302,18 @@ export function recordSale(
     if (sale.totals.total_cents !== 0) noteLateSale(ctx, sale.business_date);
     noteDrawerSale(ctx, sale);
     for (const line of sale.lines) {
+      if (line.stored_value) continue;
       const item = resolveLine(ctx.sql, line);
       if (item !== null) takeStock(ctx.sql, item, line.quantity);
     }
-    return { status: 201 as const, body: { sale_id: sale.sale_id, status: "accepted" as const } };
+    return {
+      status: 201 as const,
+      body: {
+        sale_id: sale.sale_id,
+        status: "accepted" as const,
+        ...(issuedCards.length > 0 ? { issued_cards: issuedCards } : {}),
+      },
+    };
   });
 }
 

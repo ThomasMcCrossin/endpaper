@@ -20,6 +20,7 @@ import { nowIso, type TenantContext } from "../context.ts";
 import { type PageRequest, pageLimit, readSetting, takeNumbers } from "../db/store.ts";
 import { IsoDate } from "@endpaper/contracts";
 import { AppError, conflict, notFound } from "../errors.ts";
+import { drawerCashOutCents, uncountedCashOuts } from "./stored-value.ts";
 
 /** A till's clock further than this from the server's is pointed out. An open or close dated further ahead uses now. */
 const CLOCK_SLACK_MS = 10 * 60_000;
@@ -96,7 +97,7 @@ function cashOf(ctx: TenantContext, row: Row) {
   const moved = (kind: "in" | "out") => events.filter((e) => e.kind === kind).reduce((sum, e) => sum + e.cents, 0);
   const cash = {
     opening_cents: row.opening_cents, sales_cash_cents: sales,
-    refunds_cash_cents: refunds.reduce((sum, refund) => sum + refundCashPaid(refund), 0),
+    refunds_cash_cents: refunds.reduce((sum, refund) => sum + refundCashPaid(refund), 0) + drawerCashOutCents(ctx.sql, row.id),
     cash_in_cents: moved("in"), cash_out_cents: moved("out"),
   };
   return { ...cash, expected_cents: expectedCash(cash), refunds, events };
@@ -358,6 +359,12 @@ export function uncountedCash(ctx: TenantContext, date: string | null): { date: 
     items.push({
       kind: "refund", id: refund.refund_id, receipt_number: refund.receipt_number, register_id: row.register_id, at: refund.refunded_at,
       cash_cents: -paid, why: row.register_id === null ? "till_not_recorded" : "no_open_drawer",
+    });
+  }
+  for (const out of uncountedCashOuts(ctx.sql, date)) {
+    items.push({
+      kind: "refund", id: out.id, receipt_number: out.account_number, register_id: out.register_id, at: out.created_at,
+      cash_cents: -out.cash_paid_cents, why: out.register_id === null ? "till_not_recorded" : "no_open_drawer",
     });
   }
   items.sort((a, b) => (a.at < b.at ? -1 : 1));

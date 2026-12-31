@@ -6,6 +6,7 @@ import { nowIso, type TenantContext } from "../context.ts";
 import { parseInput } from "../edi/partners.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { drawerDay } from "../pos/drawers.ts";
+import { storedValueDay } from "../pos/stored-value.ts";
 import { buildJournal, isProvisional, requireDate } from "./journal.ts";
 import { clearLateSales, lateDays } from "./late-sales.ts";
 
@@ -66,10 +67,10 @@ export async function fileJournal(ctx: TenantContext, input: unknown): Promise<{
   if (answered) return answered;
 
   if (isProvisional(ctx, date) && confirm_provisional !== true) {
-    const message = "Today is not over yet. Confirm that you want to file it now; later sales, refunds and cash drawer changes will need a new revision.";
+    const message = "Today is not over yet. Confirm that you want to file it now; later sales, refunds, cash drawer changes and gift card or store credit corrections will need a new revision.";
     throw new AppError(409, "day_not_over", message, { confirm_provisional: message });
   }
-  const { batch, sale_count, refund_count, drawer } = await buildJournal(ctx, date, true);
+  const { batch, sale_count, refund_count, drawer, stored_value } = await buildJournal(ctx, date, true);
   if (draft_sha256 !== undefined && draft_sha256 !== await computePayloadSha256({ ...batch, final: false })) {
     throw conflict("amounts_changed", "The amounts changed since you opened this day, so nothing was filed. Check them again, then file.");
   }
@@ -85,6 +86,9 @@ export async function fileJournal(ctx: TenantContext, input: unknown): Promise<{
     }
     if (JSON.stringify(drawerDay(ctx, date)) !== JSON.stringify(drawer)) {
       throw conflict("drawer_changed", "A cash drawer changed while this day was being filed. Check the amounts, then file it again.");
+    }
+    if (JSON.stringify(storedValueDay(ctx, date)) !== JSON.stringify(stored_value)) {
+      throw conflict("stored_value_changed", "Stored value changed while this day was being filed. Check the amounts, then file it again.");
     }
     const latest = readFiled(ctx, date, null)?.filing;
     if (latest?.payload_sha256 === batch.payload_sha256) {

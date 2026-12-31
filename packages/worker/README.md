@@ -85,9 +85,9 @@ The owner adds people under **Staff** in the admin. Each gets a personal sign-in
 
 | Role | May |
 |---|---|
-| `associate` | Read orders, files, deliveries and supplier settings, never passwords; write draft orders; count deliveries and read past counts; use the till (sales, receipt lookup, refunds, the cash drawer); close online orders; stop all sending |
-| `manager` | Also prepare, release, retry and cancel files, start sending again, deal with held files and receipts owed, settle tax classes, cancel delivery counts, list till sales, refunds and cash drawers, see what an open drawer should hold, and correct cash drawer counts |
-| `owner` | Also staff, adding and changing suppliers, setup, imports, bookkeeping, backups, and releasing the hold after a restore |
+| `associate` | Read orders, files, deliveries and supplier settings, never passwords; write draft orders; count deliveries and read past counts; use the till (sales, receipt lookup, refunds, the cash drawer, gift card sales/top-ups/redemptions/lookups, named customer lookup/creation, Quebec small-balance cash-out); close online orders; stop all sending |
+| `manager` | Also prepare, release, retry and cancel files, start sending again, deal with held files and receipts owed, settle tax classes, cancel delivery counts, list till sales, refunds, cash drawers and stored-value accounts/summary/flagged adjustments, see what an open drawer should hold, correct cash drawer counts, issue unbacked stored value, adjust balances, replace lost gift cards, and resolve post-restore stored-value holds |
+| `owner` | Also staff, adding and changing suppliers, setup, imports, bookkeeping, backups, releasing the hold after a restore, and acknowledging a stored-value restore warning |
 
 A request beyond someone's role answers 403. A route that names no role is the owner's alone. The key from the operator API always works as an owner, and issuing a new one signs everyone out.
 
@@ -117,7 +117,7 @@ curl "https://books.example.com/api/admin/backup/restore?confirm=Northern%20Leaf
 - A backup says which store its records are from. For another store's, as when a lost store is set up again under a new one, `confirm` must be `<store name> from another store`; the name alone is refused with 409 `other_store`. A backup from before this was recorded needs `<store name> from this store` or `<store name> from another store`, or is refused with 409 `store_unknown`. After another store's backup is restored, the records count as that store's, so its later backups need only the name.
 - The file is checked before anything changes, and it is all restored or none of it is. A backup from an older version is brought up to date; one from a newer version is refused.
 - All sending stops in the same step. See [After restoring a backup](#after-restoring-a-backup).
-- Current sign-in keys, control numbers, used PO numbers, the last online order number, the last refund and cash drawer numbers and, for this store's own backup, [filed journals](#books) are kept. Note that restoring an older backup replaces sales and refunds recorded after that backup was taken, so copies refunded after the backup become refundable again unless re-checked; the refund counter still moves forward so no `R-N` number is repeated. An order sent since the backup comes back as sent, without its file. Where that is not certain, it comes back as a draft that will not go out until you have asked the supplier and given it a new PO number. So are stored passwords and API keys, except where the backup changes the server or service they are for; enter those again. People found only in the backup come back deactivated, so an old backup never restores access that was taken away.
+- Current sign-in keys, control numbers, used PO numbers, the last online order number, the last refund, cash drawer and stored-value numbers (`GC-N`, `SC-N`, ledger sequence) and, for this store's own backup, [filed journals](#books) are kept. Note that restoring an older backup replaces sales and refunds recorded after that backup was taken, so copies refunded after the backup become refundable again unless re-checked; the refund counter still moves forward so no `R-N` number is repeated. Restoring an older backup never silently brings spent stored value back: any gift card or store credit whose balance went up or whose replaced card became active again is flagged (`restore_flagged`; store credit is matched by customer), blocked from spending (`409 restore_review_required`), and reported in `stored_value_warning` until a manager resolves each account and the owner acknowledges the warning. Restoring open stored-value balances onto another store also records a plain warning to check recent sales. An order sent since the backup comes back as sent, without its file. Where that is not certain, it comes back as a draft that will not go out until you have asked the supplier and given it a new PO number. So are stored passwords and API keys, except where the backup changes the server or service they are for; enter those again. People found only in the backup come back deactivated, so an old backup never restores access that was taken away.
 - In a new store, enter supplier passwords and API keys again and issue new staff keys.
 
 To keep copies automatically, subclass the store object and say where they go. A store in use is copied about once a day, and an idle one not at all. Without this, no copies are kept.
@@ -284,6 +284,35 @@ Expected cash is the starting cash, plus cash kept from sales (after change, 5-c
 
 A till screen needs: a `command_id` kept across retries; the open, cash in/out and close forms; no prefilled expected amount before the count; the answer's difference; and `register_id` on refunds. A manager's admin page needs the drawer list with its flags, one drawer with its movements and counts, the correction form and the uncounted list. Both need a connection.
 
+### Gift cards and store credit
+
+One append-only ledger holds both gift cards (`GC-N`) and named customer store credit (`SC-N`). Every change records who, when, why, and the sale or refund behind it; a balance is the sum of its ledger rows and can never go below zero, even when two tills spend the same card at once. There are no screens for it yet.
+
+| Request | Body / Query | Who |
+|---|---|---|
+| `POST /api/pos/stored-value/lookup` | `{code}` (rate-limited; returns single-use `code_token`) or `{customer_id}` | staff |
+| `GET /api/pos/stored-value/accounts/:id` | one account and its ledger history (associates: store credit only; managers: any account) | staff / manager |
+| `GET /api/pos/customers`, `GET /api/pos/customers/:id` | search (`?q=`) or read a customer and their store credit | staff |
+| `POST /api/pos/customers` | `command_id?`, `name`, `email?`, `phone?`, … | staff |
+| `POST /api/pos/stored-value/issue` | `command_id`, `kind`, `amount_cents`, `reason`, `customer_id?` (flagged) | manager, owner |
+| `POST /api/pos/stored-value/:id/adjust` | `command_id`, `delta_cents`, `reason` (flagged) | manager, owner |
+| `POST /api/pos/stored-value/:id/replace` | `command_id`, `reason` | manager, owner |
+| `POST /api/pos/stored-value/:id/cash-out` | `command_id`, `register_id`, `code` or `code_token`, `reason?` (Quebec `<= $5.00` only) | staff |
+| `POST /api/pos/stored-value/:id/resolve-restore` | `command_id`, `delta_cents?`, `reason` (flagged active accounts only) | manager, owner |
+| `GET /api/stored-value/accounts` | `?kind=&open_only=&restore_flagged=` | manager, owner |
+| `GET /api/stored-value/summary` | total owed by kind, flagged counts, and any restore warning | manager, owner |
+| `GET /api/stored-value/flagged` | flagged manual issuances and balance corrections | manager, owner |
+| `POST /api/stored-value/restore-warning/acknowledge` | `{}` (once no accounts remain restore-flagged) | owner |
+
+- **Selling and topping up:** a sale line with `stored_value: {action: "issue" | "top_up", account_id?}` carries `tax_class: "zero"`, quantity 1, at least `$1.00`, no discount, no expiry, and no fees, and cannot be paid with stored value (`409 stored_value_cannot_buy_gift_card`). `POST /api/pos/sales` mints an 80-bit Crockford Base32 card code (`XXXX-XXXX-XXXX-XXXX`), stores only its SHA-256 hash and last 4 characters, and returns the full code once in `issued_cards` for the card's own slip (`giftCardSlipModel`). Full codes never appear in lists, logs, errors, backups, or sale/refund receipts.
+- **Spending:** `stored_value` tenders work alongside cash and card in exact cents (5-cent rounding stays for cash only) and require a connection. Spending a gift card requires the single-use, actor-bound `code_token` minted by `POST /api/pos/stored-value/lookup` (`409 card_code_required`). Two tills racing on the same balance are serialized in one SQLite transaction: one gets `201` and the other gets `409 insufficient_balance`.
+- **Refunds and no cash-out loopholes:** stored value paid on a sale returns to stored value first (card refunds cannot displace it: `409 stored_value_first`; cash requires a manager: `409 cash_needs_manager`). Returning an unused gift card goes back the way it was paid for and never for more than is left on it (`409 gift_card_used` once spent). Any customer may choose store credit in place of cash or card.
+- **Lost cards and wrong guesses:** wrong card code lookups are limited (5 per staff member / 20 store-wide in 15 minutes -> `429 too_many_attempts` with `Retry-After`). Replacing a lost card moves the exact balance to a fresh code and stops the old code (`409 card_replaced`).
+- **Quebec small-balance rule:** under Quebec's *Consumer Protection Act* (CQLR c P-40.1, s. 187.5; Regulation r. 3, s. 79.5), a Quebec store may cash out a gift card with a remaining balance of $5.00 or less upon request (`POST /api/pos/stored-value/:id/cash-out`, requiring the card code or lookup token). A manager or owner is required unless every amount ever put on the card was a gift card sale or top-up paid only in cash, even if the card has been spent from since; refunds to the card, corrections and replacement transfers do not count as cash. Other Canadian provinces and territories have no statutory small-balance cash-out mandate and refuse this route (`409 cash_out_not_allowed`).
+- **Customers and migration:** store credit reuses the existing `customers` table and requires a non-empty customer name. Store credit imported through `@endpaper/migration` writes into the same ledger.
+
+A till screen needs: online-only checks for stored-value sales and lookups, the card lookup modal (POST body, never query string), the printable gift card slip (`giftCardSlipHtml`) shown once on issue/replace, customer picker/quick-create for store credit returns, and the Quebec ≤ $5 cash-out button when `store.province === "QC"`. An admin screen needs: the liability summary, account list and ledger history, flagged adjustments review queue, manual issue/adjust/replace forms, and the post-restore warning banner with per-account resolution.
+
 ## Receiving deliveries
 
 Stock goes up only when someone counts the books. A supplier's shipping notice (856) shows what should be in the box; it never changes stock.
@@ -338,13 +367,14 @@ With the BorealBooks export turned on in the setup wizard, each day's till sales
 | `POST /api/books/webhook` | `{"url", "secret"}` for signed `journal.filed` notices. A blank `url` turns them off. |
 
 - The plain answer is the contract's batch and nothing else, because a reader checks its hash and refuses unknown fields. Its `final` field is true only when filed. The `x-journal-status`, `x-journal-revision` and `x-journal-payload-sha256` headers say the same, and `format=envelope` puts the status in the JSON in words.
-- A filed revision never changes. If a till that was offline sends a sale later, or a refund or a cash drawer change is recorded for a day already filed, the page says so, as does the overview's list once that day is over, and filing again adds the next revision.
+- A filed revision never changes. If a till that was offline sends a sale later, or a refund, a cash drawer change or a gift card or store credit correction or cash-out is recorded for a day already filed, the page says so, as does the overview's list once that day is over, and filing again adds the next revision.
 - Refunds on a day appear on that day's journal with reversed debit/credit signs for revenue, each tax component, POS rebates, cash, card, and cash rounding.
 - A filed day cannot be filed again under a different store identifier or legal entity, because BorealBooks would count it twice.
 - Repeating a filing with the same `command_id` returns the first answer. Filing before the day is over needs `"confirm_provisional": true`.
 - Lines name what the money is, such as `till_cash` or `tax_component`. BorealBooks decides which accounts they go to.
 - Tax that the current rules do not reproduce is not split by class. It is listed as `mixed`, on a separate line for each rate, with a rule such as `NS@15%`.
 - [Cash drawers](#cash-drawer) add the day's cash in (`till_cash` against `cash_drop`), cash out (`cash_paid_out`) and the over or short of drawers counted that day (`cash_over_short`). A day already filed is listed to be filed again when cash in or out, a late cash sale, or a close or correction that changes the over or short alters its figures.
+- [Gift cards and store credit](#gift-cards-and-store-credit) post gift card sales and top-ups as `stored_value_issue` credit (not revenue), redemptions as `stored_value_redeem` debit, refunds to stored value as `stored_value_issue` credit, returned unused gift cards as `stored_value_issue` debit, manual adjustments against `stored_value_adjustment`, and Quebec small-balance cash-outs against `till_cash` and `rounding`. A manual issue, adjustment or cash-out recorded for a day already filed lists that day to be filed again.
 - Online orders are paid at the till, so their money is in the till sales. They are not posted a second time.
 - A notice is sent once when a day is filed. If it fails, the filing stands, and the page offers to send the notice again.
 

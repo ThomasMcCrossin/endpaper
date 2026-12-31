@@ -22,7 +22,8 @@
     "./drawer": "./src/drawer.ts",
     "./refund": "./src/refund.ts",
     "./sale": "./src/sale.ts",
-    "./scan": "./src/scan.ts"
+    "./scan": "./src/scan.ts",
+    "./stored-value": "./src/stored-value.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
