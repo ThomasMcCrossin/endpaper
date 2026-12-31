@@ -94,6 +94,7 @@ describe("till refunds end to end", () => {
     const firstReq: RefundRequest = {
       schema: REFUND_REQUEST_SCHEMA,
       refund_id: "ref-e2e-1",
+      register_id: sold.register_id,
       sale_id: sold.sale_id,
       receipt_number: sold.receipt_number,
       lines: [{ line_id: "L1", quantity: 1, restock_quantity: 1 }],
@@ -138,6 +139,7 @@ describe("till refunds end to end", () => {
     const afterBackup = ok(await as("Robin").post("/pos/refunds", {
       schema: REFUND_REQUEST_SCHEMA,
       refund_id: "ref-after-backup",
+      register_id: extraSale.register_id,
       sale_id: extraSale.sale_id,
       receipt_number: extraSale.receipt_number,
       lines: [{ line_id: "L1", quantity: 1, restock_quantity: 1 }],
@@ -160,6 +162,7 @@ describe("till refunds end to end", () => {
     const afterRestore = ok(await as("Robin").post("/pos/refunds", {
       schema: REFUND_REQUEST_SCHEMA,
       refund_id: "ref-after-restore",
+      register_id: anotherSale.register_id,
       sale_id: anotherSale.sale_id,
       receipt_number: anotherSale.receipt_number,
       lines: [{ line_id: "L1", quantity: 1, restock_quantity: 1 }],
@@ -185,6 +188,7 @@ describe("till refunds end to end", () => {
     const request: RefundRequest = {
       schema: REFUND_REQUEST_SCHEMA,
       refund_id: "ref-card-as-cash",
+      register_id: sold.register_id,
       sale_id: sold.sale_id,
       receipt_number: sold.receipt_number,
       lines: [{ line_id: "L1", quantity: 1, restock_quantity: 1 }],

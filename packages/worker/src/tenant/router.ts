@@ -27,6 +27,7 @@ import { AppError, conflict, MethodError, notFound } from "../errors.ts";
 import { errorJson, formTree, formValues, json, matchPath, MAX_FORM_BYTES, MAX_RESTORE_FORM_BYTES, MAX_UPLOAD_BYTES, page, type Params, readBody, readChunks, readForm, readJson, seeOther } from "../http.ts";
 import { posApp } from "../pos-app.ts";
 import { posCatalogue } from "../pos/catalogue.ts";
+import { closeDrawer, correctCount, currentDrawer, type DrawerResult, getDrawer, listDrawers, moveCash, openDrawer, uncountedCash } from "../pos/drawers.ts";
 import { getRefund, listRefunds, lookupSaleForRefund, recordRefund } from "../pos/refunds.ts";
 import { getOpenOrder, getReceipt, listOpenOrders, listReceipts, stockImportedSince } from "../receiving.ts";
 import { listSales, recordSale } from "../pos/sales.ts";
@@ -130,6 +131,10 @@ const READS: readonly Row<Reader>[] = [
   }, "associate"],
   ["/pos/refunds", (ctx, _params, url) => listRefunds(ctx, { sale_id: url.searchParams.get("sale_id") || undefined, ...paging(url) }), "manager"],
   ["/pos/refunds/:id", (ctx, { id }) => getRefund(ctx, id!), "associate"],
+  ["/pos/drawers", (ctx, _params, url) => listDrawers(ctx, paging(url)), "manager"],
+  ["/pos/drawers/current", (ctx, _params, url) => currentDrawer(ctx, url.searchParams.get("register_id")), "associate"],
+  ["/pos/drawers/uncounted", (ctx, _params, url) => uncountedCash(ctx, url.searchParams.get("date")), "manager"],
+  ["/pos/drawers/:id", (ctx, { id }) => getDrawer(ctx, id!), "associate"],
   ["/catalogue/review", (ctx, _params, url) => listNeedsReview(ctx, paging(url)), "manager"],
   ["/shop/orders", (ctx, _params, url) => listShopOrders(ctx, shopFilter(url)), "associate"],
   // The owner alone, like every row that names no role.
@@ -261,6 +266,14 @@ async function allowed<T>(ctx: TenantContext, role: Role, read: () => Promise<T>
   return body;
 }
 
+/** The till's drawer commands. Anyone on the staff may send them; each record names them. */
+const DRAWER_WRITES: readonly Row<(ctx: TenantContext, id: string, input: unknown) => DrawerResult>[] = [
+  ["/pos/drawers", (ctx, _id, input) => openDrawer(ctx, input), "associate"],
+  ["/pos/drawers/:id/movements", moveCash, "associate"],
+  ["/pos/drawers/:id/close", closeDrawer, "associate"],
+  ["/pos/drawers/:id/corrections", correctCount, "associate"],
+];
+
 const reading = (request: Request): boolean => request.method === "GET" || request.method === "HEAD";
 type Match = { params: Params } | null;
 /** An address with no route table of its own, such as an upload. */
@@ -281,7 +294,8 @@ const API_UPLOADS = ["/edi/inbound", "/pos/sales", "/pos/refunds", "/admin/backu
 
 async function api(ctx: TenantContext, request: Request, url: URL): Promise<Response> {
   const path = url.pathname.slice("/api".length);
-  checkMethod(request, find(READS, path), API_UPLOADS.includes(path) ? EXACT : find(ACTION_TABLE, path), "That address");
+  const drawer = find(DRAWER_WRITES, path);
+  checkMethod(request, find(READS, path), API_UPLOADS.includes(path) ? EXACT : drawer ?? find(ACTION_TABLE, path), "That address");
   if (reading(request)) {
     const found = find(READS, path)!;
     requireRole(ctx, found.access);
@@ -298,6 +312,11 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
   }
   if (path === "/pos/refunds") {
     const { status, body } = await recordRefund(ctx, request.headers.get("idempotency-key"), await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES)));
+    return json(body, status);
+  }
+  if (drawer) {
+    const input = await allowed(ctx, drawer.access, () => readJson(request));
+    const { status, body } = drawer.value(ctx, drawer.params.id ?? "", input);
     return json(body, status);
   }
   if (path === "/admin/backup/restore") {

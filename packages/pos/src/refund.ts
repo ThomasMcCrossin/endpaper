@@ -94,6 +94,8 @@ export interface RefundDocument {
   refund_number: string;
   sale_id: string;
   receipt_number: string;
+  /** The till the refund was made on. Missing on refunds recorded before tills were named. */
+  register_id?: string;
   sale_business_date: string;
   refunded_at: string;
   business_date: string;
@@ -112,6 +114,8 @@ export interface RefundDocument {
 export interface RefundRequest {
   schema: typeof REFUND_REQUEST_SCHEMA;
   refund_id: string;
+  /** The till doing the refund, so its cash comes out of that till's drawer. */
+  register_id: string;
   sale_id: string;
   receipt_number: string;
   lines: RefundLineSelection[];
@@ -1043,6 +1047,8 @@ export function buildRefundRequest(
   sale: SaleDocument,
   priorRefunds: readonly RefundDocument[],
   refund_id: string,
+  /** The till doing the refund. */
+  register_id: string,
   /** Whether a manager or owner is signed in, so the till does not warn them. The server decides for itself. */
   manager = false,
 ): { ok: true; request: RefundRequest; computed: ComputedRefund; settlement: RefundSettlement } | { ok: false; error: BuildRefundRequestError } {
@@ -1060,6 +1066,7 @@ export function buildRefundRequest(
     request: {
       schema: REFUND_REQUEST_SCHEMA,
       refund_id,
+      register_id,
       sale_id: sale.sale_id,
       receipt_number: sale.receipt_number,
       lines: draft.lines.map((l) => ({ ...l })),

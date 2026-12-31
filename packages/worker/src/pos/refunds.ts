@@ -14,6 +14,7 @@ import { type PageRequest, pageLimit, readSetting, takeNumbers } from "../db/sto
 import { hasRole } from "../auth.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { resolveLine } from "./catalogue.ts";
+import { openDrawerId } from "./drawers.ts";
 
 const id = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/).refine((value) => !/^R-\d+$/i.test(value), "Refund ID cannot use the server refund number format.");
 const saleIdRe = z.string().regex(/^[A-Za-z0-9-]{1,64}$/);
@@ -34,6 +35,7 @@ const refundTenderSchema = z.discriminatedUnion("kind", [
 const refundRequestSchema = z.strictObject({
   schema: z.literal(REFUND_REQUEST_SCHEMA),
   refund_id: id,
+  register_id: saleIdRe,
   sale_id: saleIdRe,
   receipt_number: saleIdRe,
   lines: z.array(z.strictObject({
@@ -278,6 +280,7 @@ export function recordRefund(
       sale_id: sale.sale_id,
       receipt_number: sale.receipt_number,
       sale_business_date: sale.business_date,
+      register_id: request.register_id,
       refunded_at,
       business_date,
       currency: "CAD",
@@ -303,10 +306,11 @@ export function recordRefund(
     ctx.sql.run(
       `INSERT INTO refunds (
          command_id, refund_number, sale_id, receipt_number, refunded_at, business_date,
-         tax_cents, total_cents, reason, request_body, body, received_at, actor_id, actor_name
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         tax_cents, total_cents, reason, request_body, body, received_at, actor_id, actor_name, register_id, drawer_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       doc.refund_id, doc.refund_number, doc.sale_id, doc.receipt_number, doc.refunded_at, doc.business_date,
       doc.totals.tax_cents, doc.totals.total_cents, doc.reason, body, storedBody, nowIso(ctx), actor_id, actor_name,
+      request.register_id, openDrawerId(ctx, request.register_id),
     );
 
     // A $0 refund changes no money in the day's journal, just like a $0 sale.

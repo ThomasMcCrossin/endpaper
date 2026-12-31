@@ -85,8 +85,8 @@ The owner adds people under **Staff** in the admin. Each gets a personal sign-in
 
 | Role | May |
 |---|---|
-| `associate` | Read orders, files, deliveries and supplier settings, never passwords; write draft orders; count deliveries and read past counts; use the till (sales, receipt lookup, refunds); close online orders; stop all sending |
-| `manager` | Also prepare, release, retry and cancel files, start sending again, deal with held files and receipts owed, settle tax classes, cancel delivery counts, list till sales and refunds |
+| `associate` | Read orders, files, deliveries and supplier settings, never passwords; write draft orders; count deliveries and read past counts; use the till (sales, receipt lookup, refunds, the cash drawer); close online orders; stop all sending |
+| `manager` | Also prepare, release, retry and cancel files, start sending again, deal with held files and receipts owed, settle tax classes, cancel delivery counts, list till sales, refunds and cash drawers, see what an open drawer should hold, and correct cash drawer counts |
 | `owner` | Also staff, adding and changing suppliers, setup, imports, bookkeeping, backups, and releasing the hold after a restore |
 
 A request beyond someone's role answers 403. A route that names no role is the owner's alone. The key from the operator API always works as an owner, and issuing a new one signs everyone out.
@@ -117,7 +117,7 @@ curl "https://books.example.com/api/admin/backup/restore?confirm=Northern%20Leaf
 - A backup says which store its records are from. For another store's, as when a lost store is set up again under a new one, `confirm` must be `<store name> from another store`; the name alone is refused with 409 `other_store`. A backup from before this was recorded needs `<store name> from this store` or `<store name> from another store`, or is refused with 409 `store_unknown`. After another store's backup is restored, the records count as that store's, so its later backups need only the name.
 - The file is checked before anything changes, and it is all restored or none of it is. A backup from an older version is brought up to date; one from a newer version is refused.
 - All sending stops in the same step. See [After restoring a backup](#after-restoring-a-backup).
-- Current sign-in keys, control numbers, used PO numbers, the last online order number, the last refund number and, for this store's own backup, [filed journals](#books) are kept. Note that restoring an older backup replaces sales and refunds recorded after that backup was taken, so copies refunded after the backup become refundable again unless re-checked; the refund counter still moves forward so no `R-N` number is repeated. An order sent since the backup comes back as sent, without its file. Where that is not certain, it comes back as a draft that will not go out until you have asked the supplier and given it a new PO number. So are stored passwords and API keys, except where the backup changes the server or service they are for; enter those again. People found only in the backup come back deactivated, so an old backup never restores access that was taken away.
+- Current sign-in keys, control numbers, used PO numbers, the last online order number, the last refund and cash drawer numbers and, for this store's own backup, [filed journals](#books) are kept. Note that restoring an older backup replaces sales and refunds recorded after that backup was taken, so copies refunded after the backup become refundable again unless re-checked; the refund counter still moves forward so no `R-N` number is repeated. An order sent since the backup comes back as sent, without its file. Where that is not certain, it comes back as a draft that will not go out until you have asked the supplier and given it a new PO number. So are stored passwords and API keys, except where the backup changes the server or service they are for; enter those again. People found only in the backup come back deactivated, so an old backup never restores access that was taken away.
 - In a new store, enter supplier passwords and API keys again and issue new staff keys.
 
 To keep copies automatically, subclass the store object and say where they go. A store in use is copied about once a day, and an idle one not at all. Without this, no copies are kept.
@@ -246,7 +246,7 @@ The Worker serves the till app at `/pos/`; there is nothing else to host. The pa
 
 ### Refunds
 
-Refunds are online only and always reference a stored sale. Any signed-in staff member can look up a receipt (`GET /api/pos/sales/lookup?receipt_number=…`), record a refund (`POST /api/pos/refunds` with `Idempotency-Key`), and read a refund by ID or refund number (`GET /api/pos/refunds/:id`). Managers and owners can list refunds (`GET /api/pos/refunds`).
+Refunds are online only and always reference a stored sale. Any signed-in staff member can look up a receipt (`GET /api/pos/sales/lookup?receipt_number=…`), record a refund (`POST /api/pos/refunds` with `Idempotency-Key`, naming the till as `register_id`), and read a refund by ID or refund number (`GET /api/pos/refunds/:id`). Managers and owners can list refunds (`GET /api/pos/refunds`).
 
 - Each refund gets a monotonic store-wide number (`R-1`, `R-2`, …) that never repeats across a backup restore, and records the original sale's receipt number, who processed it, when, and why.
 - Amounts come from what was actually paid on that sale (with its discount and that day's tax rates, not today's prices or rates). Returning a sale in pieces always adds up to the exact original total.
@@ -256,6 +256,33 @@ Refunds are online only and always reference a stored sale. Any signed-in staff 
 - Validation and insertion run in one SQLite transaction: replaying the same `Idempotency-Key` returns `200 already_accepted`, while two tills racing on the last copy let one succeed (`201`) and return `409` with a clear message to the other. A mistaken sale is undone by refunding all copies.
 
 The app is embedded in `src/pos-app.generated.ts`, which is committed. After changing anything it is built from (`packages/pos`, or what that imports), run `npm run build:till --workspace @endpaper/worker` and commit the result; a test fails until you do. `npm run dev`, `check` and `deploy` run it first.
+
+### Cash drawer
+
+A till has one drawer, named by the `register_id` on its sales. Counting is optional: selling and refunding never need an open drawer. There is no screen for it yet.
+
+Expected cash is the starting cash, plus cash kept from sales (after change, 5-cent rounded), less cash refunded, plus cash in, less cash out. Card money never counts. All amounts are whole cents in multiples of 5.
+
+| Request | Body | Who |
+|---|---|---|
+| `POST /api/pos/drawers` | `command_id`, `register_id`, `at`, `opening_cents`, `note?` | staff |
+| `POST /api/pos/drawers/:id/movements` | `command_id`, `kind` (`in` or `out`), `amount_cents`, `reason` | staff |
+| `POST /api/pos/drawers/:id/close` | `command_id`, `at`, `counted_cents`, `left_cents`, `note?` | staff |
+| `POST /api/pos/drawers/:id/corrections` | `command_id`, `counted_cents`, `left_cents`, `opening_cents?`, `reason` | manager, owner |
+| `GET /api/pos/drawers/current?register_id=` | the open drawer, or what the last close left | staff |
+| `GET /api/pos/drawers/:id` | one drawer | staff |
+| `GET /api/pos/drawers` | drawers, newest first | manager, owner |
+| `GET /api/pos/drawers/uncounted?date=` | that day's cash that is in no drawer | manager, owner |
+
+- `at` is the till's clock, the same one that stamps its sales. A drawer's `id` is the `command_id` that opened it, and it is numbered `D-1`, `D-2`, … for good. An opening or closing time more than 10 minutes ahead of the server is treated as the server's time and flagged `clock_off`.
+- A sale belongs to the drawer of its till that was open when it was rung up. A sale the server received before the drawer was opened is never in it, even if it is dated later; so the till sends an open as soon as it is made, ahead of any sale rung after it. One that reaches the server after the close keeps the count, changes the difference and flags the drawer `late_sales`. A sale the server already holds at the close is in that drawer, even if the close is dated before it, unless the sale is dated more than an hour ahead of the server or was received before the drawer was opened. So a close is sent when the cash is counted: one that failed and is sent later takes in the sales received since, and the drawer should be counted again.
+- A refund comes out of the drawer open on its `register_id` when the server records it. Refunds from before tills were named are listed as uncounted, with `till_not_recorded`.
+- While a drawer is open, an associate is not told what it should hold. The close answers with `expected_cents` and `difference_cents` (counted less expected).
+- A correction keeps the first count and flags the drawer `corrected`. Only a manager or the owner can correct a count; associates get `409 count_locked` (not 403, because the till reads 403 as signed out).
+- Repeating a `command_id` answers `200 already_accepted`. A second close of one drawer gets `409 drawer_closed`, naming who closed it.
+- `flags` says why a manager should look: `difference`, `late_sales`, `opening_difference` (starting cash is not what was left), `clock_off` (more than 10 minutes from the server), `refund_of_uncounted_sale` and `corrected`.
+
+A till screen needs: a `command_id` kept across retries; the open, cash in/out and close forms; no prefilled expected amount before the count; the answer's difference; and `register_id` on refunds. A manager's admin page needs the drawer list with its flags, one drawer with its movements and counts, the correction form and the uncounted list. Both need a connection.
 
 ## Receiving deliveries
 
@@ -311,12 +338,13 @@ With the BorealBooks export turned on in the setup wizard, each day's till sales
 | `POST /api/books/webhook` | `{"url", "secret"}` for signed `journal.filed` notices. A blank `url` turns them off. |
 
 - The plain answer is the contract's batch and nothing else, because a reader checks its hash and refuses unknown fields. Its `final` field is true only when filed. The `x-journal-status`, `x-journal-revision` and `x-journal-payload-sha256` headers say the same, and `format=envelope` puts the status in the JSON in words.
-- A filed revision never changes. If a till that was offline sends a sale later, or a refund is recorded for a day already filed, the page says so, as does the overview's list once that day is over, and filing again adds the next revision.
+- A filed revision never changes. If a till that was offline sends a sale later, or a refund or a cash drawer change is recorded for a day already filed, the page says so, as does the overview's list once that day is over, and filing again adds the next revision.
 - Refunds on a day appear on that day's journal with reversed debit/credit signs for revenue, each tax component, POS rebates, cash, card, and cash rounding.
 - A filed day cannot be filed again under a different store identifier or legal entity, because BorealBooks would count it twice.
 - Repeating a filing with the same `command_id` returns the first answer. Filing before the day is over needs `"confirm_provisional": true`.
 - Lines name what the money is, such as `till_cash` or `tax_component`. BorealBooks decides which accounts they go to.
 - Tax that the current rules do not reproduce is not split by class. It is listed as `mixed`, on a separate line for each rate, with a rule such as `NS@15%`.
+- [Cash drawers](#cash-drawer) add the day's cash in (`till_cash` against `cash_drop`), cash out (`cash_paid_out`) and the over or short of drawers counted that day (`cash_over_short`). A day already filed is listed to be filed again when cash in or out, a late cash sale, or a close or correction that changes the over or short alters its figures.
 - Online orders are paid at the till, so their money is in the till sales. They are not posted a second time.
 - A notice is sent once when a day is filed. If it fails, the filing stands, and the page offers to send the notice again.
 

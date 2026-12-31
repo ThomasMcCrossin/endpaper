@@ -102,7 +102,7 @@ A new version waits. The Update button appears when the cart is empty. If every 
 - Gift cards, store credit, deposits, special orders
 - Customer accounts, tax-exempt customers, sales to another province
 - Stock levels
-- Cash drawer control, cash counts, end-of-day reports
+- A screen for counting the cash drawer (the rules are in `src/drawer.ts`; [`@endpaper/worker`](../worker/README.md#cash-drawer) serves it), cash drawer control, end-of-day reports
 - Direct receipt printer commands (receipts use browser print, 80 mm)
 - A French user interface (only receipts are in French)
 - Sign-in itself; the server owns it (the till only links to it)

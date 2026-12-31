@@ -826,7 +826,7 @@ describe("integrated card refund terminal state machine", () => {
     await refund.startCardRefund(t.update, t.terminal, "att-1", 1000, 0, "ORIG-9", 1000);
     expect(t.draft().card).toMatchObject({ attempt_id: "att-1", status: "unknown" });
 
-    expect(refund.buildRefundRequest(t.draft(), t.sold, [], "ref-1")).toEqual({
+    expect(refund.buildRefundRequest(t.draft(), t.sold, [], "ref-1", "TILL-1")).toEqual({
       ok: false,
       error: { kind: "card_unresolved" },
     });
@@ -847,7 +847,7 @@ describe("integrated card refund terminal state machine", () => {
         original_tender_index: 0,
       },
     ]);
-    expect(refund.buildRefundRequest(t.draft(), t.sold, [], "ref-1")).toMatchObject({ ok: true });
+    expect(refund.buildRefundRequest(t.draft(), t.sold, [], "ref-1", "TILL-1")).toMatchObject({ ok: true });
   });
 
   it("refuses to call the terminal when the requested card refund exceeds the card or refund limit", async () => {
@@ -974,6 +974,7 @@ describe("createRefundClient", () => {
   const sampleRequest: refund.RefundRequest = {
     schema: refund.REFUND_REQUEST_SCHEMA,
     refund_id: "00000000-0000-4000-8000-000000000099",
+    register_id: "TILL-1",
     sale_id: "00000000-0000-4000-8000-000000000010",
     receipt_number: "NL-000042",
     lines: [{ line_id: "L1", quantity: 1, restock_quantity: 1 }],
