@@ -168,3 +168,100 @@ describe("staff and backups", () => {
     expect(at).toBeLessThan(Date.now() + 16 * 60_000);
   });
 });
+
+describe("automatic R2 backups", () => {
+  let app: Deployment;
+  afterAll(() => app?.dispose());
+
+  it("leaves no copy behind when a store is deleted while its backup is uploading", async () => {
+    const slow = await deploy({ r2: true });
+    try {
+      const shop = await slow.store("Northern Leaf Books", "r2-gone.test");
+      await slow.sql(shop, "SLOW_UPLOADS");
+      ok(await shop.post("/setup/profile", PROFILE));
+      await slow.sql(shop, "UNSET"); // only the alarm fired below takes the copy
+      const uploading = slow.sql(shop, "ALARM");
+      await new Promise((done) => setTimeout(done, 500));
+      ok(await slow.platform("POST", `/tenants/${shop.tenant_id}/close`));
+      ok(await slow.platform("DELETE", `/tenants/${shop.tenant_id}`, { confirm: "Northern Leaf Books" }));
+      await uploading;
+      expect(await slow.sql(shop, "COPIES")).toEqual([]);
+    } finally {
+      await slow.dispose();
+    }
+  }, 60_000);
+
+  it("saves daily copies to R2 by configuration alone, lists and downloads them, restores into an empty store, and enforces isolation", async () => {
+    app = await deploy({ r2: true });
+    const shop = await app.store("Northern Leaf Books", "r2-north.test");
+    const other = await app.store("Harbour Page Books", "r2-south.test");
+    ok(await shop.post("/setup/profile", PROFILE));
+    ok(await shop.post("/setup/tax", { confirmed: true, gst_hst_number: "123456782RT0001" }));
+    const manager = ok(await shop.post("/staff", { name: "Sam Manager", email: "sam@example.com", role: "manager" }));
+
+    // Alarm saves the first R2 backup automatically (no subclass hook).
+    await app.sql(shop, "ALARM");
+    const status = ok(await shop.get("/admin/backup"));
+    expect(status).toMatchObject({ scheduled: true, destination: "Cloudflare R2", last_error: null });
+    expect(status.last_size_bytes).toBeGreaterThan(0);
+    expect(status.copies).toHaveLength(1);
+    const copy = status.copies[0];
+
+    // Backups page shows destination, size, and stored copy controls.
+    const owner = new Browser(app, shop.origin);
+    await owner.signIn(shop.owner_key);
+    await owner.visit("/admin/backups");
+    expect(owner.html).toContain("Cloudflare R2");
+    expect(owner.html).toContain(`/api/admin/backup/copies/${copy.id}`);
+
+    // Manager cannot download or restore a stored copy; another tenant gets 404.
+    const asManager = { authorization: `Bearer ${manager.sign_in_key}`, "content-type": "application/json" };
+    expect((await app.fetch(`${shop.origin}/api/admin/backup/copies/${copy.id}`, { headers: asManager })).status).toBe(403);
+    expect((await app.fetch(`${shop.origin}/api/admin/backup/copies/${copy.id}/restore`, { method: "POST", headers: asManager, body: JSON.stringify({ confirm: "Northern Leaf Books" }) })).status).toBe(403);
+    expect((await other.get(`/admin/backup/copies/${copy.id}`)).status).toBe(404);
+
+    // Download the stored copy and restore it into an empty store, then compare.
+    const downloaded = await shop.get(`/admin/backup/copies/${copy.id}`);
+    expect(downloaded.status).toBe(200);
+    expect(downloaded.headers.get("x-endpaper-sha256")).toBe(status.last_sha256);
+
+    const restoredOther = await app.fetch(
+      `${other.origin}/api/admin/backup/restore?confirm=${encodeURIComponent("Harbour Page Books from another store")}`,
+      { method: "POST", headers: { authorization: `Bearer ${other.owner_key}` }, body: downloaded.text },
+    );
+    expect(restoredOther.status).toBe(200);
+    expect(ok(await other.get("/setup")).profile).toMatchObject({ store_name: "Northern Leaf Books", san: "1000012" });
+
+    // In-place restore from a stored copy through the admin form requires exact confirmation and sets the restore hold.
+    await owner.submit(`/admin/backups/copies/${copy.id}/restore`, { confirm: "wrong name" });
+    expect(owner.status).toBe(422);
+    await owner.submit(`/admin/backups/copies/${copy.id}/restore`, { confirm: "Northern Leaf Books" });
+    expect(owner.path).toBe("/admin/edi");
+    expect(ok(await shop.get("/edi/overview")).hold).toMatchObject({ reason: "restore" });
+
+    // Deleting a closed store also purges its R2 copies without touching another store's copies.
+    await app.sql(other, "ALARM");
+    expect(ok(await other.get("/admin/backup")).copies.length).toBeGreaterThanOrEqual(1);
+    expect((await app.platform("POST", `/tenants/${shop.tenant_id}/close`)).status).toBe(200);
+    expect((await app.platform("DELETE", `/tenants/${shop.tenant_id}`, { confirm: "Northern Leaf Books" })).status).toBe(200);
+    expect(ok(await other.get("/admin/backup")).copies.length).toBeGreaterThanOrEqual(1);
+  }, 60_000);
+
+  it("warns only the owner on the overview page when no backup storage is configured", async () => {
+    const bare = await deploy();
+    try {
+      const shop = await bare.store("Northern Leaf Books", "bare.test");
+      const manager = ok(await shop.post("/staff", { name: "Sam Manager", email: "sam@example.com", role: "manager" }));
+      const ownerOverview = ok(await shop.get("/edi/overview"));
+      expect(ownerOverview.attention).toContainEqual(expect.objectContaining({
+        kind: "backup_problem", title: "Automatic backups are not set up",
+      }));
+      const managerOverview = ok(await bare.fetch(`${shop.origin}/api/edi/overview`, {
+        headers: { authorization: `Bearer ${manager.sign_in_key}` },
+      }));
+      expect(managerOverview.attention.filter((item: { kind: string }) => item.kind === "backup_problem")).toEqual([]);
+    } finally {
+      await bare.dispose();
+    }
+  }, 60_000);
+});

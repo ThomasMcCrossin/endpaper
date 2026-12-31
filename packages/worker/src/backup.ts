@@ -1,8 +1,9 @@
 // A whole store in one JSON file: export, restore and scheduled copies. Secrets and sign-in never
 // leave the store. One record batch per line, so a restore never holds the file and its parsed form.
-import type { BackupStatus, SendHold, StoreProfile } from "@endpaper/admin";
+import type { AttentionItem, BackupStatus, SendHold, StoredBackup, StoreProfile } from "@endpaper/admin";
 import type { StoredValueRestoreWarning } from "@endpaper/pos/stored-value";
 import { requireRole } from "./auth.ts";
+import { type BackupArchive, selectExpiredBackups, type Snapshot, type StoredBackupData } from "./backup-storage.ts";
 import { type TenantContext, nowIso } from "./context.ts";
 import { MIGRATIONS, migrate } from "./db/migrations.ts";
 import type { Sql, SqlRow, SqlValue } from "./db/sql.ts";
@@ -10,7 +11,7 @@ import { deleteSetting, raiseCounter, readSetting, sha256, writeSetting } from "
 import { placeSendHold } from "./edi/holds.ts";
 import { LAST_PO, type PreparedBefore, preparedBefore, retiredPo } from "./edi/orders.ts";
 import { credentialName } from "./edi/partners.ts";
-import { AppError, conflict } from "./errors.ts";
+import { AppError, conflict, notFound } from "./errors.ts";
 import { reconcileStoredValueAfterRestore, snapshotStoredValueForRestore } from "./pos/stored-value.ts";
 
 export const MAX_BACKUP_BYTES = 64_000_000;
@@ -483,57 +484,187 @@ export async function restoreBackup(
 
 // --- Scheduled copies --------------------------------------------------------------------------
 
-export type SnapshotStore = (snapshot: {
-  tenant_id: string; filename: string; sha256: string; created_at: string; byte_length: number; chunks: Uint8Array[];
-}) => Promise<void>;
+const STALE_BACKUP_MS = 2 * DAY_MS;
+
+export type SnapshotStore = (snapshot: Snapshot) => Promise<void>;
 
 interface Schedule {
-  last_at: string | null; last_sha256: string | null; last_error: string | null; next_at: string | null;
+  last_at: string | null;
+  last_size_bytes?: number | null;
+  last_sha256: string | null;
+  last_error: string | null;
+  next_at: string | null;
   /** Something changed since the last copy was taken. */
   changed: boolean;
+  /** When the store first changed since the last good copy. */
+  changed_since?: string | null;
   /** When the store was last found too large to copy. */
   too_large_at?: string | null;
 }
 const schedule = (ctx: TenantContext): Schedule =>
-  readSetting<Schedule>(ctx.sql, SCHEDULE) ?? { last_at: null, last_sha256: null, last_error: null, next_at: null, changed: false };
+  readSetting<Schedule>(ctx.sql, SCHEDULE) ?? {
+    last_at: null, last_size_bytes: null, last_sha256: null, last_error: null, next_at: null, changed: false, changed_since: null,
+  };
 const later = (iso: string, ms: number): string => new Date(Date.parse(iso) + ms).toISOString();
 
-export function backupStatus(ctx: TenantContext, scheduled: boolean): BackupStatus {
-  const { changed: _changed, too_large_at: _tooLargeAt, ...state } = schedule(ctx);
-  return { scheduled, ...state };
+export function backupDestination(ctx: TenantContext): string | null {
+  if (ctx.snapshots) return "Custom backup store";
+  if (ctx.backups) return ctx.backups.destination;
+  return null;
+}
+
+export const hasBackupStorage = (ctx: TenantContext): boolean => backupDestination(ctx) !== null;
+
+export function backupStatus(ctx: TenantContext, scheduled?: boolean): BackupStatus {
+  const { changed: _changed, changed_since: _changedSince, too_large_at: _tooLargeAt, last_size_bytes, ...state } = schedule(ctx);
+  const configured = backupDestination(ctx);
+  const isScheduled = scheduled ?? configured !== null;
+  const destination = isScheduled ? (configured ?? "Custom backup store") : null;
+  return { scheduled: isScheduled, destination, ...state, last_size_bytes: last_size_bytes ?? null };
 }
 
 /** At most one copy a day, and none while nothing changes. */
 export function noteChange(ctx: TenantContext): void {
   const state = schedule(ctx);
-  if (state.changed && state.next_at !== null) return;
   const now = nowIso(ctx);
+  // The first change without a good copy, however many follow and whether or not the last try failed.
+  const changed_since = state.changed_since ?? now;
+  if (state.changed && state.next_at !== null) {
+    if (!state.changed_since) writeSetting(ctx, SCHEDULE, { ...state, changed_since });
+    return;
+  }
   const tried = state.too_large_at ?? state.last_at;
   const due = tried ? later(tried, DAY_MS) : now;
-  writeSetting(ctx, SCHEDULE, { ...state, changed: true, next_at: state.next_at ?? (due > now ? due : now) });
+  writeSetting(ctx, SCHEDULE, {
+    ...state,
+    changed: true,
+    changed_since,
+    next_at: state.next_at ?? (due > now ? due : now),
+  });
 }
 
 export const nextBackup = (ctx: TenantContext): string | null => schedule(ctx).next_at;
 
-export async function runScheduledBackup(ctx: TenantContext, store: SnapshotStore): Promise<void> {
+export async function runScheduledBackup(ctx: TenantContext, target: SnapshotStore | BackupArchive): Promise<void> {
   const state = schedule(ctx);
   const created_at = nowIso(ctx);
   if (state.next_at === null || state.next_at > created_at) return;
-  // `next_at` stays until the copy is stored, so an interrupted run is tried again. A change from
-  // here on sets `changed`, because this copy will not have it.
-  writeSetting(ctx, SCHEDULE, { ...state, changed: false });
+  const changedSince = state.changed_since ?? created_at;
+  // `next_at` and `changed_since` stay until the copy is stored, so an interrupted run is retried
+  // and still triggers the overdue warning. A change from here on sets `changed`, because this copy
+  // will not have it.
+  writeSetting(ctx, SCHEDULE, { ...state, changed: false, changed_since: changedSince });
   try {
     const { filename, sha256: hash, byte_length, chunks } = await buildBackup(ctx);
-    await store({ tenant_id: ctx.tenant_id, filename, sha256: hash, created_at, byte_length, chunks });
-    const { changed } = schedule(ctx);
-    writeSetting(ctx, SCHEDULE, { last_at: created_at, last_sha256: hash, last_error: null, next_at: changed ? later(created_at, DAY_MS) : null, changed });
+    const snapshot: Snapshot = { tenant_id: ctx.tenant_id, filename, sha256: hash, created_at, byte_length, chunks };
+    if (typeof target === "function") await target(snapshot);
+    else await target.put(snapshot);
+    const after = schedule(ctx);
+    writeSetting(ctx, SCHEDULE, {
+      last_at: created_at,
+      last_size_bytes: byte_length,
+      last_sha256: hash,
+      last_error: null,
+      next_at: after.changed ? later(created_at, DAY_MS) : null,
+      changed: after.changed,
+      changed_since: after.changed ? nowIso(ctx) : null,
+    });
+    // Only clear old copies after a good upload has succeeded. A prune failure never undoes the saved copy.
+    if (typeof target !== "function") {
+      try {
+        const copies = await target.list(ctx.tenant_id);
+        const expired = selectExpiredBackups(copies, ctx.now());
+        if (expired.length) await target.delete(ctx.tenant_id, expired.map((copy) => copy.id));
+      } catch (pruneError) {
+        console.error("pruning old backups failed", pruneError);
+      }
+    }
   } catch (error) {
     const reason = (error instanceof Error ? error.message : String(error)).slice(0, 400);
     // Trying again reads the whole store, so one that is too large waits for a change and a day.
     const tooLarge = error instanceof AppError && error.code === "backup_too_large";
     const at = nowIso(ctx), now = schedule(ctx);
     writeSetting(ctx, SCHEDULE, {
-      ...now, last_error: reason, too_large_at: tooLarge ? at : null, next_at: !tooLarge ? later(at, HOUR_MS) : now.changed ? later(at, DAY_MS) : null,
+      ...now,
+      changed: tooLarge ? now.changed : true,
+      // Keep the first uncopied-change timestamp until an upload actually succeeds.
+      changed_since: changedSince,
+      last_error: reason,
+      too_large_at: tooLarge ? at : null,
+      next_at: !tooLarge ? later(at, HOUR_MS) : now.changed ? later(at, DAY_MS) : null,
     });
   }
+}
+
+/** Stored copies in the deployment's backup archive. Owner only. */
+export async function listStoredBackups(ctx: TenantContext): Promise<{ supported: boolean; copies: StoredBackup[] }> {
+  requireRole(ctx, "owner");
+  if (!ctx.backups) return { supported: false, copies: [] };
+  return { supported: true, copies: await ctx.backups.list(ctx.tenant_id) };
+}
+
+/** One stored copy for download or restore. Owner only; never crosses tenants. */
+export async function getStoredBackup(ctx: TenantContext, id: string): Promise<StoredBackupData> {
+  requireRole(ctx, "owner");
+  if (!ctx.backups) throw notFound("That backup copy");
+  const copy = await ctx.backups.get(ctx.tenant_id, id);
+  if (!copy) throw notFound("That backup copy");
+  return copy;
+}
+
+/** Restore one stored copy through the same confirmation and safety checks as an uploaded file. */
+export async function restoreStoredBackup(
+  ctx: TenantContext,
+  id: string,
+  input: { confirm: unknown },
+): Promise<{ sha256: string; hold: SendHold; stored_value_warning?: StoredValueRestoreWarning }> {
+  requireRole(ctx, "owner");
+  const copy = await getStoredBackup(ctx, id);
+  if (copy.byte_length > MAX_BACKUP_BYTES) throw badBackup();
+  return restoreBackup(ctx, await copy.chunks(), input);
+}
+
+/**
+ * Warn the owner when no backup storage is set up, or when changes have gone more than two days
+ * without a good copy.
+ */
+export function backupAttention(ctx: TenantContext): AttentionItem | null {
+  if (ctx.actor !== null && ctx.actor.role !== "owner") return null;
+  if (!hasBackupStorage(ctx)) {
+    return {
+      kind: "backup_problem",
+      title: "Automatic backups are not set up",
+      detail: "This installation has no backup storage configured, so no daily copies are kept. Download a backup regularly or configure an R2 bucket.",
+      ref_id: "",
+      partner_name: null,
+      since: readSetting<string>(ctx.sql, "setup.published_at") ?? nowIso(ctx),
+    };
+  }
+  const state = schedule(ctx);
+  const pending = state.changed || state.changed_since != null || state.next_at !== null;
+  if (!pending) return null;
+  const activeSince = state.changed_since ?? state.next_at;
+  if (!activeSince || ctx.now().getTime() - Date.parse(activeSince) <= STALE_BACKUP_MS) return null;
+  if (state.last_at !== null) {
+    return {
+      kind: "backup_problem",
+      title: "Automatic backups are overdue",
+      detail: state.last_error
+        ? `The last good copy is more than two days old. Last error: ${state.last_error}`
+        : "The last good copy is more than two days old while the store is in use. Check the Backups page.",
+      ref_id: "",
+      partner_name: null,
+      since: state.last_at,
+    };
+  }
+  return {
+    kind: "backup_problem",
+    title: "No automatic backup has succeeded yet",
+    detail: state.last_error
+      ? `The store has been in use for more than two days with no good copy saved. Last error: ${state.last_error}`
+      : "The store has been in use for more than two days with no good copy saved. Check the Backups page.",
+    ref_id: "",
+    partner_name: null,
+    since: activeSince,
+  };
 }

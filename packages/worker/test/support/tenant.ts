@@ -4,6 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import type { EmailProvider } from "@endpaper/contracts";
 import type { SftpConnect } from "@endpaper/edi";
 import type { SnapshotStore } from "../../src/backup.ts";
+import type { BackupArchive } from "../../src/backup-storage.ts";
 import { type Actor, OWNER, type SftpIdentity, type TenantContext, timeOrderedId, type Vault } from "../../src/context.ts";
 import { migrate } from "../../src/db/migrations.ts";
 import { Sql, type SqlDriver, type SqlRow, type SqlValue } from "../../src/db/sql.ts";
@@ -58,10 +59,22 @@ export interface TestTenant extends TenantContext {
   at(iso: string): void;
 }
 
-export function testTenant(options: { now?: string; actor?: Actor | null; vault?: Vault | null; snapshots?: SnapshotStore; sftp?: (identity: SftpIdentity) => SftpConnect; fetch?: TenantContext["fetch"]; email?: EmailProvider } = {}): TestTenant {
+const NOOP_SNAPSHOT: SnapshotStore = async () => undefined;
+
+export function testTenant(options: {
+  now?: string;
+  actor?: Actor | null;
+  vault?: Vault | null;
+  snapshots?: SnapshotStore | null;
+  backups?: BackupArchive | null;
+  sftp?: (identity: SftpIdentity) => SftpConnect;
+  fetch?: TenantContext["fetch"];
+  email?: EmailProvider;
+} = {}): TestTenant {
   const sql = new Sql(new NodeSqlDriver());
   migrate(sql);
   let clock = new Date(options.now ?? "2026-12-21T15:00:00.000Z");
+  const snapshots = options.snapshots !== undefined ? options.snapshots : (options.backups ? null : NOOP_SNAPSHOT);
   return {
     tenant_id: "tenant_test",
     actor: options.actor === undefined ? OWNER : options.actor,
@@ -73,7 +86,8 @@ export function testTenant(options: { now?: string; actor?: Actor | null; vault?
     sftp: options.sftp ?? null,
     fetch: options.fetch ?? (() => Promise.reject(new Error("This test gave no fetch."))),
     email: () => options.email ?? null,
-    snapshots: options.snapshots ?? null,
+    snapshots,
+    backups: options.backups ?? null,
     at: (iso) => { clock = new Date(iso); },
   };
 }

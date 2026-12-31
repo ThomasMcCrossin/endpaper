@@ -30,6 +30,7 @@ const HEADINGS: Record<Exclude<AttentionKind, "digest_failed">, string> = {
   tax_review: "Tax classes",
   sale_flagged: "Till sales to check",
   books_changed: "Days to file again",
+  backup_problem: "Backups",
 };
 
 interface Setup { profile: StoreProfile; kind: string; settings: Record<string, string> }

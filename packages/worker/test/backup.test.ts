@@ -1,16 +1,22 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
-  backupStatus, buildBackup, exportBackup, MAX_BACKUP_BYTES, nextBackup, noteChange, restoreBackup, runScheduledBackup,
+  backupAttention, backupStatus, buildBackup, exportBackup, getStoredBackup, listStoredBackups, MAX_BACKUP_BYTES,
+  nextBackup, noteChange, restoreBackup, restoreStoredBackup, runScheduledBackup,
 } from "../src/backup.ts";
+import { r2BackupArchive, selectExpiredBackups } from "../src/backup-storage.ts";
 import { putItem, putStock } from "../src/catalogue/items.ts";
 import { OWNER } from "../src/context.ts";
 import { MIGRATIONS } from "../src/db/migrations.ts";
 import { deleteSetting, putBytes, raiseCounter, readSetting, takeNumbers, writeSetting } from "../src/db/store.ts";
+import { AppError } from "../src/errors.ts";
 import { getSendHold, releaseSendHold } from "../src/edi/holds.ts";
 import { createOrder, getOrder, reopenRejected, updateOrder } from "../src/edi/orders.ts";
 import { cancelOutbound, flushOutbound, freezeOrders, getOutbound, releaseOutbound } from "../src/edi/outbound.ts";
 import { activatePartner, createPartner } from "../src/edi/partners.ts";
+import { createCustomer } from "../src/pos/customers.ts";
+import { openDrawer } from "../src/pos/drawers.ts";
+import { issueManualStoredValue } from "../src/pos/stored-value.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
 
 const ISBN = "9780000000019";
@@ -407,5 +413,262 @@ describe("scheduled copies", () => {
     noteChange(ctx);
     await runScheduledBackup(ctx, async () => noteChange(ctx));
     expect(nextBackup(ctx)).toBe("2026-12-22T15:00:00.000Z");
+  });
+});
+
+/** In-memory R2Bucket double for fast unit tests. */
+function memoryR2(options: { failPut?: boolean } = {}) {
+  const objects = new Map<string, { bytes: Uint8Array; customMetadata?: Record<string, string> }>();
+  const bucket = {
+    async put(key: string, value: Uint8Array, opts?: { customMetadata?: Record<string, string> }) {
+      if (options.failPut) throw new Error("r2 unavailable");
+      objects.set(key, { bytes: new Uint8Array(value), ...(opts?.customMetadata ? { customMetadata: opts.customMetadata } : {}) });
+    },
+    async list(opts?: { prefix?: string }) {
+      const prefix = opts?.prefix ?? "";
+      const matched = [...objects.entries()]
+        .filter(([key]) => key.startsWith(prefix))
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([key, entry]) => ({ key, size: entry.bytes.length, customMetadata: entry.customMetadata }));
+      return { objects: matched, truncated: false };
+    },
+    async get(key: string) {
+      const entry = objects.get(key);
+      if (!entry) return null;
+      return {
+        key,
+        size: entry.bytes.length,
+        customMetadata: entry.customMetadata,
+        body: new ReadableStream<Uint8Array>({
+          start(controller) { controller.enqueue(entry.bytes); controller.close(); },
+        }),
+        async arrayBuffer() { return entry.bytes.slice().buffer; },
+      };
+    },
+    async delete(keys: string | string[]) {
+      for (const key of Array.isArray(keys) ? keys : [keys]) objects.delete(key);
+    },
+  } as unknown as R2Bucket;
+  return { bucket, objects };
+}
+
+describe("retention", () => {
+  const makeCopy = (iso: string, suffix = "a") => ({
+    id: `${iso.replace(/[:.]/g, "-")}_${suffix.repeat(12)}`,
+    created_at: iso,
+    filename: `endpaper-backup-${iso.slice(0, 10)}.json`,
+    byte_length: 1000,
+    sha256: suffix.repeat(64),
+  });
+
+  it("keeps daily copies for 30 days, then one per month for a year", () => {
+    const now = new Date("2026-12-27T15:00:00.000Z");
+    const copies = [
+      // Within 30 days (all kept)
+      makeCopy("2026-12-27T15:00:00.000Z", "1"),
+      makeCopy("2026-12-10T15:00:00.000Z", "2"),
+      makeCopy("2026-11-28T15:00:00.000Z", "3"),
+      // Older than 30 days, same month as Nov 28 (deleted)
+      makeCopy("2026-11-20T15:00:00.000Z", "4"),
+      // October: two copies -> newest kept, older deleted
+      makeCopy("2026-10-25T15:00:00.000Z", "5"),
+      makeCopy("2026-10-05T15:00:00.000Z", "6"),
+      // Earlier in the year (within 365 days): kept (1 per month)
+      makeCopy("2026-01-15T15:00:00.000Z", "7"),
+      // Older than 365 days (deleted)
+      makeCopy("2025-12-20T15:00:00.000Z", "8"),
+      makeCopy("2025-06-01T15:00:00.000Z", "9"),
+    ];
+    const expired = selectExpiredBackups(copies, now).map((c) => c.created_at);
+    expect(expired).toEqual([
+      "2026-11-20T15:00:00.000Z",
+      "2026-10-05T15:00:00.000Z",
+      "2025-12-20T15:00:00.000Z",
+      "2025-06-01T15:00:00.000Z",
+    ]);
+  });
+
+  it("never deletes the newest good copy even when it is over a year old", () => {
+    const now = new Date("2028-06-01T15:00:00.000Z");
+    const only = [makeCopy("2026-01-01T15:00:00.000Z", "1")];
+    expect(selectExpiredBackups(only, now)).toEqual([]);
+    const two = [makeCopy("2026-02-01T15:00:00.000Z", "2"), makeCopy("2026-01-01T15:00:00.000Z", "1")];
+    expect(selectExpiredBackups(two, now).map((c) => c.created_at)).toEqual(["2026-01-01T15:00:00.000Z"]);
+  });
+
+  it("never deletes anything when an upload fails, and keeps the last good copy metadata", async () => {
+    const { bucket, objects } = memoryR2();
+    const archive = r2BackupArchive(bucket);
+    const ctx = testTenant({ backups: archive, now: "2025-01-01T15:00:00.000Z" });
+    noteChange(ctx);
+    await runScheduledBackup(ctx, archive);
+    expect(objects.size).toBe(1);
+    const good = backupStatus(ctx);
+    expect(good).toMatchObject({ scheduled: true, destination: "Cloudflare R2", last_at: "2025-01-01T15:00:00.000Z", last_error: null });
+    expect(good.last_size_bytes).toBeGreaterThan(0);
+
+    // Two years later, a failed upload must not prune the existing copy or overwrite last_at/last_size_bytes.
+    ctx.at("2027-02-01T15:00:00.000Z");
+    noteChange(ctx);
+    const failing = r2BackupArchive(memoryR2({ failPut: true }).bucket);
+    await runScheduledBackup(ctx, { ...archive, put: failing.put });
+    expect(objects.size).toBe(1);
+    expect(backupStatus(ctx)).toMatchObject({
+      last_at: "2025-01-01T15:00:00.000Z",
+      last_size_bytes: good.last_size_bytes,
+      last_sha256: good.last_sha256,
+      last_error: "r2 unavailable",
+    });
+  });
+});
+
+describe("R2 backup storage, round-trip proof, and overview warnings", () => {
+  it("stores a copy in R2, restores it into an empty store, and matches byte-for-byte", async () => {
+    const { bucket } = memoryR2();
+    const archive = r2BackupArchive(bucket);
+    const { ctx } = await store();
+    const rich: TestTenant = { ...ctx, backups: archive, snapshots: null };
+    const customer = createCustomer(rich, { command_id: "cust-1", name: "Alex Reader", email: "alex@example.com" }).body.customer;
+    openDrawer(rich, { command_id: "draw-1", register_id: "R1", at: "2026-12-21T15:00:00.000Z", opening_cents: 10000 });
+    issueManualStoredValue(rich, { command_id: "sv-1", kind: "store_credit", amount_cents: 2500, reason: "Promo", customer_id: customer.source_id });
+    raiseCounter(rich.sql, "pos_refund", 4);
+    const expectedHash = await hashNow(rich);
+
+    noteChange(rich);
+    await runScheduledBackup(rich, archive);
+    const { copies } = await listStoredBackups(rich);
+    expect(copies).toHaveLength(1);
+    expect(backupStatus(rich)).toMatchObject({
+      scheduled: true, destination: "Cloudflare R2", last_size_bytes: copies[0]!.byte_length, last_sha256: expectedHash,
+    });
+
+    // Restore the stored copy into a completely empty store and compare.
+    const stored = await getStoredBackup(rich, copies[0]!.id);
+    const empty = { ...testTenant({ backups: archive }), tenant_id: "tenant_empty" };
+    const restored = await restoreBackup(empty, await stored.chunks(), { confirm: "Endpaper from another store" });
+    expect(restored.hold.reason).toBe("restore");
+    expect(restored.stored_value_warning).toBeDefined();
+    deleteSetting(empty.sql, "send_hold");
+    deleteSetting(empty.sql, "stored_value.restore_warning");
+    expect(await hashNow(empty)).toBe(expectedHash);
+    expect(empty.sql.get("SELECT name FROM customers WHERE source_id = ?", customer.source_id)).toEqual({ name: "Alex Reader" });
+    expect(empty.sql.get("SELECT COUNT(*) AS n FROM drawers /* every row */")).toEqual({ n: 1 });
+    expect(empty.sql.get("SELECT COUNT(*) AS n FROM stored_value_accounts /* every row */")).toEqual({ n: 1 });
+  });
+
+  it("keeps stored copies owner-only and isolated per tenant, and preserves restore protections", async () => {
+    const { bucket } = memoryR2();
+    const archive = r2BackupArchive(bucket);
+    const { ctx } = await store();
+    const tenantA: TestTenant = { ...ctx, tenant_id: "tenant_a", backups: archive, snapshots: null };
+    noteChange(tenantA);
+    await runScheduledBackup(tenantA, archive);
+    const copyId = (await listStoredBackups(tenantA)).copies[0]!.id;
+
+    // Another tenant cannot list, fetch, or restore tenant A's copy.
+    const tenantB: TestTenant = { ...testTenant({ backups: archive }), tenant_id: "tenant_b" };
+    expect((await listStoredBackups(tenantB)).copies).toEqual([]);
+    await expect(getStoredBackup(tenantB, copyId)).rejects.toMatchObject({ status: 404 });
+    await expect(getStoredBackup(tenantB, `../tenant_a/${copyId}`)).rejects.toMatchObject({ status: 404 });
+    await expect(restoreStoredBackup(tenantB, copyId, BLANK)).rejects.toMatchObject({ status: 404 });
+
+    // Non-owners cannot list, fetch, or restore.
+    const manager: TestTenant = { ...tenantA, actor: { ...OWNER, role: "manager" } };
+    await expect(listStoredBackups(manager)).rejects.toMatchObject({ status: 403 });
+    await expect(getStoredBackup(manager, copyId)).rejects.toMatchObject({ status: 403 });
+    await expect(restoreStoredBackup(manager, copyId, NAME)).rejects.toMatchObject({ status: 403 });
+
+    // Restoring via stored copy keeps confirmation, refund/drawer counters, and send hold.
+    raiseCounter(tenantA.sql, "pos_refund", 7);
+    raiseCounter(tenantA.sql, "pos_drawer", 5);
+    await expect(restoreStoredBackup(tenantA, copyId, { confirm: "wrong" })).rejects.toMatchObject({ status: 422 });
+    const restored = await restoreStoredBackup(tenantA, copyId, NAME);
+    expect(restored.hold.reason).toBe("restore");
+    expect(tenantA.sql.get("SELECT value FROM counters WHERE name = 'pos_refund'")).toEqual({ value: 7 });
+    expect(tenantA.sql.get("SELECT value FROM counters WHERE name = 'pos_drawer'")).toEqual({ value: 5 });
+  });
+
+  it("does not call backups overdue for the first change after quiet days", async () => {
+    const ctx = testTenant();
+    noteChange(ctx);
+    await runScheduledBackup(ctx, async () => undefined);
+    ctx.at("2026-12-24T12:00:00.000Z");
+    noteChange(ctx);
+    expect(backupAttention(ctx)).toBeNull();
+  });
+
+  it("warns the owner when no storage is set up or when backups are more than two days overdue while in use", async () => {
+    // No storage set up -> warn owner only.
+    const unconfigured = testTenant({ snapshots: null });
+    expect(backupAttention(unconfigured)).toMatchObject({ kind: "backup_problem", title: "Automatic backups are not set up" });
+    expect(backupAttention({ ...unconfigured, actor: { ...OWNER, role: "manager" } })).toBeNull();
+    expect(backupAttention({ ...unconfigured, actor: { ...OWNER, role: "associate" } })).toBeNull();
+
+    // Storage set up, idle store -> no warning even after a week.
+    const { bucket } = memoryR2();
+    const archive = r2BackupArchive(bucket);
+    const ctx = testTenant({ backups: archive, now: "2026-12-21T15:00:00.000Z" });
+    expect(backupAttention(ctx)).toBeNull();
+    noteChange(ctx);
+    await runScheduledBackup(ctx, archive);
+    ctx.at("2026-12-28T15:00:00.000Z");
+    expect(backupAttention(ctx)).toBeNull();
+
+    // A change goes more than 2 days without a good copy -> warn owner.
+    noteChange(ctx);
+    ctx.at("2026-12-30T15:00:01.000Z");
+    expect(backupAttention(ctx)).toMatchObject({ kind: "backup_problem", title: "Automatic backups are overdue" });
+
+    // A fresh good copy clears the warning.
+    await runScheduledBackup(ctx, archive);
+    expect(backupAttention(ctx)).toBeNull();
+
+    // Never backed up, in use for > 2 days -> warn owner.
+    const fresh = testTenant({ backups: archive, now: "2026-12-21T15:00:00.000Z" });
+    noteChange(fresh);
+    fresh.at("2026-12-23T15:00:00.000Z");
+    expect(backupAttention(fresh)).toBeNull();
+    fresh.at("2026-12-23T15:00:01.000Z");
+    expect(backupAttention(fresh)).toMatchObject({ kind: "backup_problem", title: "No automatic backup has succeeded yet" });
+
+    // Store failing with backup_too_large or interrupted mid-run still warns after 2 days.
+    const tooBig = testTenant({ backups: archive, now: "2026-12-21T15:00:00.000Z" });
+    noteChange(tooBig);
+    await runScheduledBackup(tooBig, async () => { throw new AppError(413, "backup_too_large", "too large"); });
+    tooBig.at("2026-12-24T15:00:00.000Z");
+    expect(backupAttention(tooBig)).toMatchObject({ kind: "backup_problem", title: "No automatic backup has succeeded yet" });
+
+    const crashed = testTenant({ backups: archive, now: "2026-12-21T15:00:00.000Z" });
+    writeSetting(crashed, "backup.schedule", {
+      last_at: null, last_size_bytes: null, last_sha256: null, last_error: null,
+      next_at: "2026-12-21T15:00:00.000Z", changed: false, changed_since: "2026-12-21T15:00:00.000Z",
+    });
+    crashed.at("2026-12-24T15:00:00.000Z");
+    expect(backupAttention(crashed)).toMatchObject({ kind: "backup_problem", title: "No automatic backup has succeeded yet" });
+
+    // Changes that keep coming do not restart the two days.
+    const growing = testTenant({ backups: archive, now: "2026-12-21T15:00:00.000Z" });
+    noteChange(growing);
+    await runScheduledBackup(growing, archive);
+    growing.at("2026-12-22T15:00:00.000Z");
+    noteChange(growing);
+    await runScheduledBackup(growing, async () => { throw new AppError(413, "backup_too_large", "too large"); });
+    growing.at("2026-12-24T15:00:01.000Z");
+    noteChange(growing);
+    expect(backupAttention(growing)).toMatchObject({ title: "Automatic backups are overdue" });
+
+    // Purging a tenant deletes only that tenant's R2 copies.
+    const { bucket: purgeBucket, objects: purgeObjects } = memoryR2();
+    const purgeArchive = r2BackupArchive(purgeBucket);
+    const tenantA: TestTenant = { ...testTenant({ backups: purgeArchive }), tenant_id: "tenant_a" };
+    const tenantB: TestTenant = { ...testTenant({ backups: purgeArchive }), tenant_id: "tenant_b" };
+    noteChange(tenantA);
+    noteChange(tenantB);
+    await runScheduledBackup(tenantA, purgeArchive);
+    await runScheduledBackup(tenantB, purgeArchive);
+    expect(purgeObjects.size).toBe(2);
+    await purgeArchive.purge("tenant_a");
+    expect((await purgeArchive.list("tenant_a")).length).toBe(0);
+    expect((await purgeArchive.list("tenant_b")).length).toBe(1);
   });
 });

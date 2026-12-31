@@ -13,6 +13,7 @@ export default defineConfig({
     env: {
       PLATFORM_ADMIN_TOKEN: bindings.secret(),
       CREDENTIAL_KEY: bindings.secret(),
+      BACKUPS: bindings.r2({ name: "endpaper-backups" }),
     },
     exports: {
       BusinessDO: exports.durableObject({ storage: "sqlite" }),

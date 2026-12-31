@@ -6,7 +6,7 @@ import {
   type OrderStatus, type Role, SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrdersPage, staffMemberPage, staffPage, taxReviewPage,
 } from "@endpaper/admin";
 import { assertSameOrigin, authenticate, clearedCookie, requireRole, sessionCookie, sessionToken, signIn, signOut } from "../auth.ts";
-import { backupStatus, exportBackup, MAX_BACKUP_BYTES, restoreBackup } from "../backup.ts";
+import { backupStatus, exportBackup, getStoredBackup, listStoredBackups, MAX_BACKUP_BYTES, restoreBackup, restoreStoredBackup } from "../backup.ts";
 import { MAX_X12_BYTES, normalizeIsbn } from "@endpaper/edi";
 import { journalDay, journalResponse, revisionsResponse } from "../books/filing.ts";
 import { webhookUrl } from "../books/notice.ts";
@@ -98,6 +98,29 @@ async function download(ctx: TenantContext): Promise<Response> {
   return new Response(body, { headers: { "content-type": "application/json; charset=utf-8", "content-disposition": `attachment; filename="${filename}"`, "x-endpaper-sha256": sha256 } });
 }
 
+async function downloadCopy(ctx: TenantContext, id: string): Promise<Response> {
+  const copy = await getStoredBackup(ctx, id);
+  const name = copy.filename.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "endpaper-backup.json";
+  return new Response(copy.stream(), {
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "content-disposition": `attachment; filename="${name}"`,
+      ...(copy.sha256 ? { "x-endpaper-sha256": copy.sha256 } : {}),
+    },
+  });
+}
+
+async function backupOverview(ctx: TenantContext) {
+  const status = backupStatus(ctx);
+  const hold = getSendHold(ctx);
+  try {
+    const { supported, copies } = await listStoredBackups(ctx);
+    return { ...status, hold, ...(supported ? { copies } : {}) };
+  } catch (error) {
+    return { ...status, hold, copies: [], list_error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 // The last item is the least role that may read it. Left out, only the owner may.
 type Row<T> = readonly [path: string, value: T, access?: Role | undefined];
 const READS: readonly Row<Reader>[] = [
@@ -167,16 +190,26 @@ const READS: readonly Row<Reader>[] = [
   ["/setup", (ctx) => getSetup(ctx)],
   ["/staff", (ctx) => ({ items: listStaff(ctx) })],
   ["/staff/:id", (ctx, { id }) => getStaff(ctx, id!)],
-  ["/admin/backup", (ctx) => ({ ...backupStatus(ctx, ctx.snapshots !== null), hold: getSendHold(ctx) })],
+  ["/admin/backup", (ctx) => backupOverview(ctx)],
   ["/admin/backup/export", (ctx) => download(ctx)],
+  ["/admin/backup/copies/:id", (ctx, { id }) => downloadCopy(ctx, id!)],
 ];
 
 const NO_FORM: FormState = { values: {}, errors: {} };
 type Screen = (ctx: TenantContext, shell: Shell, params: Params, url: URL, form: FormState) => string | Response | Promise<string | Response>;
 const booksScreen: Screen = async (ctx, shell, _params, url, form) =>
   booksPage(shell, await books(ctx, url, form.values.date), { command_id: form.values.command_id || ctx.id("file") }, form);
-const backups = (ctx: TenantContext, shell: Shell, form: FormState): string =>
-  backupsPage(shell, { status: backupStatus(ctx, ctx.snapshots !== null), store_name: storeName(ctx), hold: getSendHold(ctx), form });
+const backups = async (ctx: TenantContext, shell: Shell, form: FormState): Promise<string> => {
+  const data = await backupOverview(ctx);
+  return backupsPage(shell, {
+    status: data,
+    store_name: storeName(ctx),
+    hold: data.hold,
+    form,
+    ...("copies" in data ? { copies: data.copies } : {}),
+    ...("list_error" in data ? { list_error: data.list_error } : {}),
+  });
+};
 const taxReview: Screen = (ctx, shell, _params, url, form) => taxReviewPage(shell, listNeedsReview(ctx, paging(url)), form);
 const SCREENS: readonly Row<Screen>[] = [
   ["/edi", (ctx, shell) => overviewPage(shell, overview(ctx)), "associate"],
@@ -328,7 +361,8 @@ const API_UPLOADS = ["/edi/inbound", "/pos/sales", "/pos/refunds", "/admin/backu
 async function api(ctx: TenantContext, request: Request, url: URL): Promise<Response> {
   const path = url.pathname.slice("/api".length);
   const posWrite = find(POS_WRITES, path);
-  checkMethod(request, find(READS, path), API_UPLOADS.includes(path) ? EXACT : posWrite ?? find(ACTION_TABLE, path), "That address");
+  const restoreCopy = matchPath("/admin/backup/copies/:id/restore", path);
+  checkMethod(request, find(READS, path), API_UPLOADS.includes(path) ? EXACT : restoreCopy ? { params: restoreCopy } : posWrite ?? find(ACTION_TABLE, path), "That address");
   if (reading(request)) {
     const found = find(READS, path)!;
     requireRole(ctx, found.access);
@@ -354,6 +388,11 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
   }
   if (path === "/admin/backup/restore") {
     return json(await restoreBackup(ctx, await allowed(ctx, "owner", () => readChunks(request, MAX_BACKUP_BYTES)), { confirm: url.searchParams.get("confirm") }));
+  }
+  if (restoreCopy) {
+    const input = await allowed(ctx, "owner", () => readJson(request));
+    const confirm = typeof input === "object" && input !== null ? (input as { confirm?: unknown }).confirm : undefined;
+    return json(await restoreStoredBackup(ctx, restoreCopy.id!, { confirm }));
   }
   if (path === "/import/preview") return json(await previewImport(ctx, await allowed(ctx, "owner", () => readImportForm(request))));
   const found = find(ACTION_TABLE, path)!;
@@ -396,7 +435,19 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
     } catch (error) {
       if (!(error instanceof AppError)) throw error;
       const values = { confirm: typeof confirm === "string" ? confirm : "" };
-      return page(backups(ctx, shell(ctx, request, "/admin/backups"), { values, errors: error.fields, message: error.message }), error.status);
+      return page(await backups(ctx, shell(ctx, request, "/admin/backups"), { values, errors: error.fields, message: error.message }), error.status);
+    }
+    return redirect("/admin/edi", "ok", "The backup is restored. Nothing goes to any supplier until you release the hold below.");
+  }
+  const restoreCopy = matchPath("/backups/copies/:id/restore", path);
+  if (restoreCopy) {
+    const form = await allowed(ctx, "owner", () => readForm(request, MAX_FORM_BYTES)), confirm = form.get("confirm");
+    try {
+      await restoreStoredBackup(ctx, restoreCopy.id!, { confirm });
+    } catch (error) {
+      if (!(error instanceof AppError)) throw error;
+      const values = { confirm: typeof confirm === "string" ? confirm : "", copy_id: restoreCopy.id! };
+      return page(await backups(ctx, shell(ctx, request, "/admin/backups"), { values, errors: error.fields, message: error.message }), error.status);
     }
     return redirect("/admin/edi", "ok", "The backup is restored. Nothing goes to any supplier until you release the hold below.");
   }
@@ -445,7 +496,8 @@ function backTo(path: string): string {
 async function admin(ctx: TenantContext, request: Request, url: URL): Promise<Response> {
   const path = url.pathname.slice("/admin".length);
   const screen = find(SCREENS, path);
-  const action = path === "/edi/inbound" || path === "/backups/restore" ? EXACT : find(ACTION_TABLE, path);
+  const restoreCopy = matchPath("/backups/copies/:id/restore", path);
+  const action = path === "/edi/inbound" || path === "/backups/restore" ? EXACT : restoreCopy ? { params: restoreCopy } : find(ACTION_TABLE, path);
   // A setup step that exists is spelled out on both sides, though the routes say `:step`.
   const step = SETUP_STEPS.includes(screen?.params.step as SetupStep);
   checkMethod(request, step || path === "" || path === "/" || path === "/setup" ? EXACT : screen, step && action ? EXACT : action, "That page");
