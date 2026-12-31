@@ -366,7 +366,7 @@ describe("the cash drawer", () => {
       ctx.at(then);
       return { days, titles };
     };
-    const marked = (sales: boolean) => [{ date: DAY, sales, refunds: false, drawer: true }];
+    const marked = (sales: boolean) => [{ date: DAY, sales, refunds: false, drawer: true, stored_value: false }];
     const drawerOnly = [`A cash drawer changed for ${DAY} after it was filed`];
     sell(ctx);
     await file(10);

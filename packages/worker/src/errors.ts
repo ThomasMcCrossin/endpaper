@@ -21,5 +21,14 @@ export class MethodError extends AppError {
   }
 }
 
+/** Too many failed attempts; carries how many seconds to wait before trying again. */
+export class RateLimitError extends AppError {
+  readonly retryAfterSeconds: number;
+  constructor(code: string, message: string, retryAfterSeconds: number) {
+    super(429, code, message);
+    this.retryAfterSeconds = Math.max(1, Math.ceil(retryAfterSeconds));
+  }
+}
+
 export const notFound = (what: string): AppError => new AppError(404, "not_found", `${what} was not found.`);
 export const conflict = (code: string, message: string): AppError => new AppError(409, code, message);

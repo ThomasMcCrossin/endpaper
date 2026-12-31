@@ -21,6 +21,7 @@ import {
   type SaleDocument,
   type SaleLine,
   type StoreProfile,
+  type StoredValueSaleLine,
 } from "./sale.ts";
 import type { ReceiptRow } from "./receipt.ts";
 
@@ -46,6 +47,21 @@ export type RefundTenderInput =
       terminal: "standalone" | "integrated";
       /** Which card tender on the original sale is refunded. Optional only when the sale has one card tender. */
       original_tender_index?: number;
+    }
+  | {
+      kind: "stored_value";
+      amount_cents: number;
+      /** Return to a stored-value tender on the original sale (follows replacements on the server). */
+      original_tender_index?: number;
+      /** Direct target account (gift card or customer store credit). */
+      account_id?: string;
+      /** Named customer choosing store credit in place of cash or card. */
+      customer_id?: string;
+      /** Resolved metadata populated by the server or till before settlement. */
+      account_number?: string;
+      stored_value_kind?: "gift_card" | "store_credit";
+      code_last4?: string | null;
+      customer_name?: string | null;
     };
 
 export type RefundTender =
@@ -56,6 +72,16 @@ export type RefundTender =
       approval_ref: string;
       terminal: "standalone" | "integrated";
       original_tender_index: number;
+    }
+  | {
+      kind: "stored_value";
+      amount_cents: number;
+      account_id: string;
+      account_number: string;
+      stored_value_kind: "gift_card" | "store_credit";
+      code_last4: string | null;
+      customer_name: string | null;
+      original_tender_index?: number;
     };
 
 export interface RefundLine {
@@ -66,6 +92,8 @@ export interface RefundLine {
   title: string;
   unit_cents: number;
   tax_class: TaxClass;
+  /** Present when returning a gift card sale or top-up line. */
+  stored_value?: StoredValueSaleLine;
   quantity: number;
   restock_quantity: number;
   net_cents: number;
@@ -109,6 +137,8 @@ export interface RefundDocument {
   tenders: RefundTender[];
   /** Present when a manager or owner gave card money back as cash: how much, in exact cents. */
   card_money_as_cash_cents?: number;
+  /** Present when a manager or owner gave stored value back as cash: how much, in exact cents. */
+  stored_value_as_cash_cents?: number;
 }
 
 export interface RefundRequest {
@@ -167,20 +197,35 @@ export interface RefundableCard {
   remaining_cents: number;
 }
 
+export interface RefundableStoredValue {
+  tender_index: number;
+  account_id: string;
+  account_number: string;
+  stored_value_kind: "gift_card" | "store_credit";
+  code_last4: string | null;
+  customer_name: string | null;
+  paid_cents: number;
+  refunded_cents: number;
+  remaining_cents: number;
+}
+
 export interface RefundableState {
   sale_id: string;
   receipt_number: string;
   lines: RefundableLine[];
   cards: RefundableCard[];
+  stored_values: RefundableStoredValue[];
   total_paid_cents: number;
   total_refunded_cents: number;
   remaining_total_cents: number;
   remaining_card_cents: number;
-  /** Exact (unrounded) non-card cents settled in cash across prior refunds on this sale. */
+  /** Stored value from the original sale that still must be returned to stored value first. */
+  remaining_stored_value_cents: number;
+  /** Exact (unrounded) non-card, non-stored-value cents settled in cash across prior refunds on this sale. */
   cash_refunded_exact_cents: number;
   /** Actual 5-cent-rounded cash paid out across prior refunds on this sale. */
   cash_refunded_cents: number;
-  /** The part of the sale not paid by card. */
+  /** The part of the sale not paid by card or stored value. */
   cash_part_cents: number;
 }
 
@@ -407,13 +452,15 @@ function computeLineReturnTax(
   return { collected_cents: totalCollected, components };
 }
 
-/** Computes what copies, amounts and card limits remain refundable on `sale` after `priorRefunds`. */
+/** Computes what copies, amounts, card limits and stored-value obligations remain refundable on `sale` after `priorRefunds`. */
 export function refundableState(sale: SaleDocument, priorRefunds: readonly RefundDocument[]): RefundableState {
   const lineRefunded = new Map<string, { qty: number; net: number; tax: number }>();
   const cardRefunded = new Map<number, number>();
+  const svRefundedByIndex = new Map<number, number>();
   let totalRefunded = 0;
   let cashRefundedCents = 0;
   let cashRefundedExactCents = 0;
+  let svCoveredTotal = 0;
 
   for (const refund of priorRefunds) {
     totalRefunded = assertCents(totalRefunded + refund.totals.total_cents, "total_refunded");
@@ -427,17 +474,27 @@ export function refundableState(sale: SaleDocument, priorRefunds: readonly Refun
     }
     let refundCashPaid = 0;
     let hasCashTender = false;
+    let refundSvTotal = 0;
     for (const tender of refund.tenders) {
       if (tender.kind === "card") {
         cardRefunded.set(
           tender.original_tender_index,
           assertCents((cardRefunded.get(tender.original_tender_index) ?? 0) + tender.amount_cents, "card_refunded"),
         );
+      } else if (tender.kind === "stored_value") {
+        refundSvTotal = assertCents(refundSvTotal + tender.amount_cents, "sv_refunded");
+        if (tender.original_tender_index !== undefined) {
+          svRefundedByIndex.set(
+            tender.original_tender_index,
+            assertCents((svRefundedByIndex.get(tender.original_tender_index) ?? 0) + tender.amount_cents, "sv_refunded"),
+          );
+        }
       } else {
         hasCashTender = true;
         refundCashPaid = assertCents(refundCashPaid + tender.amount_cents, "cash_refunded");
       }
     }
+    svCoveredTotal = assertCents(svCoveredTotal + refundSvTotal + (refund.stored_value_as_cash_cents ?? 0), "sv_covered");
     if (hasCashTender || refund.totals.cash_rounding_cents !== 0) {
       cashRefundedCents = assertCents(cashRefundedCents + refundCashPaid, "cash_refunded");
       cashRefundedExactCents = assertCents(
@@ -470,31 +527,51 @@ export function refundableState(sale: SaleDocument, priorRefunds: readonly Refun
   });
 
   const cards: RefundableCard[] = [];
+  const stored_values: RefundableStoredValue[] = [];
   sale.tenders.forEach((tender, index) => {
-    if (tender.kind !== "card") return;
-    const refunded = cardRefunded.get(index) ?? 0;
-    cards.push({
-      tender_index: index,
-      approval_ref: tender.approval_ref,
-      terminal: tender.terminal,
-      paid_cents: tender.amount_cents,
-      refunded_cents: refunded,
-      remaining_cents: Math.max(tender.amount_cents - refunded, 0),
-    });
+    if (tender.kind === "card") {
+      const refunded = cardRefunded.get(index) ?? 0;
+      cards.push({
+        tender_index: index,
+        approval_ref: tender.approval_ref,
+        terminal: tender.terminal,
+        paid_cents: tender.amount_cents,
+        refunded_cents: refunded,
+        remaining_cents: Math.max(tender.amount_cents - refunded, 0),
+      });
+    } else if (tender.kind === "stored_value") {
+      const refunded = svRefundedByIndex.get(index) ?? 0;
+      stored_values.push({
+        tender_index: index,
+        account_id: tender.account_id,
+        account_number: tender.account_number,
+        stored_value_kind: tender.stored_value_kind,
+        code_last4: tender.code_last4,
+        customer_name: tender.customer_name,
+        paid_cents: tender.amount_cents,
+        refunded_cents: refunded,
+        remaining_cents: Math.max(tender.amount_cents - refunded, 0),
+      });
+    }
   });
+
+  const totalCardPaid = cards.reduce((sum, c) => sum + c.paid_cents, 0);
+  const totalSvPaid = stored_values.reduce((sum, sv) => sum + sv.paid_cents, 0);
 
   return {
     sale_id: sale.sale_id,
     receipt_number: sale.receipt_number,
     lines,
     cards,
+    stored_values,
     total_paid_cents: sale.totals.total_cents,
     total_refunded_cents: totalRefunded,
     remaining_total_cents: sale.totals.total_cents - totalRefunded,
     remaining_card_cents: cards.reduce((sum, c) => sum + c.remaining_cents, 0),
+    remaining_stored_value_cents: Math.max(totalSvPaid - svCoveredTotal, 0),
     cash_refunded_exact_cents: cashRefundedExactCents,
     cash_refunded_cents: cashRefundedCents,
-    cash_part_cents: Math.max(sale.totals.total_cents - cards.reduce((sum, c) => sum + c.paid_cents, 0), 0),
+    cash_part_cents: Math.max(sale.totals.total_cents - totalCardPaid - totalSvPaid, 0),
   };
 }
 
@@ -583,8 +660,9 @@ export function computeRefund(
       title: saleLine.title,
       unit_cents: saleLine.unit_cents,
       tax_class: saleLine.tax_class,
+      ...(saleLine.stored_value ? { stored_value: { ...saleLine.stored_value } } : {}),
       quantity: sel.quantity,
-      restock_quantity: sel.restock_quantity,
+      restock_quantity: saleLine.stored_value ? 0 : sel.restock_quantity,
       net_cents: returnNet,
       tax_cents: lineTax.collected_cents,
     });
@@ -628,6 +706,7 @@ export function computeRefund(
 
 export interface RefundSettlement {
   card_cents: number;
+  stored_value_cents: number;
   cash_due_cents: number;
   cash_cents: number;
   cash_rounding_cents: number;
@@ -635,14 +714,19 @@ export interface RefundSettlement {
   tenders: RefundTender[];
   /** Present when a manager or owner gave card money back as cash: how much, in exact cents. */
   card_money_as_cash_cents?: number;
+  /** Present when a manager or owner gave stored value back as cash: how much, in exact cents. */
+  stored_value_as_cash_cents?: number;
 }
 
 export type RefundTenderError =
   | { kind: "bad_cash"; index: number; message: string }
   | { kind: "bad_card"; index: number; message: string }
+  | { kind: "bad_stored_value"; index: number; message: string }
   | { kind: "card_ambiguous"; index: number }
   | { kind: "card_exceeds_paid"; tender_index: number | null; excess_cents: number }
   | { kind: "card_exceeds_total"; excess_cents: number }
+  | { kind: "stored_value_exceeds_total"; excess_cents: number }
+  | { kind: "stored_value_first"; message: string }
   | { kind: "insufficient"; remaining_cents: number }
   | { kind: "cash_exceeds_due"; excess_cents: number }
   | { kind: "tenders_mismatch"; message: string }
@@ -666,24 +750,35 @@ export interface PriorCashRefunds {
   paid_cents: number;
 }
 
-/** What `settleRefund` needs to know about cash on the sale. */
+/** What `settleRefund` needs to know about cash and non-cash obligations on the sale. */
 export interface SaleCash extends PriorCashRefunds {
-  /** The part of the sale not paid by card. */
+  /** The part of the sale not paid by card or stored value. */
   part_cents: number;
+  /** Stored value from the original sale that must be returned to stored value first. */
+  stored_value_remaining_cents?: number;
+  /** Card money still remaining on the original sale. */
+  card_remaining_cents?: number;
 }
 
 const NO_PRIOR_CASH: PriorCashRefunds = { exact_cents: 0, paid_cents: 0 };
 
 export const CASH_NEEDS_MANAGER = "This was paid by card. Refund it to the card, or ask a manager to refund cash.";
+export const STORED_VALUE_CASH_NEEDS_MANAGER =
+  "This was paid with stored value. Refund it to stored value first, or ask a manager to refund cash.";
 
 export function saleCash(state: RefundableState): SaleCash {
-  return { exact_cents: state.cash_refunded_exact_cents, paid_cents: state.cash_refunded_cents, part_cents: state.cash_part_cents };
+  return {
+    exact_cents: state.cash_refunded_exact_cents,
+    paid_cents: state.cash_refunded_cents,
+    part_cents: state.cash_part_cents,
+    stored_value_remaining_cents: state.remaining_stored_value_cents,
+    card_remaining_cents: state.remaining_card_cents,
+  };
 }
 
 /**
- * How many cents of card money would leave as cash if `rest_cents` (exact, before 5-cent rounding)
- * were refunded in cash. Above zero, only a manager or owner may give it. Tills can ask this before
- * using the card terminal; `settleRefund` applies it.
+ * How many cents of card or stored-value money would leave as cash if `rest_cents` (exact, before 5-cent
+ * rounding) were refunded in cash. Above zero, only a manager or owner may give it.
  */
 export function cardMoneyAsCash(cash: SaleCash, rest_cents: number): number {
   const over = (cents: number) => Math.max(cents - cash.part_cents, 0);
@@ -691,13 +786,13 @@ export function cardMoneyAsCash(cash: SaleCash, rest_cents: number): number {
 }
 
 /**
- * Validates and settles refund tenders against `total_cents` and each original card's remaining
- * refundable balance. Cash rounding (5 cents) applies cumulatively across partial cash refunds on
- * the same sale (`cashRound(priorExact + rest) - priorPaid`), so splitting a refund into pieces
- * never pays out more cash than refunding the same total at once.
- *
- * Card money goes back to the card: cash beyond the sale's cash part is refused unless
- * `manager` is true. Left without `sale_cash`, a sale paid by card counts as having no cash part.
+ * Validates and settles refund tenders against `total_cents`, each original card's remaining
+ * refundable balance, and the stored-value-first / no-cash-out rules:
+ * - Stored value from the original sale returns to stored value first; giving it as cash needs a manager,
+ *   and card refunds may never displace stored value.
+ * - Card money goes back to the card; giving it as cash needs a manager.
+ * - Any customer may choose store credit in place of cash or card.
+ * - 5-cent cash rounding applies cumulatively only to the cash remainder.
  */
 export function settleRefund(
   total_cents: number,
@@ -712,6 +807,7 @@ export function settleRefund(
   const cardUsed = new Map<number, number>();
   const resolved: RefundTender[] = [];
   let card_cents = 0;
+  let stored_value_cents = 0;
   let cash_cents = 0;
   let cashCount = 0;
   let hasZeroCash = false;
@@ -729,6 +825,27 @@ export function settleRefund(
       cashCount += 1;
       cash_cents = assertCents(cash_cents + t.amount_cents, "cash_cents");
       resolved.push({ kind: "cash", amount_cents: t.amount_cents });
+      continue;
+    }
+
+    if (t.kind === "stored_value") {
+      if (!Number.isSafeInteger(t.amount_cents) || t.amount_cents <= 0 || t.amount_cents > MAX_UNIT_CENTS * MAX_QUANTITY) {
+        return { ok: false, error: { kind: "bad_stored_value", index: i, message: "Stored value refund amount must be more than zero." } };
+      }
+      if (!t.account_id && !t.customer_id && t.original_tender_index === undefined) {
+        return { ok: false, error: { kind: "bad_stored_value", index: i, message: "Choose a gift card or named customer for the stored value refund." } };
+      }
+      stored_value_cents = assertCents(stored_value_cents + t.amount_cents, "stored_value_cents");
+      resolved.push({
+        kind: "stored_value",
+        amount_cents: t.amount_cents,
+        account_id: t.account_id ?? (t.customer_id ? `customer:${t.customer_id}` : `tender:${t.original_tender_index}`),
+        account_number: t.account_number ?? "",
+        stored_value_kind: t.stored_value_kind ?? (t.customer_id ? "store_credit" : "gift_card"),
+        code_last4: t.code_last4 ?? null,
+        customer_name: t.customer_name ?? null,
+        ...(t.original_tender_index !== undefined ? { original_tender_index: t.original_tender_index } : {}),
+      });
       continue;
     }
 
@@ -777,26 +894,52 @@ export function settleRefund(
   if (card_cents > total_cents) {
     return { ok: false, error: { kind: "card_exceeds_total", excess_cents: card_cents - total_cents } };
   }
+  const nonCash = assertCents(card_cents + stored_value_cents, "non_cash");
+  if (nonCash > total_cents) {
+    return { ok: false, error: { kind: "stored_value_exceeds_total", excess_cents: nonCash - total_cents } };
+  }
 
   if (total_cents === 0) {
     if (resolved.length > 0) {
-      return { ok: false, error: { kind: "tenders_mismatch", message: "A $0.00 refund takes no cash or card payments." } };
+      return { ok: false, error: { kind: "tenders_mismatch", message: "A $0.00 refund takes no payments." } };
     }
     return {
       ok: true,
-      settlement: { card_cents: 0, cash_due_cents: 0, cash_cents: 0, cash_rounding_cents: 0, remaining_cents: 0, tenders: [] },
+      settlement: {
+        card_cents: 0,
+        stored_value_cents: 0,
+        cash_due_cents: 0,
+        cash_cents: 0,
+        cash_rounding_cents: 0,
+        remaining_cents: 0,
+        tenders: [],
+      },
     };
   }
 
-  const rest = assertCents(total_cents - card_cents, "rest");
+  // Stored value paid on the original sale must return to stored value first: a card refund can never
+  // displace stored value into credit card money.
+  const svRequired = Math.min(total_cents, priorCash.stored_value_remaining_cents ?? 0);
+  if (card_cents > Math.max(total_cents - svRequired, 0)) {
+    return {
+      ok: false,
+      error: {
+        kind: "stored_value_first",
+        message: "This sale was paid with stored value. Refund stored value first before refunding to a card.",
+      },
+    };
+  }
+
+  const rest = assertCents(total_cents - nonCash, "rest");
   if (rest === 0) {
     if (cashCount > 0) {
-      return { ok: false, error: { kind: "tenders_mismatch", message: "Card refunds already cover the whole refund." } };
+      return { ok: false, error: { kind: "tenders_mismatch", message: "Non-cash refunds already cover the whole refund." } };
     }
     return {
       ok: true,
       settlement: {
         card_cents,
+        stored_value_cents,
         cash_due_cents: 0,
         cash_cents: 0,
         cash_rounding_cents: 0,
@@ -812,9 +955,16 @@ export function settleRefund(
   if (cashCount === 0) {
     return { ok: false, error: { kind: "insufficient", remaining_cents: cash_due_cents } };
   }
-  const card_money_cents = cardMoneyAsCash(priorCash, rest);
-  if (card_money_cents > 0 && !manager) {
-    return { ok: false, error: { kind: "cash_needs_manager", message: CASH_NEEDS_MANAGER } };
+  const svShortfall = Math.max(svRequired - stored_value_cents, 0);
+  const excessCash = cardMoneyAsCash(priorCash, rest);
+  if ((svShortfall > 0 || excessCash > 0) && !manager) {
+    return {
+      ok: false,
+      error: {
+        kind: "cash_needs_manager",
+        message: svShortfall > 0 ? STORED_VALUE_CASH_NEEDS_MANAGER : CASH_NEEDS_MANAGER,
+      },
+    };
   }
   if (cash_due_cents > 0 && hasZeroCash) {
     return { ok: false, error: { kind: "bad_cash", index: resolved.findIndex((t) => t.kind === "cash" && t.amount_cents === 0), message: "Cash refund amount must be more than zero." } };
@@ -826,16 +976,22 @@ export function settleRefund(
     return { ok: false, error: { kind: "cash_exceeds_due", excess_cents: cash_cents - cash_due_cents } };
   }
 
+  const cardCap = priorCash.card_remaining_cents ?? refundableCards.reduce((sum, c) => sum + c.remaining_cents, 0);
+  const card_money_cents = Math.min(Math.max(excessCash - svShortfall, 0), cardCap);
+  const stored_value_as_cash_cents = Math.max(svShortfall, Math.max(excessCash - card_money_cents, 0));
+
   return {
     ok: true,
     settlement: {
       card_cents,
+      stored_value_cents,
       cash_due_cents,
       cash_cents,
       cash_rounding_cents,
       remaining_cents: 0,
       tenders: resolved,
       ...(card_money_cents > 0 && { card_money_as_cash_cents: card_money_cents }),
+      ...(stored_value_as_cash_cents > 0 && { stored_value_as_cash_cents }),
     },
   };
 }
@@ -1093,6 +1249,8 @@ const REFUND_WORDS = {
     rounding: "Cash rounding",
     cash: "Cash refunded",
     card: "Card refunded",
+    giftCard: "Gift card",
+    storeCredit: "Store credit",
     approval: "approval",
     damaged: "damaged, not restocked",
     tax: { GST: "GST", HST: "HST", PST: "PST", RST: "RST", QST: "QST" },
@@ -1110,6 +1268,8 @@ const REFUND_WORDS = {
     rounding: "Arrondissement comptant",
     cash: "Comptant remboursé",
     card: "Carte remboursée",
+    giftCard: "Carte-cadeau",
+    storeCredit: "Crédit magasin",
     approval: "autorisation",
     damaged: "endommagé, non remis en stock",
     tax: { GST: "TPS", HST: "TVH", PST: "TVP", RST: "TVD", QST: "TVQ" },
@@ -1184,11 +1344,17 @@ export function refundReceiptModel(refund: RefundDocument, locale: MoneyLocale =
     taxes,
     total: row(words.total, neg(refund.totals.total_cents)),
     rounding: rounding === 0 ? null : row(words.rounding, neg(rounding)),
-    tenders: refund.tenders.map((t) =>
-      t.kind === "cash"
-        ? row(words.cash, neg(t.amount_cents))
-        : row(`${words.card}, ${words.approval} ${t.approval_ref}`, neg(t.amount_cents)),
-    ),
+    tenders: refund.tenders.map((t) => {
+      if (t.kind === "cash") return row(words.cash, neg(t.amount_cents));
+      if (t.kind === "stored_value") {
+        const label =
+          t.stored_value_kind === "gift_card"
+            ? `${words.giftCard}${t.code_last4 ? ` (••••-${t.code_last4})` : ""}`
+            : `${words.storeCredit}${t.customer_name ? ` (${t.customer_name})` : ""}`;
+        return row(label, neg(t.amount_cents));
+      }
+      return row(`${words.card}, ${words.approval} ${t.approval_ref}`, neg(t.amount_cents));
+    }),
   };
 }
 

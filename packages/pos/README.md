@@ -98,9 +98,10 @@ A new version waits. The Update button appears when the cart is empty. If every 
 ## Not built
 
 - Till screen UI for refunds (rules, receipt model, online client and server contract are in `src/refund.ts`)
-- Refunds without a receipt, refunds to store credit, or separate sale voids (a mistaken sale is undone by refunding all of it)
-- Gift cards, store credit, deposits, special orders
-- Customer accounts, tax-exempt customers, sales to another province
+- Till screen UI for gift cards and store credit (rules, code handling, bilingual card slip, online client and server contract are in `src/stored-value.ts`; [`@endpaper/worker`](../worker/README.md#gift-cards-and-store-credit) serves it)
+- Refunds without a receipt or separate sale voids (a mistaken sale is undone by refunding all of it)
+- Deposits, special orders
+- Tax-exempt customers, sales to another province
 - Stock levels
 - A screen for counting the cash drawer (the rules are in `src/drawer.ts`; [`@endpaper/worker`](../worker/README.md#cash-drawer) serves it), cash drawer control, end-of-day reports
 - Direct receipt printer commands (receipts use browser print, 80 mm)

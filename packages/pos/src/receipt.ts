@@ -5,14 +5,14 @@ const WORDS = {
   "en-CA": {
     receipt: "Receipt", registration: "GST/HST No.", qstRegistration: "QST No.", subtotal: "Subtotal", discount: "Discount",
     rebate: "Book rebate", total: "Total", rounding: "Cash rounding", cash: "Cash",
-    card: "Card", approval: "approval", change: "Change", thanks: "Thank you",
+    card: "Card", giftCard: "Gift card", storeCredit: "Store credit", approval: "approval", change: "Change", thanks: "Thank you",
     offline: "Offline copy: this sale has not been sent to the server yet.",
     tax: { GST: "GST", HST: "HST", PST: "PST", RST: "RST", QST: "QST" },
   },
   "fr-CA": {
     receipt: "Reçu", registration: "N° TPS/TVH", qstRegistration: "N° TVQ", subtotal: "Sous-total", discount: "Rabais",
     rebate: "Remboursement sur les livres", total: "Total", rounding: "Arrondissement comptant",
-    cash: "Comptant", card: "Carte", approval: "autorisation", change: "Monnaie", thanks: "Merci",
+    cash: "Comptant", card: "Carte", giftCard: "Carte-cadeau", storeCredit: "Crédit magasin", approval: "autorisation", change: "Monnaie", thanks: "Merci",
     offline: "Copie hors ligne : cette vente n’a pas encore été transmise au serveur.",
     tax: { GST: "TPS", HST: "TVH", PST: "TVP", RST: "TVD", QST: "TVQ" },
   },
@@ -90,11 +90,17 @@ export function receiptModel(sale: SaleDocument, synced: boolean, locale: MoneyL
     taxes,
     total: row(words.total, sale.totals.total_cents),
     rounding: rounding === 0 ? null : row(words.rounding, rounding),
-    tenders: sale.tenders.map((t) =>
-      t.kind === "cash"
-        ? row(words.cash, t.tendered_cents)
-        : row(`${words.card}, ${words.approval} ${t.approval_ref}`, t.amount_cents),
-    ),
+    tenders: sale.tenders.map((t) => {
+      if (t.kind === "cash") return row(words.cash, t.tendered_cents);
+      if (t.kind === "stored_value") {
+        const label =
+          t.stored_value_kind === "gift_card"
+            ? `${words.giftCard}${t.code_last4 ? ` (••••-${t.code_last4})` : ""}`
+            : `${words.storeCredit}${t.customer_name ? ` (${t.customer_name})` : ""}`;
+        return row(label, t.amount_cents);
+      }
+      return row(`${words.card}, ${words.approval} ${t.approval_ref}`, t.amount_cents);
+    }),
     change: row(words.change, sale.change_cents),
     offline: synced ? null : words.offline,
     thanks: words.thanks,

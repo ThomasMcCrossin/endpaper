@@ -295,7 +295,143 @@ const V9 = [
   `CREATE INDEX drawer_events_moved ON drawer_events (business_date) WHERE kind IN ('in', 'out')`,
 ];
 
-export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8, V9];
+const V10 = [
+  // One unified stored-value ledger for gift cards and named customer store credit.
+  `CREATE TABLE stored_value_accounts (
+    id TEXT PRIMARY KEY,
+    account_number TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK (kind IN ('gift_card', 'store_credit')),
+    status TEXT NOT NULL CHECK (status IN ('active', 'replaced')),
+    customer_id TEXT,
+    code_hash TEXT UNIQUE,
+    code_last4 TEXT,
+    balance_cents INTEGER NOT NULL DEFAULT 0 CHECK (balance_cents >= 0),
+    replaced_by TEXT,
+    replaces_id TEXT,
+    restore_flagged INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE UNIQUE INDEX sv_accounts_customer ON stored_value_accounts (customer_id) WHERE kind = 'store_credit'`,
+  `CREATE INDEX sv_accounts_kind ON stored_value_accounts (kind, id)`,
+  `CREATE INDEX sv_accounts_open_all ON stored_value_accounts (id) WHERE balance_cents > 0`,
+  `CREATE INDEX sv_accounts_open ON stored_value_accounts (kind, id) WHERE balance_cents > 0`,
+  `CREATE INDEX sv_accounts_restore ON stored_value_accounts (id) WHERE restore_flagged = 1`,
+  `CREATE INDEX sv_accounts_restore_kind ON stored_value_accounts (kind, id) WHERE restore_flagged = 1`,
+
+  // Append-only ledger: every balance change records who, when, why, and the sale or refund behind it.
+  `CREATE TABLE stored_value_entries (
+    id TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL UNIQUE,
+    command_id TEXT NOT NULL,
+    entry_index INTEGER NOT NULL DEFAULT 0,
+    account_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('gift_card', 'store_credit')),
+    entry_type TEXT NOT NULL,
+    delta_cents INTEGER NOT NULL,
+    balance_after_cents INTEGER NOT NULL CHECK (balance_after_cents >= 0),
+    business_date TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    actor_id TEXT,
+    actor_name TEXT,
+    reason TEXT NOT NULL,
+    sale_id TEXT,
+    line_id TEXT,
+    refund_id TEXT,
+    register_id TEXT,
+    drawer_id TEXT,
+    related_account_id TEXT,
+    flagged INTEGER NOT NULL DEFAULT 0,
+    cash_paid_cents INTEGER,
+    cash_rounding_cents INTEGER
+  )`,
+  `CREATE UNIQUE INDEX sv_entries_cmd ON stored_value_entries (command_id, entry_index)`,
+  `CREATE INDEX sv_entries_account ON stored_value_entries (account_id, seq)`,
+  `CREATE INDEX sv_entries_day ON stored_value_entries (business_date, seq)`,
+  `CREATE INDEX sv_entries_sale ON stored_value_entries (sale_id) WHERE sale_id IS NOT NULL`,
+  `CREATE INDEX sv_entries_refund ON stored_value_entries (refund_id) WHERE refund_id IS NOT NULL`,
+  `CREATE INDEX sv_entries_flagged ON stored_value_entries (seq) WHERE flagged = 1`,
+  `CREATE INDEX sv_entries_drawer ON stored_value_entries (drawer_id) WHERE drawer_id IS NOT NULL`,
+  `CREATE TRIGGER sv_entries_fixed BEFORE UPDATE ON stored_value_entries BEGIN SELECT RAISE(ABORT, 'Stored value ledger entries never change.'); END`,
+
+  // Idempotency store for standalone stored-value and customer commands.
+  `CREATE TABLE stored_value_commands (
+    command_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    request TEXT NOT NULL,
+    response TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  ) WITHOUT ROWID`,
+
+  // Maintained totals per kind so summary reads visit two rows instead of scanning the table.
+  `CREATE TABLE stored_value_summary (
+    kind TEXT PRIMARY KEY,
+    active_count INTEGER NOT NULL DEFAULT 0,
+    open_count INTEGER NOT NULL DEFAULT 0,
+    balance_cents INTEGER NOT NULL DEFAULT 0,
+    flagged_count INTEGER NOT NULL DEFAULT 0,
+    restore_flagged_count INTEGER NOT NULL DEFAULT 0
+  ) WITHOUT ROWID`,
+  `INSERT INTO stored_value_summary (kind) VALUES ('gift_card')`,
+  `INSERT INTO stored_value_summary (kind) VALUES ('store_credit')`,
+
+  // Indexed lookups on the existing customers table for store credit at the till.
+  `CREATE INDEX customers_name ON customers (name COLLATE NOCASE, source_id) WHERE name IS NOT NULL`,
+  `CREATE INDEX customers_email ON customers (email COLLATE NOCASE) WHERE email IS NOT NULL`,
+  `CREATE INDEX customers_card ON customers (card_code) WHERE card_code IS NOT NULL`,
+
+  // Migrate any pre-V10 imported store_credit balances into the unified ledger.
+  `INSERT INTO stored_value_accounts (
+     id, account_number, kind, status, customer_id, balance_cents, created_at, updated_at
+   )
+   SELECT
+     'sv_mig_' || row_number() OVER (ORDER BY customer),
+     'SC-' || row_number() OVER (ORDER BY customer),
+     'store_credit',
+     'active',
+     customer,
+     balance_cents,
+     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+     strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+   FROM store_credit /* every row */
+   WHERE balance_cents >= 0`,
+
+  `INSERT INTO stored_value_entries (
+     id, seq, command_id, entry_index, account_id, kind, entry_type, delta_cents, balance_after_cents,
+     business_date, created_at, reason
+   )
+   SELECT
+     'sve_mig_' || row_number() OVER (ORDER BY customer_id),
+     row_number() OVER (ORDER BY customer_id),
+     'mig:store_credit:' || customer_id,
+     0,
+     id,
+     'store_credit',
+     'import',
+     balance_cents,
+     balance_cents,
+     substr(created_at, 1, 10),
+     created_at,
+     'Imported store credit balance'
+   FROM stored_value_accounts /* every row */
+   WHERE kind = 'store_credit' AND balance_cents > 0`,
+
+  `INSERT INTO counters (name, value)
+   SELECT 'sv_store_credit', n FROM (SELECT count(*) AS n FROM stored_value_accounts /* every row */ WHERE kind = 'store_credit') WHERE n > 0
+   ON CONFLICT (name) DO UPDATE SET value = max(value, excluded.value)`,
+
+  `INSERT INTO counters (name, value)
+   SELECT 'sv_entry', n FROM (SELECT count(*) AS n FROM stored_value_entries /* every row */) WHERE n > 0
+   ON CONFLICT (name) DO UPDATE SET value = max(value, excluded.value)`,
+
+  `UPDATE stored_value_summary
+   SET active_count = (SELECT count(*) FROM stored_value_accounts /* every row */ WHERE kind = 'store_credit' AND status = 'active'),
+       open_count = (SELECT count(*) FROM stored_value_accounts /* every row */ WHERE kind = 'store_credit' AND balance_cents > 0),
+       balance_cents = COALESCE((SELECT sum(balance_cents) FROM stored_value_accounts /* every row */ WHERE kind = 'store_credit'), 0)
+   WHERE kind = 'store_credit'`,
+];
+
+export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10];
 
 export function migrate(sql: Sql): void {
   sql.run("CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");

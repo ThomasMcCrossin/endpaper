@@ -161,7 +161,10 @@ describe("restore", () => {
 
   it("migrates a file made by an older version", async () => {
     const { ctx, order } = await store();
-    const newer = ["staff", "journal_filings", "journal_notices", "order_commands", "refunds", "drawers", "drawer_events"];
+    const newer = [
+      "staff", "journal_filings", "journal_notices", "order_commands", "refunds", "drawers", "drawer_events",
+      "stored_value_accounts", "stored_value_entries", "stored_value_commands", "stored_value_summary",
+    ];
     const lines = batches(textOf((await exportBackup(ctx)).chunks)).filter(([name]) => !newer.includes(name)).map(([name, columns, rows]) => {
       const keep = columns.map((column) => !/^(actor_id|actor_name|flag|voided_.*)$/.test(column));
       return JSON.stringify([name, columns.filter((_, i) => keep[i]), rows.map((row) => row.filter((_, i) => keep[i]))]);

@@ -26,7 +26,7 @@ The command has no way to write to a store. Relative paths are resolved from the
 | `--date-order mdy\|dmy` | Needed for dates such as `03/04/2025`. |
 | `--delimiter comma\|semicolon\|tab\|pipe` | Overrides detection. Applies to every file. |
 | `--map kind.field=Header` | Chooses a column. `kind` is `catalogue`, `inventory`, `customers` or `credit`. Repeatable. |
-| `--allow-existing-balances` | Lets the import replace non-zero stock or credit. |
+| `--allow-existing-balances` | Lets the import replace non-zero stock, or an existing store credit balance. |
 | `--show-pii` | Shows customer details in the report. |
 
 Exit codes: `0` no errors, `1` errors found, `2` usage problem.
@@ -66,7 +66,7 @@ The exact field names for `--map` are in `src/profiles.ts`.
 The plan lists creates, updates with before and after values, unchanged records and blocked rows.
 
 - A blank or missing value does not erase existing data. Consent is the exception: a mapped, blank consent cell sets it to false.
-- Stock and credit are opening balances. They replace, never add. A different balance on top of a non-zero one is blocked unless you allow it. So is stock for an item that already has stock at a location the file does not name. Allowing it leaves that other location as it is.
+- Stock and credit are opening balances. They replace, never add. A different stock count on top of a non-zero one is blocked unless you allow it. A different store credit balance for a customer who already has one, even $0.00, is blocked unless you allow it, because a zero may mean the credit was spent. So is stock for an item that already has stock at a location the file does not name. Allowing it leaves that other location as it is.
 - Totals (units, stock value at cost, store credit) are added up from the source rows, including duplicates and rows rejected for other reasons. Compare them with the old system's report.
 - The same content gives the same plan id, whatever the row order.
 

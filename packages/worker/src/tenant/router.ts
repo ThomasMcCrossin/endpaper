@@ -23,12 +23,17 @@ import { flushOutbound, getOutbound, listOutbound } from "../edi/outbound.ts";
 import { directory, getPartner, invalid, listPartners } from "../edi/partners.ts";
 import { findBySscc, getShipment, listInvoices, listShipments } from "../edi/receiving.ts";
 import { getSendHold } from "../edi/holds.ts";
-import { AppError, conflict, MethodError, notFound } from "../errors.ts";
+import { AppError, conflict, MethodError, notFound, RateLimitError } from "../errors.ts";
 import { errorJson, formTree, formValues, json, matchPath, MAX_FORM_BYTES, MAX_RESTORE_FORM_BYTES, MAX_UPLOAD_BYTES, page, type Params, readBody, readChunks, readForm, readJson, seeOther } from "../http.ts";
 import { posApp } from "../pos-app.ts";
 import { posCatalogue } from "../pos/catalogue.ts";
-import { closeDrawer, correctCount, currentDrawer, type DrawerResult, getDrawer, listDrawers, moveCash, openDrawer, uncountedCash } from "../pos/drawers.ts";
+import { createCustomer, getCustomer, listCustomers } from "../pos/customers.ts";
+import { closeDrawer, correctCount, currentDrawer, getDrawer, listDrawers, moveCash, openDrawer, uncountedCash } from "../pos/drawers.ts";
 import { getRefund, listRefunds, lookupSaleForRefund, recordRefund } from "../pos/refunds.ts";
+import {
+  acknowledgeRestoreWarning, adjustStoredValue, cashOutSmallBalance, getAccount, issueManualStoredValue,
+  listAccounts, listFlaggedEntries, lookupStoredValue, replaceGiftCard, resolveRestoreFlag, storedValueSummary,
+} from "../pos/stored-value.ts";
 import { getOpenOrder, getReceipt, listOpenOrders, listReceipts, stockImportedSince } from "../receiving.ts";
 import { listSales, recordSale } from "../pos/sales.ts";
 import { getSetup } from "../setup/steps.ts";
@@ -135,6 +140,25 @@ const READS: readonly Row<Reader>[] = [
   ["/pos/drawers/current", (ctx, _params, url) => currentDrawer(ctx, url.searchParams.get("register_id")), "associate"],
   ["/pos/drawers/uncounted", (ctx, _params, url) => uncountedCash(ctx, url.searchParams.get("date")), "manager"],
   ["/pos/drawers/:id", (ctx, { id }) => getDrawer(ctx, id!), "associate"],
+  ["/pos/customers", (ctx, _params, url) => listCustomers(ctx, { query: url.searchParams.get("q"), ...paging(url) }), "associate"],
+  ["/pos/customers/:id", (ctx, { id }) => getCustomer(ctx, id!), "associate"],
+  ["/pos/stored-value/accounts/:id", (ctx, { id }) => getAccount(ctx, id!), "associate"],
+  ["/stored-value/accounts", (ctx, _params, url) => {
+    const rawKind = url.searchParams.get("kind");
+    if (rawKind && rawKind !== "gift_card" && rawKind !== "store_credit") {
+      throw new AppError(400, "bad_filter", "Use kind=gift_card or kind=store_credit.");
+    }
+    const kind: "gift_card" | "store_credit" | undefined =
+      rawKind === "gift_card" || rawKind === "store_credit" ? rawKind : undefined;
+    return listAccounts(ctx, {
+      ...paging(url),
+      ...(kind ? { kind } : {}),
+      ...(url.searchParams.has("open_only") ? { open_only: true } : {}),
+      ...(url.searchParams.has("restore_flagged") ? { restore_flagged: true } : {}),
+    });
+  }, "manager"],
+  ["/stored-value/summary", (ctx) => storedValueSummary(ctx), "manager"],
+  ["/stored-value/flagged", (ctx, _params, url) => listFlaggedEntries(ctx, paging(url)), "manager"],
   ["/catalogue/review", (ctx, _params, url) => listNeedsReview(ctx, paging(url)), "manager"],
   ["/shop/orders", (ctx, _params, url) => listShopOrders(ctx, shopFilter(url)), "associate"],
   // The owner alone, like every row that names no role.
@@ -266,12 +290,21 @@ async function allowed<T>(ctx: TenantContext, role: Role, read: () => Promise<T>
   return body;
 }
 
-/** The till's drawer commands. Anyone on the staff may send them; each record names them. */
-const DRAWER_WRITES: readonly Row<(ctx: TenantContext, id: string, input: unknown) => DrawerResult>[] = [
+/** The till's drawer, customer and stored-value JSON commands. */
+type PosWriteResult = { status: 200 | 201; body: unknown };
+const POS_WRITES: readonly Row<(ctx: TenantContext, id: string, input: unknown) => PosWriteResult>[] = [
   ["/pos/drawers", (ctx, _id, input) => openDrawer(ctx, input), "associate"],
   ["/pos/drawers/:id/movements", moveCash, "associate"],
   ["/pos/drawers/:id/close", closeDrawer, "associate"],
   ["/pos/drawers/:id/corrections", correctCount, "associate"],
+  ["/pos/customers", (ctx, _id, input) => createCustomer(ctx, input), "associate"],
+  ["/pos/stored-value/lookup", (ctx, _id, input) => ({ status: 200 as const, body: lookupStoredValue(ctx, input) }), "associate"],
+  ["/pos/stored-value/issue", (ctx, _id, input) => issueManualStoredValue(ctx, input), "associate"],
+  ["/pos/stored-value/:id/adjust", adjustStoredValue, "associate"],
+  ["/pos/stored-value/:id/replace", replaceGiftCard, "associate"],
+  ["/pos/stored-value/:id/cash-out", cashOutSmallBalance, "associate"],
+  ["/pos/stored-value/:id/resolve-restore", resolveRestoreFlag, "associate"],
+  ["/stored-value/restore-warning/acknowledge", (ctx) => ({ status: 200 as const, body: acknowledgeRestoreWarning(ctx) })],
 ];
 
 const reading = (request: Request): boolean => request.method === "GET" || request.method === "HEAD";
@@ -294,8 +327,8 @@ const API_UPLOADS = ["/edi/inbound", "/pos/sales", "/pos/refunds", "/admin/backu
 
 async function api(ctx: TenantContext, request: Request, url: URL): Promise<Response> {
   const path = url.pathname.slice("/api".length);
-  const drawer = find(DRAWER_WRITES, path);
-  checkMethod(request, find(READS, path), API_UPLOADS.includes(path) ? EXACT : drawer ?? find(ACTION_TABLE, path), "That address");
+  const posWrite = find(POS_WRITES, path);
+  checkMethod(request, find(READS, path), API_UPLOADS.includes(path) ? EXACT : posWrite ?? find(ACTION_TABLE, path), "That address");
   if (reading(request)) {
     const found = find(READS, path)!;
     requireRole(ctx, found.access);
@@ -314,9 +347,9 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
     const { status, body } = await recordRefund(ctx, request.headers.get("idempotency-key"), await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES)));
     return json(body, status);
   }
-  if (drawer) {
-    const input = await allowed(ctx, drawer.access, () => readJson(request));
-    const { status, body } = drawer.value(ctx, drawer.params.id ?? "", input);
+  if (posWrite) {
+    const input = await allowed(ctx, posWrite.access, () => readJson(request));
+    const { status, body } = posWrite.value(ctx, posWrite.params.id ?? "", input);
     return json(body, status);
   }
   if (path === "/admin/backup/restore") {
@@ -469,6 +502,7 @@ export async function handleTenant(ctx: TenantContext, request: Request): Promis
     if (!(error instanceof AppError)) throw error;
     const response = failed(ctx, url, isApi, error);
     if (error instanceof MethodError) response.headers.set("allow", error.allow);
+    if (error instanceof RateLimitError) response.headers.set("retry-after", String(error.retryAfterSeconds));
     return response;
   }
 }

@@ -7,4 +7,5 @@ export * from "./sale.ts";
 export * from "./scan.ts";
 export * from "./status.ts";
 export * from "./store.ts";
+export * from "./stored-value.ts";
 export * from "./sync.ts";

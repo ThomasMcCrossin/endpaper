@@ -29,6 +29,15 @@ export interface StoreProfile {
 
 export type Discount = { kind: "percent"; percent: number } | { kind: "cents"; cents: number };
 
+export interface StoredValueSaleLine {
+  action: "issue" | "top_up";
+  /** Required for `top_up`; omitted on `issue` until the server mints the card. */
+  account_id?: string;
+  /** Optional display metadata for receipts (masked last 4 only, never the full code). */
+  account_number?: string;
+  code_last4?: string;
+}
+
 export interface LineInput {
   sku: string | null;
   isbn: string | null;
@@ -36,6 +45,8 @@ export interface LineInput {
   title: string;
   unit_cents: number;
   tax_class: TaxClass;
+  /** Present when this line sells or tops up a gift card (not revenue, always zero-taxed). */
+  stored_value?: StoredValueSaleLine;
 }
 
 export interface CartLine extends LineInput {
@@ -48,6 +59,21 @@ export interface CartLine extends LineInput {
 export type Tender =
   | { kind: "cash"; tendered_cents: number }
   | { kind: "card"; amount_cents: number; approval_ref: string; terminal: "standalone" | "integrated" };
+
+/** Payment from a gift card or customer store credit. Exact cents; online only. Never carries the full card code. */
+export interface StoredValueTender {
+  kind: "stored_value";
+  account_id: string;
+  account_number: string;
+  stored_value_kind: "gift_card" | "store_credit";
+  code_last4: string | null;
+  customer_name: string | null;
+  amount_cents: number;
+  /** Short-lived server token proving the gift card code was verified via lookup (required for gift_card spends). */
+  code_token?: string;
+}
+
+export type SaleTender = Tender | StoredValueTender;
 
 /** Same values as PaymentCallStatus in @endpaper/contracts. */
 export type CardStatus = "succeeded" | "failed" | "pending" | "requires_action" | "unknown";
@@ -68,6 +94,8 @@ export interface Cart {
   lines: CartLine[];
   note: string;
   tenders: Tender[];
+  /** Online-only stored-value payments applied to this cart. */
+  stored_value_tenders?: StoredValueTender[];
   card: CardAttempt | null;
   next_line: number;
 }
@@ -77,7 +105,12 @@ export function emptyCart(): Cart {
 }
 
 export function isEmptyCart(cart: Cart): boolean {
-  return cart.lines.length === 0 && cart.tenders.length === 0 && cart.card === null;
+  return (
+    cart.lines.length === 0 &&
+    cart.tenders.length === 0 &&
+    (cart.stored_value_tenders?.length ?? 0) === 0 &&
+    cart.card === null
+  );
 }
 
 function assertQuantity(quantity: number): number {
@@ -96,17 +129,28 @@ function assertPrice(cents: number, label: string): number {
 export function addItem(cart: Cart, item: LineInput, quantity = 1): Cart {
   assertQuantity(quantity);
   assertPrice(item.unit_cents, "price");
-  const same = cart.lines.find(
-    (line) =>
-      item.sku !== null &&
-      line.sku === item.sku &&
-      line.unit_cents === item.unit_cents &&
-      line.tax_class === item.tax_class &&
-      line.discount === null &&
-      line.note === "",
-  );
+  if (item.stored_value) {
+    if (quantity !== 1) throw new RangeError("Gift card lines always have a quantity of 1.");
+    if (item.tax_class !== "zero") throw new RangeError("Gift cards carry no sales tax (use tax_class 'zero').");
+    if (item.unit_cents < 100) throw new RangeError("Gift card amount must be at least $1.00.");
+    if (item.stored_value.action === "top_up" && !item.stored_value.account_id) {
+      throw new RangeError("Gift card top-up must name the card account.");
+    }
+  }
+  const same = item.stored_value
+    ? undefined
+    : cart.lines.find(
+        (line) =>
+          !line.stored_value &&
+          item.sku !== null &&
+          line.sku === item.sku &&
+          line.unit_cents === item.unit_cents &&
+          line.tax_class === item.tax_class &&
+          line.discount === null &&
+          line.note === "",
+      );
   if (same) return setQuantity(cart, same.id, same.quantity + quantity);
-  const { sku, isbn, barcode, title, unit_cents, tax_class } = item;
+  const { sku, isbn, barcode, title, unit_cents, tax_class, stored_value } = item;
   const line: CartLine = {
     id: `L${cart.next_line}`,
     sku,
@@ -115,11 +159,39 @@ export function addItem(cart: Cart, item: LineInput, quantity = 1): Cart {
     title,
     unit_cents,
     tax_class,
+    ...(stored_value ? { stored_value: { ...stored_value } } : {}),
     quantity,
     discount: null,
     note: "",
   };
   return { ...cart, lines: [...cart.lines, line], next_line: cart.next_line + 1 };
+}
+
+/** Adds a gift card sale or top-up line to the cart (zero tax, quantity 1, no discount). */
+export function addGiftCardLine(
+  cart: Cart,
+  amount_cents: number,
+  options?: { account_id?: string; account_number?: string; code_last4?: string; title?: string },
+): Cart {
+  const isTopUp = Boolean(options?.account_id);
+  const label = options?.title ?? (isTopUp ? "Gift card top-up" : "Gift card");
+  const stored_value: StoredValueSaleLine = isTopUp
+    ? {
+        action: "top_up",
+        account_id: options!.account_id!,
+        ...(options?.account_number ? { account_number: options.account_number } : {}),
+        ...(options?.code_last4 ? { code_last4: options.code_last4 } : {}),
+      }
+    : { action: "issue" };
+  return addItem(cart, {
+    sku: null,
+    isbn: null,
+    barcode: null,
+    title: label,
+    unit_cents: amount_cents,
+    tax_class: "zero",
+    stored_value,
+  });
 }
 
 function mapLine(cart: Cart, id: string, change: (line: CartLine) => CartLine): Cart {
@@ -129,7 +201,10 @@ function mapLine(cart: Cart, id: string, change: (line: CartLine) => CartLine): 
 export function setQuantity(cart: Cart, id: string, quantity: number): Cart {
   if (quantity === 0) return removeLine(cart, id);
   assertQuantity(quantity);
-  return mapLine(cart, id, (line) => ({ ...line, quantity }));
+  return mapLine(cart, id, (line) => {
+    if (line.stored_value && quantity !== 1) throw new RangeError("Gift card lines always have a quantity of 1.");
+    return { ...line, quantity };
+  });
 }
 
 export function removeLine(cart: Cart, id: string): Cart {
@@ -144,7 +219,10 @@ export function setDiscount(cart: Cart, id: string, discount: Discount | null): 
   } else if (discount) {
     assertPrice(discount.cents, "discount");
   }
-  return mapLine(cart, id, (line) => ({ ...line, discount }));
+  return mapLine(cart, id, (line) => {
+    if (line.stored_value && discount !== null) throw new RangeError("Gift cards cannot be discounted.");
+    return { ...line, discount };
+  });
 }
 
 export function setLineNote(cart: Cart, id: string, note: string): Cart {
@@ -219,7 +297,8 @@ export function cartTotals(
 
 export interface Settlement {
   card_cents: number;
-  /** Still owed after card tenders and before cash, rounded when cash is offered. */
+  stored_value_cents: number;
+  /** Still owed after card and stored-value tenders and before cash, rounded when cash is offered. */
   cash_due_cents: number;
   cash_tendered_cents: number;
   cash_rounding_cents: number;
@@ -227,29 +306,45 @@ export interface Settlement {
   remaining_cents: number;
 }
 
-/** Cash rounding applies only to what is left for cash after card tenders, and only when cash is offered. */
-export function settle(total_cents: number, tenders: readonly Tender[]): Settlement {
+/** Cash rounding applies only to what is left for cash after card and stored-value tenders, and only when cash is offered. */
+export function settle(total_cents: number, tenders: readonly SaleTender[]): Settlement {
   let card = 0;
+  let storedValue = 0;
   let cash = 0;
   let hasCash = false;
   for (const tender of tenders) {
-    if (tender.kind === "card") card += tender.amount_cents;
+    if (tender.kind === "card") card = assertCents(card + tender.amount_cents, "card total");
+    else if (tender.kind === "stored_value") storedValue = assertCents(storedValue + tender.amount_cents, "stored value total");
     else {
-      cash += tender.tendered_cents;
+      cash = assertCents(cash + tender.tendered_cents, "cash total");
       hasCash = true;
     }
   }
-  const rest = assertCents(total_cents - card, "amount due");
+  const rest = assertCents(total_cents - card - storedValue, "amount due");
   const rounds = hasCash && rest > 0;
   const due = rounds ? cashRound(rest) : rest;
   return {
     card_cents: card,
+    stored_value_cents: storedValue,
     cash_due_cents: Math.max(due, 0),
     cash_tendered_cents: cash,
     cash_rounding_cents: rounds ? cashRoundingDelta(rest) : 0,
     change_cents: Math.max(cash - Math.max(due, 0), 0),
     remaining_cents: Math.max(due - cash, 0),
   };
+}
+
+export function addStoredValueTender(cart: Cart, tender: Omit<StoredValueTender, "kind">): Cart {
+  assertPrice(tender.amount_cents, "stored value amount");
+  if (tender.amount_cents === 0) throw new RangeError("stored value amount must be more than zero");
+  const next: StoredValueTender = { kind: "stored_value", ...tender };
+  return { ...cart, stored_value_tenders: [...(cart.stored_value_tenders ?? []), next] };
+}
+
+export function removeStoredValueTender(cart: Cart, index: number): Cart {
+  const { stored_value_tenders: current, ...rest } = cart;
+  const list = (current ?? []).filter((_, i) => i !== index);
+  return list.length > 0 ? { ...rest, stored_value_tenders: list } : rest;
 }
 
 export function addCashTender(cart: Cart, tendered_cents: number): Cart {
@@ -363,7 +458,7 @@ export interface SaleDocument {
     cash_rounding_cents: number;
     tax_components: TaxComponentAmount[];
   };
-  tenders: Tender[];
+  tenders: SaleTender[];
   change_cents: number;
   note: string;
 }
@@ -372,7 +467,10 @@ export type SaleError =
   | { kind: "empty" }
   | { kind: "card_unresolved" }
   | { kind: "insufficient"; remaining_cents: number }
-  | { kind: "card_exceeds_total"; excess_cents: number };
+  | { kind: "card_exceeds_total"; excess_cents: number }
+  | { kind: "stored_value_exceeds_total"; excess_cents: number }
+  | { kind: "stored_value_cannot_buy_gift_card" }
+  | { kind: "bad_stored_value_line"; line_id: string };
 
 export interface SaleContext {
   sale_id: string;
@@ -388,13 +486,40 @@ export function buildSale(
 ): { ok: true; sale: SaleDocument } | { ok: false; error: SaleError } {
   if (cart.lines.length === 0) return { ok: false, error: { kind: "empty" } };
   if (cart.card !== null) return { ok: false, error: { kind: "card_unresolved" } };
+  let hasStoredValueLine = false;
+  for (const line of cart.lines) {
+    if (!line.stored_value) continue;
+    hasStoredValueLine = true;
+    if (
+      line.tax_class !== "zero" ||
+      line.quantity !== 1 ||
+      line.discount !== null ||
+      line.unit_cents < 100 ||
+      (line.stored_value.action === "top_up" && !line.stored_value.account_id)
+    ) {
+      return { ok: false, error: { kind: "bad_stored_value_line", line_id: line.id } };
+    }
+  }
+  const allTenders: SaleTender[] = [...cart.tenders, ...(cart.stored_value_tenders ?? [])];
+  if (hasStoredValueLine && allTenders.some((t) => t.kind === "stored_value")) {
+    return { ok: false, error: { kind: "stored_value_cannot_buy_gift_card" } };
+  }
   const date = storeDate(context.sold_at, context.store.time_zone);
   const totals = cartTotals(cart, context.store.province, date, context.store.gst_hst_number);
-  const paid = settle(totals.total_cents, cart.tenders);
+  const paid = settle(totals.total_cents, allTenders);
   if (paid.card_cents > totals.total_cents) {
     return {
       ok: false,
       error: { kind: "card_exceeds_total", excess_cents: paid.card_cents - totals.total_cents },
+    };
+  }
+  if (paid.card_cents + paid.stored_value_cents > totals.total_cents) {
+    return {
+      ok: false,
+      error: {
+        kind: "stored_value_exceeds_total",
+        excess_cents: paid.card_cents + paid.stored_value_cents - totals.total_cents,
+      },
     };
   }
   if (paid.remaining_cents > 0) {
@@ -430,7 +555,7 @@ export function buildSale(
         cash_rounding_cents: paid.cash_rounding_cents,
         tax_components: totals.tax.components,
       },
-      tenders: cart.tenders,
+      tenders: allTenders,
       change_cents: paid.change_cents,
       note: cart.note,
     },

@@ -1,6 +1,7 @@
 // A whole store in one JSON file: export, restore and scheduled copies. Secrets and sign-in never
 // leave the store. One record batch per line, so a restore never holds the file and its parsed form.
 import type { BackupStatus, SendHold, StoreProfile } from "@endpaper/admin";
+import type { StoredValueRestoreWarning } from "@endpaper/pos/stored-value";
 import { requireRole } from "./auth.ts";
 import { type TenantContext, nowIso } from "./context.ts";
 import { MIGRATIONS, migrate } from "./db/migrations.ts";
@@ -10,6 +11,7 @@ import { placeSendHold } from "./edi/holds.ts";
 import { LAST_PO, type PreparedBefore, preparedBefore, retiredPo } from "./edi/orders.ts";
 import { credentialName } from "./edi/partners.ts";
 import { AppError, conflict } from "./errors.ts";
+import { reconcileStoredValueAfterRestore, snapshotStoredValueForRestore } from "./pos/stored-value.ts";
 
 export const MAX_BACKUP_BYTES = 64_000_000;
 const PAGE = 500;
@@ -30,7 +32,10 @@ const SEARCH = "catalogue_search";
 const EXCLUDED_SETTINGS = "key IN ('owner_key_hash', 'tenant') OR (key >= 'backup.' AND key < 'backup/')";
 const isExcludedSetting = (key: string): boolean => key === "owner_key_hash" || key === "tenant" || key.startsWith("backup.");
 /** Numbers partners and shoppers have seen, so a restore never moves them back. */
-const isKeptCounter = (name: string): boolean => name === "restores_settled" || name === "shop_order" || name === "pos_refund" || name === "pos_drawer" || name.startsWith("isa13:") || name.startsWith("gs06:");
+const isKeptCounter = (name: string): boolean =>
+  name === "restores_settled" || name === "shop_order" || name === "pos_refund" || name === "pos_drawer"
+  || name === "sv_gift_card" || name === "sv_store_credit" || name === "sv_entry"
+  || name.startsWith("isa13:") || name.startsWith("gs06:");
 
 /** Files made before stores had a data id have no `store_id`. */
 const HEADER = /^\{"format":"endpaper-backup\/1",(?:"store_id":"([A-Za-z0-9_.-]{1,80})",)?"schema_version":(\d{1,6}),"tables":\[$/;
@@ -390,7 +395,11 @@ function credentialUses(sql: Sql): Map<string, string> {
   return uses;
 }
 
-export async function restoreBackup(ctx: TenantContext, chunks: Uint8Array[], input: { confirm: unknown }): Promise<{ sha256: string; hold: SendHold }> {
+export async function restoreBackup(
+  ctx: TenantContext,
+  chunks: Uint8Array[],
+  input: { confirm: unknown },
+): Promise<{ sha256: string; hold: SendHold; stored_value_warning?: StoredValueRestoreWarning }> {
   requireRole(ctx, "owner");
   const name = storeName(ctx);
   // Checked before the file is read through, which takes a while.
@@ -404,6 +413,7 @@ export async function restoreBackup(ctx: TenantContext, chunks: Uint8Array[], in
     const { sql } = ctx;
     // Decided here, where neither the name nor whose records these are can change before they are replaced.
     const own = confirmedOwn(input.confirm, storeName(ctx), storeId, dataId(ctx));
+    const svBefore = snapshotStoredValueForRestore(sql);
     const settings = sql.all(`SELECT * FROM settings WHERE ${EXCLUDED_SETTINGS}`);
     const credentials = sql.all("SELECT * FROM credentials");
     const usesBefore = credentialUses(sql);
@@ -461,10 +471,13 @@ export async function restoreBackup(ctx: TenantContext, chunks: Uint8Array[], in
       }
     }
 
+    // Never silently bring spent stored value back: detect rolled-back balances, flag revived accounts, and record a plain warning.
+    const stored_value_warning = reconcileStoredValueAfterRestore(ctx, svBefore, own, hash);
+
     // Stops all sending: the partners have seen files and numbers this backup knows nothing about.
     deleteSetting(sql, "send_hold");
     const hold = placeSendHold(ctx, { reason: "restore", note: `Restored from a backup (${hash.slice(0, 12)}).` });
-    return { sha256: hash, hold };
+    return { sha256: hash, hold, ...(stored_value_warning ? { stored_value_warning } : {}) };
   });
 }
 

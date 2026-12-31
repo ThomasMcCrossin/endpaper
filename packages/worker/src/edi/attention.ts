@@ -122,16 +122,19 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
     kind: "sale_flagged", ...flagged(row.flag, `receipt ${row.receipt_number} of ${row.business_date}`),
     ref_id: row.command_id, partner_name: null, since: row.received_at,
   }));
-  take(lateDays(ctx), ({ date, since, sales, refunds, drawer }) => ({
-    kind: "books_changed",
-    title: !sales && !refunds ? `A cash drawer changed for ${date} after it was filed`
-      : !refunds ? `More sales arrived for ${date} after it was filed`
-      : sales ? `More sales and refunds arrived for ${date} after it was filed`
-      : `Refunds were recorded for ${date} after it was filed`,
-    detail: !sales && !refunds ? "The filed journal does not include the change, so check the day and file it again."
-      : `${!refunds ? "As when a till was offline. The filed journal is short by them" : "The filed journal does not include them"}${drawer ? ", and a cash drawer changed too" : ""}, so check the day and file it again.`,
-    ref_id: date, partner_name: null, since,
-  }));
+  take(lateDays(ctx), ({ date, since, sales, refunds, drawer, stored_value }) => {
+    const changed = [stored_value && "gift card or store credit balances", drawer && "a cash drawer"].filter(Boolean).join(" and ");
+    return {
+      kind: "books_changed",
+      title: !sales && !refunds ? `${changed.charAt(0).toUpperCase()}${changed.slice(1)} changed for ${date} after it was filed`
+        : !refunds ? `More sales arrived for ${date} after it was filed`
+        : sales ? `More sales and refunds arrived for ${date} after it was filed`
+        : `Refunds were recorded for ${date} after it was filed`,
+      detail: !sales && !refunds ? "The filed journal does not include the change, so check the day and file it again."
+        : `${!refunds ? "As when a till was offline. The filed journal is short by them" : "The filed journal does not include them"}${changed ? `, and ${changed} changed too` : ""}, so check the day and file it again.`,
+      ref_id: date, partner_name: null, since,
+    };
+  });
   // Those three statuses share a partial index, which SQLite uses only when its whole condition is repeated.
   const columns = "id, partner_id, filename, refs, last_error, ack_status, created_at, sent_at, acknowledged_at";
 

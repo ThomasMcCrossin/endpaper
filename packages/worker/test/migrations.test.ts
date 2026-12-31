@@ -94,6 +94,34 @@ describe("tenant database migrations", () => {
     open("a");
     expect(() => open("b")).toThrow(/UNIQUE/);
   });
+
+  it("upgrade from V9 to V10, migrating existing store_credit balances into the unified ledger", () => {
+    const sql = databaseAt(9);
+    sql.run("INSERT INTO customers (source_id, name, email) VALUES ('C-1', 'Pat Example', 'pat@example.com')");
+    sql.run("INSERT INTO customers (source_id, name, email) VALUES ('C-2', 'Sam Example', 'sam@example.com')");
+    sql.run("INSERT INTO store_credit (customer, balance_cents) VALUES ('C-1', 1500)");
+    sql.run("INSERT INTO store_credit (customer, balance_cents) VALUES ('C-2', 0)");
+    migrate(sql);
+    expect(sql.get("SELECT version FROM schema_version WHERE id = 1")).toEqual({ version: MIGRATIONS.length });
+    const accounts = sql.all<{ account_number: string; customer_id: string; balance_cents: number }>(
+      "SELECT account_number, customer_id, balance_cents FROM stored_value_accounts /* every row */ ORDER BY customer_id",
+    );
+    expect(accounts).toEqual([
+      { account_number: "SC-1", customer_id: "C-1", balance_cents: 1500 },
+      { account_number: "SC-2", customer_id: "C-2", balance_cents: 0 },
+    ]);
+    const entries = sql.all<{ entry_type: string; delta_cents: number }>(
+      "SELECT entry_type, delta_cents FROM stored_value_entries /* every row */",
+    );
+    expect(entries).toEqual([{ entry_type: "import", delta_cents: 1500 }]);
+    expect(sql.get("SELECT active_count, open_count, balance_cents FROM stored_value_summary WHERE kind = 'store_credit'")).toEqual({
+      active_count: 2,
+      open_count: 1,
+      balance_cents: 1500,
+    });
+    expect(takeNumbers(sql, "sv_store_credit")).toBe(3);
+    expect(takeNumbers(sql, "sv_entry")).toBe(2);
+  });
 });
 
 describe("tenant storage", () => {
