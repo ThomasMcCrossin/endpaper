@@ -212,6 +212,23 @@ describe("checkout", () => {
     expect(shop.orders.submitted[0]!.total_cents).toBe(Number(total));
   });
 
+  it.each([
+    "jane@example.com,",
+    "jane@example.com;",
+    "jane@example.com>",
+    "<jane@example.com>",
+    "jane@shop..example.com",
+    "jane@example.com.",
+    "jane@-shop.example.com",
+    "jane@localhost",
+  ])("returns 422 and places no order for the email %s", async (email) => {
+    const shop = setup();
+    const { load, post } = browser(shop);
+    const response = await post("/checkout", { ...(await load()), email });
+    expect(response.status).toBe(422);
+    expect(shop.orders.submitted).toHaveLength(0);
+  });
+
   it("uses novalidate on checkout so French submissions reach server-rendered French errors", async () => {
     const shop = setup();
     const { jar, post } = browser(shop);
@@ -233,6 +250,7 @@ describe("checkout", () => {
     const errorPage = await bad.text();
     expect(bad.status).toBe(422);
     expect(errorPage).toContain('class="errors" role="alert"');
+    expect(errorPage).toContain("Entrez votre nom.");
     expect(errorPage).toContain('id="name-error"');
     expect(errorPage).toContain('id="email-error"');
   });
