@@ -1,1 +1,3 @@
 packages/worker/src/pos-app.generated.ts linguist-generated eol=lf
+# Sample EDI files are read byte for byte: line breaks end segments and tests check byte offsets.
+packages/edi/samples/**/*.edi -text
