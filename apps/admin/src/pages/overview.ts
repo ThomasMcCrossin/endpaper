@@ -15,10 +15,12 @@ const ATTENTION: Record<AttentionKind, [Tone, string]> = {
   ack_due: ["wait", "Receipt to send"],
   order_exceptions: ["warn", "Order differs"],
   reply_overdue: ["warn", "No reply yet"],
+  delivery_overdue: ["warn", "Not counted yet"],
   tax_review: ["warn", "Tax class needed"],
   digest_failed: ["bad", "Daily email"],
   tax_not_set: ["bad", "Shop closed"],
   sale_flagged: ["warn", "Check till sale"],
+  books_changed: ["warn", "File again"],
   mailbox_failing: ["bad", "Mailbox not checked"],
 };
 
@@ -38,6 +40,7 @@ function attentionAction(shell: Shell, item: AttentionItem): SafeHtml | null {
     case "ack_due":
       return canSee(shell, "manager") ? action(url`/admin/edi/acks/${item.ref_id}/send`, "Send receipt (997)") : null;
     case "order_exceptions":
+    case "delivery_overdue":
       return linkButton(url`/admin/edi/orders/${item.ref_id}`, "Open the order");
     case "digest_failed":
       return canSee(shell, "owner") ? linkButton("/admin/setup/providers", "Check email settings") : null;
@@ -47,6 +50,8 @@ function attentionAction(shell: Shell, item: AttentionItem): SafeHtml | null {
       return canSee(shell, "owner") ? linkButton(url`/admin/edi/partners/${item.ref_id}`, "Open the supplier") : html`<p class="muted">The owner can check the connection.</p>`;
     case "sale_flagged":
       return null;
+    case "books_changed":
+      return canSee(shell, "owner") ? linkButton(url`/admin/books?date=${item.ref_id}&draft=1`, "Open the day") : html`<p class="muted">The owner can file it again.</p>`;
     case "tax_review":
       return canSee(shell, "manager") ? linkButton("/admin/catalogue/tax-review", "Set sales tax") : html`<p class="muted">A manager can set it.</p>`;
   }

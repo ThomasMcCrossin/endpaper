@@ -69,10 +69,16 @@ export async function priceCart(
   return result;
 }
 
+/** A book with none on the shelf. The last copy may sell in the shop while someone is checking out. */
+export const isSpecialOrder = (line: PricedLine): boolean => line.kind === "book" && line.title.availability.status === "special_order";
+
 /** What the shopper was shown, so checkout can tell when the order is no longer the one on screen. */
 export function cartSnapshot(lines: readonly PricedLine[]): string {
-  return lines.map((line) => `${line.key}:${line.quantity}:${line.amount_cents}`).join(".");
+  return lines.map((line) => `${line.key}:${line.quantity}:${line.amount_cents}${isSpecialOrder(line) ? ":s" : ""}`).join(".");
 }
+
+/** A snapshot without which books were special orders. */
+export const withoutMarks = (snapshot: string): string => snapshot.replaceAll(":s", "");
 
 export interface TaxRow {
   kind: TaxKind;

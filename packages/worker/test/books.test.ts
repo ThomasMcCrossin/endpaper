@@ -8,6 +8,7 @@ import { fileJournal, journalDay, journalResponse, listRevisions, readFiled } fr
 import { buildJournal } from "../src/books/journal.ts";
 import { saveWebhook, sendNotice, webhookUrl } from "../src/books/notice.ts";
 import { writeSetting } from "../src/db/store.ts";
+import { attention } from "../src/edi/attention.ts";
 import { recordSale } from "../src/pos/sales.ts";
 import { closeShopOrder } from "../src/shop/orders.ts";
 import { createVault, readCredential } from "../src/vault.ts";
@@ -169,6 +170,27 @@ describe("filing", () => {
     expect(() => ctx.sql.run(
       "UPDATE journal_filings SET reason = 'x' WHERE business_date = ? AND revision = 1", DATE,
     )).toThrow(/never changes/);
+  });
+
+  it("asks for a filed day to be filed again when a late sale reaches it", async () => {
+    const ctx = await store();
+    record(ctx, bc());
+    await file(ctx, "file-1");
+    expect(attention(ctx).items).toEqual([]);
+    ctx.at("2026-12-22T16:00:00.000Z");
+    record(ctx, bc());
+    expect(attention(ctx).items).toMatchObject([{ kind: "books_changed", ref_id: DATE, since: "2026-12-22T16:00:00.000Z" }]);
+    ctx.at("2026-12-22T17:00:00.000Z");
+    await file(ctx, "file-2");
+    expect(attention(ctx).items).toEqual([]);
+  });
+
+  it("reports a late sale even when the clock has not moved since the filing", async () => {
+    const ctx = await store();
+    record(ctx, bc());
+    await file(ctx, "file-1");
+    record(ctx, bc());
+    expect(attention(ctx).items).toMatchObject([{ kind: "books_changed", ref_id: DATE }]);
   });
 
   it("files nothing when a sale arrives while the journal is being built", async () => {

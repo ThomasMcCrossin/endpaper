@@ -6,6 +6,7 @@ import { nowIso, type TenantContext } from "../context.ts";
 import { parseInput } from "../edi/partners.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { buildJournal, isProvisional, requireDate } from "./journal.ts";
+import { clearLateSales } from "./late-sales.ts";
 
 const filingSchema = z.strictObject({
   date: z.string({ error: "Choose the day to file." }),
@@ -91,6 +92,7 @@ export async function fileJournal(ctx: TenantContext, input: unknown): Promise<{
       "INSERT INTO journal_filings (business_date, revision, command_id, batch_id, payload_sha256, reason, filed_at, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       date, revision, command_id, batch.batch_id, batch.payload_sha256, reason, nowIso(ctx), JSON.stringify(batch),
     );
+    clearLateSales(ctx, date);
     return { status: 201 as const, filing: readFiled(ctx, date, revision)!.filing };
   });
 }

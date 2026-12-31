@@ -191,12 +191,13 @@ describe("restore", () => {
     expect(other.sql.all("SELECT token_hash FROM sessions /* every row */")).toHaveLength(1);
   });
 
-  it("keeps sign-in, taken-away access, numbers partners have seen and journals filed since", async () => {
+  it("keeps sign-in, taken-away access, numbers partners and shoppers have seen, and journals filed since", async () => {
     const source = testTenant();
     addStaff(source, "staff_a", "a@example.com", 1, "old-key");
     addStaff(source, "staff_c", "c@example.com", 1);
     raiseCounter(source.sql, "isa13:p1", 5);
     raiseCounter(source.sql, "gs06:p1", 90);
+    raiseCounter(source.sql, "shop_order", 3);
     writeSetting(source, "books.webhook", { url: "https://old.example.test/hook" });
     fileJournal(source, "2026-12-20", 1, "first");
     const backup = await exportBackup(source);
@@ -207,6 +208,7 @@ describe("restore", () => {
     addStaff(other, "staff_new", "new@example.com", 1, "new-key");
     raiseCounter(other.sql, "isa13:p1", 40);
     raiseCounter(other.sql, "gs06:p1", 2);
+    raiseCounter(other.sql, "shop_order", 8);
     takeNumbers(other.sql, "restores_settled", 3);
     fileJournal(other, "2026-12-20", 1, "first");
     fileJournal(other, "2026-12-20", 2, "second");
@@ -225,6 +227,7 @@ describe("restore", () => {
     expect(readSetting(other.sql, "owner_key_hash")).toBe("owner-hash-secret");
     expect(other.sql.all("SELECT name, value FROM counters ORDER BY name")).toEqual([
       { name: "gs06:p1", value: 90 }, { name: "isa13:p1", value: 40 }, { name: "restores_settled", value: 3 },
+      { name: "shop_order", value: 8 },
     ]);
     expect(journals(other)).toEqual(["first", "second"]);
   });

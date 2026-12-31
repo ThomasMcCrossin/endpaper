@@ -75,6 +75,16 @@ export function bareSkuItems(sql: Sql, isbn13: string): CatalogueItem[] {
     isbn13, isbn10Of(isbn13) ?? isbn13,
   );
 }
+/**
+ * Items with an ISBN whose SKU is this barcode, or it without its leading zero. No index covers them, so this
+ * reads the whole catalogue: ask only for a barcode typed in by hand.
+ */
+export function isbnItemsBySku(sql: Sql, ean: string): CatalogueItem[] {
+  return selectItems(
+    sql, "WHERE isbn13 IS NOT NULL AND replace(replace(upper(sku), '-', ''), ' ', '') IN (?, ?) LIMIT 2 /* every row */",
+    ean, ean.replace(/^0/, ""),
+  );
+}
 /** Only a 978 ISBN has a ten-digit form. */
 function isbn10Of(isbn13: string): string | null {
   if (!isbn13.startsWith("978")) return null;

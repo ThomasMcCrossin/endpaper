@@ -4,7 +4,7 @@ import { normalizeIsbn } from "@endpaper/edi";
 import { CATALOGUE_SCHEMA, type CatalogueItem, type CatalogueSnapshot, type NeedsReviewItem } from "@endpaper/pos/catalogue";
 import { MAX_UNIT_CENTS } from "@endpaper/pos/sale";
 import { parseScan } from "@endpaper/pos/scan";
-import { allItems, getItem, selectItems } from "../catalogue/items.ts";
+import { allItems, bareSkuItems, getItem, isbnItemsBySku, selectItems } from "../catalogue/items.ts";
 import { nowIso, type TenantContext } from "../context.ts";
 import type { Sql } from "../db/sql.ts";
 import { readSetting } from "../db/store.ts";
@@ -15,6 +15,12 @@ import { gstRegistered } from "../setup/steps.ts";
 export const MAX_TITLE = 1_000;
 /** The till's code for an item whose own SKU it could not use. */
 const GENERATED = /^ITEM\.(\d+)$/i;
+
+/** The codes the till has for an item. An ISBN-10, or one with hyphens or an add-on, may have been imported as the SKU. */
+function codesOf(item: { isbn13: string | null; sku: string | null }): { isbn: string | null; barcode: string | null } {
+  const scan = item.sku === null ? null : parseScan(item.sku);
+  return { isbn: item.isbn13 ?? (scan?.kind === "isbn" ? scan.isbn : null), barcode: scan?.kind === "ean" ? scan.ean : null };
+}
 
 export function posCatalogue(ctx: TenantContext): CatalogueSnapshot {
   const profile = readSetting<StoreProfile>(ctx.sql, "setup.profile");
@@ -39,8 +45,7 @@ export function posCatalogue(ctx: TenantContext): CatalogueSnapshot {
     const own = scan?.kind === "sku" && scan.sku === item.sku && !GENERATED.test(scan.sku) && !used.has(scan.sku);
     const sku = own ? item.sku! : `ITEM.${item.id}`;
     used.add(sku);
-    // An ISBN-10, or one with hyphens or an add-on, may have been imported as the SKU.
-    const isbn = item.isbn13 ?? (scan?.kind === "isbn" ? scan.isbn : null);
+    const { isbn } = codesOf(item);
     const title = item.title.slice(0, MAX_TITLE) || sku;
     const codes = { ...(isbn ? { isbn } : {}), ...(scan?.kind === "ean" ? { barcode: item.sku! } : {}) };
     // Sent apart, so the till can say why it will not sell one instead of not knowing it.
@@ -76,14 +81,34 @@ export function posCatalogue(ctx: TenantContext): CatalogueSnapshot {
 }
 
 /**
+ * The one item whose SKU is this ISBN, in either length, or 13-digit barcode, which for most goods is a 12-digit one
+ * with a zero in front. A barcode may also be the SKU of an item that has an ISBN.
+ */
+function byScan(sql: Sql, scanned: string, isBarcode: boolean): string | null {
+  const found = [scanned, ...(scanned.startsWith("0") ? [scanned.slice(1)] : [])].flatMap((code) => bareSkuItems(sql, code));
+  if (isBarcode) found.push(...isbnItemsBySku(sql, scanned));
+  return found.length === 1 ? found[0]!.key : null;
+}
+
+/**
  * The catalogue key of a sold line, or null when it is not in the catalogue. A line typed by hand has no
- * SKU, but keeps the ISBN of a book that was scanned before the till had heard of it.
+ * SKU, but keeps the ISBN or barcode of what was scanned before the till had heard of it.
  */
 export function resolveLine(sql: Sql, line: { sku: string | null; isbn: string | null; barcode: string | null }): string | null {
   const id = GENERATED.exec(line.sku ?? "")?.[1];
-  if (id !== undefined) return selectItems(sql, "WHERE id = ?", Number(id))[0]?.key ?? null;
+  if (id !== undefined) {
+    const item = selectItems(sql, "WHERE id = ?", Number(id))[0];
+    const codes = item && codesOf(item);
+    // The till copied both codes from the item, so a missing one must be missing here too.
+    if (codes && line.isbn === codes.isbn && line.barcode === codes.barcode) return item!.key;
+    // A restore gave the number to another item, so only what the line itself says is left to go by.
+    return resolveLine(sql, { ...line, sku: null });
+  }
   if (line.isbn !== null && getItem(sql, line.isbn)) return line.isbn;
-  if (line.sku === null) return null;
+  if (line.sku === null) {
+    const scanned = line.isbn ?? line.barcode;
+    return scanned === null ? null : byScan(sql, scanned, line.isbn === null);
+  }
   const own = getItem(sql, `sku:${line.sku}`);
   if (own) return own.key;
   // Sold under a SKU that was an ISBN, before a count re-keyed the item to it.

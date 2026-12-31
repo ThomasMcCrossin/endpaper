@@ -123,6 +123,12 @@ describe("the order lifecycle", () => {
     expect(getOrder(ctx, id).exceptions).toMatchObject([{ code: "SUBSTITUTED" }]);
   });
 
+  it("flags a confirmation at a higher list price than the order's", async () => {
+    const { ctx, id, docs } = await ordered();
+    await upload(ctx, edit(docs["855"], (t) => t.replace("CTP**SLP*20.00*", "CTP**SLP*25.00*")));
+    expect(getOrder(ctx, id).exceptions).toMatchObject([{ code: "PRICE_ABOVE_ORDER", isbn13: A }]);
+  });
+
   it("ignores the same bytes again and does not count the same documents in a new envelope", async () => {
     const { ctx, id, bytes, docs } = await ordered();
     const again = await answers(bytes, { lastSequence: 500 });

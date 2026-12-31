@@ -90,6 +90,15 @@ describe("reading records", () => {
     expect(parse("inventory", "SKU,Qty\n9.78E+12,1\n").rejected[0]!.codes).toEqual(["scientific_notation"]);
   });
 
+  it("warns when a barcode lost its first zero, unless the row has an ISBN to scan", () => {
+    const warned = (header: string, codes: string) => parse("catalogue", `${header},Title,Price,Format\n${codes},Mug,15.00,Paperback\n`)
+      .findings.map((finding) => finding.code).filter((code) => code !== "tax_needs_review");
+    expect(warned("SKU", "12345678905")).toEqual(["barcode_lost_leading_zero"]);
+    expect(warned("ISBN", "12345678905")).toEqual(["barcode_lost_leading_zero"]);
+    // A whole barcode, 11 digits that are no barcode, and a book's house number.
+    expect([...warned("SKU", "012345678905"), ...warned("SKU", "12345678901"), ...warned("ISBN,SKU", `${BOOK_A},12345678905`)]).toEqual([]);
+  });
+
   it("refuses an ambiguous date and treats a partial one as no date", () => {
     expect(read(parseDate("03/04/2025"))).toBe("date_ambiguous");
     expect(read(parseDate("03/04/2025", "mdy"))).toBe("2025-03-04");
@@ -121,6 +130,12 @@ describe("reading records", () => {
     const credit = parse("store_credit", "Customer ID,Balance\nC-1,-5.00\nC-2,1.005\nC-3,\n");
     expect(credit.rows).toEqual([]);
     expect(credit.rejected.map((r) => r.codes)).toEqual([["negative_amount"], ["too_many_decimals"], ["balance_missing"]]);
+  });
+
+  it("warns about a price of zero, which many systems export for a missing one", () => {
+    const file = parse("catalogue", `ISBN,Title,Price,Format\n${BOOK_A},A,0.00,Paperback\n${BOOK_B},B,0.01,Paperback\n`);
+    expect(file.rows.map((row) => row.record.price_cents)).toEqual([0, 1]);
+    expect(file.findings).toMatchObject([{ severity: "warning", code: "price_zero", line: 2 }]);
   });
 
   it("totals stock from every source row, even rejected ones, and counts what it cannot add", () => {

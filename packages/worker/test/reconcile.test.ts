@@ -88,6 +88,21 @@ describe("reconcile", () => {
     )).toEqual(expected);
   });
 
+  it("flags a confirmation above the order's price until the bill or the count takes over", () => {
+    const lines = [line(1, A, 1, { price_basis: "NT", unit_price_cents: 1000 })];
+    const confirmed = fact("t1", "855", A, { shipping: 1, net_numerator: "1001", net_denominator: "100" });
+    const told = reconcile({ order, lines, facts: [confirmed] });
+    expect(told.exceptions).toMatchObject([{ code: "PRICE_ABOVE_ORDER", isbn13: A, transaction_id: "t1" }]);
+    const shipped = fact("t2", "856", A, { shipped: 1 });
+    const billed = (net_numerator: string) => reconcile({
+      order, lines, facts: [confirmed, shipped, fact("t3", "810", A, { invoiced: 1, net_numerator, net_denominator: "100" })],
+    });
+    expect(codes(billed("1000"))).toEqual([]);
+    // One warning, not two, and it is the bill's.
+    expect(billed("1001").exceptions).toMatchObject([{ code: "PRICE_ABOVE_ORDER", transaction_id: "t3" }]);
+    expect(reconcile({ order, lines, facts: [confirmed], received: counted([A, 1]) })).toMatchObject({ status: "complete", exceptions: [] });
+  });
+
   it("marks a rejected order and leaves a draft or frozen one where it is", () => {
     const lines = [line(1, A, 1)], refused = { ...order, ack_result: "rejected" };
     expect(reconcile({ order: refused, lines, facts: [] })).toMatchObject({
