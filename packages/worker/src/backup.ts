@@ -10,7 +10,7 @@ import type { Sql, SqlRow, SqlValue } from "./db/sql.ts";
 import { deleteSetting, raiseCounter, readSetting, sha256, writeSetting } from "./db/store.ts";
 import { placeSendHold } from "./edi/holds.ts";
 import { LAST_PO, type PreparedBefore, preparedBefore, retiredPo } from "./edi/orders.ts";
-import { credentialName } from "./edi/partners.ts";
+import { credentialName, passphraseCredentialName } from "./edi/partners.ts";
 import { AppError, conflict, notFound } from "./errors.ts";
 import { reconcileStoredValueAfterRestore, snapshotStoredValueForRestore } from "./pos/stored-value.ts";
 
@@ -389,7 +389,10 @@ function credentialUses(sql: Sql): Map<string, string> {
   const uses = new Map<string, string>();
   for (const { id, transport } of sql.all<{ id: string; transport: string }>("SELECT id, transport FROM partners")) {
     const { kind, host, port, username, known_host_fingerprint } = JSON.parse(transport) as Record<string, unknown>;
-    uses.set(credentialName(id), JSON.stringify([kind, host, port, username, known_host_fingerprint]));
+    const normalizedFp = typeof known_host_fingerprint === "string" ? known_host_fingerprint.replace(/=+$/, "") : known_host_fingerprint;
+    const binding = JSON.stringify([kind, host, port, username, normalizedFp]);
+    uses.set(credentialName(id), binding);
+    uses.set(passphraseCredentialName(id), binding);
   }
   for (const [area, settings] of Object.entries(readSetting<Record<string, unknown>>(sql, "setup.providers") ?? {})) uses.set(`provider:${area}`, JSON.stringify(settings));
   const webhook = readSetting<{ url: string }>(sql, "books.webhook");

@@ -21,12 +21,14 @@ export interface SftpEntry {
 
 /** One open SFTP session. The connector authenticates; it holds no credentials in this module. */
 export interface SftpClient {
-  list(directory: string): Promise<SftpEntry[]>;
+  list(directory: string, onTruncated?: (reason: string) => void): Promise<SftpEntry[]>;
   read(path: string): Promise<Uint8Array>;
   write(path: string, bytes: Uint8Array): Promise<void>;
   exists(path: string): Promise<boolean>;
   /** Must fail when `to` exists, as SFTP v3 rename does. Do not use the overwriting POSIX extension. */
   rename(from: string, to: string): Promise<void>;
+  /** Read-only check that a configured folder exists and is accessible. Sends and deletes nothing. */
+  checkFolder?(directory: string, mode: "read" | "stat"): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -35,7 +37,7 @@ export interface SftpConnection {
   port: number;
   username: string;
   /** Compare the server's `SHA256:<base64>` fingerprint to `knownHostFingerprint`; call before auth. */
-  verifyHost(fingerprint: string): boolean;
+  verifyHost(fingerprint: string, keyType?: string | null): boolean;
 }
 
 export type SftpConnect = (connection: SftpConnection) => Promise<SftpClient>;
@@ -149,10 +151,17 @@ export class SftpEdiTransport implements EdiTransport {
   }
 
   async list(skipped?: (filename: string, reason: string) => void): Promise<EdiTransportObject[]> {
-    const entries = await this.session((client) => client.list(this.folders.inbound));
+    const entries = await this.session((client) => client.list(
+      this.folders.inbound,
+      (reason) => skipped?.(this.folders.inbound, reason),
+    ));
     for (const entry of entries) {
-      const reason = entry.type === "file" ? skipReason(entry.filename) : null;
-      if (reason) skipped?.(entry.filename, reason);
+      if (entry.type === "file") {
+        const reason = skipReason(entry.filename);
+        if (reason) skipped?.(entry.filename, reason);
+      } else if (entry.type === "other" && !entry.filename.startsWith(".") && !entry.filename.endsWith(".partial")) {
+        skipped?.(entry.filename, "This entry is not a regular file (or its type could not be determined), so it was skipped.");
+      }
     }
     return entries
       .filter((entry) => entry.type === "file" && deliverableName(entry.filename))
@@ -204,7 +213,11 @@ export class SftpEdiTransport implements EdiTransport {
       };
     } catch (error) {
       if (renaming || error instanceof NotSentError) throw error;
-      throw new NotSentError(error instanceof Error ? error.message : String(error));
+      const wrapped = new NotSentError(error instanceof Error ? error.message : String(error));
+      if ((error as { timedOut?: boolean } | null)?.timedOut) {
+        (wrapped as NotSentError & { timedOut?: boolean }).timedOut = true;
+      }
+      throw wrapped;
     }
   }
 

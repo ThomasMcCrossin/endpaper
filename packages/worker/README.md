@@ -75,7 +75,7 @@ Use HTTPS. Except on localhost, a plain HTTP read is redirected to HTTPS and any
 | `POST /platform/tenants/:id/hostnames` | Add a hostname |
 | `POST /platform/tenants/:id/hostnames/:host/refresh` | Ask Cloudflare whether a pending hostname is ready |
 | `DELETE /platform/tenants/:id/hostnames/:host` | Remove a hostname |
-| `DELETE /platform/tenants/:id` | Delete a closed store and all its data. The body must repeat its name: `{"confirm": "Northern Leaf Books"}`. |
+| `DELETE /platform/tenants/:id` | Delete a closed store and all its data, including its automatic copies in R2 (download one first if it may be needed). The body must repeat its name: `{"confirm": "Northern Leaf Books"}`. |
 
 Once a delete has begun, reading the store shows `"deleting": true`, and resuming, suspending or adding a hostname answers 409 `tenant_deleting`. If the delete fails part way, send it again to finish.
 
@@ -130,6 +130,8 @@ curl "https://books.example.com/api/admin/backup/restore?confirm=Northern%20Leaf
 2. If you choose a different bucket name, update `BACKUPS: bindings.r2({ name: "…" })` in `packages/worker/cloudflare.config.ts`.
 3. Deploy (`npm run deploy`), then open **Backups** in the admin to confirm that copies go to Cloudflare R2.
 
+To deploy without R2, remove the `BACKUPS` line in `cloudflare.config.ts`, because R2 needs a payment method on file. The overview page then warns that no backups are kept.
+
 - **Schedule and retention:** a store in use is copied about once a day, and an idle one not at all. Every daily copy is kept for 30 days, then one copy per calendar month (UTC) for up to a year. The newest good copy is never deleted, and a failed upload never deletes anything. A copy that fails is tried again an hour later; a store too large for one file is tried again only after it changes, at most once a day.
 - **Visibility and restore:** **Backups** shows where copies go, when the last good copy was made, its size, and the list of stored copies so the owner can download (`GET /api/admin/backup/copies/:id`) or restore (`POST /api/admin/backup/copies/:id/restore`) one directly. Restoring a stored copy uses the same store-name confirmation, send hold, and protections for refunds, cash drawers, and gift cards as uploading a file. The overview page warns the owner when no backup storage is configured, or when changes have gone more than two days without a good copy.
 - **Cost (Cloudflare R2 Standard storage):** Cloudflare R2 requires a payment method on file, and includes a permanent monthly free tier of **10 GB-month** storage, **1 million Class A operations** (writes and lists), **10 million Class B operations** (reads), and **$0 egress** (downloads are free). Beyond the free tier, Standard storage is **$0.0185 / GB-month** (effective 2027; previously $0.015 / GB-month), **$4.50 per million** Class A operations, and **$0.36 per million** Class B operations. Under the 30-day + 12-month rule (~42 files per store), even a 20 MB store uses under 1 GB and a few dozen operations a month — **$0/month** for a single store.
@@ -158,7 +160,7 @@ The admin pages and the JSON API under `/api` run the same actions. The API take
 | Area | Endpoints |
 |---|---|
 | Overview and queue of work for a person | `GET /api/edi/overview` |
-| Suppliers | `/api/edi/partners`, `/api/edi/directory`; `POST /api/edi/partners/:id/{confirm-san,activate,pause,poll}` |
+| Suppliers | `/api/edi/partners`, `/api/edi/directory`; `POST /api/edi/partners/:id/{confirm-san,confirm-fingerprint,test,activate,pause,poll}` |
 | Orders | `/api/edi/orders`; `POST /api/edi/orders/freeze` turns drafts into an 850 file |
 | Friday Reorder | `GET /api/edi/reorder`; `POST /api/edi/reorder/runs`; `POST /api/edi/reorder/runs/:id/{lines,drafts}`; `GET/POST /api/edi/reorder/rules` |
 | Entering orders | `GET /api/edi/lookup/:isbn`; `POST /api/edi/orders/preview` with `{text, currency?}` reads a pasted list and writes nothing |
@@ -215,9 +217,52 @@ Tax printed under an 810's freight charge is read as part of the invoice's tax o
 |---|---|
 | `virtual` | A practice supplier that answers orders with an 855, 856, 810 and 997. Nothing leaves the store. |
 | `manual` | You download the file and upload it to the supplier yourself, and upload what they send back. |
-| `sftp` | Scheduled exchange with the supplier's server. Needs a connector, below. |
+| `sftp` | Automatic exchange with the supplier's SFTP server, built into the Worker. No separate process or code to write. |
 
-The Worker bundles no SSH client. To use SFTP, wrap one, subclass the store object and deploy your own entry point:
+#### Built-in SFTP (why it runs inside the Worker)
+
+Endpaper connects directly from each store's Durable Object to the supplier's SFTP server using [`ssh2`](https://github.com/mscdex/ssh2) (MIT licence, compatible with AGPL-3.0) over Cloudflare Workers outbound TCP sockets (`node:net` backed by `cloudflare:sockets` and `node:crypto`, enabled by `compatibilityDate: "2026-12-01"`). Workers permit outbound TCP to port 22 and custom SFTP ports while blocking private networks, `localhost`, and Cloudflare IP ranges at the Cloudflare egress layer; the Worker also refuses IP literals and local hostnames up front (and checks resolved IPs on Node.js runtimes).
+
+We chose `ssh2` directly inside the Worker over a separate sidecar process or a minimal Workers-only SSH library because:
+
+- **One deployment:** a self-hosted bookstore deploys the Worker and has working SFTP with no companion daemon or container to keep alive.
+- **Real-world compatibility:** `ssh2` supports password, keyboard-interactive, and OpenSSH/PEM private keys (including encrypted keys with a passphrase), defaults to strong modern SSH algorithms only (Curve25519/ECDH/DH-SHA256, AES-GCM/AES-CTR, HMAC-SHA2, Ed25519/ECDSA/RSA-SHA2), and allows the owner to opt a specific legacy supplier into older algorithms (DH-group14-SHA1, AES-CBC, HMAC-SHA1, `ssh-rsa`) without weakening other suppliers.
+- **Within Worker limits:** the full Worker bundle with `ssh2` stays under 3 MiB uncompressed (~600 KiB gzipped), well inside Cloudflare's 64 MiB Worker limit, and every session closes its TCP socket promptly with strict timeouts so idle Durable Objects are never pinned in memory.
+
+#### Setting up an SFTP supplier
+
+Only the store **owner** can configure SFTP connections, confirm fingerprints, or run connection tests.
+
+**What to ask the supplier for before you start:**
+
+1. **Their SAN and EDI mailbox ID** (plus whether they want a test/sandbox account before live orders, and whether they accept multiple orders in one file).
+2. **SFTP server address and port** (a public domain name such as `sftp.example.com`, usually port `22`).
+3. **Username and sign-in method:** either a password, or SSH public-key onboarding (where you generate an Ed25519 or RSA key pair, send them the `.pub` public key, and paste the private key—and optional passphrase—into Endpaper).
+4. **Server host key fingerprint** in OpenSSH `SHA256:...` format. If they do not send one up front, leave the field blank and inspect it with **Test connection** on first use.
+5. **Exact folder paths** on their server:
+   - the folder they put files in for you to collect (**inbound**),
+   - the folder you upload purchase orders and 997s into (**outbound**),
+   - the folder finished inbound files are moved to (**archive**), and
+   - optionally a folder for unreadable or refused inbound files (**rejected**; otherwise archive is used).
+6. **Encryption compatibility:** ask only if **Test connection** reports that the server could not agree on modern SSH encryption; if they run an older server, turn on **Allow older SSH ciphers for this supplier**.
+
+**Connecting and testing:**
+
+1. Open **Suppliers → Add a supplier** (or pick the distributor from the directory), choose **Automatic (SFTP)**, enter the server, port, username, password or private key, and folders, and save. Passwords, private keys, and passphrases are sealed in the store's encrypted credential vault (`CREDENTIAL_KEY`) and never appear in logs, errors, backups, or pages.
+2. Click **Test connection** (`POST /api/edi/partners/:id/test`). It sends and deletes nothing and checks four things in plain words: reached the server, server fingerprint, signed in, and can see every configured folder.
+3. **First-use fingerprint confirmation:** if you left the server fingerprint blank, **Test connection** stops before signing in (never sending your password or key), shows the server's `SHA256:...` fingerprint, and asks you to verify it with the supplier and click **Confirm this fingerprint and save** (`POST /api/edi/partners/:id/confirm-fingerprint`). Then click **Test connection** again to verify sign-in and folders.
+4. **Changed fingerprints:** if a server's fingerprint ever changes later, Endpaper stops before signing in and warns you. Confirm the change with the supplier, then update the saved fingerprint and re-enter the password or private key in the supplier's settings.
+5. For live suppliers, confirm the supplier's SAN, then click **Switch this supplier on**.
+
+**File and network safety:**
+
+- Outbound files are uploaded to a unique `.partial` name, verified for exact byte length after closing, and moved into place with non-overwriting SFTP v3 `RENAME`; a failure before rename is retried safely, while a drop during rename marks the file `unknown` so an order is never sent twice automatically.
+- Inbound files are checked against the 8 MB limit before reading, checked for premature truncation (half-read detection), and committed to the store's database before being moved out of the inbox.
+- Directory listings are bounded (each check stops after 2,000 files to collect or 10,000 entries scanned), and every connect and file operation enforces a timeout so a slow server or giant folder cannot hang the store.
+
+#### Bringing your own SFTP connector
+
+Hosts that want to route SFTP through their own proxy or library can still subclass `BusinessDO` and override `sftp` (or set it to `null` to turn SFTP off):
 
 ```ts
 import worker, { BusinessDO as Base, TenantRegistry, type SftpIdentity } from "@endpaper/worker";
@@ -229,7 +274,7 @@ export { TenantRegistry };
 export default worker;
 ```
 
-Until then, an SFTP supplier's files stay queued and say why. Store owners choose the server address, so the connector must refuse private network addresses. It must also give up on a server that stops answering: a restore waits for every send to finish.
+Any custom connector must verify the server's host fingerprint before authenticating, refuse private network addresses, and enforce timeouts so restores do not wait forever.
 
 ## Importing a catalogue
 

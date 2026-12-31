@@ -209,11 +209,13 @@ export function textField(form: FormState, name: string, label: string, options:
   }${options.required ? raw(" required") : ""}${attrs}>${after}</div>`;
 }
 
-export function textArea(form: FormState, name: string, label: string, options: { hint?: Child; rows?: number } = {}): SafeHtml {
+export function textArea(form: FormState, name: string, label: string, options: { hint?: Child; rows?: number; secret?: boolean } = {}): SafeHtml {
   const { attrs, after } = describe(form, name, options.hint);
+  // Secrets are never written back into a page.
+  const value = options.secret ? "" : (form.values[name] ?? "");
   // A browser drops the first newline inside a textarea, so one is added for it to drop.
   return html`<div class="field">${labelFor(name, label)}<textarea id="${fieldId(name)}" name="${name}" rows="${options.rows ?? 5}" autocomplete="off" spellcheck="false"${attrs}>
-${form.values[name] ?? ""}</textarea>${after}</div>`;
+${value}</textarea>${after}</div>`;
 }
 
 export function selectField(form: FormState, name: string, label: string, choices: [string, string][], options: FieldOptions = {}): SafeHtml {

@@ -10,8 +10,12 @@ import type { Sql } from "./db/sql.ts";
 export interface SftpIdentity {
   tenant_id: string;
   partner_id: string;
-  /** The partner's stored credential, already unsealed. */
+  /** The partner's stored credential (password or private key), already unsealed. */
   credential: string;
+  /** Optional passphrase for an encrypted private key, already unsealed. */
+  passphrase?: string;
+  /** True when the owner enabled legacy SSH algorithms for this supplier. */
+  allow_legacy_ciphers?: boolean;
 }
 
 /** Who is making a request. The owner key acts as `OWNER`; everyone else is a row in `staff`. */
