@@ -51,23 +51,6 @@ export const PaymentCapabilities = z.strictObject({
 });
 export type PaymentCapabilities = z.infer<typeof PaymentCapabilities>;
 
-/**
- * Basis-point fee in integer cents, rounded half-up. For example, 1 cent at 5000 bp is
- * 0.5 cents and rounds to 1 cent. The fee never exceeds the amount.
- */
-export function applicationFeeCents(amount_cents: number, application_fee_bp: number): number {
-  if (!Number.isSafeInteger(amount_cents) || amount_cents < 0) {
-    throw new RangeError("amount_cents must be a non-negative safe integer");
-  }
-  if (!Number.isSafeInteger(application_fee_bp) || application_fee_bp < 0 || application_fee_bp > 10_000) {
-    throw new RangeError("application_fee_bp must be an integer from 0 to 10000");
-  }
-  const numerator = BigInt(amount_cents) * BigInt(application_fee_bp);
-  const fee = (numerator + 5_000n) / 10_000n;
-  const capped = fee > BigInt(amount_cents) ? BigInt(amount_cents) : fee;
-  return Number(capped);
-}
-
 export const PaymentOperation = z.enum(["checkout", "terminal", "capture", "cancel", "refund"]);
 export type PaymentOperation = z.infer<typeof PaymentOperation>;
 
