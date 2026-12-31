@@ -1,14 +1,13 @@
 // The daily email: at 08:00 at the store, what is waiting for a person. One setting holds the day's
 // progress, claimed before sending, so a day is never composed or sent twice.
-import { type AttentionItem, type AttentionKind, html, type ProviderSettings, type StoreProfile } from "@endpaper/admin";
-import { type EmailMessage, EmailProviderConfig, type EmailSendResult, nextOutboxAction } from "@endpaper/contracts";
+import { type AttentionItem, type AttentionKind, html, type StoreProfile } from "@endpaper/admin";
+import { type EmailMessage, type EmailSendResult, nextOutboxAction } from "@endpaper/contracts";
 import type { TenantContext } from "../context.ts";
 import { readSetting, writeSetting } from "../db/store.ts";
 import { attention, DIGEST_KEY, type DigestState } from "../edi/attention.ts";
-import { AppError } from "../errors.ts";
 import { localInstant, nextDate } from "../local-time.ts";
 import { localDate } from "../setup/tax-preview.ts";
-import { readCredential } from "../vault.ts";
+import { deliverEmail, type EmailSetup, readEmailSetup } from "./deliver.ts";
 
 const HOUR = 8;
 const SENDING_TIMEOUT_MS = 5 * 60_000;
@@ -31,15 +30,10 @@ const HEADINGS: Record<Exclude<AttentionKind, "digest_failed">, string> = {
   sale_flagged: "Till sales to check",
   books_changed: "Days to file again",
   backup_problem: "Backups",
+  shop_order_short: "Online orders short of stock",
+  shop_order_overdue: "Online orders waiting over 7 days",
+  shop_order_email_failed: "Online order emails not sent",
 };
-
-interface Setup { profile: StoreProfile; kind: string; settings: Record<string, string> }
-
-function readSetup(ctx: TenantContext): Setup | null {
-  const profile = readSetting<StoreProfile>(ctx.sql, "setup.profile");
-  const email = readSetting<ProviderSettings>(ctx.sql, "setup.providers")?.email;
-  return profile && email ? { profile, kind: email.kind, settings: email.settings } : null;
-}
 
 /** File names and hold reasons come from outside. */
 const clean = (text: string): string => text.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, " ").slice(0, 200);
@@ -93,7 +87,7 @@ function settle(ctx: TenantContext, state: DigestState, result: EmailSendResult)
 }
 
 /** Take today's next attempt. Synchronous, so two runs cannot both take it. */
-function claim(ctx: TenantContext, { profile, kind }: Setup): DigestState | null {
+function claim(ctx: TenantContext, { profile, kind }: EmailSetup): DigestState | null {
   return ctx.sql.tx(() => {
     const now = ctx.now();
     const date = localDate(now, profile.timezone);
@@ -128,29 +122,8 @@ function claim(ctx: TenantContext, { profile, kind }: Setup): DigestState | null
   });
 }
 
-const refusal = (message: string): EmailSendResult => ({ status: "rejected", code: "not_sent", message });
-
-/** Never throws for a credential or provider problem: the outcome is what gets recorded. */
-async function deliver(ctx: TenantContext, { kind, settings }: Setup, message: EmailMessage): Promise<EmailSendResult> {
-  let provider;
-  try {
-    const sealed = await readCredential(ctx, "provider:email");
-    const config = EmailProviderConfig.safeParse(sealed === null ? { kind, ...settings } : JSON.parse(sealed));
-    if (!config.success) return refusal("The saved email settings are incomplete. Enter them again in setup.");
-    provider = ctx.email(config.data);
-  } catch (error) {
-    return refusal(error instanceof AppError ? error.message : "The email settings could not be used. Enter them again in setup.");
-  }
-  if (!provider) return refusal("This kind of email service is not supported yet. Choose Resend, Postmark or practice email in setup.");
-  try {
-    return await provider.send(message);
-  } catch {
-    return { status: "unknown", message: "The email service failed unexpectedly." };
-  }
-}
-
 export async function sendDigest(ctx: TenantContext): Promise<void> {
-  const setup = readSetup(ctx);
+  const setup = readEmailSetup(ctx);
   if (!setup) return;
   let claimed: DigestState | null;
   try {
@@ -162,7 +135,7 @@ export async function sendDigest(ctx: TenantContext): Promise<void> {
     throw error;
   }
   if (!claimed) return;
-  const result = await deliver(ctx, setup, claimed.message!);
+  const result = await deliverEmail(ctx, setup, claimed.message!);
   ctx.sql.tx(() => {
     const state = readSetting<DigestState>(ctx.sql, DIGEST_KEY);
     if (state?.status !== "sending" || state.date !== claimed.date || state.attempts !== claimed.attempts) return;
@@ -172,7 +145,7 @@ export async function sendDigest(ctx: TenantContext): Promise<void> {
 
 /** When the object next needs to wake for the daily email. Null until email is set up. */
 export function nextDigestAt(ctx: TenantContext): string | null {
-  const setup = readSetup(ctx);
+  const setup = readEmailSetup(ctx);
   if (!setup) return null;
   const { timezone } = setup.profile;
   const date = localDate(ctx.now(), timezone);

@@ -23,6 +23,9 @@ const ATTENTION: Record<AttentionKind, [Tone, string]> = {
   books_changed: ["warn", "File again"],
   mailbox_failing: ["bad", "Mailbox not checked"],
   backup_problem: ["warn", "Backups"],
+  shop_order_short: ["bad", "Held copy sold"],
+  shop_order_overdue: ["warn", "Waiting over 7 days"],
+  shop_order_email_failed: ["bad", "Order email not sent"],
 };
 
 function attentionAction(shell: Shell, item: AttentionItem): SafeHtml | null {
@@ -57,6 +60,10 @@ function attentionAction(shell: Shell, item: AttentionItem): SafeHtml | null {
       return canSee(shell, "manager") ? linkButton("/admin/catalogue/tax-review", "Set sales tax") : html`<p class="muted">A manager can set it.</p>`;
     case "backup_problem":
       return canSee(shell, "owner") ? linkButton("/admin/backups", "Open backups") : html`<p class="muted">The owner can check backups.</p>`;
+    case "shop_order_short":
+    case "shop_order_overdue":
+    case "shop_order_email_failed":
+      return linkButton(url`/admin/shop/orders/${item.ref_id}`, "Open the order");
   }
 }
 

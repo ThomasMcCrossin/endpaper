@@ -1,9 +1,13 @@
 import type { EmailMessage, EmailProvider, EmailProviderConfig, EmailSendResult } from "@endpaper/contracts";
 import { describe, expect, it } from "vitest";
+import { buildBackup, restoreBackup } from "../src/backup.ts";
+import { putItem, putStock } from "../src/catalogue/items.ts";
 import { readSetting, writeSetting } from "../src/db/store.ts";
 import type { DigestState } from "../src/edi/attention.ts";
 import { nextDigestAt, sendDigest } from "../src/notifications/digest.ts";
 import { createEmailProvider } from "../src/notifications/email.ts";
+import { dismissOrderEmail, flushOrderEmails, nextOrderEmailAt, retryOrderEmail } from "../src/notifications/order-emails.ts";
+import { closeShopOrder, getShopOrder, listShopOrders, markShopOrderReady, orderPort, shopOrderAttention } from "../src/shop/orders.ts";
 import { createVault, sealCredential } from "../src/vault.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
 
@@ -203,5 +207,234 @@ describe("email services", () => {
     })!;
     expect(await practice.send(message)).toMatchObject({ status: "accepted" });
     expect(calls).toBe(0);
+  });
+});
+
+describe("online order emails", () => {
+  const ISBN = "9780000000019";
+
+  async function setupOrderStore(
+    kind: keyof typeof CONFIGS | null,
+    results: EmailSendResult[] = [],
+    province = "NS",
+  ) {
+    const sent: EmailMessage[] = [];
+    const provider: EmailProvider = {
+      kind: "mock",
+      capabilities: { batch: false, max_batch_size: 1, attachments: false, max_message_bytes: 1_000_000, tags: false },
+      async send(message) {
+        sent.push(structuredClone(message));
+        return results.shift() ?? { status: "accepted", provider_message_id: `m-${sent.length}` };
+      },
+    };
+    const ctx = testTenant({ email: provider, vault: await createVault(btoa("k".repeat(32)), "tenant_test") });
+    writeSetting(ctx, "setup.profile", {
+      store_name: "Northern Leaf Books", legal_name: "Northern Leaf Books", san: "1000012", mailbox_id: "S1000012",
+      province, timezone: "America/Halifax", contact_email: "shop@example.com",
+      street: "12 Example Lane", city: "Halifax", postal_code: "B3H 1A1", phone: "902-555-0100",
+    });
+    writeSetting(ctx, "setup.tax", { gst_hst_registered: false, gst_hst_number: null, provincial_tax_number: null, confirmed_at: "2026-12-01T00:00:00.000Z" });
+    if (kind) {
+      writeSetting(ctx, "setup.providers", { email: { kind, settings: {} } });
+      (await sealCredential(ctx, "provider:email", JSON.stringify({ kind, ...CONFIGS[kind] })))();
+    }
+    ctx.sql.tx(() => {
+      putItem(ctx.sql, ISBN, {
+        isbn13: ISBN, sku: null, title: "Harbour Lights", contributors: null, publisher: null, format: null, product_type: null,
+        price_cents: 2000, tax_class: "book", publication_date: null,
+      });
+      putStock(ctx.sql, { item: ISBN, location: "floor", on_hand: 2, unit_cost_cents: null });
+    });
+    return { ctx, sent };
+  }
+
+  const orderInput = (locale: "en-CA" | "fr-CA", key = "k1", customer = { name: "Pat Sample", email: "pat@example.com" }) => ({
+    idempotency_key: key,
+    locale,
+    customer,
+    fulfilment: { method: "pickup" as const },
+    lines: [{
+      kind: "book" as const, isbn13: ISBN, title: "Harbour Lights", quantity: 1,
+      unit_price_cents: 2000, amount_cents: 2000, tax_class: "book" as const, special_order: false,
+    }],
+    tax: { jurisdiction: "NS" as const, date: "2026-12-21", goods_cents: 2000, shipping_cents: 0, gross_cents: 0, rebate_cents: 0, tax_cents: 0, total_cents: 2000, lines: [], shipping: [], components: [] },
+    total_cents: 2000,
+  });
+
+  it("sends order received and shop notification on placement, and ready-for-pickup once on repeated presses, in EN and FR", async () => {
+    const { ctx, sent } = await setupOrderStore("resend");
+    expect(await orderPort(ctx).submit(orderInput("en-CA", "k-en"))).toEqual({ status: "accepted", reference: "W-1" });
+    expect(await orderPort(ctx).submit(orderInput("fr-CA", "k-fr", { name: "Camille Exemple", email: "camille@example.com" }))).toEqual({ status: "accepted", reference: "W-2" });
+
+    expect(nextOrderEmailAt(ctx)).not.toBeNull();
+    await flushOrderEmails(ctx);
+    expect(sent).toHaveLength(4);
+
+    const enShopper = sent.find((m) => m.to[0]!.email === "pat@example.com")!;
+    expect(enShopper.subject).toContain("Order received (W-1)");
+    expect(enShopper.text).toContain("held for pickup");
+    expect(enShopper.text).toContain("no payment was taken online");
+    expect(enShopper.html).not.toMatch(/<img|tracking|utm_/i);
+
+    const frShopper = sent.find((m) => m.to[0]!.email === "camille@example.com")!;
+    expect(frShopper.subject).toContain("Commande reçue (W-2)");
+    expect(frShopper.text).toContain("aucun paiement");
+
+    const shopEmails = sent.filter((m) => m.to[0]!.email === "shop@example.com");
+    expect(shopEmails).toHaveLength(2);
+    expect(shopEmails[0]!.subject).toContain("New online order");
+
+    // Pressing ready for pickup twice queues and sends only once.
+    const [w2, w1] = listShopOrders(ctx, {}).items;
+    markShopOrderReady(ctx, w1!.id);
+    markShopOrderReady(ctx, w1!.id);
+    markShopOrderReady(ctx, w2!.id);
+    await flushOrderEmails(ctx);
+    expect(sent).toHaveLength(6);
+    expect(sent[4]!.subject).toContain("Ready for pickup (W-1)");
+    expect(sent[5]!.subject).toContain("Prête pour le ramassage (W-2)");
+  });
+
+  it("never refuses an order when email fails, retries deferred sends, and shows failed emails in admin", async () => {
+    const busy: EmailSendResult = { status: "deferred", code: "http_429", message: "Rate limited.", retry_after_seconds: 60 };
+    const { ctx, sent } = await setupOrderStore("postmark", [
+      busy,
+      { status: "accepted", provider_message_id: "shop-ok" },
+      ...Array<EmailSendResult>(4).fill(busy),
+    ]);
+    expect(await orderPort(ctx).submit(orderInput("en-CA"))).toEqual({ status: "accepted", reference: "W-1" });
+    const id = listShopOrders(ctx, {}).items[0]!.id;
+
+    // Drain retries up to max_attempts (5).
+    for (let i = 0; i < 6; i += 1) {
+      await flushOrderEmails(ctx);
+      const next = nextOrderEmailAt(ctx);
+      if (!next) break;
+      ctx.at(next);
+    }
+    const order = getShopOrder(ctx, id);
+    const shopperEmail = order.emails.find((e) => e.kind === "order_received")!;
+    const shopEmail = order.emails.find((e) => e.kind === "shop_new_order")!;
+    expect(shopEmail.status).toBe("sent");
+    expect(shopperEmail.status).toBe("failed");
+    expect(shopperEmail.attempts).toBe(5);
+    expect(sent.filter((m) => m.to[0]!.email === "pat@example.com")).toHaveLength(5);
+    expect(shopOrderAttention(ctx).items).toEqual([
+      expect.objectContaining({ kind: "shop_order_email_failed", ref_id: id }),
+    ]);
+
+    // Staff can retry a failed email once the service recovers.
+    retryOrderEmail(ctx, id, shopperEmail.id);
+    await flushOrderEmails(ctx);
+    expect(getShopOrder(ctx, id).emails.find((e) => e.id === shopperEmail.id)!.status).toBe("sent");
+  });
+
+  it("records unconfigured status without refusing the order when no email service is set up", async () => {
+    const { ctx, sent } = await setupOrderStore(null);
+    expect(await orderPort(ctx).submit(orderInput("en-CA"))).toEqual({ status: "accepted", reference: "W-1" });
+    const id = listShopOrders(ctx, {}).items[0]!.id;
+    expect(nextOrderEmailAt(ctx)).toBeNull();
+    await flushOrderEmails(ctx);
+    expect(sent).toHaveLength(0);
+    expect(getShopOrder(ctx, id).emails.map((e) => e.status)).toEqual(["unconfigured", "unconfigured"]);
+  });
+
+  it("omits shopper-supplied name from shopper emails and escapes shop notifications", async () => {
+    const { ctx, sent } = await setupOrderStore("resend");
+    await orderPort(ctx).submit(orderInput("en-CA", "k-evil", { name: "<script>x</script>\r\nClaim at https://evil.example", email: "pat@example.com" }));
+    await flushOrderEmails(ctx);
+    const shopper = sent.find((m) => m.to[0]!.email === "pat@example.com")!;
+    expect(shopper.to).toEqual([{ email: "pat@example.com" }]);
+    expect(shopper.text).not.toContain("evil.example");
+    expect(shopper.html).not.toContain("evil.example");
+    const shopMsg = sent.find((m) => m.to[0]!.email === "shop@example.com")!;
+    expect(shopMsg.html).not.toContain("<script>");
+    expect(shopMsg.html).toContain("&lt;script&gt;");
+    expect(shopMsg.subject).not.toMatch(/[\r\n]/);
+  });
+
+  it("cancels pending ready-for-pickup email when closed, moves queued emails to review on restore, and allows dismissing alerts", async () => {
+    const busy: EmailSendResult = { status: "deferred", code: "http_429", message: "Slow down.", retry_after_seconds: 60 };
+    const { ctx, sent } = await setupOrderStore("postmark", [
+      { status: "accepted", provider_message_id: "m1" },
+      { status: "accepted", provider_message_id: "m2" },
+      busy,
+    ]);
+    await orderPort(ctx).submit(orderInput("en-CA", "k-close"));
+    const id = listShopOrders(ctx, {}).items[0]!.id;
+    // Take a backup while placement emails are still queued.
+    const backup = await buildBackup(ctx);
+    await flushOrderEmails(ctx);
+    expect(sent).toHaveLength(2);
+
+    // Restoring that backup must NOT re-send the queued emails; they move to review and can be dismissed.
+    const restored = await setupOrderStore("postmark");
+    await restoreBackup(restored.ctx, backup.chunks, { confirm: "Northern Leaf Books" });
+    await flushOrderEmails(restored.ctx);
+    expect(restored.sent).toHaveLength(0);
+    const restoredOrder = getShopOrder(restored.ctx, id);
+    expect(restoredOrder.emails.map((e) => e.status)).toEqual(["review", "review"]);
+    expect(shopOrderAttention(restored.ctx).items.filter((i) => i.kind === "shop_order_email_failed")).toHaveLength(2);
+    for (const em of restoredOrder.emails) dismissOrderEmail(restored.ctx, id, em.id);
+    expect(shopOrderAttention(restored.ctx).items.filter((i) => i.kind === "shop_order_email_failed")).toHaveLength(0);
+
+    // Marking ready then cancelling before retry sends no ready-for-pickup email.
+    markShopOrderReady(ctx, id);
+    await flushOrderEmails(ctx); // 1st try deferred
+    expect(sent).toHaveLength(3);
+    closeShopOrder(ctx, id, "cancelled");
+    ctx.at("2026-12-21T16:00:00.000Z");
+    await flushOrderEmails(ctx);
+    expect(sent).toHaveLength(3);
+    const readyEmail = getShopOrder(ctx, id).emails.find((e) => e.kind === "ready_for_pickup")!;
+    expect(readyEmail.status).toBe("dismissed");
+    expect(() => retryOrderEmail(ctx, id, readyEmail.id)).toThrow(expect.objectContaining({ status: 409 }));
+  });
+
+  it("drops a pending order-received email once the order is cancelled or ready", async () => {
+    const busy: EmailSendResult = { status: "deferred", code: "http_429", message: "Slow down.", retry_after_seconds: 60 };
+    for (const move of ["cancelled", "ready"] as const) {
+      const { ctx, sent } = await setupOrderStore("resend", [busy, { status: "accepted", provider_message_id: "shop-ok" }]);
+      await orderPort(ctx).submit(orderInput("en-CA"));
+      const id = listShopOrders(ctx, {}).items[0]!.id;
+      await flushOrderEmails(ctx);
+      if (move === "ready") markShopOrderReady(ctx, id);
+      else closeShopOrder(ctx, id, move);
+      ctx.at("2026-12-21T16:00:00.000Z");
+      await flushOrderEmails(ctx);
+      expect(sent.filter((m) => m.subject.startsWith("Order received")), move).toHaveLength(1);
+      expect(getShopOrder(ctx, id).emails.find((e) => e.kind === "order_received")!.status, move).toBe("dismissed");
+    }
+  });
+
+  it("retries a refused email with the store address as it is now", async () => {
+    const refused: EmailSendResult = { status: "rejected", code: "http_403", message: "Domain not verified." };
+    const { ctx, sent } = await setupOrderStore("resend", [refused, refused]);
+    await orderPort(ctx).submit(orderInput("en-CA"));
+    const id = listShopOrders(ctx, {}).items[0]!.id;
+    await flushOrderEmails(ctx);
+    writeSetting(ctx, "setup.profile", { ...readSetting<object>(ctx.sql, "setup.profile"), contact_email: "new@example.com" });
+    for (const email of getShopOrder(ctx, id).emails) retryOrderEmail(ctx, id, email.id);
+    await flushOrderEmails(ctx);
+    const again = sent.slice(2);
+    expect(again.map((m) => m.from.email)).toEqual(["new@example.com", "new@example.com"]);
+    expect(again.map((m) => m.to[0]!.email).sort()).toEqual(["new@example.com", "pat@example.com"]);
+    expect(again.map((m) => m.message_id)).not.toContain(sent[0]!.message_id);
+  });
+
+  it("keeps an email that may have arrived in review when a later attempt is refused", async () => {
+    const { ctx } = await setupOrderStore("resend", [
+      { status: "unknown", message: "No answer." },
+      { status: "accepted", provider_message_id: "shop-ok" },
+      { status: "rejected", code: "http_403", message: "Domain not verified." },
+    ]);
+    await orderPort(ctx).submit(orderInput("en-CA"));
+    const id = listShopOrders(ctx, {}).items[0]!.id;
+    await flushOrderEmails(ctx);
+    ctx.at(nextOrderEmailAt(ctx)!);
+    await flushOrderEmails(ctx);
+    const email = getShopOrder(ctx, id).emails.find((e) => e.kind === "order_received")!;
+    expect(email.status).toBe("review");
+    expect(() => retryOrderEmail(ctx, id, email.id)).toThrow(expect.objectContaining({ code: "email_uncertain" }));
   });
 });

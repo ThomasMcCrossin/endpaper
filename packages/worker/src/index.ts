@@ -3,6 +3,7 @@
 import { type Env, objects, TENANT_HEADER } from "./env.ts";
 import { AppError } from "./errors.ts";
 import { errorResponse, json, secure, unexpected } from "./http.ts";
+import { checkRateLimit } from "./shop/rate-limit.ts";
 import { cloudflareCustomHostnames } from "./tenancy/custom-hostnames.ts";
 import { HostCache, isLocalHost, normalizeHostname } from "./tenancy/hosts.ts";
 import { handlePlatform } from "./tenancy/platform.ts";
@@ -38,6 +39,8 @@ async function route(request: Request, env: Env, ctx: ExecutionContext, url: URL
   }
   const found = host ? await hosts.resolve(host, (name) => directory.resolveHost(name)) : null;
   if (!found) return secure(new Response("No store uses this address.", { status: 404 }));
+  const limited = await checkRateLimit(request, url, found.tenant_id, env);
+  if (limited) return secure(limited);
   const forwarded = new Request(request, { redirect: "manual" });
   forwarded.headers.set(TENANT_HEADER, found.tenant_id);
   return tenant(found.tenant_id).fetch(forwarded);

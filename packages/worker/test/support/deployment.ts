@@ -85,8 +85,13 @@ export default {
   },
 };`;
 
-/** `snapshots` keeps scheduled backups in memory; `r2` binds a real Miniflare R2 bucket (`BACKUPS`). */
-export async function deploy(options: { snapshots?: boolean; r2?: boolean; credentialKey?: string } = {}): Promise<Deployment> {
+/** `snapshots` keeps scheduled backups in memory; `r2` binds a real Miniflare R2 bucket (`BACKUPS`); `rateLimits` binds Miniflare rate limiters. */
+export async function deploy(options: {
+  snapshots?: boolean;
+  r2?: boolean;
+  credentialKey?: string;
+  rateLimits?: { checkout: number; search: number; sitemap: number };
+} = {}): Promise<Deployment> {
   const src = fileURLToPath(new URL("../../src/", import.meta.url));
   const bundle = await build({
     define: { SNAPSHOTS: String(options.snapshots ?? false) },
@@ -94,6 +99,7 @@ export async function deploy(options: { snapshots?: boolean; r2?: boolean; crede
     bundle: true, write: false, format: "esm", target: "es2022", conditions: ["workerd", "worker", "browser"], external: ["cloudflare:workers"],
   });
   const text = (value: string) => ({ type: "text" as const, value });
+  const rateLimit = (namespace: string, limit: number) => ({ type: "rate-limit" as const, namespace, simple: { limit, period: 60 as const } });
   const mf = new Miniflare({
     workers: [{
       config: {
@@ -105,6 +111,11 @@ export async function deploy(options: { snapshots?: boolean; r2?: boolean; crede
           PLATFORM_HOSTNAME: text("platform.test"),
           CREDENTIAL_KEY: text(options.credentialKey ?? Buffer.alloc(32, 7).toString("base64")),
           ...(options.r2 ? { BACKUPS: { type: "r2" as const, name: "endpaper-backups" } } : {}),
+          ...(options.rateLimits ? {
+            LIMIT_CHECKOUT: rateLimit("1001", options.rateLimits.checkout),
+            LIMIT_SEARCH: rateLimit("1002", options.rateLimits.search),
+            LIMIT_SITEMAP: rateLimit("1003", options.rateLimits.sitemap),
+          } : {}),
         },
         exports: { BusinessDO: { type: "durable-object", storage: "sqlite" }, TenantRegistry: { type: "durable-object", storage: "sqlite" } },
       },

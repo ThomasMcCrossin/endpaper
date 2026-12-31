@@ -72,7 +72,7 @@ export const en = {
   delivery: "Delivery",
   pickup: "Pick up in store",
   shipping: "Ship to me",
-  pickupUnpaid: "Pick up in store. Pay when you collect.",
+  pickupUnpaid: "In-stock copies are held for pickup. Pay at the shop when you collect — no payment is taken online.",
   province: "Province or territory",
   provinces: {
     AB: "Alberta",

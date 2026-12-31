@@ -2,7 +2,7 @@ import { describe, expect, it, onTestFinished } from "vitest";
 import {
   ADMIN_JS, backupsPage, booksPage, brandCss, closedStorePage, CONNECTED_PROVIDERS, countPage, errorPage, filePage, inboundPage, inspector, invoicesPage,
   loginPage, openOrdersPage, orderFormPage, orderPage, ordersPage, outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, receiptPage,
-  receiptsPage, setupPage, shipmentPage, shipmentsPage, shopClosedPage, shopOrdersPage, SETUP_STEPS, staffKeyPage, staffMemberPage, staffPage, taxReviewPage,
+  receiptsPage, setupPage, shipmentPage, shipmentsPage, shopClosedPage, shopOrderDetailPage, shopOrdersPage, SETUP_STEPS, staffKeyPage, staffMemberPage, staffPage, taxReviewPage,
   type OrderStatus, type OutboundStatus, type Role, type SetupState, type ShipmentDetail, type StaffMember,
 } from "../src/index.ts";
 import { as, AT, file, formFor, noForm, order, outbound, overview, partner, posts, receipt, setup, shell, toCount, view } from "./fixtures.ts";
@@ -93,9 +93,17 @@ describe("outside strings", () => {
         po_numbers: [EVIL], orders: [{ id: EVIL, po_number: EVIL }], total_cents: 1, residual_cents: 0, match: "held", received_at: EVIL,
       }] }),
       shopOrdersPage(s, { next_cursor: EVIL, items: [{
-        id: EVIL, reference: EVIL, status: "open", created_at: EVIL, closed_at: null, customer: { name: EVIL, email: EVIL, phone: EVIL },
-        lines: [{ isbn13: EVIL, title: EVIL, quantity: 1, unit_price_cents: 1, amount_cents: 1 }], tax_cents: 0, total_cents: 1,
-      }] }, { all: true }),
+        id: EVIL, reference: EVIL, status: "open", locale: "en-CA", created_at: EVIL, ready_at: null, closed_at: null, stock_short_at: EVIL, overdue: true,
+        customer: { name: EVIL, email: EVIL, phone: EVIL },
+        lines: [{ isbn13: EVIL, title: EVIL, quantity: 1, unit_price_cents: 1, amount_cents: 1, held_quantity: 1, short_quantity: 1, special_order: false, stock: { on_hand: 0, held: 1, free: 0 } }],
+        tax_cents: 0, total_cents: 1, emails: [{ id: EVIL, kind: "order_received", recipient: EVIL, locale: "en-CA", status: "failed", attempts: 5, error: EVIL, sent_at: null, updated_at: EVIL }],
+      }] }, { all: true, emailConfigured: false }),
+      shopOrderDetailPage(s, {
+        id: EVIL, reference: EVIL, status: "open", locale: "fr-CA", created_at: EVIL, ready_at: null, closed_at: null, stock_short_at: EVIL, overdue: true,
+        customer: { name: EVIL, email: EVIL, phone: EVIL },
+        lines: [{ isbn13: EVIL, title: EVIL, quantity: 1, unit_price_cents: 1, amount_cents: 1, held_quantity: 1, short_quantity: 1, special_order: false, stock: { on_hand: 0, held: 1, free: 0 } }],
+        tax_cents: 0, total_cents: 1, emails: [{ id: EVIL, kind: "order_received", recipient: EVIL, locale: "fr-CA", status: "failed", attempts: 5, error: EVIL, sent_at: null, updated_at: EVIL }],
+      }, { emailConfigured: false }),
       booksPage(s, { date: EVIL, day: journal, problem: null, webhook_url: EVIL }, { command_id: EVIL }, { ...form, values: { reason: EVIL, url: EVIL } }),
       booksPage(s, { date: EVIL, day: null, problem: EVIL, webhook_url: null }, { command_id: EVIL }, form),
       ...SETUP_STEPS.map((step) => setupPage(s, state, step, form)),
@@ -192,8 +200,9 @@ describe("actions offered", () => {
 
   it("an online order's buttons record what they say", () => {
     const page = shopOrdersPage(shell, { next_cursor: null, items: [{
-      id: "s1", reference: "W-1", status: "open", created_at: AT, closed_at: null, customer: { name: "Pat", email: "pat@example.com" },
-      lines: [], tax_cents: 0, total_cents: 0,
+      id: "s1", reference: "W-1", status: "open", locale: "en-CA", created_at: AT, ready_at: null, closed_at: null, stock_short_at: null, overdue: false,
+      customer: { name: "Pat", email: "pat@example.com" },
+      lines: [], tax_cents: 0, total_cents: 0, emails: [],
     }] }, { all: false });
     const buttons = page.matchAll(/action="\/admin\/shop\/orders\/s1\/close"[^>]*><input type="hidden" name="outcome" value="(\w+)"><button[^>]*>([^<]*)/g);
     expect([...buttons].map((m) => [m[2], m[1]])).toEqual([["Collected", "collected"], ["Cancel order", "cancelled"]]);

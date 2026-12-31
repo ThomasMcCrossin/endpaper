@@ -343,25 +343,43 @@ export function createStorefront(options: StorefrontOptions): Storefront {
     ];
     if (form.get("intent") === "update") return view(200, changedNotices);
     if (Object.keys(errors).length > 0) return view(422, changedNotices, errors);
-    if (changed) return view(200, changedNotices);
+    const submission = {
+      idempotency_key: key,
+      locale: page.locale,
+      customer: { name: values.name, email: values.email, ...(values.phone ? { phone: values.phone } : {}) },
+      fulfilment:
+        values.fulfilment === "shipping"
+          ? {
+              method: "shipping" as const,
+              address: { street: values.street, city: values.city, province: values.province, postal_code: values.postal_code },
+            }
+          : { method: "pickup" as const },
+      lines: orderLines(priced.lines),
+      tax: totals.tax,
+      total_cents: totals.tax.total_cents,
+    };
+    if (changed) {
+      if (orders.lookup) {
+        // Ask about the cart as posted: the hold of an order already placed under this key lowers free
+        // stock and caps the cart, which must not read as a change the shopper made.
+        const cart = parseCart(request.headers.get("cookie"));
+        const existing = await orders.lookup({
+          ...submission,
+          lines: submission.lines.map((l) => ({ ...l, quantity: cart.get(l.kind === "book" ? l.isbn13 : `g${l.denomination_cents}`) ?? l.quantity })),
+        });
+        if (existing) {
+          const earlier = existing.status === "already_placed" ? "&earlier=1" : "";
+          return redirect(303, page.href(`/order-received?ref=${encodeURIComponent(existing.reference)}${earlier}`), {
+            "set-cookie": cartCookie(new Map(), page.url, null),
+          });
+        }
+      }
+      return view(200, changedNotices);
+    }
 
     let result;
     try {
-      result = await orders.submit({
-        idempotency_key: key,
-        locale: page.locale,
-        customer: { name: values.name, email: values.email, ...(values.phone ? { phone: values.phone } : {}) },
-        fulfilment:
-          values.fulfilment === "shipping"
-            ? {
-                method: "shipping",
-                address: { street: values.street, city: values.city, province: values.province, postal_code: values.postal_code },
-              }
-            : { method: "pickup" },
-        lines: orderLines(priced.lines),
-        tax: totals.tax,
-        total_cents: totals.tax.total_cents,
-      });
+      result = await orders.submit(submission);
     } catch {
       // Same key: the order may have reached the port, and a retry must not duplicate it.
       return view(502, [t.submitFailed]);
@@ -381,9 +399,34 @@ export function createStorefront(options: StorefrontOptions): Storefront {
         if (url?.startsWith("https://")) return privateHtml(page, shop.paymentPage(page, url), 200, setCart);
         return view(502, [t.rejected.payment_unavailable]);
       }
-      case "rejected":
+      case "rejected": {
+        if (result.reason === "out_of_stock") {
+          const fresh = await priceCart(source, store, parseCart(request.headers.get("cookie")));
+          if (fresh.lines.length === 0) {
+            return redirect(303, page.href("/cart?notice=unavailable"), {
+              "set-cookie": cartCookie(fresh.cart, page.url, kept ?? key),
+            });
+          }
+          const freshTotals = computeTotals({
+            lines: fresh.lines,
+            store,
+            fulfilment: values.fulfilment,
+            province: values.province,
+            now: page.now,
+          });
+          const freshSnapshot = cartSnapshot(fresh.lines);
+          const nowSoldOut = freshSnapshot.split(".").some((line) => line !== withoutMarks(line) && shown.split(".").includes(withoutMarks(line)));
+          const notice = nowSoldOut ? t.soldOut : (fresh.capped ? t.noticeCapped : t.rejected.out_of_stock);
+          return privateHtml(
+            page,
+            shop.checkoutPage(page, { values, errors: {}, totals: freshTotals, lines: fresh.lines, idempotency_key: key, notices: [notice] }),
+            409,
+            { "set-cookie": cartCookie(fresh.cart, page.url, kept ?? key) },
+          );
+        }
         // Same key: a rejection can mean this key already has an order, and a new one would place a second.
         return view(409, [t.rejected[result.reason] ?? t.rejected.other]);
+      }
     }
   }
 

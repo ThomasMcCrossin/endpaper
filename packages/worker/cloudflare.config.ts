@@ -14,6 +14,9 @@ export default defineConfig({
       PLATFORM_ADMIN_TOKEN: bindings.secret(),
       CREDENTIAL_KEY: bindings.secret(),
       BACKUPS: bindings.r2({ name: "endpaper-backups" }),
+      LIMIT_CHECKOUT: bindings.rateLimit({ namespace: "1001", simple: { limit: 20, period: 60 } }),
+      LIMIT_SEARCH: bindings.rateLimit({ namespace: "1002", simple: { limit: 60, period: 60 } }),
+      LIMIT_SITEMAP: bindings.rateLimit({ namespace: "1003", simple: { limit: 10, period: 60 } }),
     },
     exports: {
       BusinessDO: exports.durableObject({ storage: "sqlite" }),

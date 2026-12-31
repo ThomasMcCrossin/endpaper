@@ -81,7 +81,7 @@ function write(ctx: TenantContext, op: Operation, planId: string): void {
   const { sql } = ctx;
   switch (op.entity) {
     case "catalogue": return putItem(sql, op.key, op.after);
-    case "inventory": return putStock(sql, op.after);
+    case "inventory": return putStock(sql, op.after, nowIso(ctx));
     case "customers": {
       const consent = op.after.marketing_consent;
       return sql.run(

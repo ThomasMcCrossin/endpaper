@@ -18,7 +18,9 @@ import { cancelOutbound, flushOutbound, freezeOrders, getOutbound, markDelivered
 import { activatePartner, confirmSan, createPartner, getPartner, pausePartner, updatePartner } from "../edi/partners.ts";
 import { receiveCount, voidReceipt } from "../receiving.ts";
 import { publish, saveStep, unpublish } from "../setup/steps.ts";
-import { closeShopOrder } from "../shop/orders.ts";
+import { emailConfigured } from "../notifications/deliver.ts";
+import { dismissOrderEmail, retryOrderEmail } from "../notifications/order-emails.ts";
+import { closeShopOrder, getShopOrder, markShopOrderReady } from "../shop/orders.ts";
 import { EXTRA_ROWS_FROM, type Role, SETUP_STEPS, type SetupStep, type Shell, staffKeyPage, type StaffWithKey } from "@endpaper/admin";
 
 export interface Outcome {
@@ -349,7 +351,29 @@ export const ACTIONS: readonly Action[] = [
 
   { path: "/import/apply", run: async (ctx, _params, input) => done(await applyImport(ctx, input), "/admin/setup/catalogue", "The import is applied.") },
   { path: "/catalogue/tax-class", access: "manager", run: (ctx, _params, input) => done(setTaxClass(ctx, input), "/admin/catalogue/tax-review", "The tax class is saved.") },
-  { path: "/shop/orders/:id/close", access: "associate", run: (ctx, { id }, input) => { const order = closeShopOrder(ctx, id!, input.outcome); return done(order, "/admin/shop/orders", `${order.reference} is ${order.status}.`); } },
+  {
+    path: "/shop/orders/:id/ready", access: "associate",
+    run: (ctx, { id }) => {
+      const order = markShopOrderReady(ctx, id!);
+      const emailNote = emailConfigured(ctx) ? " Ready-for-pickup email queued." : " No email service is set up, so the shopper was not emailed.";
+      return done(order, `/admin/shop/orders/${order.id}`, `${order.reference} is ready for pickup.${emailNote}`);
+    },
+  },
+  {
+    path: "/shop/orders/:id/emails/:emailId/retry", access: "associate",
+    run: (ctx, { id, emailId }) => {
+      retryOrderEmail(ctx, id!, emailId!);
+      return done(getShopOrder(ctx, id!), `/admin/shop/orders/${id}`, "Email queued to send again.");
+    },
+  },
+  {
+    path: "/shop/orders/:id/emails/:emailId/dismiss", access: "associate",
+    run: (ctx, { id, emailId }) => {
+      dismissOrderEmail(ctx, id!, emailId!);
+      return done(getShopOrder(ctx, id!), `/admin/shop/orders/${id}`, "Email alert dismissed.");
+    },
+  },
+  { path: "/shop/orders/:id/close", access: "associate", run: (ctx, { id }, input) => { const order = closeShopOrder(ctx, id!, input.outcome); return done(order, `/admin/shop/orders/${order.id}`, `${order.reference} is ${order.status}.`); } },
 
   {
     path: "/books/journal/file",

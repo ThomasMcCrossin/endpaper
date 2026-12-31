@@ -75,6 +75,8 @@ export interface IsbnLookup {
   publisher: string | null;
   price_cents: number | null;
   on_hand: number | null;
+  held: number;
+  free: number | null;
   /** Copies currently on open live supplier orders (excluding received, substituted and closed short). */
   on_order: number;
   /** Only when the publisher's name is exactly a directory name: the directory holds no ISBNs. */
@@ -109,6 +111,7 @@ export function lookupIsbn(ctx: TenantContext, isbn13: string): IsbnLookup {
   return {
     isbn13, in_catalogue: item !== null, title: item?.title ?? null, contributors: item?.contributors ?? null,
     publisher: item?.publisher ?? null, price_cents: item?.price_cents ?? null, on_hand: item?.on_hand ?? null,
+    held: item?.held ?? 0, free: item?.free ?? null,
     on_order: onOrderCopies(ctx, isbn13),
     distributor: distributor && { id: distributor.id, name: distributor.name },
     partner_ids: distributor ? ctx.sql.all<{ id: string }>("SELECT id FROM partners WHERE distributor_id = ? ORDER BY id", distributor.id).map((row) => row.id) : [],

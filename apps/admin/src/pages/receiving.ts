@@ -155,14 +155,25 @@ export function receiptPage(shell: Shell, receipt: Receipt, imported = false): s
     review ? html`<p class="banner">Books marked “Tax not set” are in stock, but the till and online store will not offer them until their tax class is set. ${canSee(shell, "manager") ? html`<a href="/admin/catalogue/tax-review">Set their sales tax</a>` : "A manager can set it."}</p>` : "",
     table(
       "Books counted",
-      [{ label: "Book" }, { label: "Added", numeric: true }, { label: "In stock after", numeric: true }, { label: "Notes" }],
-      receipt.lines.map((l) => ({
-        flag: l.needs_review ? "warn" : undefined,
-        cells: [
-          html`${l.title || "Untitled"}<small><code>${l.isbn13}</code></small>`, l.quantity, l.on_hand,
-          html`${[l.added ? mark("ok", "New in catalogue") : "", l.needs_review ? mark("warn", "Tax not set") : "", receipt.order_id && !l.on_order ? mark("warn", "Not on the order") : ""].map((note) => (note ? html`<div>${note}</div>` : ""))}`,
-        ],
-      })),
+      [
+        { label: "Book" },
+        { label: "Added", numeric: true },
+        { label: "On shelf", numeric: true },
+        { label: "Held", numeric: true },
+        { label: "Free to sell", numeric: true },
+        { label: "Notes" },
+      ],
+      receipt.lines.map((l) => {
+        const held = l.held ?? 0;
+        const free = l.free ?? Math.max(0, l.on_hand - held);
+        return {
+          flag: l.needs_review ? "warn" : undefined,
+          cells: [
+            html`${l.title || "Untitled"}<small><code>${l.isbn13}</code></small>`, l.quantity, l.on_hand, held, free,
+            html`${[l.added ? mark("ok", "New in catalogue") : "", l.needs_review ? mark("warn", "Tax not set") : "", receipt.order_id && !l.on_order ? mark("warn", "Not on the order") : ""].map((note) => (note ? html`<div>${note}</div>` : ""))}`,
+          ],
+        };
+      }),
     ),
     voided ? "" : section("Counted by mistake?", canSee(shell, "manager")
       ? html`<p>${imported
