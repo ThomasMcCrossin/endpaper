@@ -471,6 +471,8 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
   if (!found) throw notFound("That page");
   const form = await allowed(ctx, found.access, () => readForm(request));
   let values = formValues(form), tree = formTree(form);
+  // Secret fields must never be written back into an HTML form when re-rendering after an error.
+  for (const secretField of ["credential", "credential_key", "credential_passphrase", "secret"]) delete values[secretField];
   // An action with a screen at its own route is a form: it can be shown again with what was typed.
   const own = SCREENS.find(([pattern]) => pattern === found.value.path);
   const screen = own && find([own], path);

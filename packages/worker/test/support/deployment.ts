@@ -55,10 +55,17 @@ export interface Deployment {
 const ENTRY = `
 import { DurableObject } from "cloudflare:workers";
 import worker, { BusinessDO as Base, TenantRegistry } from "./index.ts";
+import { createBuiltinSftp } from "./edi/sftp-client.ts";
 export { TenantRegistry };
 export class BusinessDO extends Base {
   taken = [];
   snapshots = SNAPSHOTS ? async ({ chunks, ...about }) => { this.taken.push({ ...about, text: await new Blob(chunks).text() }); } : null;
+  sftp = ALLOW_LOOPBACK_SFTP
+    ? (identity) => {
+        const inner = createBuiltinSftp(identity, { allowLoopbackForTest: true });
+        return (conn) => inner(conn.host === "sftp.localtest.invalid" ? { ...conn, host: "127.0.0.1" } : conn);
+      }
+    : ((identity) => createBuiltinSftp(identity));
   async testSql(query, bindings) {
     if (query === "SNAPSHOTS") return this.taken;
     if (query === "UNSET") { await this.ctx.storage.deleteAlarm(); return []; }
@@ -85,18 +92,36 @@ export default {
   },
 };`;
 
+const NODE_BUILTINS = [
+  "assert", "buffer", "child_process", "crypto", "dns", "events", "fs", "http", "https",
+  "net", "os", "path", "process", "stream", "string_decoder", "timers", "tls", "tty", "url", "util", "zlib",
+];
+
 /** `snapshots` keeps scheduled backups in memory; `r2` binds a real Miniflare R2 bucket (`BACKUPS`); `rateLimits` binds Miniflare rate limiters. */
 export async function deploy(options: {
   snapshots?: boolean;
   r2?: boolean;
   credentialKey?: string;
   rateLimits?: { checkout: number; search: number; sitemap: number };
+  allowLoopbackSftp?: boolean;
 } = {}): Promise<Deployment> {
   const src = fileURLToPath(new URL("../../src/", import.meta.url));
   const bundle = await build({
-    define: { SNAPSHOTS: String(options.snapshots ?? false) },
+    define: {
+      SNAPSHOTS: String(options.snapshots ?? false),
+      ALLOW_LOOPBACK_SFTP: String(options.allowLoopbackSftp ?? false),
+    },
     stdin: { contents: ENTRY, resolveDir: src, loader: "ts" },
-    bundle: true, write: false, format: "esm", target: "es2022", conditions: ["workerd", "worker", "browser"], external: ["cloudflare:workers"],
+    bundle: true, write: false, format: "esm", target: "es2022", conditions: ["workerd", "worker", "browser"],
+    banner: { js: 'import { createRequire as __cr } from "node:module"; const require = __cr(import.meta.url);' },
+    external: ["cloudflare:workers", "cloudflare:sockets", "node:*", ...NODE_BUILTINS],
+    plugins: [{
+      name: "stub-optional-native-addons",
+      setup(b) {
+        b.onResolve({ filter: /(cpu-features|\.node$)/ }, (args) => ({ path: args.path, namespace: "native-stub" }));
+        b.onLoad({ filter: /.*/, namespace: "native-stub" }, () => ({ contents: "throw new Error('native bindings disabled in Workers');", loader: "js" }));
+      },
+    }],
   });
   const text = (value: string) => ({ type: "text" as const, value });
   const rateLimit = (namespace: string, limit: number) => ({ type: "rate-limit" as const, namespace, simple: { limit, period: 60 as const } });

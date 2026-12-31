@@ -175,6 +175,11 @@ button:active, .button:active { transform: scale(0.98); }
 /* Conditional fields: everything stays visible where :has() is missing */
 .transport:not(:has(input[value="sftp"]:checked)) .sftp-fields { display: none; }
 .sftp-fields { display: grid; gap: 0.9rem; margin-block-start: 0.9rem; }
+.sftp-auth:has(input[name="credential_auth"][value="password"]:checked) .sftp-key-fields { display: none; }
+.sftp-auth:has(input[name="credential_auth"][value="key"]:checked) .sftp-password-field { display: none; }
+.sftp-auth-fields { display: grid; gap: 0.75rem; margin-block-start: 0.75rem; }
+.folder-checks { list-style: none; padding: 0; margin-block-start: 0.4rem; display: grid; gap: 0.25rem; }
+.folder-checks li { display: flex; flex-wrap: wrap; gap: 0.35rem 0.75rem; align-items: baseline; border: 0; padding: 0; }
 .form:not(:has(input[name="export"][value="borealbooks"]:checked)) .export-fields { display: none; }
 .export-fields { display: grid; gap: 0.9rem; }
 .provider:has(input:checked) .pf { display: none; }
@@ -193,6 +198,7 @@ button:active, .button:active { transform: scale(0.98); }
 .steps a[aria-current] { border-block-end-color: var(--brand); color: var(--ink); font-weight: 700; background: var(--shade); }
 .optional { font: 400 0.8rem var(--sans); color: var(--muted); }
 .checklist li { grid-template-columns: 9rem minmax(0, 1fr) auto; }
+.checklist li > span { max-inline-size: 100%; overflow-wrap: anywhere; }
 
 /* Wire inspector */
 .inspector > * + * { margin-block-start: 0.75rem; }
@@ -303,7 +309,7 @@ pre.raw { overflow: auto; max-block-size: 24rem; background: var(--sheet); borde
   table.reflow tr.flag-warn { box-shadow: inset 4px 0 var(--warn); }
   table.reflow tr.flag-bad { box-shadow: inset 4px 0 var(--bad); }
   table.reflow tr.flag-doubt { box-shadow: inset 4px 0 var(--doubt); }
-  .queue li, .exceptions li, .timeline li { grid-template-columns: minmax(0, 1fr); justify-items: start; }
+  .queue li, .exceptions li, .timeline li, .checklist li { grid-template-columns: minmax(0, 1fr); justify-items: start; }
   .line { grid-template-columns: repeat(6, minmax(0, 1fr)); border-block-end: 1px solid var(--rule); padding-block-end: 0.6rem; }
   .line-head { display: none; }
   .new-book { grid-template-columns: minmax(0, 1fr); }

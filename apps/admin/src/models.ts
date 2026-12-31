@@ -68,11 +68,40 @@ export interface SftpTransportSettings {
   host: string;
   port: number;
   username: string;
+  /** OpenSSH SHA256 fingerprint confirmed by the owner, or empty while awaiting first-use confirmation. */
   known_host_fingerprint: string;
+  /** Allow older SSH ciphers/KEX/host-key algorithms for legacy supplier servers. Default off. */
+  allow_legacy_ciphers?: boolean;
   folders: { inbound: string; outbound: string; archive: string; rejected?: string };
 }
 /** `virtual` is the built-in practice partner. `manual` means a person moves the files. */
 export type TransportSettings = { kind: "virtual" } | { kind: "manual" } | SftpTransportSettings;
+
+export type SftpCheckStatus = "ok" | "warn" | "fail" | "skipped";
+
+export interface SftpFolderCheck {
+  label: "inbound" | "outbound" | "archive" | "rejected";
+  path: string;
+  status: "ok" | "fail";
+  detail: string;
+}
+
+export interface SftpTestResult {
+  ok: boolean;
+  checked_at: string;
+  host: string;
+  port: number;
+  observed_fingerprint: string | null;
+  observed_key_type: string | null;
+  needs_fingerprint_confirmation: boolean;
+  fingerprint_changed: boolean;
+  steps: {
+    reach: { status: SftpCheckStatus; detail: string };
+    fingerprint: { status: SftpCheckStatus; detail: string };
+    sign_in: { status: SftpCheckStatus; detail: string };
+    folders: { status: SftpCheckStatus; detail: string; items: SftpFolderCheck[] };
+  };
+}
 
 /** `setup` cannot send; `paused` keeps what is queued and sends nothing. */
 export type PartnerStatus = "setup" | "active" | "paused";

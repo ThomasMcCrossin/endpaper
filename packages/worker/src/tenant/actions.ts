@@ -15,14 +15,15 @@ import { applyHeld, dismissFile, dismissTransaction, pollPartner, reprocessFile,
 import { type PreparedForm, prepareOrderForm, previewOrder } from "../edi/order-entry.ts";
 import { createOrderOnce, deleteOrder, reopenRejected, updateOrder } from "../edi/orders.ts";
 import { cancelOutbound, flushOutbound, freezeOrders, getOutbound, markDelivered, queueAck, releaseOutbound, resolveUnknown, retryOutbound } from "../edi/outbound.ts";
-import { activatePartner, confirmSan, createPartner, getPartner, pausePartner, updatePartner } from "../edi/partners.ts";
+import { activatePartner, confirmFingerprint, confirmSan, createPartner, directory, getPartner, pausePartner, updatePartner } from "../edi/partners.ts";
 import { createReorderDrafts, setReorderRule, startReorderRun, updateReorderRunLines } from "../edi/reorder.ts";
+import { testPartnerConnection } from "../edi/transports.ts";
 import { receiveCount, voidReceipt } from "../receiving.ts";
 import { publish, saveStep, unpublish } from "../setup/steps.ts";
 import { emailConfigured } from "../notifications/deliver.ts";
 import { dismissOrderEmail, retryOrderEmail } from "../notifications/order-emails.ts";
 import { closeShopOrder, getShopOrder, markShopOrderReady } from "../shop/orders.ts";
-import { EXTRA_ROWS_FROM, type Role, SETUP_STEPS, type SetupStep, type Shell, staffKeyPage, type StaffWithKey } from "@endpaper/admin";
+import { EXTRA_ROWS_FROM, partnerFormPage, type Role, SETUP_STEPS, type SetupStep, type Shell, staffKeyPage, type StaffWithKey } from "@endpaper/admin";
 
 export interface Outcome {
   /** What the API returns. */
@@ -83,14 +84,36 @@ function parseOptionalCents(raw: unknown): unknown {
   return cents === null ? s : cents;
 }
 
+/** Show a credential problem beside whichever sign-in field the owner was using. */
+const partnerErrors = (tree: FormTree, fields: Record<string, string>): Record<string, string> =>
+  Object.fromEntries(Object.entries(fields).map(([name, message]) => [
+    name === "min_order_cents" ? "min_order" : name === "credential" && tree.credential_auth === "key" ? "credential_key" : name,
+    message,
+  ]));
+
 export function partnerInput(tree: FormTree): Input {
   const transport = typeof tree.transport === "object" && !Array.isArray(tree.transport) ? tree.transport : {};
-  const { distributor_id, credential, mailbox_id, qualifier } = tree;
+  const { distributor_id, mailbox_id, qualifier } = tree;
+  const authMode = text(tree.credential_auth);
+  const rawKey = text(tree.credential_key).replace(/\r\n/g, "\n").trim();
+  const rawPassword = text(tree.credential);
+  const credential = authMode === "key" ? rawKey : (rawPassword || rawKey);
+  const passphrase = text(tree.credential_passphrase);
   return {
     name: text(tree.name), san: text(tree.san).replaceAll("-", "").toUpperCase(), environment: tree.environment,
-    ...(distributor_id ? { distributor_id } : {}), ...(credential ? { credential } : {}),
+    ...(distributor_id ? { distributor_id } : {}),
+    ...(credential ? { credential } : {}),
+    ...(credential && authMode === "key" ? { credential_auth: authMode } : {}),
+    ...(passphrase ? { credential_passphrase: passphrase } : {}),
     ...(mailbox_id ? { mailbox_id } : {}), ...(qualifier ? { qualifier } : {}),
-    transport: transport.kind === "sftp" ? { ...transport, port: number(transport.port ?? "22") } : { kind: transport.kind },
+    transport: transport.kind === "sftp"
+      ? {
+          ...transport,
+          port: number(transport.port ?? "22"),
+          known_host_fingerprint: text(transport.known_host_fingerprint),
+          allow_legacy_ciphers: isOn(transport.allow_legacy_ciphers),
+        }
+      : { kind: transport.kind },
     supports_multi_st: isOn(tree.supports_multi_st), auto_997: isOn(tree.auto_997), documents: list(tree.documents),
     ...(tree.max_po_length ? { max_po_length: number(tree.max_po_length) } : {}),
     poll_minutes: tree.poll_minutes ? number(tree.poll_minutes) : null,
@@ -331,9 +354,30 @@ export const ACTIONS: readonly Action[] = [
   { path: "/staff/:id/deactivate", run: async (ctx, { id }) => { const saved = await setStaffActive(ctx, id!, false); return done(saved, `/admin/staff/${id}`, `${saved.name} is signed out and can no longer sign in.`); } },
   { path: "/staff/:id/activate", run: async (ctx, { id }) => { const saved = await setStaffActive(ctx, id!, true); return done(saved, `/admin/staff/${id}`, `${saved.name} is active again. Issue a new key so they can sign in.`); } },
 
-  { path: "/edi/partners/new", form: partnerInput, formErrors: (_tree, fields) => Object.fromEntries(Object.entries(fields).map(([k, v]) => [k === "min_order_cents" ? "min_order" : k, v])), run: async (ctx, _params, input) => { const made = await createPartner(ctx, input); return done(made, `/admin/edi/partners/${made.id}`, `${made.name} is saved. Activate it when you are ready to send.`); } },
-  { path: "/edi/partners/:id", form: partnerInput, formErrors: (_tree, fields) => Object.fromEntries(Object.entries(fields).map(([k, v]) => [k === "min_order_cents" ? "min_order" : k, v])), run: async (ctx, { id }, input) => { const saved = await updatePartner(ctx, id!, input); return done(saved, `/admin/edi/partners/${id}`, "Saved."); } },
+  { path: "/edi/partners/new", form: partnerInput, formErrors: partnerErrors, run: async (ctx, _params, input) => { const made = await createPartner(ctx, input); return done(made, `/admin/edi/partners/${made.id}`, `${made.name} is saved. Activate it when you are ready to send.`); } },
+  { path: "/edi/partners/:id", form: partnerInput, formErrors: partnerErrors, run: async (ctx, { id }, input) => { const saved = await updatePartner(ctx, id!, input); return done(saved, `/admin/edi/partners/${id}`, "Saved."); } },
   { path: "/edi/partners/:id/confirm-san", run: async (ctx, { id }) => done(await confirmSan(ctx, id!), `/admin/edi/partners/${id}`, "The SAN is marked as confirmed.") },
+  {
+    path: "/edi/partners/:id/confirm-fingerprint",
+    form: (tree) => ({ fingerprint: text(tree.fingerprint), host: text(tree.host), port: number(tree.port) }),
+    run: (ctx, { id }, input) => done(confirmFingerprint(ctx, id!, input), `/admin/edi/partners/${id}`, "Server fingerprint saved. Run Test connection to verify sign-in and folders."),
+  },
+  {
+    path: "/edi/partners/:id/test",
+    run: async (ctx, { id }) => {
+      const result = await testPartnerConnection(ctx, id!);
+      const partner = getPartner(ctx, id!);
+      const notice = result.ok
+        ? "Connection test passed. Nothing was sent or deleted."
+        : result.needs_fingerprint_confirmation
+          ? "Server reached. Confirm the fingerprint below before signing in."
+          : "Connection test found a problem. See details below.";
+      return {
+        ...done(result, `/admin/edi/partners/${id}`, notice),
+        page: (shell) => partnerFormPage(shell, { partner, directory: directory(ctx), form: { values: {}, errors: {} }, test_result: result }),
+      };
+    },
+  },
   { path: "/edi/partners/:id/activate", run: async (ctx, { id }) => done(await activatePartner(ctx, id!), `/admin/edi/partners/${id}`, "This supplier is active.") },
   { path: "/edi/partners/:id/pause", run: async (ctx, { id }) => done(await pausePartner(ctx, id!), `/admin/edi/partners/${id}`, "This supplier is paused. Nothing will be sent to it.") },
   {

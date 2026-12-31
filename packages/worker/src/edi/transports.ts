@@ -1,15 +1,17 @@
 // One transport per partner. A send that certainly never left raises NotSentError; anything else
 // may have arrived and must not be repeated without a person.
-import type { Partner } from "@endpaper/admin";
+import type { Partner, SftpFolderCheck, SftpTestResult } from "@endpaper/admin";
 import {
   assertOutbound, type EdiPutInput, type EdiTransport, type EdiTransportCapabilities, type EdiTransportObject, NotSentError, parseX12,
-  payloadBytes, SEND_STOPPED, SftpEdiTransport, type SftpConnect, VirtualPartnerTransport,
+  payloadBytes, SEND_STOPPED, type SftpClient, SftpEdiTransport, type SftpConnect, VirtualPartnerTransport,
 } from "@endpaper/edi";
+import { requireRole } from "../auth.ts";
 import { type TenantContext, nowIso } from "../context.ts";
 import { putBytes, raiseCounter, readBytes, sandboxCounter } from "../db/store.ts";
 import { AppError, conflict } from "../errors.ts";
 import { readCredential } from "../vault.ts";
-import { credentialName, storeIdentity } from "./partners.ts";
+import { credentialName, getPartner, passphraseCredentialName, storeIdentity } from "./partners.ts";
+import { isPrivateKeyCredential, sanitizeSftpError } from "./sftp-client.ts";
 
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
@@ -47,16 +49,20 @@ function beforeSession(connect: SftpConnect): SftpConnect {
     let verified: boolean | null = null;
     let client;
     try {
-      client = await connect({ ...connection, verifyHost: (fingerprint) => (verified = connection.verifyHost(fingerprint)) });
+      client = await connect({ ...connection, verifyHost: (fingerprint, keyType) => (verified = connection.verifyHost(fingerprint, keyType)) });
     } catch (error) {
-      throw new NotSentError(verified === false
-        ? "The server's fingerprint does not match the one saved for this partner. Check it with them before trying again."
+      const wrapped = new NotSentError(verified === false
+        ? "The server's fingerprint changed and does not match the one saved for this partner. Exchange stopped before signing in. Check it with them before trying again."
         : `Could not connect to the partner's server: ${message(error)}`);
+      if ((error as { timedOut?: boolean } | null)?.timedOut) {
+        (wrapped as NotSentError & { timedOut?: boolean }).timedOut = true;
+      }
+      throw wrapped;
     }
     if (verified !== true) {
       await client.close().catch(() => undefined);
       throw new NotSentError(verified === false
-        ? "The server's fingerprint does not match the one saved for this partner. Check it with them before trying again."
+        ? "The server's fingerprint changed and does not match the one saved for this partner. Exchange stopped before signing in. Check it with them before trying again."
         : "The connection did not check the server's fingerprint, so nothing was sent.");
     }
     return client;
@@ -66,16 +72,26 @@ function beforeSession(connect: SftpConnect): SftpConnect {
 async function openSftp(ctx: TenantContext, partner: Partner): Promise<EdiTransport> {
   const settings = partner.transport;
   if (settings.kind !== "sftp") throw new Error("Not an SFTP partner.");
+  if (!settings.known_host_fingerprint) {
+    throw new NotSentError("Confirm the server's fingerprint (using Test connection) before exchanging files with this supplier.");
+  }
   if (!ctx.sftp) throw new AppError(503, "sftp_unavailable", "This service cannot make SFTP connections yet. Exchange the files by hand for now.");
   const credential = await readCredential(ctx, credentialName(partner.id));
   if (credential === null) throw conflict("credential_missing", "Enter the password or private key for this partner.");
+  const passphrase = await readCredential(ctx, passphraseCredentialName(partner.id));
   const capabilities = capabilitiesOf(partner);
   const transport = new SftpEdiTransport(
     {
       host: settings.host, port: settings.port, username: settings.username, folders: settings.folders,
       knownHostFingerprint: settings.known_host_fingerprint, capabilities, now: () => ctx.now(),
     },
-    beforeSession(ctx.sftp({ tenant_id: ctx.tenant_id, partner_id: partner.id, credential })),
+    beforeSession(ctx.sftp({
+      tenant_id: ctx.tenant_id,
+      partner_id: partner.id,
+      credential,
+      ...(passphrase ? { passphrase } : {}),
+      ...(settings.allow_legacy_ciphers ? { allow_legacy_ciphers: true } : {}),
+    })),
   );
   return {
     name: transport.name,
@@ -177,4 +193,239 @@ export async function openTransport(ctx: TenantContext, partner: Partner): Promi
   if (partner.transport.kind === "manual")
     throw conflict("manual_transport", "Files for this partner are moved by hand. Upload what you receive, and mark what you send as delivered.");
   return partner.transport.kind === "virtual" ? openVirtual(ctx, partner) : openSftp(ctx, partner);
+}
+
+const stripPad = (fp: string): string => fp.replace(/=+$/, "");
+
+async function checkConfiguredFolder(
+  client: SftpClient,
+  label: SftpFolderCheck["label"],
+  path: string,
+  mode: "read" | "stat",
+  secrets: readonly (string | undefined)[],
+): Promise<SftpFolderCheck> {
+  try {
+    if (client.checkFolder) {
+      await within(CALL_MS, () => client.checkFolder!(path, mode), `Checking folder '${path}' timed out.`);
+    } else if (mode === "read") {
+      await within(CALL_MS, () => client.list(path), `Checking folder '${path}' timed out.`);
+    } else {
+      const ok = await within(CALL_MS, () => client.exists(path), `Checking folder '${path}' timed out.`);
+      if (!ok) throw new Error(`Folder '${path}' does not exist on the server.`);
+    }
+    return { label, path, status: "ok", detail: mode === "read" ? "Can open and list this folder." : "Folder exists on the server." };
+  } catch (error) {
+    return { label, path, status: "fail", detail: sanitizeSftpError(error, secrets) };
+  }
+}
+
+/**
+ * Read-only SFTP connection test for the store owner. Reports what worked and what did not across
+ * reachability, server fingerprint, sign-in, and configured folders. Sends and deletes nothing.
+ * Never sends credentials until the server's fingerprint matches the confirmed saved value.
+ */
+export async function testPartnerConnection(ctx: TenantContext, partnerId: string): Promise<SftpTestResult> {
+  requireRole(ctx, "owner");
+  const partner = getPartner(ctx, partnerId);
+  if (partner.transport.kind !== "sftp") {
+    throw conflict("not_sftp", "Only an SFTP supplier connection can be tested.");
+  }
+  if (!ctx.sftp) {
+    throw new AppError(503, "sftp_unavailable", "This service cannot make SFTP connections yet. Exchange the files by hand for now.");
+  }
+  const settings = partner.transport;
+  const checked_at = nowIso(ctx);
+  const savedFp = stripPad(settings.known_host_fingerprint);
+  const hasSavedFp = savedFp.length > 0;
+
+  // Never unseal or pass any credential when no fingerprint is confirmed yet.
+  const credential = hasSavedFp ? await readCredential(ctx, credentialName(partner.id)) : null;
+  const passphrase = hasSavedFp ? await readCredential(ctx, passphraseCredentialName(partner.id)) : null;
+  const secrets = [credential ?? undefined, passphrase ?? undefined];
+
+  let observedFp: string | null = null;
+  let observedKeyType: string | null = null;
+  let fingerprintMatched: boolean | null = null;
+  let client: SftpClient | null = null;
+  let connectError: unknown = null;
+
+  const connect = ctx.sftp({
+    tenant_id: ctx.tenant_id,
+    partner_id: partner.id,
+    credential: credential ?? "",
+    ...(passphrase ? { passphrase } : {}),
+    ...(settings.allow_legacy_ciphers ? { allow_legacy_ciphers: true } : {}),
+  });
+
+  try {
+    client = await within(
+      CALL_MS,
+      () => connect({
+        host: settings.host,
+        port: settings.port,
+        username: settings.username,
+        verifyHost: (fingerprint, keyType) => {
+          observedFp = stripPad(fingerprint);
+          observedKeyType = keyType ?? null;
+          if (!hasSavedFp) {
+            fingerprintMatched = null;
+            return false; // First-use probe: abort before authentication.
+          }
+          fingerprintMatched = observedFp === savedFp;
+          // Also abort before authentication when no credential is stored yet.
+          return fingerprintMatched && credential !== null;
+        },
+      }),
+      "The server did not answer in time.",
+    );
+  } catch (error) {
+    connectError = error;
+  }
+
+  // Defense in depth: if a custom connector returned a client without calling verifyHost or after mismatch, close immediately.
+  if (client && (!observedFp || fingerprintMatched !== true)) {
+    await client.close().catch(() => undefined);
+    client = null;
+  }
+
+  const base = {
+    checked_at,
+    host: settings.host,
+    port: settings.port,
+    observed_fingerprint: observedFp,
+    observed_key_type: observedKeyType,
+    needs_fingerprint_confirmation: false,
+    fingerprint_changed: false,
+  };
+
+  // 1. If local key/passphrase parsing failed before the SSH handshake ran, still report it under sign-in.
+  const sanitizedConnectError = connectError ? sanitizeSftpError(connectError, secrets) : "";
+  if (observedFp === null && /private key|passphrase/i.test(sanitizedConnectError)) {
+    return {
+      ...base,
+      ok: false,
+      steps: {
+        reach: { status: "skipped", detail: "Stopped before signing in because the stored private key or passphrase could not be read." },
+        fingerprint: { status: "skipped", detail: "Not checked because the stored private key or passphrase could not be read." },
+        sign_in: { status: "fail", detail: sanitizedConnectError },
+        folders: { status: "skipped", detail: "Not checked because sign-in could not start.", items: [] },
+      },
+    };
+  }
+
+  // 1b. Could not reach server or complete SSH key exchange.
+  if (observedFp === null) {
+    return {
+      ...base,
+      ok: false,
+      steps: {
+        reach: { status: "fail", detail: `Could not reach ${settings.host} on port ${settings.port}: ${sanitizedConnectError || "Connection failed."}` },
+        fingerprint: { status: "skipped", detail: "Not checked because the server could not be reached." },
+        sign_in: { status: "skipped", detail: "Not checked because the server could not be reached." },
+        folders: { status: "skipped", detail: "Not checked because the server could not be reached.", items: [] },
+      },
+    };
+  }
+
+  const reachOk = { status: "ok" as const, detail: `Reached ${settings.host} on port ${settings.port}.` };
+
+  // 2a. First connection: show fingerprint for a person to confirm; no credential was sent.
+  if (!hasSavedFp) {
+    const keyLabel = observedKeyType ? ` (${observedKeyType})` : "";
+    return {
+      ...base,
+      ok: false,
+      needs_fingerprint_confirmation: true,
+      steps: {
+        reach: reachOk,
+        fingerprint: { status: "warn", detail: `First connection. The server showed ${observedFp}${keyLabel}. Check this with ${partner.name}, then confirm it below before signing in.` },
+        sign_in: { status: "skipped", detail: "Stopped before signing in so your password or private key is never sent to an unconfirmed server." },
+        folders: { status: "skipped", detail: "Not checked until the server's fingerprint is confirmed.", items: [] },
+      },
+    };
+  }
+
+  // 2b. Saved fingerprint did NOT match: stop immediately with a clear warning.
+  if (fingerprintMatched !== true) {
+    return {
+      ...base,
+      ok: false,
+      fingerprint_changed: true,
+      steps: {
+        reach: reachOk,
+        fingerprint: { status: "fail", detail: `Server fingerprint changed. Expected ${savedFp}, but the server showed ${observedFp}. Exchange stopped before signing in. Check with ${partner.name} before updating the saved fingerprint.` },
+        sign_in: { status: "skipped", detail: "Stopped before signing in because the server's fingerprint does not match." },
+        folders: { status: "skipped", detail: "Not checked because the server's fingerprint does not match.", items: [] },
+      },
+    };
+  }
+
+  const fingerprintOk = {
+    status: "ok" as const,
+    detail: `Matched the saved fingerprint (${observedFp}${observedKeyType ? `, ${observedKeyType}` : ""}).`,
+  };
+
+  // 3a. Fingerprint matched, but no credential is saved yet.
+  if (credential === null) {
+    return {
+      ...base,
+      ok: false,
+      steps: {
+        reach: reachOk,
+        fingerprint: fingerprintOk,
+        sign_in: { status: "fail", detail: "No password or private key is stored for this supplier yet. Enter one below and save." },
+        folders: { status: "skipped", detail: "Not checked because sign-in could not run.", items: [] },
+      },
+    };
+  }
+
+  // 3b. Fingerprint matched, but authentication failed.
+  if (!client) {
+    return {
+      ...base,
+      ok: false,
+      steps: {
+        reach: reachOk,
+        fingerprint: fingerprintOk,
+        sign_in: { status: "fail", detail: `Could not sign in as ${settings.username}: ${sanitizeSftpError(connectError ?? new Error("Authentication failed."), secrets)}` },
+        folders: { status: "skipped", detail: "Not checked because sign-in failed.", items: [] },
+      },
+    };
+  }
+
+  const authKind = isPrivateKeyCredential(credential) ? "private key" : "password";
+  const signInOk = { status: "ok" as const, detail: `Signed in as ${settings.username} using ${authKind}.` };
+
+  // 4. Signed in: check every configured folder read-only, then close cleanly.
+  const folderSpecs: Array<{ label: SftpFolderCheck["label"]; path: string; mode: "read" | "stat" }> = [
+    { label: "inbound", path: settings.folders.inbound, mode: "read" },
+    { label: "outbound", path: settings.folders.outbound, mode: "stat" },
+    { label: "archive", path: settings.folders.archive, mode: "stat" },
+    ...(settings.folders.rejected ? [{ label: "rejected" as const, path: settings.folders.rejected, mode: "stat" as const }] : []),
+  ];
+
+  const items: SftpFolderCheck[] = [];
+  try {
+    for (const spec of folderSpecs) {
+      items.push(await checkConfiguredFolder(client, spec.label, spec.path, spec.mode, secrets));
+    }
+  } finally {
+    await client.close().catch(() => undefined);
+  }
+
+  const bad = items.filter((item) => item.status === "fail");
+  const foldersStep = bad.length === 0
+    ? { status: "ok" as const, detail: `Can see all ${items.length} configured folders. Nothing was sent or deleted.`, items }
+    : { status: "fail" as const, detail: `Could not open ${bad.length} of ${items.length} folders (${bad.map((b) => b.path).join(", ")}). Nothing was sent or deleted.`, items };
+
+  return {
+    ...base,
+    ok: bad.length === 0,
+    steps: {
+      reach: reachOk,
+      fingerprint: fingerprintOk,
+      sign_in: signInOk,
+      folders: foldersStep,
+    },
+  };
 }

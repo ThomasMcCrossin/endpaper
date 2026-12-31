@@ -11,6 +11,7 @@ import { Sql } from "../db/sql.ts";
 import { readSetting, writeSetting } from "../db/store.ts";
 import { duePolls, pollPartner } from "../edi/inbound.ts";
 import { flushOutbound, nextWake } from "../edi/outbound.ts";
+import { createBuiltinSftp } from "../edi/sftp-client.ts";
 import { type Env, TENANT_HEADER } from "../env.ts";
 import { errorResponse, secure, unexpected } from "../http.ts";
 import { nextDigestAt, sendDigest } from "../notifications/digest.ts";
@@ -35,11 +36,11 @@ export class BusinessDO extends DurableObject<Env> {
   private backingUp: Promise<void> | null = null;
 
   /**
-   * Opens SFTP sessions for this deployment. The Worker bundles no SSH client: subclass this object
-   * and assign a connector to exchange files over SFTP. It receives the tenant and partner it acts
-   * for and must not let one store's settings reach a private network.
+   * Opens SFTP sessions for this deployment. Defaults to the built-in SSH2 client over Workers
+   * outbound TCP sockets (`cloudflare:sockets` / `node:net`). Subclass this object and override
+   * `sftp` to use your own connector (or set it to `null` to disable SFTP).
    */
-  protected sftp: ((identity: SftpIdentity) => SftpConnect) | null = null;
+  protected sftp: ((identity: SftpIdentity) => SftpConnect) | null = (identity) => createBuiltinSftp(identity);
 
   /**
    * Builds the sender for a store's email settings. Resend, Postmark and practice email are built in:

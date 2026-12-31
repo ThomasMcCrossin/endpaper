@@ -179,10 +179,78 @@ describe("actions offered", () => {
   it("a supplier offers only the changes that apply to it", () => {
     const offered = (over: Parameters<typeof partner>[0]) =>
       posts(partnerFormPage(shell, { partner: partner(over), directory, form: noForm })).map((a) => a.replace("/admin/edi/partners/p1", ""));
-    expect(offered({})).toEqual(["/pause", "/poll", ""]);
-    expect(offered({ status: "paused" })).toEqual(["/activate", "/poll", ""]);
-    expect(offered({ status: "setup", san_confirmed_at: null })).toEqual(["/confirm-san", ""]);
+    expect(offered({})).toEqual(["/test", "/pause", "/poll", ""]);
+    expect(offered({ status: "paused" })).toEqual(["/test", "/activate", "/poll", ""]);
+    expect(offered({ status: "setup", san_confirmed_at: null })).toEqual(["/test", "/confirm-san", ""]);
+    // An SFTP supplier without a confirmed fingerprint cannot be activated yet.
+    expect(offered({
+      status: "setup",
+      environment: "sandbox",
+      transport: { kind: "sftp", host: "sftp.example.test", port: 22, username: "leaf", known_host_fingerprint: "", folders: { inbound: "/out", outbound: "/in", archive: "/done" } },
+    })).toEqual(["/test", ""]);
     expect(offered({ status: "setup", environment: "sandbox", transport: { kind: "manual" }, san_confirmed_at: null })).toEqual(["/confirm-san", "/activate", ""]);
+  });
+
+  it("shows connection test results, first-use fingerprint confirmation, and changed-fingerprint warnings without echoing secrets", () => {
+    const sftpUnconfirmed = partner({
+      status: "setup",
+      transport: { kind: "sftp", host: "sftp.example.test", port: 22, username: "leaf", known_host_fingerprint: "", folders: { inbound: "/out", outbound: "/in", archive: "/done" } },
+    });
+    const firstUse = partnerFormPage(shell, {
+      partner: sftpUnconfirmed,
+      directory,
+      form: {
+        values: { credential: "top-secret-pw", credential_key: "top-secret-key", credential_passphrase: "top-secret-pass" },
+        errors: { "transport.host": "Check host" },
+      },
+      test_result: {
+        ok: false,
+        checked_at: AT,
+        host: "sftp.example.test",
+        port: 22,
+        observed_fingerprint: `SHA256:${"A".repeat(43)}`,
+        observed_key_type: "ssh-ed25519",
+        needs_fingerprint_confirmation: true,
+        fingerprint_changed: false,
+        steps: {
+          reach: { status: "ok", detail: "Reached sftp.example.test on port 22." },
+          fingerprint: { status: "warn", detail: `First connection. The server showed SHA256:${"A".repeat(43)}.` },
+          sign_in: { status: "skipped", detail: "Stopped before signing in." },
+          folders: { status: "skipped", detail: "Not checked yet.", items: [] },
+        },
+      },
+    });
+    expect(firstUse).toContain("/admin/edi/partners/p1/confirm-fingerprint");
+    expect(firstUse).toContain(`SHA256:${"A".repeat(43)}`);
+    expect(firstUse).toContain("ssh-ed25519");
+    expect(firstUse).not.toContain("top-secret-pw");
+    expect(firstUse).not.toContain("top-secret-key");
+    expect(firstUse).not.toContain("top-secret-pass");
+
+    const changed = partnerFormPage(shell, {
+      partner: partner(),
+      directory,
+      form: noForm,
+      test_result: {
+        ok: false,
+        checked_at: AT,
+        host: "sftp.example.test",
+        port: 22,
+        observed_fingerprint: `SHA256:${"B".repeat(43)}`,
+        observed_key_type: "ssh-ed25519",
+        needs_fingerprint_confirmation: false,
+        fingerprint_changed: true,
+        steps: {
+          reach: { status: "ok", detail: "Reached sftp.example.test on port 22." },
+          fingerprint: { status: "fail", detail: "Server fingerprint changed." },
+          sign_in: { status: "skipped", detail: "Stopped before signing in." },
+          folders: { status: "skipped", detail: "Not checked.", items: [] },
+        },
+      },
+    });
+    expect(changed).toContain("Server fingerprint changed");
+    expect(changed).toContain(`SHA256:${"B".repeat(43)}`);
+    expect(changed).not.toContain("/confirm-fingerprint");
   });
 
   it("a received file offers actions only for what is held or owed", () => {

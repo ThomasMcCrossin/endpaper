@@ -541,7 +541,7 @@ export async function flushOutbound(ctx: TenantContext, limit = 10): Promise<Flu
       const kind = record(ctx, row, outcome);
       if (kind) result[kind] += 1;
       // The rest are still due, and the next wake is a fresh start for them.
-      if (outcome?.error instanceof TimedOut) break;
+      if (outcome?.error instanceof TimedOut || (outcome?.error as { timedOut?: boolean } | null)?.timedOut) break;
     } finally {
       ctx.running.delete(job);
     }
