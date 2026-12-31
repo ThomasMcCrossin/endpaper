@@ -1,7 +1,7 @@
 import { PROVINCES, type Province } from "@endpaper/domain";
 import type { CheckoutValues, Errors, FieldName } from "../form.ts";
 import { html, type Renderable, type SafeHtml } from "../html.ts";
-import { cartSnapshot, maxQuantity, type PricedLine, type Totals } from "../pricing.ts";
+import { cartSnapshot, isSpecialOrder, maxQuantity, type PricedLine, type Totals } from "../pricing.ts";
 import type { Page } from "./context.ts";
 import type { Document } from "./layout.ts";
 
@@ -155,7 +155,7 @@ ${store.features.shipping ? html`<button class="secondary" type="submit" name="i
 </form>
 <section class="aside flow" aria-labelledby="summary"><h2 id="summary">${t.summary}</h2>
 <ul class="lines">${view.lines.map(
-      (line) => html`<li class="line"><span class="what">${line.quantity} × ${lineName(page, line)}</span><span class="price">${page.money(line.amount_cents)}</span></li>`,
+      (line) => html`<li class="line"><span class="what">${line.quantity} × ${lineName(page, line)}${isSpecialOrder(line) ? html` <small>${t.specialOrder}</small>` : null}</span><span class="price">${page.money(line.amount_cents)}</span></li>`,
     )}</ul>
 ${totalsList(page, view.totals)}</section>
 </div>`,

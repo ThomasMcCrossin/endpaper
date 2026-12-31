@@ -46,7 +46,7 @@ The exact field names for `--map` are in `src/profiles.ts`.
 
 - A file that lacks a required column is not imported.
 - Money is read exactly to cents. More than two decimals is an error. A unit cost may have extra trailing zeros.
-- A negative price, cost or credit balance is an error. Negative stock is kept with a warning.
+- A negative price, cost or credit balance is an error. A price of zero is kept with a warning. Negative stock is kept with a warning.
 - An ISBN-10 becomes an ISBN-13. An `ISBN`, `ISBN-10` or `ISBN-13` label, a `="..."` wrapper and other kinds of dash are removed first. A code that is clearly not an ISBN is kept as a SKU, with its own dashes and any label. A 12-digit code is treated as a UPC.
 - An ISBN that a spreadsheet turned into `9.78E+12` cannot be repaired. Export it again as text.
 - Marketing consent is true only for `yes`, `y`, `true`, `1` or `oui`. Blank is never consent.
@@ -57,6 +57,7 @@ The exact field names for `--map` are in `src/profiles.ts`.
 - If an item is stored by its SKU alone and the row has that SKU with a labelled ISBN, the item is updated and the ISBN is not added, with a warning.
 - When the ISBN column holds something else, such as `N/A` or a UPC, and the row has its own SKU, only the SKU is used.
 - A placeholder (`N/A`, `none`, `null`, `nil`, `unknown`, `TBD`, `TBA`, any run of zeros, or only punctuation or symbols) in the ISBN or SKU column is ignored, with a warning, when the other column holds a real code. So a SKU such as `0000` is not matched from a row that also has a real code. A row whose only identifier is a placeholder is still read as that SKU.
+- A barcode that lost its leading zero to a spreadsheet is kept as it is. If the row has no ISBN to scan, there is also a warning, because a scan will not find it.
 - A partial publication date, such as a year alone, is left blank with a warning.
 - Identical rows are counted once. Rows that conflict are errors. Stock and credit rows must be identical in every column to be counted once.
 

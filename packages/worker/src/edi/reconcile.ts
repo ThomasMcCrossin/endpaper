@@ -51,15 +51,21 @@ const SETTLED: ReadonlySet<ExceptionCode> = new Set([
 const none = (): LineProgress => ({ acknowledged: null, backordered: 0, cancelled: 0, substituted: 0, shipped: 0, invoiced: 0 });
 const byText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
-function progressOf(facts: readonly OrderFact[]): Map<string, LineProgress> {
-  const out = new Map<string, LineProgress>();
-  const standing = new Map<string, OrderFact>(); // ISBN -> a line of the 855 whose answer stands
+/** ISBN -> a line of the 855 whose answer stands. */
+function standing855(facts: readonly OrderFact[]): Map<string, OrderFact> {
+  const standing = new Map<string, OrderFact>();
   for (const fact of facts) {
     if (fact.st01 !== "855" || !fact.isbn13) continue;
     const latest = standing.get(fact.isbn13);
     // By arrival: one filed late, after a stay in the wrong mailbox, does not undo a newer answer.
     if (!latest || (byText(fact.received_at ?? "", latest.received_at ?? "") || byText(fact.transaction_id, latest.transaction_id)) > 0) standing.set(fact.isbn13, fact);
   }
+  return standing;
+}
+
+function progressOf(facts: readonly OrderFact[]): Map<string, LineProgress> {
+  const out = new Map<string, LineProgress>();
+  const standing = standing855(facts);
   for (const fact of facts) {
     if (!fact.isbn13) continue;
     const line = out.get(fact.isbn13) ?? none();
@@ -120,6 +126,11 @@ function above(numerator: string | null, denominator: string | null, cents: numb
   return BigInt(numerator) * 100n > BigInt(cents) * BigInt(denominator);
 }
 
+const basis = (line: ReconcileLine): string => (line.price_basis === "NT" ? "net" : "list");
+const overpriced = (line: ReconcileLine, fact: OrderFact): boolean => (line.price_basis === "NT"
+  ? above(fact.net_numerator, fact.net_denominator, line.unit_price_cents)
+  : above(fact.list_numerator, fact.list_denominator, line.unit_price_cents));
+
 /** `received` is the copies counted for each ISBN. It is never added to what the documents say shipped. */
 export function reconcile({ order, lines, facts, received = new Map() }: {
   order: ReconcileOrder; lines: readonly ReconcileLine[]; facts: readonly OrderFact[]; received?: ReadonlyMap<string, number>;
@@ -129,6 +140,7 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
   const has855 = sorted.some((fact) => fact.st01 === "855");
   const has856 = sorted.some((fact) => fact.st01 === "856");
   const has810 = sorted.some((fact) => fact.st01 === "810");
+  const confirmed = standing855(sorted);
   const found: { at: number; isbn: string; exception: OrderException }[] = [];
   const add = (at: number, code: ExceptionCode, message: string, isbn13: string | null = null, transaction_id: string | null = null) => {
     if (found.some((f) => f.exception.code === code && f.exception.isbn13 === isbn13 && f.exception.transaction_id === transaction_id)) return;
@@ -165,6 +177,11 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
     if (p.backordered > 0 && outstanding > 0) say("BACKORDERED", `${Math.min(p.backordered, outstanding)} of ${line.qty} copies are backordered.`);
     if (p.cancelled > 0) say("CANCELLED", `${p.cancelled} of ${line.qty} copies are cancelled. Order them elsewhere if you still need them.`);
     if (p.substituted > 0) say("SUBSTITUTED", `${p.substituted} of ${line.qty} copies will be replaced with another edition or item. Check that you want it.`);
+    // Until the bill says what is really charged, or the books are all here and only the bill is left to check.
+    const answer = confirmed.get(isbn);
+    if (answer && p.invoiced === 0 && arrived < due && (p.acknowledged ?? 0) + p.backordered > 0
+      && (!answer.currency || answer.currency === order.currency) && overpriced(line, answer))
+      say("PRICE_ABOVE_ORDER", `confirmed at a higher ${basis(line)} price than the order's. Ask the supplier about it now, before the bill comes.`, answer.transaction_id);
     if (p.shipped > line.qty) say("SHIPPED_OVER_ORDER", `${p.shipped} copies shipped but ${line.qty} were ordered. Count the box and contact the supplier about the extra.`);
     if (has855 && p.shipped > (p.acknowledged ?? 0) + p.backordered)
       say("SHIPPED_NOT_ACKNOWLEDGED", `${p.shipped} copies shipped, more than the supplier's acknowledgement said would come. Check the box when it arrives.`);
@@ -184,11 +201,8 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
         say("INVOICED_NOT_SHIPPED", `billed for ${p.invoiced} copies with no shipment notice. Do not pay until the books arrive.`, fact.transaction_id);
       else if (p.shipped > 0 && p.invoiced > p.shipped)
         say("INVOICED_OVER_SHIPPED", `billed for ${p.invoiced} copies but ${p.shipped} shipped. Ask the supplier for a credit.`, fact.transaction_id);
-      const overpriced = line.price_basis === "NT"
-        ? above(fact.net_numerator, fact.net_denominator, line.unit_price_cents)
-        : above(fact.list_numerator, fact.list_denominator, line.unit_price_cents);
-      if (overpriced && (!fact.currency || fact.currency === order.currency))
-        say("PRICE_ABOVE_ORDER", `the invoice's ${line.price_basis === "NT" ? "net" : "list"} price is higher than the order's. Check it with the supplier before paying.`, fact.transaction_id);
+      if (overpriced(line, fact) && (!fact.currency || fact.currency === order.currency))
+        say("PRICE_ABOVE_ORDER", `the invoice's ${basis(line)} price is higher than the order's. Check it with the supplier before paying.`, fact.transaction_id);
     }
     if (arrived < due) counted = false;
   });

@@ -1,7 +1,8 @@
 // The failure and retry queue: everything that is waiting for a person, from indexes that hold only
 // open work. Reads are bounded however much history a store has.
-import type { AttentionItem, EdiOverview, StoreProfile, TaxSettings } from "@endpaper/admin";
+import type { AttentionItem, EdiOverview, OrderStatus, StoreProfile, TaxSettings } from "@endpaper/admin";
 import type { EmailMessage } from "@endpaper/contracts";
+import { lateDays } from "../books/late-sales.ts";
 import type { TenantContext } from "../context.ts";
 import { readSetting } from "../db/store.ts";
 import { localInstant, nextDate } from "../local-time.ts";
@@ -11,10 +12,14 @@ import { getSendHold } from "./holds.ts";
 import { listFiles, mailboxDown } from "./inbound.ts";
 import { listOutbound } from "./outbound.ts";
 import { listPartners } from "./partners.ts";
+import { lineProgress, receivedCopies } from "./reconcile.ts";
 
 const EACH = 20;
 const ACK_OVERDUE_MS = 24 * 3_600_000;
 const REPLY_OVERDUE_MS = 72 * 3_600_000;
+/** Longer than ground delivery takes anywhere the books are likely to come from. */
+const DELIVERY_OVERDUE_MS = 14 * 86_400_000;
+const DELIVERY_DROPPED_MS = 90 * 86_400_000;
 const RECENT_MS = 7 * 86_400_000;
 /** One or two failed checks are often a passing outage. */
 const MAILBOX_CHECKS = 3;
@@ -58,6 +63,32 @@ function flagged(flag: string, receipt: string): { title: string; detail: string
   };
 }
 
+interface Undelivered { id: string; partner_id: string; po_number: string; status: OrderStatus; updated_at: string }
+
+/**
+ * Orders with nothing new for two weeks where copies the supplier said would come have not been counted. Copies
+ * on backorder have no date to be late for, a bill for more than was counted is already a difference, and a
+ * practice supplier sends no books. An order cannot be closed short, so one is dropped after three months.
+ */
+function undelivered(ctx: TenantContext): Undelivered[] {
+  const now = ctx.now().getTime();
+  // One statement for all of them, as this runs on every page. A later confirmation can lower an earlier one,
+  // so what it finds is then checked against the answer that stands.
+  const rows = ctx.sql.all<Undelivered>(
+    `SELECT id, partner_id, po_number, status, updated_at FROM orders INDEXED BY orders_receivable
+     WHERE counted = 0 AND status IN ('sent', 'acknowledged', 'shipping', 'invoiced') AND status <> 'sent' AND updated_at < ? AND updated_at >= ?
+       AND exceptions NOT LIKE '%"INVOICED_OVER_SHIPPED"%' AND exceptions NOT LIKE '%"INVOICED_NOT_SHIPPED"%'
+       AND partner_id NOT IN (SELECT id FROM partners WHERE environment = 'sandbox')
+       AND EXISTS (SELECT 1 FROM order_facts f WHERE f.order_id = orders.id AND f.isbn13 IS NOT NULL
+         GROUP BY f.isbn13 HAVING max(sum(f.shipping), sum(f.shipped), sum(f.invoiced)) > coalesce((SELECT received FROM order_received r WHERE r.order_id = orders.id AND r.isbn13 = f.isbn13), 0))
+     ORDER BY id DESC LIMIT ?`,
+    new Date(now - DELIVERY_OVERDUE_MS).toISOString(), new Date(now - DELIVERY_DROPPED_MS).toISOString(), 2 * EACH);
+  return rows.filter((row) => {
+    const received = receivedCopies(ctx, row.id);
+    return [...lineProgress(ctx, row.id)].some(([isbn13, line]) => Math.max(line.acknowledged ?? 0, line.shipped, line.invoiced) > (received.get(isbn13) ?? 0));
+  });
+}
+
 /** A published store that has not answered about GST/HST sells nothing, and nothing else says so. */
 function taxNotSet(ctx: TenantContext): AttentionItem | null {
   const published = readSetting<string>(ctx.sql, "setup.published_at");
@@ -90,6 +121,11 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
     new Date(ctx.now().getTime() - RECENT_MS).toISOString(), EACH + 1), (row) => ({
     kind: "sale_flagged", ...flagged(row.flag, `receipt ${row.receipt_number} of ${row.business_date}`),
     ref_id: row.command_id, partner_name: null, since: row.received_at,
+  }));
+  take(lateDays(ctx), ({ date, since }) => ({
+    kind: "books_changed", title: `More sales arrived for ${date} after it was filed`,
+    detail: "As when a till was offline. The filed journal is short by them, so check the day and file it again.",
+    ref_id: date, partner_name: null, since,
   }));
   // Those three statuses share a partial index, which SQLite uses only when its whole condition is repeated.
   const columns = "id, partner_id, filename, refs, last_error, ack_status, created_at, sent_at, acknowledged_at";
@@ -134,6 +170,11 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
     JSON.stringify(replying), new Date(ctx.now().getTime() - REPLY_OVERDUE_MS).toISOString(), EACH + 1), (row) => ({
     kind: "reply_overdue", title: `No reply yet to ${row.po_number}`, detail: "It was sent more than three days ago. Ask the supplier when to expect it.",
     ref_id: row.outbound_id, partner_name: partner(row.partner_id), since: row.sent_at,
+  }));
+  take(undelivered(ctx), (row) => ({
+    kind: "delivery_overdue", title: `Books on ${row.po_number} have not been counted`,
+    detail: `The supplier ${row.status === "acknowledged" ? "confirmed them" : row.status === "shipping" ? "said they shipped" : "billed for them"} more than two weeks ago. If they came, count them against the order. If not, ask where they are, and do not pay for them yet.`,
+    ref_id: row.id, partner_name: partner(row.partner_id), since: row.updated_at,
   }));
   // A paused supplier is not checked, and one who moved to uploads has no mailbox.
   const down = partners.filter((p) => p.status === "active" && p.transport.kind !== "manual").flatMap((p) => {

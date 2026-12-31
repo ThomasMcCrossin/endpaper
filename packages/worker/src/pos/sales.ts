@@ -6,6 +6,7 @@ import {
   assertApprovalRef, buildSale, lineAmounts, MAX_QUANTITY, MAX_UNIT_CENTS, SALE_SCHEMA, settle, storeDate, type Cart, type SaleDocument,
 } from "@endpaper/pos/sale";
 import { z } from "zod";
+import { noteLateSale } from "../books/late-sales.ts";
 import { takeStock } from "../catalogue/items.ts";
 import { nowIso, type TenantContext } from "../context.ts";
 import { type PageRequest, pageLimit, readSetting } from "../db/store.ts";
@@ -234,6 +235,8 @@ export function recordSale(
       "INSERT INTO sales (command_id, register_id, receipt_number, sold_at, business_date, tax_cents, total_cents, body, received_at, actor_id, actor_name, flag) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       sale.sale_id, sale.register_id, sale.receipt_number, sale.sold_at, sale.business_date, sale.totals.tax_cents, sale.totals.total_cents, body, nowIso(ctx), ctx.actor?.id ?? null, ctx.actor?.name ?? null, flag,
     );
+    // A sale of nothing leaves the day's journal as it was.
+    if (sale.totals.total_cents !== 0) noteLateSale(ctx, sale.business_date);
     for (const line of sale.lines) {
       const item = resolveLine(ctx.sql, line);
       if (item !== null) takeStock(ctx.sql, item, line.quantity);

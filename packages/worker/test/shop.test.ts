@@ -118,6 +118,24 @@ describe("online orders", () => {
     expect(orders()).toEqual([]);
   });
 
+  it("asks again when the last copy sells during checkout, but not when a copy comes in", async () => {
+    const { ctx, post, fill, orders } = shop();
+    const stock = (on_hand: number) => ctx.sql.tx(() => putStock(
+      ctx.sql, { item: SHELF, location: "floor", on_hand, unit_cost_cents: null },
+    ));
+    const { cookie, fields, form } = await fill(1);
+    expect(form).not.toContain("Special order");
+    stock(0);
+    const told = await (await post("/checkout", fields, cookie)).text();
+    expect(told).toContain("The last copy just sold.");
+    expect(told).toContain("Special order");
+    expect(orders()).toEqual([]);
+    stock(1);
+    const cart = /name="cart" value="([^"]*)"/.exec(told)![1]!;
+    expect((await post("/checkout", { ...fields, cart }, cookie)).status).toBe(303);
+    expect(orders()).toHaveLength(1);
+  });
+
   it("rejects a submission priced or stocked before the shelf changed", async () => {
     const { ctx, post, fill, orders, sent } = shop();
     const { cookie, fields } = await fill(2);

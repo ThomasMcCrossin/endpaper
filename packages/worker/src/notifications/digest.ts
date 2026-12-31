@@ -20,6 +20,7 @@ const HEADINGS: Record<Exclude<AttentionKind, "digest_failed">, string> = {
   manual_delivery: "To upload by hand",
   ack_overdue: "No receipt from the supplier",
   reply_overdue: "No reply from the supplier",
+  delivery_overdue: "Books that have not been counted",
   ack_rejected: "Rejected or received with problems",
   mailbox_failing: "Mailboxes that cannot be checked",
   file_held: "Files not processed",
@@ -28,6 +29,7 @@ const HEADINGS: Record<Exclude<AttentionKind, "digest_failed">, string> = {
   order_exceptions: "Orders that differ",
   tax_review: "Tax classes",
   sale_flagged: "Till sales to check",
+  books_changed: "Days to file again",
 };
 
 interface Setup { profile: StoreProfile; kind: string; settings: Record<string, string> }

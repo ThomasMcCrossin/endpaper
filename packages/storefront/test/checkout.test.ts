@@ -109,6 +109,18 @@ describe("checkout", () => {
     expect(shop.orders.submitted).toHaveLength(0);
   });
 
+  it("orders without asking again when one of two special orders has come in", async () => {
+    const stock = (...quantities: number[]) => createSource({ titles: quantities.map((quantity, at) => ({
+      ...titles[at]!, availability: quantity ? { status: "in_stock" as const, quantity } : { status: "special_order" as const },
+    })) }).getTitles;
+    const shop = setup();
+    const { load, post } = browser(shop, `ep_cart=${isbn(1)}:1.${isbn(2)}:1`);
+    shop.source.getTitles = stock(0, 0);
+    const fields = await load();
+    shop.source.getTitles = stock(1, 0);
+    expect((await post("/checkout", fields)).status).toBe(303);
+  });
+
   it("retries under the same key after a lost response, even if the store has since capped the cart", async () => {
     const shop = setup();
     const { jar, load, post } = browser(shop, `ep_cart=${isbn(1)}:2`);

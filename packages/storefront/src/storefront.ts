@@ -7,7 +7,7 @@ import * as catalogue from "./pages/catalogue.ts";
 import { createPage, languagePrefix, localePrefix, rootLocale, type Page } from "./pages/context.ts";
 import { layout, type Document } from "./pages/layout.ts";
 import * as shop from "./pages/shop.ts";
-import { cartSnapshot, computeTotals, maxQuantity, orderLines, priceCart, type PricedCart } from "./pricing.ts";
+import { cartSnapshot, computeTotals, maxQuantity, orderLines, priceCart, type PricedCart, withoutMarks } from "./pricing.ts";
 import type { Locale, Storefront, StorefrontOptions, StoreProfile } from "./types.ts";
 
 const PAGE_SIZE = 24;
@@ -327,13 +327,18 @@ export function createStorefront(options: StorefrontOptions): Storefront {
 
     if (!form) return view(200, stockNotices);
     const newTotal = form.get("total") !== String(totals.tax.total_cents);
-    const newLines = form.get("cart") !== cartSnapshot(priced.lines);
+    const shown = form.get("cart") ?? "", snapshot = cartSnapshot(priced.lines);
+    // A copy that came in meanwhile is no reason to ask again. One that sold is: the wait is longer.
+    const cartChanged = withoutMarks(shown) !== withoutMarks(snapshot);
+    const soldOut = snapshot.split(".").some((line) => line !== withoutMarks(line) && shown.split(".").includes(withoutMarks(line)));
+    const newLines = cartChanged || soldOut;
     const changed = newTotal || newLines;
     // This page is from before the cart changed, and an order may exist under its key. The cart has its own.
     if (newLines && kept) key = kept;
     const changedNotices = [
       ...stockNotices,
-      ...(newLines ? [t.orderChanged] : []),
+      ...(cartChanged ? [t.orderChanged] : []),
+      ...(soldOut ? [t.soldOut] : []),
       ...(newTotal ? [t.totalChanged(page.money(totals.tax.total_cents))] : []),
     ];
     if (form.get("intent") === "update") return view(200, changedNotices);

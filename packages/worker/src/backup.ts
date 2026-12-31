@@ -29,8 +29,8 @@ const FTS_SHADOWS = ["data", "idx", "content", "docsize", "config"];
 const SEARCH = "catalogue_search";
 const EXCLUDED_SETTINGS = "key IN ('owner_key_hash', 'tenant') OR (key >= 'backup.' AND key < 'backup/')";
 const isExcludedSetting = (key: string): boolean => key === "owner_key_hash" || key === "tenant" || key.startsWith("backup.");
-/** Numbers partners have seen, so a restore never moves them back. */
-const isKeptCounter = (name: string): boolean => name === "restores_settled" || name.startsWith("isa13:") || name.startsWith("gs06:");
+/** Numbers partners and shoppers have seen, so a restore never moves them back. */
+const isKeptCounter = (name: string): boolean => name === "restores_settled" || name === "shop_order" || name.startsWith("isa13:") || name.startsWith("gs06:");
 
 /** Files made before stores had a data id have no `store_id`. */
 const HEADER = /^\{"format":"endpaper-backup\/1",(?:"store_id":"([A-Za-z0-9_.-]{1,80})",)?"schema_version":(\d{1,6}),"tables":\[$/;

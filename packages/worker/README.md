@@ -117,7 +117,7 @@ curl "https://books.example.com/api/admin/backup/restore?confirm=Northern%20Leaf
 - A backup says which store its records are from. For another store's, as when a lost store is set up again under a new one, `confirm` must be `<store name> from another store`; the name alone is refused with 409 `other_store`. A backup from before this was recorded needs `<store name> from this store` or `<store name> from another store`, or is refused with 409 `store_unknown`. After another store's backup is restored, the records count as that store's, so its later backups need only the name.
 - The file is checked before anything changes, and it is all restored or none of it is. A backup from an older version is brought up to date; one from a newer version is refused.
 - All sending stops in the same step. See [After restoring a backup](#after-restoring-a-backup).
-- Current sign-in keys, control numbers, used PO numbers and, for this store's own backup, [filed journals](#books) are kept. An order sent since the backup comes back as sent, without its file. Where that is not certain, it comes back as a draft that will not go out until you have asked the supplier and given it a new PO number. So are stored passwords and API keys, except where the backup changes the server or service they are for; enter those again. People found only in the backup come back deactivated, so an old backup never restores access that was taken away.
+- Current sign-in keys, control numbers, used PO numbers, the last online order number and, for this store's own backup, [filed journals](#books) are kept. An order sent since the backup comes back as sent, without its file. Where that is not certain, it comes back as a draft that will not go out until you have asked the supplier and given it a new PO number. So are stored passwords and API keys, except where the backup changes the server or service they are for; enter those again. People found only in the backup come back deactivated, so an old backup never restores access that was taken away.
 - In a new store, enter supplier passwords and API keys again and issue new staff keys.
 
 To keep copies automatically, subclass the store object and say where they go. A store in use is copied about once a day, and an idle one not at all. Without this, no copies are kept.
@@ -300,7 +300,7 @@ With the BorealBooks export turned on in the setup wizard, each day's till sales
 | `POST /api/books/webhook` | `{"url", "secret"}` for signed `journal.filed` notices. A blank `url` turns them off. |
 
 - The plain answer is the contract's batch and nothing else, because a reader checks its hash and refuses unknown fields. Its `final` field is true only when filed. The `x-journal-status`, `x-journal-revision` and `x-journal-payload-sha256` headers say the same, and `format=envelope` puts the status in the JSON in words.
-- A filed revision never changes. If a till that was offline sends a sale later, the page says so, and filing again adds the next revision.
+- A filed revision never changes. If a till that was offline sends a sale later, the page says so, as does the overview's list once that day is over, and filing again adds the next revision.
 - A filed day cannot be filed again under a different store identifier or legal entity, because BorealBooks would count it twice.
 - Repeating a filing with the same `command_id` returns the first answer. Filing before the day is over needs `"confirm_provisional": true`.
 - Lines name what the money is, such as `till_cash` or `tax_component`. BorealBooks decides which accounts they go to.
@@ -310,7 +310,7 @@ With the BorealBooks export turned on in the setup wizard, each day's till sales
 
 ## Daily email
 
-At 8:00 store time, a store with something waiting gets one email at its contact address: held files, orders with no reply after three days, items that need a tax class, and the rest of the overview's list. On a clear day nothing is sent.
+At 8:00 store time, a store with something waiting gets one email at its contact address: held files, orders with no reply after three days, books not counted two weeks after the last document or count (for up to three months), items that need a tax class, and the rest of the overview's list. On a clear day nothing is sent.
 
 It uses the email service chosen in the setup wizard, and the contact address is also the sender, so the service must be allowed to send from it. Resend and Postmark are built in. For SES or SMTP, override `email` in your own `BusinessDO`, as for SFTP. An email that is refused shows up in the overview. One that may have arrived is not sent again unless the service removes duplicates, as Resend does.
 

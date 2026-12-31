@@ -33,6 +33,7 @@ You provide both. They are documented in `src/types.ts`.
 - A hosted payment redirect is shown as a link on an interstitial page, because `form-action 'self'` blocks redirects after a form post.
 - The cart is cleared when the order port answers accepted or already placed. It is kept after a payment redirect.
 - The idempotency key stays with the cart until the shopper changes the items or quantities, so reloading checkout and submitting again after a lost response or a rejection cannot place a second order. A quantity the store caps or a title it drops keeps the key.
+- Checkout marks a book with none on the shelf as a special order. If the last copy sells while the shopper is on that page, they are shown the change and asked to place the order again.
 - With shipping off, checkout and the order-received page say to pick up and pay in store.
 - A store with `gst_hst_registered: false` charges no GST or HST.
 

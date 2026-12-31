@@ -151,6 +151,8 @@ export function arithmetic(invoice: Edi810) {
   return invoice810Arithmetic(invoice, [...decisions.values()]);
 }
 
+const inCents = (cents: number | null) => (cents === null ? null : { numerator: String(cents), denominator: "100" });
+
 function facts855(poa: Edi855, orders: Map<string, Order>): FactRow[] {
   const summary = summarize855(poa);
   const out: FactRow[] = [];
@@ -165,6 +167,8 @@ function facts855(poa: Edi855, orders: Map<string, Order>): FactRow[] {
       backordered: line.qty_backordered,
       cancelled: line.qty_cancelled - line.qty_substituted,
       substituted: line.qty_substituted,
+      net: inCents(line.unit_cost_cents),
+      list: inCents(line.list_cents),
       currency: summary.currency_raw,
     });
   }
