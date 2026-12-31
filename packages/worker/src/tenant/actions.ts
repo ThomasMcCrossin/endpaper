@@ -9,6 +9,7 @@ import type { TenantContext } from "../context.ts";
 import { AppError } from "../errors.ts";
 import { createStaff, resetStaffKey, setStaffActive, updateStaff } from "../staff.ts";
 import { formRows, type FormTree, type Params } from "../http.ts";
+import { closeOrderShort, reopenOrderShort } from "../edi/close-short.ts";
 import { getSendHold, placeSendHold, releaseRestoreHold, releaseSendHold } from "../edi/holds.ts";
 import { applyHeld, dismissFile, dismissTransaction, pollPartner, reprocessFile, waiveObligation } from "../edi/inbound.ts";
 import { type PreparedForm, prepareOrderForm, previewOrder } from "../edi/order-entry.ts";
@@ -167,6 +168,38 @@ function setupStep(params: Params): SetupStep {
 const withKey = (made: StaffWithKey, status: number): Outcome =>
   ({ ...done(made, `/admin/staff/${made.staff.id}`, `${made.staff.name} has a new sign-in key.`), status, page: (shell) => staffKeyPage(shell, made) });
 
+function closeShortInput(tree: FormTree): Input {
+  const lineIsbn = text(tree.line_isbn).trim();
+  const qty = text(tree.quantity).trim();
+  if (!lineIsbn && qty) {
+    throw new AppError(422, "invalid", "Choose a specific title to close a partial number of copies, or leave Copies blank to close all remaining open copies.", {
+      quantity: "Choose a single title first, or leave Copies blank.",
+    });
+  }
+  return {
+    command_id: tree.command_id,
+    reason: tree.reason,
+    ...(text(tree.note).trim() ? { note: text(tree.note) } : {}),
+    ...(tree.mode ? { mode: tree.mode } : {}),
+    ...(lineIsbn ? { lines: [{ isbn13: lineIsbn, ...(qty ? { quantity: number(qty) } : {}) }] } : {}),
+  };
+}
+
+function reopenShortInput(tree: FormTree): Input {
+  const lineIsbn = text(tree.line_isbn).trim();
+  const qty = text(tree.quantity).trim();
+  if (!lineIsbn && qty) {
+    throw new AppError(422, "invalid", "Choose a specific title to reopen a partial number of copies, or leave Copies blank to reopen all closed copies.", {
+      quantity: "Choose a single title first, or leave Copies blank.",
+    });
+  }
+  return {
+    command_id: tree.command_id,
+    ...(text(tree.note).trim() ? { note: text(tree.note) } : {}),
+    ...(lineIsbn ? { lines: [{ isbn13: lineIsbn, ...(qty ? { quantity: number(qty) } : {}) }] } : {}),
+  };
+}
+
 const lastNumbers = (tree: FormTree): Input => ({
   last_control_numbers: Object.fromEntries(Object.entries(typeof tree.last_control === "object" && !Array.isArray(tree.last_control) ? tree.last_control : {})
     .map(([id, value]) => [id, number(value)])),
@@ -232,6 +265,28 @@ export const ACTIONS: readonly Action[] = [
   { path: "/edi/orders/:id/edit", access: "associate", prepare: prepareOrderForm, form: orderInput, formErrors: orderErrors, run: (ctx, { id }, input) => done(updateOrder(ctx, id!, input), `/admin/edi/orders/${id}`, "Saved.") },
   { path: "/edi/orders/:id/delete", access: "associate", run: (ctx, { id }) => { deleteOrder(ctx, id!); return done(null, "/admin/edi/orders", "The draft is deleted."); } },
   { path: "/edi/orders/:id/reopen", access: "manager", run: (ctx, { id }) => done(reopenRejected(ctx, id!), `/admin/edi/orders/${id}`, "The order is a draft again.") },
+  {
+    path: "/edi/orders/:id/close", access: "associate", form: closeShortInput,
+    run: (ctx, { id }, input) => {
+      const result = closeOrderShort(ctx, id!, input);
+      const replayed = result.status === "already_recorded";
+      const notice = replayed
+        ? "This close was already recorded, so nothing changed again."
+        : `Closed ${plural(result.closure.unit_count, "copy", "copies")} short. Nothing was sent to the supplier.`;
+      return { ...done(result, `/admin/edi/orders/${id}`, notice), status: replayed ? 200 : 201 };
+    },
+  },
+  {
+    path: "/edi/orders/:id/reopen-short", access: "associate", form: reopenShortInput,
+    run: (ctx, { id }, input) => {
+      const result = reopenOrderShort(ctx, id!, input);
+      const replayed = result.status === "already_recorded";
+      const notice = replayed
+        ? "This reopen was already recorded, so nothing changed again."
+        : `Reopened ${plural(result.closure.unit_count, "copy", "copies")}.`;
+      return { ...done(result, `/admin/edi/orders/${id}`, notice), status: replayed ? 200 : 201 };
+    },
+  },
 
   {
     path: "/edi/outbound/:id/release", access: "manager", run: async (ctx, { id }) => {

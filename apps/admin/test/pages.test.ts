@@ -148,10 +148,17 @@ describe("actions offered", () => {
   it("an order offers what its status allows", () => {
     const offered: Record<OrderStatus, string[]> = {
       draft: ["/admin/edi/orders/freeze", "/admin/edi/orders/r1/delete"], rejected: ["/admin/edi/orders/r1/reopen"],
-      frozen: [], sent: [], acknowledged: [], shipping: [], invoiced: [], complete: [],
+      frozen: [], sent: ["/admin/edi/orders/r1/close"], acknowledged: ["/admin/edi/orders/r1/close"],
+      shipping: ["/admin/edi/orders/r1/close"], invoiced: ["/admin/edi/orders/r1/close"],
+      closed: ["/admin/edi/orders/r1/reopen-short"], complete: [],
     };
     for (const [status, actions] of Object.entries(offered)) {
-      const page = orderPage(shell, order({ status: status as OrderStatus }));
+      const sample = status === "closed"
+        ? order({ status: "closed", closed_units: 6, lines: [{ ...order().lines[0]!, closed: 6, outstanding: 0 }] })
+        : status === "complete"
+          ? order({ status: "complete", lines: [{ ...order().lines[0]!, received: 6, outstanding: 0 }] })
+          : order({ status: status as OrderStatus });
+      const page = orderPage(shell, sample);
       expect(posts(page), status).toEqual(actions);
       expect(page.includes('href="/admin/edi/orders/r1/edit"'), status).toBe(status === "draft");
     }

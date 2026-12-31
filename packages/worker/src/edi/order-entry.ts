@@ -6,6 +6,7 @@ import type { TenantContext } from "../context.ts";
 import { AppError } from "../errors.ts";
 import { nextPoNumber } from "./orders.ts";
 import { invalid, parseInput } from "./partners.ts";
+import { closedCopies, lineProgress, openLineCopies, receivedCopies } from "./reconcile.ts";
 
 const MAX_COPIES = 999_999;
 const TOO_MANY = `An order can have at most ${MAX_850_LINES} titles.`;
@@ -74,9 +75,32 @@ export interface IsbnLookup {
   publisher: string | null;
   price_cents: number | null;
   on_hand: number | null;
+  /** Copies currently on open live supplier orders (excluding received, substituted and closed short). */
+  on_order: number;
   /** Only when the publisher's name is exactly a directory name: the directory holds no ISBNs. */
   distributor: { id: string; name: string } | null;
   partner_ids: string[];
+}
+
+/** Copies still on the way for this ISBN across open live supplier orders. */
+export function onOrderCopies(ctx: TenantContext, isbn13: string): number {
+  const rows = ctx.sql.all<{ id: string; ordered: number }>(
+    `SELECT o.id, sum(l.qty) AS ordered
+     FROM order_lines l INDEXED BY order_lines_isbn
+     JOIN orders o ON o.id = l.order_id
+     JOIN partners p ON p.id = o.partner_id
+     WHERE l.isbn13 = ? AND o.counted = 0 AND o.status IN ('sent', 'acknowledged', 'shipping', 'invoiced') AND p.environment <> 'sandbox'
+     GROUP BY o.id`,
+    isbn13,
+  );
+  let total = 0;
+  for (const row of rows) {
+    const p = lineProgress(ctx, row.id).get(isbn13);
+    const rec = receivedCopies(ctx, row.id).get(isbn13) ?? 0;
+    const cl = closedCopies(ctx, row.id).get(isbn13) ?? 0;
+    total += openLineCopies(row.ordered, p?.substituted ?? 0, rec, cl);
+  }
+  return total;
 }
 
 export function lookupIsbn(ctx: TenantContext, isbn13: string): IsbnLookup {
@@ -85,6 +109,7 @@ export function lookupIsbn(ctx: TenantContext, isbn13: string): IsbnLookup {
   return {
     isbn13, in_catalogue: item !== null, title: item?.title ?? null, contributors: item?.contributors ?? null,
     publisher: item?.publisher ?? null, price_cents: item?.price_cents ?? null, on_hand: item?.on_hand ?? null,
+    on_order: onOrderCopies(ctx, isbn13),
     distributor: distributor && { id: distributor.id, name: distributor.name },
     partner_ids: distributor ? ctx.sql.all<{ id: string }>("SELECT id FROM partners WHERE distributor_id = ? ORDER BY id", distributor.id).map((row) => row.id) : [],
   };

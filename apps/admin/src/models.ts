@@ -119,11 +119,37 @@ export interface DirectoryEntry {
 // --- Purchase orders ---------------------------------------------------------------------------
 
 /**
- * draft -> frozen (its 850 bytes are fixed) -> sent -> acknowledged -> shipping -> invoiced -> complete.
- * Documents move an order as far as invoiced. Counting the books makes it complete, unless every copy was cancelled.
+ * draft -> frozen (its 850 bytes are fixed) -> sent -> acknowledged -> shipping -> invoiced -> complete (or closed when closed short).
+ * Documents move an order as far as invoiced. Counting the books makes it complete; closing remaining copies short makes it closed.
  * A cancelled interchange returns its orders to draft.
  */
-export type OrderStatus = "draft" | "frozen" | "sent" | "acknowledged" | "shipping" | "invoiced" | "complete" | "rejected";
+export type OrderStatus = "draft" | "frozen" | "sent" | "acknowledged" | "shipping" | "invoiced" | "closed" | "complete" | "rejected";
+
+export const CLOSE_REASONS = [
+  "out_of_print",
+  "cancelled_by_supplier",
+  "cancelled_by_us",
+  "ordered_elsewhere",
+  "other",
+] as const;
+export type CloseReason = (typeof CLOSE_REASONS)[number];
+
+export interface OrderClosureLine {
+  isbn13: string;
+  quantity: number;
+}
+
+export interface OrderClosure extends Stamp {
+  id: string;
+  command_id: string;
+  order_id: string;
+  kind: "close" | "reopen";
+  reason: CloseReason | "reopened";
+  note: string | null;
+  unit_count: number;
+  lines: OrderClosureLine[];
+  created_at: string;
+}
 
 export interface OrderSummary extends Stamp {
   id: string;
@@ -135,6 +161,8 @@ export interface OrderSummary extends Stamp {
   status: OrderStatus;
   line_count: number;
   unit_count: number;
+  /** Copies closed short on this order, when any. */
+  closed_units?: number;
   exception_count: number;
   outbound_id: string | null;
   created_at: string;
@@ -159,12 +187,18 @@ export interface OrderLine {
   invoiced: number;
   /** Copies counted by hand. Never taken from a document. */
   received: number;
+  /** Copies closed short by staff. */
+  closed?: number;
+  /** Closed copies that arrived and were counted anyway. */
+  closed_received?: number;
+  /** Copies still to come: ordered less counted, substituted and closed. */
+  outstanding?: number;
 }
 
 export type ExceptionCode =
   | "ORDER_REJECTED" | "NOT_ACKNOWLEDGED" | "ACK_SHORT" | "BACKORDERED" | "CANCELLED" | "SUBSTITUTED"
   | "SHIPPED_OVER_ORDER" | "SHIPPED_NOT_ACKNOWLEDGED" | "COUNTED_OVER_ORDER" | "INVOICED_NOT_SHIPPED" | "INVOICED_OVER_SHIPPED"
-  | "PRICE_ABOVE_ORDER" | "NOT_ORDERED" | "INVOICE_ARITHMETIC" | "CURRENCY_MISMATCH";
+  | "INVOICED_CLOSED" | "PRICE_ABOVE_ORDER" | "NOT_ORDERED" | "INVOICE_ARITHMETIC" | "CURRENCY_MISMATCH";
 
 export interface OrderException {
   code: ExceptionCode;
@@ -188,9 +222,12 @@ export interface OrderDetail extends OrderSummary {
   backorder: "O" | "B" | "Y" | "N";
   promo_code: string | null;
   cancel_after: string | null;
+  /** Copies the supplier's 855/later file marked cancelled that have not yet been closed by staff. */
+  supplier_cancelled_open?: number;
   lines: OrderLine[];
   exceptions: OrderException[];
   documents: OrderDocument[];
+  closures?: OrderClosure[];
 }
 
 // --- Outbound queue ----------------------------------------------------------------------------
@@ -366,7 +403,11 @@ export interface OpenOrderLine {
   expected: number | null;
   /** Copies counted so far. */
   received: number;
-  /** Copies still to come: ordered less counted, cancelled and substituted. */
+  /** Copies closed short by staff. */
+  closed?: number;
+  /** Closed copies that arrived and were counted anyway. */
+  closed_received?: number;
+  /** Copies still to come: ordered less counted, substituted and closed. */
   outstanding: number;
   in_catalogue: boolean;
   /** The selling price: the catalogue's, else the order's Canadian list price, else null. */
@@ -383,6 +424,10 @@ export interface OpenOrder {
   ordered: number;
   expected: number | null;
   received: number;
+  /** Total copies closed short on this order. */
+  closed?: number;
+  /** Supplier-cancelled copies not yet closed by staff. */
+  supplier_cancelled_open?: number;
   /** The lines' copies still to come, and substitutes not yet counted. */
   outstanding: number;
   shipments: { transaction_id: string; shipment_id: string; carton_count: number }[];

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { migrate, MIGRATIONS } from "../src/db/migrations.ts";
+import { recomputeOrder } from "../src/edi/reconcile.ts";
 import { Sql } from "../src/db/sql.ts";
 import { putBytes, raiseCounter, readBytes, takeNumbers } from "../src/db/store.ts";
 import { NodeSqlDriver, testTenant } from "./support/tenant.ts";
@@ -121,6 +122,42 @@ describe("tenant database migrations", () => {
     });
     expect(takeNumbers(sql, "sv_store_credit")).toBe(3);
     expect(takeNumbers(sql, "sv_entry")).toBe(2);
+  });
+});
+
+describe("upgrade to closing short", () => {
+  it.each([
+    { counted: 7, status: "closed" },
+    { counted: 8, status: "closed" },
+    { counted: 10, status: "complete" },
+  ])("keeps a finished order finished when $counted of 10 arrived and 3 were cancelled", ({ counted, status }) => {
+    const sql = databaseAt(10);
+    sql.run(
+      `INSERT INTO orders (id, partner_id, po_number, order_date, currency, backorder, status, line_count, unit_count, exception_count, exceptions, counted, created_at, updated_at)
+       VALUES ('o1', 'p1', 'PO-1', '2026-12-20', 'CAD', 'N', 'complete', 1, 10, 1, '[{"code":"CANCELLED"}]', 1, 'x', '2026-12-21')`,
+    );
+    sql.run("INSERT INTO order_lines (order_id, line_no, isbn13, description, qty, price_basis, unit_price_cents) VALUES ('o1', 1, '9780000000019', 'A book', 10, 'SR', 1000)");
+    sql.run("INSERT INTO order_facts (order_id, transaction_id, ordinal, st01, isbn13, shipping, cancelled) VALUES ('o1', 't1', 0, '855', '9780000000019', 7, 3)");
+    sql.run("INSERT INTO order_received (order_id, isbn13, received) VALUES ('o1', '9780000000019', ?)", counted);
+    migrate(sql);
+    const order = () => sql.get("SELECT status, exception_count FROM orders WHERE id = 'o1'");
+    expect(order()).toEqual({ status, exception_count: 0 });
+    recomputeOrder({ ...testTenant(), sql }, "o1");
+    expect(order()).toEqual({ status, exception_count: 0 });
+    expect(sql.get("SELECT kind, unit_count FROM order_closures WHERE command_id = 'upgrade-o1'")).toEqual({ kind: "close", unit_count: 3 });
+  });
+
+  it("closes nothing on an order that was not finished, and puts its open copies back on the way", () => {
+    const sql = databaseAt(10);
+    sql.run(
+      `INSERT INTO orders (id, partner_id, po_number, order_date, currency, backorder, status, line_count, unit_count, counted, created_at, updated_at)
+       VALUES ('o1', 'p1', 'PO-1', '2026-12-20', 'CAD', 'N', 'invoiced', 1, 10, 1, 'x', 'x')`,
+    );
+    sql.run("INSERT INTO order_lines (order_id, line_no, isbn13, description, qty, price_basis, unit_price_cents) VALUES ('o1', 1, '9780000000019', 'A book', 10, 'SR', 1000)");
+    sql.run("INSERT INTO order_facts (order_id, transaction_id, ordinal, st01, isbn13, shipping, cancelled) VALUES ('o1', 't1', 0, '855', '9780000000019', 7, 3)");
+    migrate(sql);
+    expect(sql.all("SELECT closed FROM order_closed WHERE order_id = 'o1'")).toEqual([]);
+    expect(sql.get("SELECT counted FROM orders WHERE id = 'o1'")).toEqual({ counted: 0 });
   });
 });
 

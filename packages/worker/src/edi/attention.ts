@@ -13,7 +13,7 @@ import { getSendHold } from "./holds.ts";
 import { listFiles, mailboxDown } from "./inbound.ts";
 import { listOutbound } from "./outbound.ts";
 import { listPartners } from "./partners.ts";
-import { lineProgress, receivedCopies } from "./reconcile.ts";
+import { closedCopies, lineProgress, receivedCopies, substitutesToCome } from "./reconcile.ts";
 
 const EACH = 20;
 const ACK_OVERDUE_MS = 24 * 3_600_000;
@@ -67,26 +67,44 @@ function flagged(flag: string, receipt: string): { title: string; detail: string
 interface Undelivered { id: string; partner_id: string; po_number: string; status: OrderStatus; updated_at: string }
 
 /**
- * Orders with nothing new for two weeks where copies the supplier said would come have not been counted. Copies
- * on backorder have no date to be late for, a bill for more than was counted is already a difference, and a
- * practice supplier sends no books. An order cannot be closed short, so one is dropped after three months.
+ * Orders with nothing new for two weeks where copies the supplier said would come have not been counted or
+ * closed short. Copies on backorder have no date to be late for, a bill for more than was counted is already
+ * a difference, and a practice supplier sends no books. Still dropped after three months if left unclosed.
  */
 function undelivered(ctx: TenantContext): Undelivered[] {
   const now = ctx.now().getTime();
   // One statement for all of them, as this runs on every page. A later confirmation can lower an earlier one,
-  // so what it finds is then checked against the answer that stands.
+  // so what it finds is then checked against the answer that stands. Closed copies cap what is still expected
+  // from the supplier without double-subtracting copies the supplier already left out of its confirmation.
   const rows = ctx.sql.all<Undelivered>(
     `SELECT id, partner_id, po_number, status, updated_at FROM orders INDEXED BY orders_receivable
      WHERE counted = 0 AND status IN ('sent', 'acknowledged', 'shipping', 'invoiced') AND status <> 'sent' AND updated_at < ? AND updated_at >= ?
-       AND exceptions NOT LIKE '%"INVOICED_OVER_SHIPPED"%' AND exceptions NOT LIKE '%"INVOICED_NOT_SHIPPED"%'
+       AND exceptions NOT LIKE '%"INVOICED_OVER_SHIPPED"%' AND exceptions NOT LIKE '%"INVOICED_NOT_SHIPPED"%' AND exceptions NOT LIKE '%"INVOICED_CLOSED"%'
        AND partner_id NOT IN (SELECT id FROM partners WHERE environment = 'sandbox')
        AND EXISTS (SELECT 1 FROM order_facts f WHERE f.order_id = orders.id AND f.isbn13 IS NOT NULL
-         GROUP BY f.isbn13 HAVING max(sum(f.shipping), sum(f.shipped), sum(f.invoiced)) > coalesce((SELECT received FROM order_received r WHERE r.order_id = orders.id AND r.isbn13 = f.isbn13), 0))
+         GROUP BY f.isbn13 HAVING min(
+           max(sum(f.shipping), sum(f.shipped), sum(f.invoiced)),
+           max(0, coalesce((SELECT sum(l.qty) FROM order_lines l WHERE l.order_id = orders.id AND l.isbn13 = f.isbn13)
+             - coalesce((SELECT closed FROM order_closed c WHERE c.order_id = orders.id AND c.isbn13 = f.isbn13), 0), 999999999))
+         ) > coalesce((SELECT received FROM order_received r WHERE r.order_id = orders.id AND r.isbn13 = f.isbn13), 0))
      ORDER BY id DESC LIMIT ?`,
     new Date(now - DELIVERY_OVERDUE_MS).toISOString(), new Date(now - DELIVERY_DROPPED_MS).toISOString(), 2 * EACH);
   return rows.filter((row) => {
     const received = receivedCopies(ctx, row.id);
-    return [...lineProgress(ctx, row.id)].some(([isbn13, line]) => Math.max(line.acknowledged ?? 0, line.shipped, line.invoiced) > (received.get(isbn13) ?? 0));
+    const closed = closedCopies(ctx, row.id);
+    const ordered = new Map<string, number>();
+    const lines = ctx.sql.all<{ isbn13: string; qty: number }>("SELECT isbn13, qty FROM order_lines WHERE order_id = ?", row.id);
+    for (const line of lines) {
+      ordered.set(line.isbn13, (ordered.get(line.isbn13) ?? 0) + line.qty);
+    }
+    const progress = lineProgress(ctx, row.id);
+    // A replacement's ISBN is not on the order. It is no longer expected once closing has taken the substitutes off.
+    const replacementsClosed = substitutesToCome(lines, progress, received, closed) === 0 && substitutesToCome(lines, progress, received) > 0;
+    return [...progress].some(([isbn13, line]) => {
+      const qty = ordered.get(isbn13);
+      const cap = qty === undefined ? (replacementsClosed ? 0 : Infinity) : Math.max(0, qty - (closed.get(isbn13) ?? 0));
+      return Math.min(Math.max(line.acknowledged ?? 0, line.shipped, line.invoiced), cap) > (received.get(isbn13) ?? 0);
+    });
   });
 }
 
@@ -212,7 +230,7 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
     ref_id: row.id, partner_name: partner(row.partner_id), since: row.created_at,
   }));
   take(sql.all<{ id: string; partner_id: string; po_number: string; exception_count: number; updated_at: string }>(
-    "SELECT id, partner_id, po_number, exception_count, updated_at FROM orders WHERE exception_count > 0 AND status NOT IN ('complete', 'rejected') ORDER BY id DESC LIMIT ?", EACH + 1), (row) => ({
+    "SELECT id, partner_id, po_number, exception_count, updated_at FROM orders WHERE exception_count > 0 AND status NOT IN ('complete', 'closed', 'rejected') ORDER BY id DESC LIMIT ?", EACH + 1), (row) => ({
     kind: "order_exceptions", title: `${row.po_number} has ${row.exception_count} ${row.exception_count === 1 ? "difference" : "differences"} to check`,
     detail: "What was confirmed, shipped, billed or counted does not match the order.", ref_id: row.id, partner_name: partner(row.partner_id), since: row.updated_at,
   }));

@@ -13,6 +13,7 @@ export const ORDER_STATUS: Marks<OrderStatus> = {
   acknowledged: ["ok", "Confirmed"],
   shipping: ["ok", "Shipping"],
   invoiced: ["ok", "Invoiced"],
+  closed: ["off", "Closed short"],
   complete: ["ok", "Complete"],
   rejected: ["bad", "Rejected"],
 };

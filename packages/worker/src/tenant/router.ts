@@ -49,7 +49,7 @@ function paging(url: URL): PageRequest {
   const limit = url.searchParams.get("limit");
   return { cursor: url.searchParams.get("cursor"), ...(limit ? { limit: /^\d{1,3}$/.test(limit) ? Number(limit) : MAX_PAGE + 1 } : {}) };
 }
-const ORDER_STATUSES: Record<OrderStatus, true> = { draft: true, frozen: true, sent: true, acknowledged: true, shipping: true, invoiced: true, complete: true, rejected: true };
+const ORDER_STATUSES: Record<OrderStatus, true> = { draft: true, frozen: true, sent: true, acknowledged: true, shipping: true, invoiced: true, closed: true, complete: true, rejected: true };
 function orderFilter(url: URL) {
   const pick = (name: string) => url.searchParams.get(name) || undefined; // the filter form sends blanks
   const status = pick("status");
@@ -231,7 +231,15 @@ const SCREENS: readonly Row<Screen>[] = [
     // An error on the id means it is spent: keeping it would refuse every later save of what is typed.
     command_id: (!form.errors.command_id && form.values.command_id) || ctx.id("order"),
   }), "associate"],
-  ["/edi/orders/:id", (ctx, shell, { id }) => { const order = getOrder(ctx, id!); return orderPage(shell, order, { environment: getPartner(ctx, order.partner_id).environment }); }, "associate"],
+  ["/edi/orders/:id", (ctx, shell, { id }) => {
+    const order = getOrder(ctx, id!);
+    return orderPage(shell, order, {
+      environment: getPartner(ctx, order.partner_id).environment,
+      close_command_id: ctx.id("cl"),
+      reopen_command_id: ctx.id("ro"),
+      supplier_close_command_id: ctx.id("sc"),
+    });
+  }, "associate"],
   ["/edi/orders/:id/edit", (ctx, shell, { id }, _url, form) => orderFormPage(shell, { order: getOrder(ctx, id!), partners: listPartners(ctx), form }), "associate"],
   ["/edi/outbound", (ctx, shell, _params, url) => outboundPage(shell, listOutbound(ctx, paging(url))), "associate"],
   ["/edi/outbound/:id", (ctx, shell, { id }, url) => {
@@ -251,9 +259,9 @@ const SCREENS: readonly Row<Screen>[] = [
   // The count form posts here, so a refused count is shown again from what was typed.
   ["/receiving", (ctx, shell, _params, url, form) => (form === NO_FORM
     ? openOrdersPage(shell, listOpenOrders(ctx, paging(url)))
-    : countPage(shell, { order: form.values.order_id ? getOpenOrder(ctx, form.values.order_id) : null, command_id: form.values.command_id || ctx.id("count"), form })), "associate"],
+    : countPage(shell, { order: form.values.order_id ? getOpenOrder(ctx, form.values.order_id) : null, command_id: form.values.command_id || ctx.id("count"), close_command_id: ctx.id("sc"), form })), "associate"],
   ["/receiving/new", (ctx, shell, _params, _url, form) => countPage(shell, { order: null, command_id: ctx.id("count"), form }), "associate"],
-  ["/receiving/:id", (ctx, shell, { id }, _url, form) => countPage(shell, { order: getOpenOrder(ctx, id!), command_id: ctx.id("count"), form }), "associate"],
+  ["/receiving/:id", (ctx, shell, { id }, _url, form) => countPage(shell, { order: getOpenOrder(ctx, id!), command_id: ctx.id("count"), close_command_id: ctx.id("sc"), form }), "associate"],
   ["/receiving/receipts", (ctx, shell, _params, url) => receiptsPage(shell, listReceipts(ctx, receiptFilter(url)), receiptFilter(url)), "associate"],
   ["/receiving/receipts/:id", (ctx, shell, { id }) => { const receipt = getReceipt(ctx, id!); return receiptPage(shell, receipt, stockImportedSince(ctx, receipt)); }, "associate"],
   ["/shop/orders", (ctx, shell, _params, url) => shopOrdersPage(shell, listShopOrders(ctx, shopFilter(url)), { all: url.searchParams.has("all") }), "associate"],

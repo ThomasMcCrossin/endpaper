@@ -42,17 +42,52 @@ describe("reconcile", () => {
     ));
   });
 
-  it("settles backordered, cancelled and substituted copies", () => {
+  it("flags a billed line with none counted once receiving has begun, and clears split deliveries once counted", () => {
+    const lines = [line(1, A, 2), line(2, B, 2)];
+    const singleShipment = [
+      fact("t1", "856", A, { shipped: 2 }), fact("t1", "856", B, { ordinal: 1, shipped: 2 }),
+      fact("t2", "810", A, { invoiced: 2 }), fact("t2", "810", B, { ordinal: 1, invoiced: 2 }),
+    ];
+    // Before any count, the shipping notice matches the bill.
+    expect(reconcile({ order, lines, facts: singleShipment })).toMatchObject({ status: "invoiced", exceptions: [] });
+    // Once A is counted, uncounted B must be flagged against the invoice rather than matching.
+    const missingB = reconcile({ order, lines, facts: singleShipment, received: counted([A, 2]) });
+    expect(missingB.status).toBe("invoiced");
+    expect(missingB.exceptions).toEqual([
+      expect.objectContaining({ code: "INVOICED_OVER_SHIPPED", transaction_id: "t2", isbn13: B }),
+    ]);
+    expect(missingB.exceptions[0]!.message).toMatch(/none have been counted/i);
+    expect(missingB.exceptions[0]!.message).toMatch(/do not pay/i);
+
+    // Split delivery: invoice 1 covers A and matches once A is counted; invoice 2 for B holds until B arrives.
+    const firstBox = [fact("t1", "856", A, { shipped: 2 }), fact("t2", "810", A, { invoiced: 2 })];
+    expect(reconcile({ order, lines, facts: firstBox, received: counted([A, 2]) })).toMatchObject({
+      status: "invoiced", exceptions: [],
+    });
+    const secondBilled = [...firstBox, fact("t3", "856", B, { shipped: 2 }), fact("t4", "810", B, { invoiced: 2 })];
+    const waitingForB = reconcile({ order, lines, facts: secondBilled, received: counted([A, 2]) });
+    expect(waitingForB.exceptions).toEqual([
+      expect.objectContaining({ code: "INVOICED_OVER_SHIPPED", transaction_id: "t4", isbn13: B }),
+    ]);
+    expect(reconcile({ order, lines, facts: secondBilled, received: counted([A, 2], [B, 2]) })).toMatchObject({
+      status: "complete", exceptions: [],
+    });
+  });
+
+  it("settles backordered and substituted copies, and waits for staff to close supplier-cancelled copies", () => {
     const lines = [line(1, A, 4)];
     const facts = [fact("t1", "855", A, { shipping: 1, backordered: 1, cancelled: 1, substituted: 1 })];
-    const at = (...counts: [string, number][]) => {
-      const result = reconcile({ order, lines, facts, received: counted(...counts) });
+    const at = (closed: [string, number][], ...counts: [string, number][]) => {
+      const result = reconcile({ order, lines, facts, received: counted(...counts), closed: counted(...closed) });
       return [codes(result), result.status];
     };
     // The replacement is another ISBN, so it is counted as a book that is not on the order.
-    expect(at([A, 1])).toEqual([["BACKORDERED", "CANCELLED", "SUBSTITUTED"], "acknowledged"]);
-    expect(at([A, 2])).toEqual([["CANCELLED", "SUBSTITUTED"], "acknowledged"]);
-    expect(at([A, 2], [C, 1])).toEqual([["CANCELLED", "SUBSTITUTED"], "complete"]);
+    expect(at([], [A, 1])).toEqual([["BACKORDERED", "CANCELLED", "SUBSTITUTED"], "acknowledged"]);
+    expect(at([], [A, 2])).toEqual([["CANCELLED", "SUBSTITUTED"], "acknowledged"]);
+    // Supplier-cancelled copies are never closed automatically.
+    expect(at([], [A, 2], [C, 1])).toEqual([["CANCELLED", "SUBSTITUTED"], "acknowledged"]);
+    // Once staff closes the cancelled copy, the order closes short and CANCELLED clears.
+    expect(at([[A, 1]], [A, 2], [C, 1])).toEqual([["SUBSTITUTED"], "closed"]);
   });
 
   it("flags an acknowledgement that answers for fewer copies than ordered", () => {
