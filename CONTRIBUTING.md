@@ -31,7 +31,7 @@ Never include real bookstore data, real customer PII, real supplier pricing tabl
 ## Pull requests
 
 - Keep changes scoped and explain the behavior being changed.
-- Add or update tests for protocol and business logic.
+- Give each new or changed rule one test, at the level where a user or another system would notice it break.
 - Run `npm run typecheck`, `npm test`, and `npm run check:oss` locally.
 - Update the relevant documentation when behavior changes.
 - For an EDI rule, name its public source in [`packages/edi/SOURCES.md`](./packages/edi/SOURCES.md) and describe it in your own words.
