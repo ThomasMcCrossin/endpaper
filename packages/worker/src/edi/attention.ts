@@ -61,7 +61,7 @@ function flagged(flag: string, receipt: string): { title: string; detail: string
   };
   return {
     title: `Check the tax on ${receipt}`,
-    detail: `${flag === "store_settings" ? "The till went by another province or GST/HST registration than your store has now." : "The till used other tax rates than this version of Endpaper."} Update that till by reopening it online, and have whoever does the books check the tax.`,
+    detail: `${flag === "store_settings" ? "The till went by another province or GST/HST registration (or QST number) than your store has now." : "The till used other tax rates than this version of Endpaper."} Update that till by reopening it online, and have whoever does the books check the tax.`,
   };
 }
 

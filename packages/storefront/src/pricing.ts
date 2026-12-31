@@ -108,7 +108,8 @@ export function storeDate(now: Date, timezone: string): string {
 
 /** The taxes this store does not charge. */
 export function notCollected(store: StoreProfile): TaxKind[] {
-  return store.gst_hst_registered === false ? ["GST", "HST"] : [];
+  if (store.gst_hst_registered !== false) return [];
+  return store.qst_registered === false ? ["GST", "HST", "QST"] : ["GST", "HST"];
 }
 
 export function computeTotals(input: {

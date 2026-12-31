@@ -436,6 +436,17 @@ describe("store setup", () => {
     expect(publish("none")).toEqual(["/admin/setup/publish"]);
   });
 
+  it("shows an unregistered Quebec store QST only once it has a QST number", () => {
+    const part = (kind: "GST" | "QST", rate_percent: string, collected_cents: number) => ({ kind, jurisdiction: "QC", rate_percent, collected_cents });
+    const item = { price_cents: 2000, components: [part("GST", "5", 100), part("QST", "9.975", 200)], tax_cents: 300 };
+    const shown = (provincial_tax_number: string | null) => setupPage(shell, setup({
+      tax: { gst_hst_registered: false, gst_hst_number: null, provincial_tax_number, confirmed_at: AT },
+      tax_preview: { province: "QC", date: "2026-12-21", book: { ...item, rebate_cents: 0 }, merchandise: item },
+    }), "tax", noForm).split("If your store is not registered for GST/HST")[1]!;
+    expect(shown(null)).not.toContain("QST 9.975%");
+    expect(shown("1000000000TQ0001")).toContain("QST 9.975%");
+  });
+
   it("sales tax is not done while registration is unanswered", () => {
     expect(setupPage(shell, setup(), "tax", noForm)).not.toMatch(/name="gst_hst_registered"[^>]* checked/);
     const tax = { gst_hst_number: null, provincial_tax_number: null, confirmed_at: AT };

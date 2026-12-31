@@ -17,6 +17,7 @@ import {
   assertApprovalRef,
   MAX_QUANTITY,
   MAX_UNIT_CENTS,
+  notCollectedOn,
   type CardResult,
   type SaleDocument,
   type SaleLine,
@@ -324,12 +325,11 @@ function resolveSaleTaxPlan(sale: SaleDocument): SaleTaxPlan {
 
   try {
     const dateRule = taxRuleFor(sale.store.province, sale.business_date);
-    // Match `books/journal.ts`: a sale counts as standard only when it agrees with the date's rule
-    // (leaving out GST/HST when unregistered). Any other subset (e.g. QC without QST) is treated as
-    // `mixed` in the journal so sale and refund reverse the exact same tax category.
-    const standardDateRule: TaxRule = sale.store.gst_hst_number === null
-      ? { ...dateRule, components: dateRule.components.filter((c) => c.kind !== "GST" && c.kind !== "HST") }
-      : dateRule;
+    // Match `books/journal.ts`: a sale counts as standard only when it agrees with the date's rule,
+    // leaving out what its store did not collect. Any other subset (e.g. a registered QC store without
+    // QST) is treated as `mixed` in the journal so sale and refund reverse the exact same tax category.
+    const skipped = notCollectedOn(sale);
+    const standardDateRule: TaxRule = { ...dateRule, components: dateRule.components.filter((c) => !skipped.includes(c.kind)) };
     if (matchesSaleRule(sale, standardDateRule)) {
       return {
         kind: "rule",

@@ -24,7 +24,7 @@ export function tillTotals(
   now: Date,
 ): CartTotals | null {
   if (!profile || clockProblem(now, catalogueAt)) return null;
-  return cartTotals(cart, profile.province, storeDate(now, profile.time_zone), profile.gst_hst_number);
+  return cartTotals(cart, profile.province, storeDate(now, profile.time_zone), profile.gst_hst_number, profile.qst_number);
 }
 
 function dateAndTime(instant: Date, timeZone: string | undefined): string {

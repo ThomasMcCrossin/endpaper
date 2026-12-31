@@ -3,7 +3,7 @@
 import type { Page, Stamp, StoreProfile, TaxSettings } from "@endpaper/admin";
 import { applyRateTenthsBp, computeLineTax, type Province, PROVINCES, TAX_RULES, type TaxClass, taxRuleFor } from "@endpaper/domain";
 import {
-  assertApprovalRef, buildSale, lineAmounts, MAX_QUANTITY, MAX_UNIT_CENTS, SALE_SCHEMA, settle, storeDate, type Cart, type SaleDocument, type StoredValueTender, type Tender,
+  assertApprovalRef, buildSale, lineAmounts, MAX_QUANTITY, MAX_UNIT_CENTS, notCollected, SALE_SCHEMA, settle, storeDate, type Cart, type SaleDocument, type StoredValueTender, type Tender,
 } from "@endpaper/pos/sale";
 import type { GiftCardSlipData } from "@endpaper/pos/stored-value";
 import { z } from "zod";
@@ -12,7 +12,7 @@ import { takeStock } from "../catalogue/items.ts";
 import { nowIso, type TenantContext } from "../context.ts";
 import { type PageRequest, pageLimit, readSetting } from "../db/store.ts";
 import { AppError, conflict } from "../errors.ts";
-import { gstRegistered } from "../setup/steps.ts";
+import { gstRegistered, notCollected as storeNotCollected } from "../setup/steps.ts";
 import { MAX_TITLE, resolveLine } from "./catalogue.ts";
 import { noteDrawerSale } from "./drawers.ts";
 import { applySaleStoredValue, issuedCardsForSale } from "./stored-value.ts";
@@ -240,10 +240,13 @@ function addsUpAtOwnRates(sale: SaleDocument): boolean {
 /** Whether the till went by settings the store does not have now, as when it has not refreshed its catalogue. */
 function offSettings(ctx: TenantContext, { store }: SaleDocument): boolean {
   const profile = readSetting<StoreProfile>(ctx.sql, "setup.profile");
-  const registered = gstRegistered(readSetting<TaxSettings>(ctx.sql, "setup.tax"));
+  const tax = readSetting<TaxSettings>(ctx.sql, "setup.tax");
+  const registered = gstRegistered(tax);
   return (!!profile && store.province !== profile.province)
     // A changed number alone charges the same tax, so only whether there is one is compared.
-    || (store.gst_hst_number === null ? registered !== false : registered === false);
+    || (store.gst_hst_number === null ? registered !== false : registered === false)
+    // Without a GST/HST number, whether there is one for QST decides that tax too.
+    || (store.gst_hst_number === null && notCollected(store).includes("QST") !== storeNotCollected(store.province, tax).includes("QST"));
 }
 
 export function recordSale(

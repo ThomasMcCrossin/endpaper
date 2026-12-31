@@ -32,7 +32,7 @@ A Quebec store may add `"qst_number"` to `store`. Receipts print it under the GS
 
 Receipts start in French when `province` is `QC` and in English otherwise. The cashier can pick the other language; the pick lasts until the page is reloaded.
 
-A store not registered for GST/HST sends `"gst_hst_number": null`. The till then charges no GST or HST and leaves the registration line off receipts. A missing or empty number is refused.
+A store not registered for GST/HST sends `"gst_hst_number": null`. The till then charges no GST or HST and leaves the registration line off receipts. In Quebec it charges no QST either, unless `qst_number` is sent. A missing or empty number is refused.
 
 `tax_class` is `book`, `standard`, `zero` or `exempt`. SKUs must be unique. A SKU made only of digits must not be 10, 12, 13, 15 or 18 long, or 11, 14, 16, 17 or more than 18, because those read as barcodes or partial barcodes.
 
