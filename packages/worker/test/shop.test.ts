@@ -1,7 +1,7 @@
 import type { CatalogueRecord } from "@endpaper/migration";
 import type { OrderSubmission } from "@endpaper/storefront";
 import { describe, expect, it } from "vitest";
-import { getItem, putItem, putStock, toRecord } from "../src/catalogue/items.ts";
+import { getItem, putItem, putStock, setTaxClass, toRecord } from "../src/catalogue/items.ts";
 import { writeSetting } from "../src/db/store.ts";
 import { closeShopOrder, listShopOrders, orderPort } from "../src/shop/orders.ts";
 import { storefrontSource } from "../src/shop/source.ts";
@@ -84,6 +84,20 @@ describe("online orders", () => {
     const { id } = orders()[0]!;
     closeShopOrder(ctx, id, "collected");
     expect(() => closeShopOrder(ctx, id, "cancelled")).toThrow(expect.objectContaining({ status: 409 }));
+  });
+
+  it("records a cancelled order as cancelled, not collected", async () => {
+    const { ctx, post, fill, orders } = shop();
+    const { cookie, fields } = await fill(1);
+    await post("/checkout", fields, cookie);
+    closeShopOrder(ctx, orders()[0]!.id, "cancelled");
+    expect(orders()[0]!.status).toBe("cancelled");
+  });
+
+  it.each(["book", "standard", "zero"])("settling an item's tax class as %s saves that class", (tax_class) => {
+    const { ctx } = shop();
+    setTaxClass(ctx, { key: REVIEW, tax_class });
+    expect(getItem(ctx.sql, REVIEW)!.tax_class).toBe(tax_class);
   });
 
   it("shows the new total and does not order when the price changes before submit", async () => {
