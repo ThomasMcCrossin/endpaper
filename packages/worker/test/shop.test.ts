@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import { addStock, getItem, putItem, putStock, returnStock, setTaxClass, takeStock, toRecord } from "../src/catalogue/items.ts";
 import { buildBackup, restoreBackup } from "../src/backup.ts";
 import { migrate } from "../src/db/migrations.ts";
-import { writeSetting } from "../src/db/store.ts";
+import { readSetting, writeSetting } from "../src/db/store.ts";
 import { closeShopOrder, getShopOrder, listShopOrders, markShopOrderReady, orderPort, shopOrderAttention } from "../src/shop/orders.ts";
 import { storefrontSource } from "../src/shop/source.ts";
 import { handleTenant } from "../src/tenant/router.ts";
@@ -203,6 +203,16 @@ describe("online orders", () => {
     expect(form).not.toContain("HST");
     await post("/checkout", fields, cookie);
     expect(orders()).toMatchObject([{ tax_cents: 0, total_cents: 4000 }]);
+  });
+
+  it("charges no QST in a Quebec store registered for neither tax", async () => {
+    const { ctx, post, fill, orders } = shop();
+    writeSetting(ctx, "setup.profile", { ...readSetting<object>(ctx.sql, "setup.profile"), province: "QC" });
+    tax(ctx, false, null);
+    putItem(ctx.sql, SHELF, { ...toRecord(getItem(ctx.sql, SHELF)!), tax_class: "standard" });
+    const { cookie, fields } = await fill(1);
+    await post("/checkout", fields, cookie);
+    expect(orders()).toMatchObject([{ tax_cents: 0, total_cents: 2000 }]);
   });
 
   it("closes the shop while the tax question is unanswered", async () => {

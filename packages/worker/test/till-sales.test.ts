@@ -215,6 +215,23 @@ describe("till sales", () => {
     expect(flags(ctx)).toEqual([null]);
   });
 
+  it("charges QST in a Quebec store with no GST number only while it has a QST number", () => {
+    const ctx = store("QC");
+    const qst = (provincial_tax_number: string | null) => writeSetting(ctx, "setup.tax", {
+      gst_hst_registered: false, gst_hst_number: null, provincial_tax_number, confirmed_at: "2026-12-01T00:00:00.000Z",
+    });
+    qst(null);
+    const neither = ring(ctx);
+    qst("1000000000TQ0001");
+    const only = ring(ctx);
+    // 9.975% of the $10.01 tote. Books bear no QST.
+    expect([neither.totals.tax_cents, only.totals.tax_cents]).toEqual([0, 100]);
+    expect(post(ctx, only).status).toBe(201);
+    // Rung up before the till heard of the number.
+    expect(post(ctx, neither).status).toBe(201);
+    expect(flags(ctx).sort()).toEqual([null, "store_settings"].sort());
+  });
+
   it("records and flags a sale that adds up only at old rates", () => {
     const ctx = store("NS");
     expect(post(ctx, atOldRates(ring(ctx))).status).toBe(201);

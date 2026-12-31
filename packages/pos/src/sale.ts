@@ -7,6 +7,7 @@ import {
   type CartTax,
   type Province,
   type TaxClass,
+  type TaxKind,
   type TaxComponentAmount,
 } from "@endpaper/domain";
 
@@ -20,7 +21,7 @@ export interface StoreProfile {
   address: string[];
   /** Null when the store is not registered for GST/HST. */
   gst_hst_number: string | null;
-  /** Quebec stores only: printed on receipts beside the GST/HST number. */
+  /** Quebec stores only: printed on receipts beside the GST/HST number. Without either number, no QST is charged. */
   qst_number?: string;
   province: Province;
   /** IANA zone, such as America/Vancouver. */
@@ -268,18 +269,37 @@ export interface CartTotals {
   total_cents: number;
 }
 
-/** `gst_hst_number` is the store's: null means it does not collect GST/HST. */
+/**
+ * What a store that is not registered for GST/HST does not charge. In Quebec one registration goes with the
+ * other, so without a number for QST either, it charges no QST.
+ */
+export function notCollected(store: Pick<StoreProfile, "gst_hst_number" | "qst_number" | "province">): TaxKind[] {
+  if (store.gst_hst_number !== null) return [];
+  return store.province === "QC" && !store.qst_number ? ["GST", "HST", "QST"] : ["GST", "HST"];
+}
+
+/**
+ * What `sale`'s own store did not collect, for working its tax out again. A till from before QST followed
+ * registration charged it, and the books and refunds say what was charged.
+ */
+export function notCollectedOn(sale: { store: StoreProfile; totals: { tax_components: readonly { kind: TaxKind }[] } }): TaxKind[] {
+  const charged = sale.totals.tax_components.some((c) => c.kind === "QST");
+  return notCollected(sale.store).filter((kind) => kind !== "QST" || !charged);
+}
+
+/** The numbers are the store's: a null `gst_hst_number` means it does not collect GST/HST. */
 export function cartTotals(
   cart: Cart,
   province: Province,
   date: string,
   gst_hst_number?: string | null,
+  qst_number?: string,
 ): CartTotals {
   const lines = cart.lines.map(lineAmounts);
   const tax = computeCartTax({
     destination: { province },
     date,
-    ...(gst_hst_number === null && { not_collected: ["GST", "HST"] as const }),
+    ...(gst_hst_number === null && { not_collected: notCollected({ gst_hst_number, province, ...(qst_number ? { qst_number } : {}) }) }),
     lines: cart.lines.map((line, i) => ({
       id: line.id,
       amount_cents: lines[i]!.net_cents,
@@ -505,7 +525,7 @@ export function buildSale(
     return { ok: false, error: { kind: "stored_value_cannot_buy_gift_card" } };
   }
   const date = storeDate(context.sold_at, context.store.time_zone);
-  const totals = cartTotals(cart, context.store.province, date, context.store.gst_hst_number);
+  const totals = cartTotals(cart, context.store.province, date, context.store.gst_hst_number, context.store.qst_number);
   const paid = settle(totals.total_cents, allTenders);
   if (paid.card_cents > totals.total_cents) {
     return {

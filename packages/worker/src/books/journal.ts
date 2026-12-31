@@ -5,7 +5,7 @@ import {
 } from "@endpaper/contracts";
 import { computeCartTax, type Province, type TaxClass, type TaxComponentAmount, taxRuleFor } from "@endpaper/domain";
 import type { RefundDocument } from "@endpaper/pos/refund";
-import type { SaleDocument } from "@endpaper/pos/sale";
+import { notCollectedOn, type SaleDocument } from "@endpaper/pos/sale";
 import type { TenantContext } from "../context.ts";
 import { type DrawerJournal, drawerDay } from "../pos/drawers.ts";
 import { storedValueDay, type StoredValueJournalDay } from "../pos/stored-value.ts";
@@ -13,7 +13,6 @@ import { readSetting } from "../db/store.ts";
 import { invalid } from "../edi/partners.ts";
 import { conflict } from "../errors.ts";
 import { localInstant, nextDate } from "../local-time.ts";
-import { NOT_REGISTERED } from "../setup/steps.ts";
 import { localDate } from "../setup/tax-preview.ts";
 
 export interface Journal {
@@ -82,7 +81,7 @@ function saleTax(sale: SaleDocument): Component[] {
   const again = computeCartTax({
     destination: { province: sale.store.province },
     date: sale.business_date,
-    ...(sale.store.gst_hst_number === null && { not_collected: NOT_REGISTERED }),
+    not_collected: notCollectedOn(sale),
     lines: sale.lines.map((line) => ({ id: line.line_id, amount_cents: line.net_cents, tax_class: line.tax_class })),
   });
   const split: Component[] = again.lines.flatMap((line) =>

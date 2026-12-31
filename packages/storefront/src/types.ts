@@ -42,6 +42,8 @@ export interface StoreProfile {
   features: { gift_cards: boolean; events: boolean; shipping: boolean };
   /** false: the store is not registered for GST/HST and charges neither. Missing means registered. */
   gst_hst_registered?: boolean;
+  /** false: a Quebec store registered for neither GST nor QST, which charges no QST either. */
+  qst_registered?: boolean;
   gift_card_denominations_cents: readonly number[];
   shipping_rate_cents: number;
 }

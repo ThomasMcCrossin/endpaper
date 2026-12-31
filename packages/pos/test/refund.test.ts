@@ -362,6 +362,24 @@ describe("own-rates and partial-registration tax variations", () => {
     expect(calc.computed.tax_breakdown).toMatchObject([{ kind: "GST", tax_class: "mixed", rule: "QC@5%", collected_cents: 150 }]);
   });
 
+  it("refunds no tax on a tote from a Quebec store registered for neither tax, and the QST an older till charged", () => {
+    const neither = storeFor({ province: "QC", time_zone: "America/Toronto", gst_hst_number: null });
+    delete neither.qst_number;
+    const tote = () => sale.addCashTender(sale.addItem(sale.emptyCart(), item(1000, "standard"), 1), 2000);
+    const now = buildSaleDoc(tote(), { store: neither });
+    // As a till from before QST followed registration wrote it: the QST charged, with no number for it.
+    const older = buildSaleDoc(tote(), { store: { ...neither, qst_number: "1000000000TQ0001" } });
+    delete older.store.qst_number;
+
+    const tax = (sold: sale.SaleDocument) => {
+      const calc = refund.computeRefund(sold, [], [{ line_id: "L1", quantity: 1, restock_quantity: 1 }]);
+      if (!calc.ok) throw new Error("refund refused");
+      return [calc.computed.total_cents, calc.computed.tax_breakdown.map((c) => [c.kind, c.tax_class, c.collected_cents])];
+    };
+    expect(tax(now)).toEqual([1000, []]);
+    expect(tax(older)).toEqual([1100, [["QST", "standard", 100]]]);
+  });
+
   it("refunds only PST for an unregistered GST/HST store in BC", () => {
     const bcStore = storeFor({ province: "BC", time_zone: "America/Vancouver", gst_hst_number: null });
     let cart = sale.emptyCart();
@@ -425,7 +443,7 @@ it("conserves quantities, net, tax, totals, and every tax component across 78 ra
         }
       }
 
-      const totals = sale.cartTotals(cart, province, soldDate, store.gst_hst_number);
+      const totals = sale.cartTotals(cart, province, soldDate, store.gst_hst_number, store.qst_number);
       const total = totals.total_cents;
       const mode = pick(tenderModes);
       if (total === 0) {

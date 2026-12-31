@@ -2,6 +2,7 @@ import {
   matchesFiledJournal, parseJournalFiledWebhook, type PostingBatch, verifyPostingBatch, WEBHOOK_SIGNATURE_HEADER,
 } from "@endpaper/contracts";
 import type { Province } from "@endpaper/domain";
+import { REFUND_REQUEST_SCHEMA } from "@endpaper/pos/refund";
 import * as sale from "@endpaper/pos/sale";
 import { describe, expect, it } from "vitest";
 import { fileJournal, journalDay, journalResponse, listRevisions, readFiled } from "../src/books/filing.ts";
@@ -9,6 +10,7 @@ import { buildJournal } from "../src/books/journal.ts";
 import { saveWebhook, sendNotice, webhookUrl } from "../src/books/notice.ts";
 import { writeSetting } from "../src/db/store.ts";
 import { attention } from "../src/edi/attention.ts";
+import { recordRefund } from "../src/pos/refunds.ts";
 import { recordSale } from "../src/pos/sales.ts";
 import { closeShopOrder } from "../src/shop/orders.ts";
 import { createVault, readCredential } from "../src/vault.ts";
@@ -34,7 +36,9 @@ async function store(options: Parameters<typeof testTenant>[0] = {}): Promise<Te
 
 let serial = 0;
 /** A book at $20.00 and a tote at $10.01, rung up by the till's own code. */
-function ring(province: Province, tender: (cart: sale.Cart) => sale.Cart): sale.SaleDocument {
+function ring(
+  province: Province, tender: (cart: sale.Cart) => sale.Cart, numbers: Partial<sale.StoreProfile> = {},
+): sale.SaleDocument {
   const typed = { sku: null, barcode: null, title: "Typed by a cashier" };
   const book = sale.addItem(sale.emptyCart(), { ...typed, isbn: "9780000000019", unit_cents: 2000, tax_class: "book" });
   const both = sale.addItem(book, { ...typed, isbn: null, unit_cents: 1001, tax_class: "standard" });
@@ -45,7 +49,7 @@ function ring(province: Province, tender: (cart: sale.Cart) => sale.Cart): sale.
     ),
     store: {
       name: "Northern Leaf Books", address: [], gst_hst_number: "123456782RT0001", province,
-      time_zone: "America/Vancouver",
+      time_zone: "America/Vancouver", ...numbers,
     },
   });
   if (!built.ok) throw new Error(built.error.kind);
@@ -129,6 +133,34 @@ describe("daily journal", () => {
     const { batch } = await buildJournal(ctx, DATE, true);
     expect(rows(batch)).toContain("tax_component credit 4.50 mixed HST NS mixed 30.01 4.50 2.00 2.50");
     expect(batch.totals).toMatchObject({ debits: "34.51", balanced: true });
+  });
+
+  it("keeps QST that an older till charged in a store registered for neither tax", async () => {
+    const ctx = await store();
+    const sold = ring("QC", (c) => sale.addCashTender(c, 4000), { gst_hst_number: null, qst_number: "1000000000TQ0001" });
+    delete sold.store.qst_number; // an older till charged it with no number
+    record(ctx, sold);
+    const { batch } = await buildJournal(ctx, DATE, true);
+    expect(rows(batch).filter((row) => row.startsWith("tax_component"))).toEqual([
+      "tax_component credit 1.00 standard QST QC standard 10.01 1.00 0.00 1.00",
+    ]);
+    expect(batch.totals.balanced).toBe(true);
+
+    // Returning the tote gives that QST back, in the class the sale was journalled in.
+    ctx.at("2026-12-21T20:00:00.000Z");
+    const request = {
+      schema: REFUND_REQUEST_SCHEMA, refund_id: "ref-qst", sale_id: sold.sale_id, receipt_number: sold.receipt_number,
+      lines: [{ line_id: "L2", quantity: 1, restock_quantity: 1 }], tenders: [{ kind: "cash", amount_cents: 1100 }],
+      reason: "Changed mind", register_id: "TEST",
+    };
+    recordRefund(ctx, request.refund_id, new TextEncoder().encode(JSON.stringify(request)));
+    ctx.at(NOW);
+    const after = await buildJournal(ctx, DATE, true);
+    expect(rows(after.batch).filter((row) => row.startsWith("tax_component"))).toEqual([
+      "tax_component credit 1.00 standard QST QC standard 10.01 1.00 0.00 1.00",
+      "tax_component debit 1.00 standard QST QC standard -10.01 -1.00 0.00 -1.00",
+    ]);
+    expect(after.batch.totals.balanced).toBe(true);
   });
 
   it("refuses a day that has not happened or is before the export starts", async () => {

@@ -9,7 +9,7 @@ import type { TenantContext } from "../context.ts";
 import { readSetting } from "../db/store.ts";
 import { AppError } from "../errors.ts";
 import { page } from "../http.ts";
-import { gstRegistered } from "../setup/steps.ts";
+import { gstRegistered, notCollected } from "../setup/steps.ts";
 
 const DEFAULT_ACCENT = "#1f4e5f";
 const MAX_TITLES = 100;
@@ -50,7 +50,8 @@ export const listedItem = (ctx: TenantContext, isbn13: string): CatalogueItem | 
 function profile(ctx: TenantContext, origin: string): StoreProfile {
   const setup = readSetting<Setup>(ctx.sql, "setup.profile");
   if (!setup) throw new AppError(409, "store_not_set_up", "Save the store profile before opening the online store.");
-  const registered = gstRegistered(readSetting<TaxSettings>(ctx.sql, "setup.tax"));
+  const tax = readSetting<TaxSettings>(ctx.sql, "setup.tax");
+  const registered = gstRegistered(tax);
   if (registered === null) {
     throw new AppError(409, "tax_not_set", "Our online store is closed for now. Please visit us in person. / Notre boutique en ligne est fermée pour le moment. Venez nous voir en magasin.");
   }
@@ -72,6 +73,7 @@ function profile(ctx: TenantContext, origin: string): StoreProfile {
     brand: { accent: brand?.accent ?? DEFAULT_ACCENT },
     features: { gift_cards: false, events: false, shipping: false },
     gst_hst_registered: registered,
+    ...(notCollected(setup.province, tax).includes("QST") ? { qst_registered: false } : {}),
     gift_card_denominations_cents: [],
     shipping_rate_cents: 0,
   };

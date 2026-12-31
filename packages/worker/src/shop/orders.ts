@@ -10,7 +10,7 @@ import { type TenantContext, nowIso } from "../context.ts";
 import { cursorId, type PageRequest, pageLimit, readSetting, takeNumbers, toPage } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { queueOrderPlacedEmails, queueReadyForPickupEmail } from "../notifications/order-emails.ts";
-import { gstRegistered, NOT_REGISTERED } from "../setup/steps.ts";
+import { gstRegistered, notCollected } from "../setup/steps.ts";
 import { listedItem } from "./source.ts";
 
 type BookLine = Extract<OrderSubmission["lines"][number], { kind: "book" }>;
@@ -82,10 +82,10 @@ function checkAndPlanHolds(
 
   const store = readSetting<StoreProfile>(ctx.sql, "setup.profile");
   if (!store) throw new AppError(409, "store_not_set_up", "Save the store profile before taking online orders.");
-  const registered = gstRegistered(readSetting<TaxSettings>(ctx.sql, "setup.tax"));
-  if (registered === null) return { ok: false, reason: "other" };
+  const settings = readSetting<TaxSettings>(ctx.sql, "setup.tax");
+  if (gstRegistered(settings) === null) return { ok: false, reason: "other" };
   const tax = computeCartTax({
-    ...(!registered && { not_collected: NOT_REGISTERED }),
+    not_collected: notCollected(store.province, settings),
     destination: { country: "CA", province: store.province as Province },
     date: order.tax.date,
     lines: lines.map((line) => ({ id: line.isbn13, amount_cents: line.amount_cents, tax_class: line.tax_class })),
