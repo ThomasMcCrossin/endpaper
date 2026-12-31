@@ -260,7 +260,7 @@ export function bookPage(page: Page, title: Title, categories: readonly Category
     body: html`${crumbs.nav}
 <article class="product">${cover(page, title, true)}
 <div class="details stack">
-<div class="flow"><h1 lang="${title.language}">${title.title}</h1>${title.subtitle ? html`<p>${title.subtitle}</p>` : null}<p>${t.by(byline)}</p></div>
+<div class="flow"><h1 lang="${title.language}">${title.title}</h1>${title.subtitle ? html`<p class="subtitle">${title.subtitle}</p>` : null}<p>${t.by(byline)}</p></div>
 <div class="flow">${price(page, title)}<p>${availability(page, title, true)}</p>
 ${sellable ? html`<form method="post" action="${page.href("/cart")}">
 <input type="hidden" name="action" value="add"><input type="hidden" name="item" value="${title.isbn13}">

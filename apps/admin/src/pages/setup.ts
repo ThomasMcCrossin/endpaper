@@ -49,13 +49,13 @@ function unregistered(item: TaxExample): TaxExample {
 /** Both cases are shown, so whichever is chosen below, the owner confirms what will be charged. */
 function taxTable(preview: TaxPreview): SafeHtml {
   const { book, merchandise } = preview;
-  return html`<h3>What customers in ${preview.province} will pay</h3>
-<h4>If your store is registered for GST/HST</h4>
+  return html`<h2>What customers in ${preview.province} will pay</h2>
+<h3>If your store is registered for GST/HST</h3>
 ${exampleTable("Tax examples for a registered store", book, merchandise)}
 <p>${book.rebate_cents > 0
     ? `Printed books get a rebate: ${money(book.rebate_cents)} of the provincial part on this ${money(book.price_cents)} book is taken off at the till, so the customer does not pay it.`
     : "There is no book rebate to take off here. Books are charged only the taxes listed above."}</p>
-<h4>If your store is not registered for GST/HST</h4>
+<h3>If your store is not registered for GST/HST</h3>
 ${exampleTable("Tax examples for a store that is not registered", unregistered(book), unregistered(merchandise))}
 <p class="muted">Rates as of ${preview.date}. Ask your accountant if anything looks wrong.</p>`;
 }
