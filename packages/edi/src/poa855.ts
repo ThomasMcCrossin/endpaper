@@ -406,8 +406,8 @@ export function summarize855(poa: Edi855, transactionFindings: X12Finding[] = []
   const substituted = (l: Edi855Line) => l.acks.filter((a) => a.effect !== "cancelled"
     && ((a.cbisac && SUBSTITUTION_CODES.includes(a.code)) || otherBooks(l, a).length > 0));
 
-  // PO1 repeats the original order; CTP carries the current list price and discount (spec: "The CTP
-  // segment will specify current price and discount"), so the current net is list × multiplier.
+  // PO1 repeats the original order; CTP carries the list price and discount that apply now, so the
+  // current net is list × multiplier.
   const pricing = (l: Edi855Line) => {
     // A CTP that was sent must be complete and exact: SLP with a price and/or DIS with a multiplier,
     // nothing half-sent. Otherwise the current price is unreadable and never falls back to PO1's.
