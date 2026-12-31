@@ -272,7 +272,9 @@ export const noteMayHaveReached = (ctx: TenantContext, id: string): void => writ
 const settleDoubt = (ctx: TenantContext, id: string): void => deleteSetting(ctx.sql, doubtKey(id));
 
 function requireActive(partner: Partner): void {
-  if (partner.status !== "active") throw conflict("partner_not_active", `${partner.name} is not active. Activate the partner, then send.`);
+  if (partner.status === "active") return;
+  const what = partner.status === "paused" ? "is paused. Resume this supplier" : "is not switched on yet. Switch this supplier on";
+  throw conflict("partner_not_active", `${partner.name} ${what} under Suppliers, then send.`);
 }
 
 function requireStatus(row: NamedRow, allowed: OutboundStatus[], action: string): void {

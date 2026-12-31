@@ -35,13 +35,14 @@ describe("from setup to a matched invoice", () => {
     expect((await app.fetch(`${store.origin}/search`)).status).toBe(200);
   });
 
-  it("activates the supplier, sends an order, matches the replies and sends receipts for them", async () => {
-    supplier = ok(await store.get("/edi/partners")).items[0].id;
+  it("sends an order to the active practice supplier, matches the replies and sends receipts for them", async () => {
+    const partner = ok(await store.get("/edi/partners")).items[0];
+    expect(partner.status).toBe("active");
+    supplier = partner.id;
     const settings = `/admin/edi/partners/${supplier}`;
     await browser.visit(settings);
     await browser.submit(settings, { "transport.kind": "virtual",
       documents: ["850", "855", "856", "810", "997"], auto_997: true });
-    await browser.submit(`${settings}/activate`);
 
     const form = "/admin/edi/orders/new";
     await browser.visit(form);

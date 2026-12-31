@@ -13,8 +13,8 @@ import { getSendHold, placeSendHold, releaseRestoreHold, releaseSendHold } from 
 import { applyHeld, dismissFile, dismissTransaction, pollPartner, reprocessFile, waiveObligation } from "../edi/inbound.ts";
 import { type PreparedForm, prepareOrderForm, previewOrder } from "../edi/order-entry.ts";
 import { createOrderOnce, deleteOrder, reopenRejected, updateOrder } from "../edi/orders.ts";
-import { cancelOutbound, flushOutbound, freezeOrders, markDelivered, queueAck, releaseOutbound, resolveUnknown, retryOutbound } from "../edi/outbound.ts";
-import { activatePartner, confirmSan, createPartner, pausePartner, updatePartner } from "../edi/partners.ts";
+import { cancelOutbound, flushOutbound, freezeOrders, getOutbound, markDelivered, queueAck, releaseOutbound, resolveUnknown, retryOutbound } from "../edi/outbound.ts";
+import { activatePartner, confirmSan, createPartner, getPartner, pausePartner, updatePartner } from "../edi/partners.ts";
 import { receiveCount, voidReceipt } from "../receiving.ts";
 import { publish, saveStep, unpublish } from "../setup/steps.ts";
 import { closeShopOrder } from "../shop/orders.ts";
@@ -236,7 +236,15 @@ export const ACTIONS: readonly Action[] = [
   {
     path: "/edi/outbound/:id/release", access: "manager", run: async (ctx, { id }) => {
       const released = await releaseOutbound(ctx, id!);
-      const notice = released.status === "manual" ? "Download the file, upload it to the supplier, then mark it delivered." : await sendNow(ctx);
+      let notice = released.status === "manual" ? "Download the file, upload it to the supplier, then mark it delivered." : await sendNow(ctx);
+      if (released.status !== "manual" && !getSendHold(ctx)) {
+        const partner = getPartner(ctx, released.partner_id);
+        if (partner.transport.kind === "virtual" && getOutbound(ctx, id!).status === "sent") {
+          const polled = await pollPartner(ctx, partner.id);
+          if (!getSendHold(ctx)) await flushOutbound(ctx);
+          if (polled.fetched > 0) notice += ` Collected ${plural(polled.fetched, "reply", "replies")} from ${partner.name}.`;
+        }
+      }
       return done(released, `/admin/edi/outbound/${id}`, notice);
     },
   },

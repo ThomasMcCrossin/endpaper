@@ -160,10 +160,17 @@ const SCREENS: readonly Row<Screen>[] = [
     // An error on the id means it is spent: keeping it would refuse every later save of what is typed.
     command_id: (!form.errors.command_id && form.values.command_id) || ctx.id("order"),
   }), "associate"],
-  ["/edi/orders/:id", (ctx, shell, { id }) => orderPage(shell, getOrder(ctx, id!)), "associate"],
+  ["/edi/orders/:id", (ctx, shell, { id }) => { const order = getOrder(ctx, id!); return orderPage(shell, order, { environment: getPartner(ctx, order.partner_id).environment }); }, "associate"],
   ["/edi/orders/:id/edit", (ctx, shell, { id }, _url, form) => orderFormPage(shell, { order: getOrder(ctx, id!), partners: listPartners(ctx), form }), "associate"],
   ["/edi/outbound", (ctx, shell, _params, url) => outboundPage(shell, listOutbound(ctx, paging(url))), "associate"],
-  ["/edi/outbound/:id", (ctx, shell, { id }, url) => { const row = getOutbound(ctx, id!); return outboundDetailPage(shell, row, heldBack(ctx, row.file_id) ? null : inspect(ctx, row.file_id, url)); }, "associate"],
+  ["/edi/outbound/:id", (ctx, shell, { id }, url) => {
+    const row = getOutbound(ctx, id!);
+    const partner = getPartner(ctx, row.partner_id);
+    const orders = row.kind === "850"
+      ? ctx.sql.all<{ id: string; po_number: string }>("SELECT id, po_number FROM orders WHERE outbound_id = ? ORDER BY po_number", row.id)
+      : [];
+    return outboundDetailPage(shell, row, heldBack(ctx, row.file_id) ? null : inspect(ctx, row.file_id, url), { partner_status: partner.status, orders });
+  }, "associate"],
   ["/edi/inbound", (ctx, shell, _params, url) => inboundPage(shell, listFiles(ctx, { direction: "inbound", ...paging(url) })), "associate"],
   ["/edi/files/:id", (ctx, shell, { id }, url) => filePage(shell, getFile(ctx, id!), heldBack(ctx, id!) ? null : inspect(ctx, id!, url)), "associate"],
   ["/edi/files/:id/raw", (ctx, _shell, { id }) => rawFile(ctx, id!), "associate"],
@@ -302,8 +309,19 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
     const file = (await allowed(ctx, "manager", () => readForm(request, MAX_UPLOAD_BYTES))).get("file");
     if (file === null || typeof file === "string" || !file.size) return redirect("/admin/edi/inbound", "error", "Choose a file to upload.");
     const result = await receive(ctx, new Uint8Array(await file.arrayBuffer()), file.name);
-    return redirect(`/admin/edi/files/${result.file_id}`, result.status === "held" ? "error" : "ok",
-      result.duplicate ? "This exact file was already here, so nothing changed." : result.status === "held" ? "The file is stored but was not processed. See why below." : "The file is processed.");
+    if (result.duplicate) return redirect(`/admin/edi/files/${result.file_id}`, "ok", "This exact file was already here, so nothing changed.");
+    if (result.status === "held") return redirect(`/admin/edi/files/${result.file_id}`, "error", "The file is stored but was not processed. See why below.");
+    if (result.status === "processed") {
+      const heldDocs = getFile(ctx, result.file_id).transactions.filter((t) => t.status === "held").length;
+      if (heldDocs > 0) {
+        return redirect(
+          `/admin/edi/files/${result.file_id}`,
+          "error",
+          `The file was read, but ${heldDocs === 1 ? "1 document is held and needs" : `${heldDocs} documents are held and need`} review below.`,
+        );
+      }
+    }
+    return redirect(`/admin/edi/files/${result.file_id}`, "ok", "The file is processed.");
   }
   if (path === "/backups/restore") {
     const form = await allowed(ctx, "owner", () => readForm(request, MAX_RESTORE_FORM_BYTES)), file = form.get("file"), confirm = form.get("confirm");
