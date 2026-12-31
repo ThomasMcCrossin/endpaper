@@ -21,10 +21,11 @@ Then create a store with the operator API, as below, using `localhost` as its ho
 
 ## Deploy
 
-The first deploy creates the Worker, and must bring both secrets with it in a file. `.env.deploy` is ignored by git.
+The first deploy creates the Worker, and must bring both secrets with it in a file. `.env.deploy` is ignored by git. Create the private R2 bucket for automatic daily backups once before deploying:
 
 ```bash
 cd packages/worker
+npx cf r2 buckets create --name endpaper-backups
 (umask 077; cat > .env.deploy <<EOF
 PLATFORM_ADMIN_TOKEN=$(openssl rand -hex 32)
 CREDENTIAL_KEY=$(openssl rand -base64 32)
@@ -46,6 +47,7 @@ npx cf workers secrets update PLATFORM_ADMIN_TOKEN --worker endpaper --type secr
 | `CREDENTIAL_KEY` | to store passwords and API keys | 32 random bytes in base64. Seals each store's credentials with a key of its own. Keep a copy: without it the stored credentials cannot be read. A value in any other shape is logged and treated as missing. |
 | `PLATFORM_HOSTNAME` | recommended | Serves `/platform/*` on this hostname only. |
 | `SAAS_ZONE_ID`, `SAAS_API_TOKEN` | for stores with their own domains | Registers hostnames through Cloudflare for SaaS. Without them, route each hostname to the Worker yourself. |
+| `BACKUPS` (R2 bucket) | recommended | Bound in `cloudflare.config.ts` to `endpaper-backups`. Keeps automatic daily copies of each active store. |
 
 Set the optional ones as secrets with `cf workers secrets update`, after the first deploy.
 
@@ -120,17 +122,34 @@ curl "https://books.example.com/api/admin/backup/restore?confirm=Northern%20Leaf
 - Current sign-in keys, control numbers, used PO numbers, the last online order number, the last refund, cash drawer and stored-value numbers (`GC-N`, `SC-N`, ledger sequence) and, for this store's own backup, [filed journals](#books) are kept. Note that restoring an older backup replaces sales and refunds recorded after that backup was taken, so copies refunded after the backup become refundable again unless re-checked; the refund counter still moves forward so no `R-N` number is repeated. Restoring an older backup never silently brings spent stored value back: any gift card or store credit whose balance went up or whose replaced card became active again is flagged (`restore_flagged`; store credit is matched by customer), blocked from spending (`409 restore_review_required`), and reported in `stored_value_warning` until a manager resolves each account and the owner acknowledges the warning. Restoring open stored-value balances onto another store also records a plain warning to check recent sales. An order sent since the backup comes back as sent, without its file. Where that is not certain, it comes back as a draft that will not go out until you have asked the supplier and given it a new PO number. So are stored passwords and API keys, except where the backup changes the server or service they are for; enter those again. People found only in the backup come back deactivated, so an old backup never restores access that was taken away.
 - In a new store, enter supplier passwords and API keys again and issue new staff keys.
 
-To keep copies automatically, subclass the store object and say where they go. A store in use is copied about once a day, and an idle one not at all. Without this, no copies are kept.
+### Automatic daily backups (Cloudflare R2)
+
+`cloudflare.config.ts` binds a private R2 bucket named `endpaper-backups` as `BACKUPS`, so a store set up with this guide gets automatic daily copies without writing any code:
+
+1. Enable R2 in your Cloudflare account and create the bucket once: `npx cf r2 buckets create --name endpaper-backups`. Leave public access off.
+2. If you choose a different bucket name, update `BACKUPS: bindings.r2({ name: "…" })` in `packages/worker/cloudflare.config.ts`.
+3. Deploy (`npm run deploy`), then open **Backups** in the admin to confirm that copies go to Cloudflare R2.
+
+- **Schedule and retention:** a store in use is copied about once a day, and an idle one not at all. Every daily copy is kept for 30 days, then one copy per calendar month (UTC) for up to a year. The newest good copy is never deleted, and a failed upload never deletes anything. A copy that fails is tried again an hour later; a store too large for one file is tried again only after it changes, at most once a day.
+- **Visibility and restore:** **Backups** shows where copies go, when the last good copy was made, its size, and the list of stored copies so the owner can download (`GET /api/admin/backup/copies/:id`) or restore (`POST /api/admin/backup/copies/:id/restore`) one directly. Restoring a stored copy uses the same store-name confirmation, send hold, and protections for refunds, cash drawers, and gift cards as uploading a file. The overview page warns the owner when no backup storage is configured, or when changes have gone more than two days without a good copy.
+- **Cost (Cloudflare R2 Standard storage):** Cloudflare R2 requires a payment method on file, and includes a permanent monthly free tier of **10 GB-month** storage, **1 million Class A operations** (writes and lists), **10 million Class B operations** (reads), and **$0 egress** (downloads are free). Beyond the free tier, Standard storage is **$0.0185 / GB-month** (effective 2027; previously $0.015 / GB-month), **$4.50 per million** Class A operations, and **$0.36 per million** Class B operations. Under the 30-day + 12-month rule (~42 files per store), even a 20 MB store uses under 1 GB and a few dozen operations a month — **$0/month** for a single store.
+- **Who can read the copies:** inside Endpaper, only the store **owner** can list, download, or restore copies; managers, associates, and the public cannot, and each store is restricted to its own `<tenant_id>/` prefix. Outside Endpaper, anyone with access to your Cloudflare account or an R2 API token for that bucket can read every store's copies in it. Because copies hold customer details and sales history, never enable R2 public access or attach a public domain to the bucket.
+- **Same-account risk:** a backup in an R2 bucket inside the same Cloudflare account protects against mistakes and bad imports, but does **not** protect against losing access to that Cloudflare account (compromise, billing suspension, or accidental account/bucket deletion). Download a backup periodically to storage outside Cloudflare, or send copies to another destination using the code hook below.
+
+To send scheduled copies somewhere other than R2, subclass the store object and override `snapshots` (which takes precedence over `BACKUPS`, and leaves retention and browsing to your destination):
 
 ```ts
 export class BusinessDO extends Base {
   protected override snapshots: SnapshotStore = async ({ tenant_id, created_at, filename, chunks }) => {
-    await this.env.BACKUPS.put(`${tenant_id}/${created_at}-${filename}`, new Blob(chunks as BlobPart[]));
+    const response = await fetch(`https://backups.example.com/${tenant_id}/${created_at}-${filename}`, {
+      method: "PUT",
+      body: new Blob(chunks),
+    });
+    // `fetch` resolves on a refused upload too. Throw, or it counts as a good copy.
+    if (!response.ok) throw new Error(`The backup destination answered ${response.status}.`);
   };
 }
 ```
-
-A copy that fails is tried again an hour later, and the Backups page shows why. A store too large for one file is tried again only after it changes, at most once a day.
 
 ## EDI control plane
 

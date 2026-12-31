@@ -12,6 +12,8 @@ export interface Env {
   /** Cloudflare for SaaS zone and token, for stores that bring their own domain. */
   SAAS_ZONE_ID?: string;
   SAAS_API_TOKEN?: string;
+  /** Private R2 bucket for automatic daily backups, one prefix per store. */
+  BACKUPS?: R2Bucket;
 }
 
 /** Durable Object classes this Worker exports, as `ctx.exports` presents them. */

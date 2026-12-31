@@ -42,10 +42,23 @@ export interface Stamp { actor_id: string | null; actor_name: string | null }
 /** The deployment's scheduled copies, when it has somewhere to put them. */
 export interface BackupStatus {
   scheduled: boolean;
+  /** Where scheduled copies are stored, e.g. "Cloudflare R2", or null when off. */
+  destination: string | null;
   last_at: string | null;
+  /** Size in bytes of the last good scheduled copy, or null if none yet. */
+  last_size_bytes: number | null;
   last_sha256: string | null;
   last_error: string | null;
   next_at: string | null;
+}
+
+/** One backup file held in the deployment's backup storage. */
+export interface StoredBackup {
+  id: string;
+  created_at: string;
+  filename: string;
+  byte_length: number;
+  sha256: string | null;
 }
 
 // --- Trading partners --------------------------------------------------------------------------
@@ -423,7 +436,7 @@ export interface ReceivingResult {
 // --- Failure and retry queue -------------------------------------------------------------------
 
 export type AttentionKind = "send_failed" | "send_unknown" | "manual_delivery" | "ack_overdue" | "ack_rejected" | "file_held" | "document_held" | "ack_due" | "order_exceptions"
-  | "reply_overdue" | "delivery_overdue" | "tax_review" | "digest_failed" | "tax_not_set" | "sale_flagged" | "books_changed" | "mailbox_failing";
+  | "reply_overdue" | "delivery_overdue" | "tax_review" | "digest_failed" | "tax_not_set" | "sale_flagged" | "books_changed" | "mailbox_failing" | "backup_problem";
 
 export interface AttentionItem {
   kind: AttentionKind;

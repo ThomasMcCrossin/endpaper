@@ -2,6 +2,7 @@
 // open work. Reads are bounded however much history a store has.
 import type { AttentionItem, EdiOverview, OrderStatus, StoreProfile, TaxSettings } from "@endpaper/admin";
 import type { EmailMessage } from "@endpaper/contracts";
+import { backupAttention } from "../backup.ts";
 import { lateDays } from "../books/late-sales.ts";
 import type { TenantContext } from "../context.ts";
 import { readSetting } from "../db/store.ts";
@@ -114,6 +115,8 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
   const refs = (row: Sent) => (JSON.parse(row.refs) as string[]).join(", ");
   const closed = taxNotSet(ctx);
   if (closed) items.push(closed);
+  const backup = backupAttention(ctx);
+  if (backup) items.push(backup);
   const digest = digestProblem(ctx);
   if (digest) items.push(digest);
   take(sql.all<{ command_id: string; receipt_number: string; business_date: string; received_at: string; flag: string }>(

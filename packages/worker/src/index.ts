@@ -10,6 +10,7 @@ import { REGISTRY_NAME, remoteDirectory } from "./tenancy/registry-do.ts";
 
 export { BusinessDO } from "./tenant/business-do.ts";
 export type { SnapshotStore } from "./backup.ts";
+export type { BackupArchive, Snapshot } from "./backup-storage.ts";
 export type { SftpIdentity } from "./context.ts";
 export { TenantRegistry } from "./tenancy/registry-do.ts";
 

@@ -62,6 +62,15 @@ export class BusinessDO extends Base {
   async testSql(query, bindings) {
     if (query === "SNAPSHOTS") return this.taken;
     if (query === "UNSET") { await this.ctx.storage.deleteAlarm(); return []; }
+    if (query === "COPIES") return (await this.env.BACKUPS.list()).objects.map((object) => object.key);
+    if (query === "SLOW_UPLOADS") {
+      const bucket = this.env.BACKUPS;
+      this.env = { ...this.env, BACKUPS: {
+        put: async (...args) => { await new Promise((done) => setTimeout(done, 2000)); return bucket.put(...args); },
+        list: (options) => bucket.list(options), get: (key) => bucket.get(key), delete: (keys) => bucket.delete(keys),
+      } };
+      return [];
+    }
     if (query === "PURGE") { await this.purge(); return []; }
     if (query === "ALARM") { const at = await this.ctx.storage.getAlarm(); await this.alarm(); return [{ at }]; }
     return this.ctx.storage.sql.exec(query, ...bindings).toArray();
@@ -76,8 +85,8 @@ export default {
   },
 };`;
 
-/** `snapshots` keeps scheduled backups in memory; read them with the query `SNAPSHOTS`. `credentialKey` replaces the good one. */
-export async function deploy(options: { snapshots?: boolean; credentialKey?: string } = {}): Promise<Deployment> {
+/** `snapshots` keeps scheduled backups in memory; `r2` binds a real Miniflare R2 bucket (`BACKUPS`). */
+export async function deploy(options: { snapshots?: boolean; r2?: boolean; credentialKey?: string } = {}): Promise<Deployment> {
   const src = fileURLToPath(new URL("../../src/", import.meta.url));
   const bundle = await build({
     define: { SNAPSHOTS: String(options.snapshots ?? false) },
@@ -91,7 +100,12 @@ export async function deploy(options: { snapshots?: boolean; credentialKey?: str
         name: "endpaper",
         compatibilityDate: "2026-12-01",
         manifest: { mainModule: "index.js", modules: { "index.js": { type: "esm", contents: bundle.outputFiles[0]!.text } } },
-        env: { PLATFORM_ADMIN_TOKEN: text(PLATFORM_TOKEN), PLATFORM_HOSTNAME: text("platform.test"), CREDENTIAL_KEY: text(options.credentialKey ?? Buffer.alloc(32, 7).toString("base64")) },
+        env: {
+          PLATFORM_ADMIN_TOKEN: text(PLATFORM_TOKEN),
+          PLATFORM_HOSTNAME: text("platform.test"),
+          CREDENTIAL_KEY: text(options.credentialKey ?? Buffer.alloc(32, 7).toString("base64")),
+          ...(options.r2 ? { BACKUPS: { type: "r2" as const, name: "endpaper-backups" } } : {}),
+        },
         exports: { BusinessDO: { type: "durable-object", storage: "sqlite" }, TenantRegistry: { type: "durable-object", storage: "sqlite" } },
       },
     }],

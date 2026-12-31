@@ -106,7 +106,12 @@ describe("outside strings", () => {
       staffPage(s, [person], form),
       staffMemberPage(s, person, form),
       staffKeyPage(s, { staff: person, sign_in_key: EVIL }),
-      backupsPage(s, { status: { scheduled: true, last_at: EVIL, last_sha256: EVIL, last_error: EVIL, next_at: EVIL }, store_name: EVIL, hold: restoreHold, form }),
+      backupsPage(s, {
+        status: { scheduled: true, destination: EVIL, last_at: EVIL, last_size_bytes: 2048, last_sha256: EVIL, last_error: EVIL, next_at: EVIL },
+        copies: [{ id: EVIL, created_at: EVIL, filename: EVIL, byte_length: 1024, sha256: EVIL }],
+        list_error: EVIL,
+        store_name: EVIL, hold: restoreHold, form,
+      }),
       loginPage({ store_name: EVIL, error: EVIL }),
       errorPage({ status: 404, title: EVIL, message: EVIL, store_name: EVIL }),
       closedStorePage(EVIL),
@@ -261,12 +266,25 @@ describe("forms", () => {
   });
 
   it("restoring needs a file and the store name, and a new staff key is shown", () => {
-    const status = { scheduled: false, last_at: null, last_sha256: null, last_error: null, next_at: null };
+    const status = { scheduled: false, destination: null, last_at: null, last_size_bytes: null, last_sha256: null, last_error: null, next_at: null };
     const form = formFor(backupsPage(shell, { status, store_name: "Northern Leaf Books", hold: null, form: noForm }), "/admin/backups/restore");
     expect(form).toContain('enctype="multipart/form-data"');
     expect(form).toContain('name="file" type="file" required>');
     expect(form).toMatch(/name="confirm" type="text" value=""[^>]* required/);
     expect(staffKeyPage(shell, { staff: member, sign_in_key: "synthetic-key-123" })).toContain('<code class="hash">synthetic-key-123</code>');
+  });
+
+  it("shows where scheduled copies go, their size, and download/restore controls for stored copies", () => {
+    const page = backupsPage(shell, {
+      status: { scheduled: true, destination: "Cloudflare R2", last_at: AT, last_size_bytes: 2_097_152, last_sha256: "ab".repeat(32), last_error: null, next_at: AT },
+      copies: [{ id: "2026-12-21T14-05-00-000Z_abababababab", created_at: AT, filename: "endpaper-backup-2026-12-21.json", byte_length: 2_097_152, sha256: "ab".repeat(32) }],
+      store_name: "Northern Leaf Books", hold: null, form: noForm,
+    });
+    expect(page).toContain("Cloudflare R2");
+    expect(page).toContain("2.0 MB");
+    expect(page).toContain('href="/api/admin/backup/copies/2026-12-21T14-05-00-000Z_abababababab"');
+    const restoreForm = formFor(page, "/admin/backups/copies/2026-12-21T14-05-00-000Z_abababababab/restore");
+    expect(restoreForm).toMatch(/name="confirm" type="text" value=""[^>]* required/);
   });
 });
 
