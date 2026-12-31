@@ -72,6 +72,16 @@ describe("reading records", () => {
     expect(file.rows[0]!.record).toMatchObject(book);
   });
 
+  it("never reads a run of zeros as an ISBN", () => {
+    for (const zeros of ["000000000", "0000000000"]) {
+      const beside = parse("inventory", `ISBN,SKU,Qty\n${zeros},S-1,4\n`);
+      expect(beside.rows.map((r) => r.record), zeros).toMatchObject([{ isbn13: null, sku: "S-1" }]);
+      expect(beside.findings.map((f) => f.code), zeros).toEqual(["not_an_isbn"]);
+      const alone = parse("inventory", `ISBN,Qty\n${zeros},4\n`);
+      expect(alone.rows.map((r) => r.record), zeros).toMatchObject([{ isbn13: null, sku: zeros }]);
+    }
+  });
+
   it("never repairs an identifier a spreadsheet damaged", () => {
     expect(read(parseIdentifier("9.78E+12"))).toBe("scientific_notation");
     expect(read(parseIdentifier("000000019"))).toBe("isbn_lost_leading_zero");

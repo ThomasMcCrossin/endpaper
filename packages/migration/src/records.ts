@@ -198,10 +198,15 @@ function stripLabel(text: string): string {
 /** Spreadsheets write ="978..." to keep a number as text. */
 export const unwrapCell = (text: string): string => text.trim().replace(/^="(.*)"$/s, "$1").trim();
 
+// Text people and spreadsheets write for "no code": N/A, #N/A, none, 0, --.
+const isPlaceholder = (text: string) => /^(?:na|none|null|nil|unknown|tb[ad]|0*)$/i.test(text.replace(/[^\p{L}\p{N}]/gu, ""));
+
 /** Reads a cell from an ISBN or barcode column. A non-ISBN code comes back as `sku`. */
 export function parseIdentifier(text: string): Parsed<ItemRef> {
   const unwrapped = unwrapCell(text);
   const value = stripLabel(unwrapped.replace(/[\p{Pd}\u2212]/gu, "-"));
+  // Nine or ten zeros would otherwise read as an ISBN-10.
+  if (isPlaceholder(value)) return ok({ isbn13: null, sku: unwrapped });
   if (SCIENTIFIC.test(value)) return scientific();
   if (/^\d{9,13}[.,]0+$/.test(value)) {
     return no("isbn_as_decimal", "The identifier was saved as a decimal number.", "Export again with this column formatted as text.");
@@ -274,9 +279,6 @@ interface RowContext {
 }
 
 const optional = (row: RowContext, field: string): string | null => row.get(field) || null;
-
-// Text people and spreadsheets write for "no code": N/A, #N/A, none, 0, --.
-const isPlaceholder = (text: string) => /^(?:na|none|null|nil|unknown|tb[ad]|0*)$/i.test(text.replace(/[^\p{L}\p{N}]/gu, ""));
 
 function itemRef(row: RowContext): ItemRef | null {
   let isbn13: string | null = null;
