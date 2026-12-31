@@ -13,6 +13,7 @@ import { type PageRequest, pageLimit, readSetting } from "../db/store.ts";
 import { AppError, conflict } from "../errors.ts";
 import { gstRegistered } from "../setup/steps.ts";
 import { MAX_TITLE, resolveLine } from "./catalogue.ts";
+import { noteDrawerSale } from "./drawers.ts";
 
 const id = z.string().regex(/^[A-Za-z0-9-]{1,64}$/);
 const text = (max: number) => z.string().max(max);
@@ -237,6 +238,7 @@ export function recordSale(
     );
     // A sale of nothing leaves the day's journal as it was.
     if (sale.totals.total_cents !== 0) noteLateSale(ctx, sale.business_date);
+    noteDrawerSale(ctx, sale);
     for (const line of sale.lines) {
       const item = resolveLine(ctx.sql, line);
       if (item !== null) takeStock(ctx.sql, item, line.quantity);

@@ -1,5 +1,6 @@
 export * from "./card.ts";
 export * from "./catalogue.ts";
+export * from "./drawer.ts";
 export * from "./receipt.ts";
 export * from "./refund.ts";
 export * from "./sale.ts";

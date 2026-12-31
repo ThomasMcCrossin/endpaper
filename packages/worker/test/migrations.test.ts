@@ -77,6 +77,23 @@ describe("tenant database migrations", () => {
     expect(sql.all("SELECT command_id FROM refunds WHERE sale_id = ?", "sale-v7")).toEqual([]);
     expect(sql.all("SELECT command_id FROM refunds WHERE business_date = ?", "2026-12-20")).toEqual([]);
   });
+
+  it("upgrade from V8, keeping refunds that named no till and allowing one open drawer a till", () => {
+    const sql = databaseAt(8);
+    sql.run(
+      `INSERT INTO refunds (command_id, refund_number, sale_id, receipt_number, refunded_at, business_date, tax_cents, total_cents, reason, request_body, body, received_at)
+       VALUES ('ref-v8', 'R-1', 'sale-v8', 'T1-1', 'x', '2026-12-20', 0, 500, 'r', '{}', '{}', 'x')`,
+    );
+    migrate(sql);
+    expect(sql.get("SELECT version FROM schema_version WHERE id = 1")).toEqual({ version: MIGRATIONS.length });
+    expect(sql.all("SELECT command_id, total_cents, register_id, drawer_id FROM refunds WHERE business_date = ?", "2026-12-20"))
+      .toEqual([{ command_id: "ref-v8", total_cents: 500, register_id: null, drawer_id: null }]);
+    const open = (id: string) => sql.run(
+      "INSERT INTO drawers (id, drawer_number, register_id, starts_at, opening_cents, clock_off) VALUES (?, ?, 'T1', 'x', 0, 0)", id, id,
+    );
+    open("a");
+    expect(() => open("b")).toThrow(/UNIQUE/);
+  });
 });
 
 describe("tenant storage", () => {

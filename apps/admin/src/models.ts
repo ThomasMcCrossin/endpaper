@@ -486,6 +486,8 @@ export interface JournalDay {
   revisions: JournalRevision[];
   /** Something is filed, and filing now would make a different journal. */
   changed_since_filed: boolean;
+  /** Something late reached this day after it was filed, even if it has since cancelled out. Filing clears it. */
+  listed_to_file_again?: boolean;
   sale_count: number;
   /** Online orders handed over this day. They are paid at the till, so the till sales already hold them. */
   collected_orders: { count: number; total_cents: number };

@@ -141,6 +141,7 @@ function makeRefundRequest(
   return {
     schema: REFUND_REQUEST_SCHEMA,
     refund_id: nextRefundId(),
+    register_id: doc.register_id,
     sale_id: doc.sale_id,
     receipt_number: doc.receipt_number,
     lines,
@@ -738,6 +739,7 @@ describe("idempotency and concurrency", () => {
       receipt_number: req.receipt_number,
       sale_id: req.sale_id,
       refund_id: req.refund_id,
+      register_id: req.register_id,
       schema: req.schema,
     });
     const replay = postRefund(ctx, req, req.refund_id, reordered);

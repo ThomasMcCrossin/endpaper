@@ -7,6 +7,7 @@ import { computeCartTax, type Province, type TaxClass, type TaxComponentAmount, 
 import type { RefundDocument } from "@endpaper/pos/refund";
 import type { SaleDocument } from "@endpaper/pos/sale";
 import type { TenantContext } from "../context.ts";
+import { type DrawerJournal, drawerDay } from "../pos/drawers.ts";
 import { readSetting } from "../db/store.ts";
 import { invalid } from "../edi/partners.ts";
 import { conflict } from "../errors.ts";
@@ -18,6 +19,7 @@ export interface Journal {
   batch: PostingBatch;
   sale_count: number;
   refund_count: number;
+  drawer: DrawerJournal;
   collected_orders: { count: number; total_cents: number };
 }
 
@@ -96,7 +98,7 @@ function saleTax(sale: SaleDocument): Component[] {
     { ...component, tax_class: "mixed", rule: `${sale.store.province}@${component.rate_tenths_bp / 1000}%` }));
 }
 
-function drafts(sales: readonly SaleDocument[], refunds: readonly RefundDocument[]): PostingDraft[] {
+function drafts(sales: readonly SaleDocument[], refunds: readonly RefundDocument[], drawer: DrawerJournal): PostingDraft[] {
   let cash = 0, card = 0, rounding = 0;
   const revenue = new Map<TaxClass, number>();
   const taxes = new Map<string, Component>();
@@ -135,6 +137,13 @@ function drafts(sales: readonly SaleDocument[], refunds: readonly RefundDocument
         gross_cents: c.gross_cents, rebate_cents: c.rebate_cents, collected_cents: c.collected_cents,
       }],
     })),
+    // Change brought from the safe or bank, cash paid out, and what the counts found over (short is below zero).
+    { id: "drawer:in:cash", role: "till_cash", side: "debit", cents: drawer.cash_in_cents, memo: "Cash added to the till" },
+    { id: "drawer:in:source", role: "cash_drop", side: "credit", cents: drawer.cash_in_cents, memo: "Cash added to the till" },
+    { id: "drawer:out:cash", role: "till_cash", side: "credit", cents: drawer.cash_out_cents, memo: "Cash taken out of the till" },
+    { id: "drawer:out:use", role: "cash_paid_out", side: "debit", cents: drawer.cash_out_cents, memo: "Cash taken out of the till" },
+    { id: "drawer:over:cash", role: "till_cash", side: "debit", cents: drawer.over_cents, memo: "Till cash over or short" },
+    { id: "drawer:over:short", role: "cash_over_short", side: "credit", cents: drawer.over_cents, memo: "Till cash over or short" },
     { id: "refunds:cash", role: "till_cash", side: "credit", cents: refundCash, memo: "Cash refunded at the till" },
     { id: "refunds:card", role: "processor_clearing", side: "credit", cents: refundCard, memo: "Card refunds issued at the till" },
     { id: "refunds:rounding", role: "rounding", side: "debit", cents: refundRounding, memo: "Cash rounding on refunds" },
@@ -164,9 +173,10 @@ export async function buildJournal(ctx: TenantContext, date: string, final: bool
        FROM shop_orders INDEXED BY shop_orders_collected WHERE status = 'collected' AND closed_at >= ? AND closed_at < ?`,
     localInstant(date, 0, timezone).toISOString(), localInstant(nextDate(date), 0, timezone).toISOString(),
   )!;
-  const batch = await buildPostingBatch(drafts(sales, refunds), {
+  const drawer = drawerDay(ctx, date);
+  const batch = await buildPostingBatch(drafts(sales, refunds, drawer), {
     system: "endpaper", kind: "daily_journal", tenant: source_tenant, legal_entity_ref, business_date: date, timezone, final,
   });
   if (!batch.totals.balanced) throw new Error(`The journal for ${date} does not balance: ${batch.totals.difference}.`);
-  return { batch, sale_count: sales.length, refund_count: refunds.length, collected_orders: collected };
+  return { batch, sale_count: sales.length, refund_count: refunds.length, drawer, collected_orders: collected };
 }

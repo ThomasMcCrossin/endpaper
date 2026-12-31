@@ -268,7 +268,34 @@ const V8 = [
   `CREATE INDEX refunds_day ON refunds (business_date, received_at)`,
 ];
 
-export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8];
+const V9 = [
+  // The till a refund was made on, and the drawer its cash came out of. Null on refunds from before drawers.
+  `ALTER TABLE refunds ADD COLUMN register_id TEXT`,
+  `ALTER TABLE refunds ADD COLUMN drawer_id TEXT`,
+  `CREATE INDEX refunds_drawer ON refunds (drawer_id) WHERE drawer_id IS NOT NULL`,
+  // A till's sales by the time they were rung up, for finding a drawer's sales. See pos/drawers.ts.
+  `CREATE INDEX sales_drawer ON sales (register_id, sold_at)`,
+  // One row per drawer, as it stands now. `starts_at` and `ends_at` are by the till's clock, `business_date`
+  // is the day it was counted. See pos/drawers.ts.
+  `CREATE TABLE drawers (
+    id TEXT PRIMARY KEY, drawer_number TEXT NOT NULL UNIQUE, register_id TEXT NOT NULL, starts_at TEXT NOT NULL, ends_at TEXT,
+    opening_cents INTEGER NOT NULL, counted_cents INTEGER, left_cents INTEGER, business_date TEXT, previous_id TEXT,
+    clock_off INTEGER NOT NULL, late_at TEXT
+  )`,
+  `CREATE UNIQUE INDEX drawers_open ON drawers (register_id) WHERE ends_at IS NULL`,
+  `CREATE INDEX drawers_till ON drawers (register_id, starts_at)`,
+  `CREATE INDEX drawers_day ON drawers (business_date) WHERE business_date IS NOT NULL`,
+  // Every open, cash in or out, count and correction, as sent. Rows are only ever added.
+  `CREATE TABLE drawer_events (
+    command_id TEXT PRIMARY KEY, drawer_id TEXT NOT NULL, kind TEXT NOT NULL, cents INTEGER NOT NULL, left_cents INTEGER,
+    opening_cents INTEGER, reason TEXT NOT NULL, business_date TEXT NOT NULL, received_at TEXT NOT NULL,
+    actor_id TEXT, actor_name TEXT, request TEXT NOT NULL
+  )`,
+  `CREATE INDEX drawer_events_drawer ON drawer_events (drawer_id)`,
+  `CREATE INDEX drawer_events_moved ON drawer_events (business_date) WHERE kind IN ('in', 'out')`,
+];
+
+export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8, V9];
 
 export function migrate(sql: Sql): void {
   sql.run("CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");
