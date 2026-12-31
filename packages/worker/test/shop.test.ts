@@ -1,7 +1,7 @@
 import type { CatalogueRecord } from "@endpaper/migration";
 import { createStorefront, type OrderSubmission } from "@endpaper/storefront";
 import { describe, expect, it } from "vitest";
-import { getItem, putItem, putStock, toRecord } from "../src/catalogue/items.ts";
+import { getItem, putItem, putStock, setTaxClass, toRecord } from "../src/catalogue/items.ts";
 import { writeSetting } from "../src/db/store.ts";
 import { closeShopOrder, listShopOrders, orderPort } from "../src/shop/orders.ts";
 import { handleTenant } from "../src/tenant/router.ts";
@@ -204,6 +204,12 @@ describe("online orders", () => {
   });
 });
 
+it.each(["book", "standard", "zero"])("settling an item's tax class as %s saves that class", (tax_class) => {
+  const { ctx } = shop();
+  setTaxClass(ctx, { key: REVIEW, tax_class });
+  expect(getItem(ctx.sql, REVIEW)!.tax_class).toBe(tax_class);
+});
+
 describe("a checkout sent again", () => {
   async function placed() {
     const s = shop();
@@ -226,6 +232,7 @@ describe("a checkout sent again", () => {
   it.each(["collected", "cancelled"])("is said to be the earlier order once that one is %s, and the next checkout makes a new one", async (outcome) => {
     const { ctx, sent, port, post, fill } = await placed();
     closeShopOrder(ctx, orders(ctx)[0]!.id, outcome);
+    expect(orders(ctx)[0]!.status).toBe(outcome);
     expect(await port.submit(sent)).toEqual(earlier);
     expect(orders(ctx)).toHaveLength(1);
     const { cookie, fields } = await fill(2);
