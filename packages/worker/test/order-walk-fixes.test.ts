@@ -331,7 +331,7 @@ describe("order walk fixes", () => {
       headers: { authorization: `Bearer ${OWNER_KEY}` },
     }));
     expect(orderRes.status).toBe(200);
-    expect(spies.orderPageArgs?.[2]).toEqual({ environment: "sandbox" });
+    expect(spies.orderPageArgs?.[2]).toMatchObject({ environment: "sandbox" });
 
     const outboundRes = await handleTenant(ctx, new Request(`https://store.test/admin/edi/outbound/${out!.id}`, {
       headers: { authorization: `Bearer ${OWNER_KEY}` },

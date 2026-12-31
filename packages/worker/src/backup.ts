@@ -328,6 +328,7 @@ function settlePrepared(ctx: TenantContext, prepared: Prepared[], askBefore: (or
   for (const { order } of prepared) if (!back.has(order.id)) askBefore(order);
   for (const id of back.keys()) {
     sql.run("DELETE FROM order_lines WHERE order_id = ?", id!);
+    sql.run("DELETE FROM order_closed WHERE order_id = ?", id!); // closed on the rejected order the backup has
     sql.run("DELETE FROM orders WHERE id = ?", id!);
     deleteSetting(sql, preparedBefore(id as string));
   }

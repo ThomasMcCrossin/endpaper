@@ -104,7 +104,7 @@ describe("what needs a person", () => {
     expect(chased()).toEqual([]);
     ctx.at("2027-01-04T15:00:01.000Z");
     expect(chased()).toMatchObject([{ ref_id: order, partner_name: "Maple Book Distribution", since: "2026-12-21T15:00:00.000Z" }]);
-    // An order cannot be closed short, so in the end it is dropped.
+    // Left unclosed, it is dropped in the end.
     ctx.at("2027-03-21T15:00:01.000Z");
     expect(chased()).toEqual([]);
     ctx.at("2027-01-05T15:00:00.000Z");

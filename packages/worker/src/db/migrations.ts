@@ -431,7 +431,72 @@ const V10 = [
    WHERE kind = 'store_credit'`,
 ];
 
-export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10];
+const V11 = [
+  // Append-only record of copies closed short or reopened on a sent supplier order.
+  `CREATE TABLE order_closures (
+    id TEXT PRIMARY KEY,
+    command_id TEXT NOT NULL UNIQUE,
+    order_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('close', 'reopen')),
+    reason TEXT NOT NULL,
+    note TEXT,
+    unit_count INTEGER NOT NULL CHECK (unit_count > 0),
+    lines TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    actor_id TEXT,
+    actor_name TEXT
+  ) WITHOUT ROWID`,
+  `CREATE INDEX order_closures_order ON order_closures (order_id, id)`,
+  // Current closed-short copies per order and ISBN. Kept apart from order_facts and order_received.
+  `CREATE TABLE order_closed (
+    order_id TEXT NOT NULL,
+    isbn13 TEXT NOT NULL,
+    closed INTEGER NOT NULL CHECK (closed > 0),
+    PRIMARY KEY (order_id, isbn13)
+  ) WITHOUT ROWID`,
+  // Indexed lookup of open supplier orders for a given ISBN (on-order / reorder figures).
+  `CREATE INDEX order_lines_isbn ON order_lines (isbn13, order_id)`,
+  // Closed-short orders without unsettled differences leave the open-differences queue.
+  `DROP INDEX orders_to_check`,
+  `CREATE INDEX orders_to_check ON orders (id) WHERE exception_count > 0 AND status NOT IN ('complete', 'closed', 'rejected')`,
+  // Supplier-cancelled copies used to count as settled. On finished orders they are all recorded as closed short,
+  // whether or not some arrived anyway, so that nothing reopens them. Staff can see and undo each record. Other
+  // orders still short of such copies have them to come again.
+  `CREATE TABLE upgrade_closed (order_id TEXT NOT NULL, isbn13 TEXT NOT NULL, closed INTEGER NOT NULL, short INTEGER NOT NULL, finished INTEGER NOT NULL)`,
+  `INSERT INTO upgrade_closed (order_id, isbn13, closed, short, finished)
+   WITH answers AS (
+     SELECT f.order_id, f.isbn13, f.cancelled, f.substituted,
+       rank() OVER (PARTITION BY f.order_id, f.isbn13 ORDER BY coalesce(t.received_at, '') DESC, f.transaction_id DESC) AS age
+     FROM order_facts f LEFT JOIN transactions t ON t.id = f.transaction_id
+     WHERE f.st01 = '855' AND f.isbn13 IS NOT NULL AND f.order_id IN (SELECT id FROM orders WHERE counted = 1 /* every row */)
+   ), standing AS (
+     SELECT order_id, isbn13, sum(cancelled) AS cancelled, sum(substituted) AS substituted
+     FROM answers WHERE age = 1 GROUP BY order_id, isbn13
+   )
+   SELECT s.order_id, s.isbn13, min(s.cancelled, l.qty - min(s.substituted, l.qty)),
+     coalesce(r.received, 0) < l.qty - min(s.substituted, l.qty),
+     (SELECT status = 'complete' FROM orders o WHERE o.id = s.order_id)
+   FROM standing s /* every row */
+   JOIN (SELECT order_id, isbn13, sum(qty) AS qty FROM order_lines GROUP BY order_id, isbn13) l ON l.order_id = s.order_id AND l.isbn13 = s.isbn13
+   LEFT JOIN order_received r ON r.order_id = s.order_id AND r.isbn13 = s.isbn13
+   WHERE min(s.cancelled, l.qty - min(s.substituted, l.qty)) > 0`,
+  `INSERT INTO order_closed (order_id, isbn13, closed) SELECT order_id, isbn13, closed FROM upgrade_closed /* every row */ WHERE finished`,
+  `INSERT INTO order_closures (id, command_id, order_id, kind, reason, note, unit_count, lines, body, created_at)
+   SELECT 'cl_0_' || o.id, 'upgrade-' || o.id, o.id, 'close', 'cancelled_by_supplier',
+     'Recorded on upgrade: the order was already finished.', sum(c.closed),
+     json_group_array(json_object('isbn13', c.isbn13, 'quantity', c.closed)), '{}', o.updated_at
+   FROM upgrade_closed c /* every row */ JOIN orders o ON o.id = c.order_id WHERE c.finished GROUP BY o.id`,
+  `UPDATE orders SET
+     status = CASE WHEN id IN (SELECT order_id FROM upgrade_closed /* every row */ WHERE short AND finished) THEN 'closed' ELSE status END,
+     exceptions = (SELECT json_group_array(json(e.value)) FROM json_each(orders.exceptions) e WHERE json_extract(e.value, '$.code') <> 'CANCELLED'),
+     exception_count = (SELECT count(*) FROM json_each(orders.exceptions) e WHERE json_extract(e.value, '$.code') <> 'CANCELLED')
+   WHERE id IN (SELECT order_id FROM upgrade_closed /* every row */ WHERE finished)`,
+  `UPDATE orders SET counted = 0 WHERE id IN (SELECT order_id FROM upgrade_closed /* every row */ WHERE short AND NOT finished)`,
+  `DROP TABLE upgrade_closed`,
+];
+
+export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11];
 
 export function migrate(sql: Sql): void {
   sql.run("CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");

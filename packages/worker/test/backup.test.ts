@@ -9,6 +9,7 @@ import { putItem, putStock } from "../src/catalogue/items.ts";
 import { OWNER } from "../src/context.ts";
 import { MIGRATIONS } from "../src/db/migrations.ts";
 import { deleteSetting, putBytes, raiseCounter, readSetting, takeNumbers, writeSetting } from "../src/db/store.ts";
+import { closeOrderShort } from "../src/edi/close-short.ts";
 import { AppError } from "../src/errors.ts";
 import { getSendHold, releaseSendHold } from "../src/edi/holds.ts";
 import { createOrder, getOrder, reopenRejected, updateOrder } from "../src/edi/orders.ts";
@@ -170,6 +171,7 @@ describe("restore", () => {
     const newer = [
       "staff", "journal_filings", "journal_notices", "order_commands", "refunds", "drawers", "drawer_events",
       "stored_value_accounts", "stored_value_entries", "stored_value_commands", "stored_value_summary",
+      "order_closures", "order_closed",
     ];
     const lines = batches(textOf((await exportBackup(ctx)).chunks)).filter(([name]) => !newer.includes(name)).map(([name, columns, rows]) => {
       const keep = columns.map((column) => !/^(actor_id|actor_name|flag|voided_.*)$/.test(column));
@@ -307,12 +309,14 @@ describe("orders prepared since the backup", () => {
     const { ctx, order, freeze, send, restore } = await setUp();
     const { id } = order();
     await send(id);
+    closeOrderShort(ctx, id, { command_id: "cl-before", reason: "cancelled_by_us" });
     ctx.sql.run("UPDATE orders SET status = 'rejected' WHERE id = ?", id);
     const { chunks } = await buildBackup(ctx);
     reopenRejected(ctx, id);
     await send(id);
     await restore(chunks);
-    expect(getOrder(ctx, id).status).toBe("sent");
+    // Nothing closed on the rejected copy of the order applies to the one that was sent again.
+    expect(getOrder(ctx, id)).toMatchObject({ status: "sent", closed_units: 0 });
     await expect(freeze(id)).rejects.toMatchObject(notDraft);
   });
 

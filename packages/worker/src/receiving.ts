@@ -10,7 +10,7 @@ import { nowIso, type TenantContext } from "./context.ts";
 import { cursorId, type PageRequest, pageLimit, readSetting, toPage } from "./db/store.ts";
 import { orderLines, type OrderRow, readOrderRow } from "./edi/orders.ts";
 import { getPartner, invalid, parseInput } from "./edi/partners.ts";
-import { lineProgress, receivedCopies, recomputeOrder, substitutesToCome } from "./edi/reconcile.ts";
+import { closedCopies, closedReceivedCopies, lineProgress, openLineCopies, receivedCopies, recomputeOrder, substitutesToCome, supplierCancelledOpen } from "./edi/reconcile.ts";
 import { AppError, conflict, notFound } from "./errors.ts";
 
 const NOTHING_COUNTED = "Enter how many copies you counted for at least one book.";
@@ -86,7 +86,7 @@ function checkKnown(ctx: TenantContext, item: CatalogueItem, isbn13: string, lin
   return settled;
 }
 
-/** Refuse an order whose books cannot be on a shelf yet, or are all there already. */
+/** Refuse an order whose books cannot be on a shelf yet, or are all there already. Closed-short orders stay receivable if closed copies turn up anyway. */
 function receivable(ctx: TenantContext, order: OrderRow): OrderRow {
   const po = `PO ${order.po_number}`;
   if (getPartner(ctx, order.partner_id).environment === "sandbox") throw conflict("practice_order", `${po} is a practice order, so no books are coming. Record books that did come as a delivery without an order.`);
@@ -187,6 +187,7 @@ const RECEIVABLE_SQL = `counted = 0 AND status IN (${RECEIVABLE.map((status) => 
 function openOrder(ctx: TenantContext, row: NamedOrderRow): OpenOrder {
   const progress = lineProgress(ctx, row.id);
   const received = receivedCopies(ctx, row.id);
+  const closed = closedCopies(ctx, row.id);
   const noticed = ctx.sql.all<{ isbn13: string | null }>("SELECT isbn13 FROM order_facts WHERE order_id = ? AND st01 = '856'", row.id);
   const hasNotice = noticed.length > 0;
   const ordered = orderLines(ctx, row.id);
@@ -197,11 +198,14 @@ function openOrder(ctx: TenantContext, row: NamedOrderRow): OpenOrder {
     const item = found.length === 1 ? found[0]! : null;
     const at = progress.get(isbn13);
     const counted = received.get(isbn13) ?? 0;
+    const cl = closed.get(isbn13) ?? 0;
     return {
       isbn13, title: on?.description || item?.title || "", ordered: on?.qty ?? 0, acknowledged: at?.acknowledged ?? null,
       backordered: at?.backordered ?? 0, cancelled: at?.cancelled ?? 0, substituted: at?.substituted ?? 0,
       expected: hasNotice ? at?.shipped ?? 0 : null, received: counted,
-      outstanding: on ? Math.max(0, on.qty - counted - (at?.cancelled ?? 0) - (at?.substituted ?? 0)) : 0,
+      closed: cl,
+      closed_received: on ? closedReceivedCopies(on.qty, at?.substituted ?? 0, counted, cl) : 0,
+      outstanding: on ? openLineCopies(on.qty, at?.substituted ?? 0, counted, cl) : 0,
       in_catalogue: found.length > 0, price_cents: item?.price_cents ?? (found.length ? null : listPrice(row, on)),
     };
   };
@@ -209,11 +213,21 @@ function openOrder(ctx: TenantContext, row: NamedOrderRow): OpenOrder {
   const extras = new Set([...noticed.flatMap(({ isbn13 }) => isbn13 ?? []), ...received.keys()].filter((isbn13) => !listed.has(isbn13)));
   const lines = [...ordered.map((line) => view(line.isbn13, line)), ...[...extras].map((isbn13) => view(isbn13))];
   const total = (of: (line: OpenOrderLine) => number): number => lines.reduce((sum, line) => sum + of(line), 0);
+  const orderedByIsbn = new Map<string, number>();
+  for (const line of ordered) orderedByIsbn.set(line.isbn13, (orderedByIsbn.get(line.isbn13) ?? 0) + line.qty);
+  let cancelledOpen = 0;
+  for (const [isbn13, qty] of orderedByIsbn) {
+    const p = progress.get(isbn13);
+    cancelledOpen += supplierCancelledOpen(qty, p?.substituted ?? 0, received.get(isbn13) ?? 0, closed.get(isbn13) ?? 0, p?.cancelled ?? 0);
+  }
 
   return {
     id: row.id, partner_id: row.partner_id, partner_name: row.partner_name, po_number: row.po_number, order_date: row.order_date, status: row.status,
     ordered: total((line) => line.ordered), expected: hasNotice ? total((line) => line.expected ?? 0) : null,
-    received: total((line) => line.received), outstanding: total((line) => line.outstanding) + substitutesToCome(ordered, progress, received),
+    received: total((line) => line.received),
+    closed: [...closed.values()].reduce((sum, n) => sum + n, 0),
+    supplier_cancelled_open: cancelledOpen,
+    outstanding: total((line) => line.outstanding) + substitutesToCome(ordered, progress, received, closed),
     shipments: ctx.sql.all<OpenOrder["shipments"][number]>(
       `SELECT s.transaction_id, s.shipment_id, s.carton_count FROM transaction_orders o CROSS JOIN transactions t ON t.id = o.transaction_id
        CROSS JOIN shipments s ON s.transaction_id = t.id WHERE o.order_id = ? AND t.status = 'applied' ORDER BY o.transaction_id`,

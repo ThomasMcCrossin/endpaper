@@ -22,7 +22,8 @@ export function openOrdersPage(shell: Shell, page: Page<OpenOrder>): string {
           page.items.map((o) => ({
             cells: [
               html`<a href="${url`/admin/receiving/${o.id}`}">${o.po_number}</a>`, o.partner_name, formatDate(o.order_date), orderStatusMark(o.status),
-              o.ordered, o.expected ?? NO_NOTICE, o.received, o.outstanding,
+              o.ordered, o.expected ?? NO_NOTICE, o.received,
+              o.closed ? html`${o.outstanding}<small>${copies(o.closed)} closed</small>` : o.outstanding,
             ],
           })),
         )
@@ -37,7 +38,7 @@ const BLANK_ROWS = 8;
 const EXTRA_ROWS = 4;
 
 /** `order` is null for a delivery without a purchase order. `command_id` makes saving the page twice count once. */
-export function countPage(shell: Shell, data: { order: OpenOrder | null; command_id: string; form: FormState }): string {
+export function countPage(shell: Shell, data: { order: OpenOrder | null; command_id: string; close_command_id?: string; form: FormState }): string {
   const { order, form } = data;
   const typed = Object.entries(form.values).flatMap(([name, value]) => { const n = /^lines\.(\d+)\.isbn13$/.exec(name)?.[1]; return n ? [[Number(n), value] as const] : []; });
   // Keep each typed count with its book, even if the order's list has changed since the page was opened.
@@ -54,7 +55,9 @@ export function countPage(shell: Shell, data: { order: OpenOrder | null; command
       cells: [
         html`<div class="count-book">${line.title || "Untitled"}<small><code>${line.isbn13}</code></small>${[
           line.ordered ? "" : mark("warn", "Not on the order"),
-          line.cancelled ? mark("off", `${line.cancelled} cancelled`) : "",
+          line.closed ? mark("off", `${line.closed} closed`) : "",
+          line.closed_received ? mark("ok", `${line.closed_received} closed arrived`) : "",
+          line.cancelled && line.cancelled > (line.closed ?? 0) ? mark("off", `${line.cancelled - (line.closed ?? 0)} cancelled`) : "",
           line.substituted ? mark("warn", `${line.substituted} replaced`) : "",
           stillBackordered ? mark("wait", `${stillBackordered} backordered`) : "",
         ].filter(Boolean).map((m) => html` ${m}`)}${
@@ -92,15 +95,28 @@ export function countPage(shell: Shell, data: { order: OpenOrder | null; command
 
   const substitutesLeft = order ? Math.max(0, order.outstanding - order.lines.reduce((sum, l) => sum + l.outstanding, 0)) : 0;
   const title = order ? `Count order ${order.po_number}` : "Delivery without an order";
+  const cancelledOpen = order?.supplier_cancelled_open ?? 0;
   return layout(shell, title, [
-    pageHead(title, order ? html`${orderStatusMark(order.status)} from ${order.partner_name}` : "For books that came without a purchase order in Endpaper.", order ? orderLink(order.id, "See the order") : null),
+    pageHead(
+      title,
+      order ? html`${orderStatusMark(order.status)} from ${order.partner_name}` : "For books that came without a purchase order in Endpaper.",
+      order ? [order.outstanding > 0 ? linkButton(url`/admin/edi/orders/${order.id}#close-short`, "Close short") : null, orderLink(order.id, "See the order")] : null,
+    ),
     order ? facts([
       ["Ordered", copies(order.ordered)],
       ["On shipping notices", order.expected === null ? "No notice yet" : copies(order.expected)],
       ["Counted", copies(order.received)],
+      ...(order.closed ? [["Closed short", copies(order.closed)] as [string, string]] : []),
       ["Still to come", copies(order.outstanding)],
       ...(order.shipments.length ? [["What is in each box", order.shipments.map((s, i) => html`${i ? ", " : ""}<a href="${url`/admin/edi/shipments/${s.transaction_id}`}">${s.shipment_id}</a> (${plural(s.carton_count, "carton")})`)] as [string, SafeHtml[]]] : []),
     ]) : "",
+    order?.status === "closed"
+      ? html`<div class="banner"><p>This order is closed short. If closed copies turned up anyway, enter them below to add them to stock.</p></div>`
+      : "",
+    order && cancelledOpen > 0
+      ? html`<div class="banner"><p><strong>The supplier's file says ${copies(cancelledOpen)} ${cancelledOpen === 1 ? "is" : "are"} cancelled.</strong> Endpaper does not close copies by itself. Closing here updates Endpaper only and sends nothing to ${order.partner_name}.</p>
+<form method="post" action="${url`/admin/edi/orders/${order.id}/close`}" class="inline"><input type="hidden" name="command_id" value="${data.close_command_id ?? `sc-${order.id}`}"><input type="hidden" name="reason" value="cancelled_by_supplier"><input type="hidden" name="mode" value="supplier_cancelled"><button class="primary">Close ${copies(cancelledOpen)} cancelled by supplier</button></form></div>`
+      : "",
     formBlock(form, "/admin/receiving", [
       html`<input type="hidden" name="command_id" value="${data.command_id}">${order ? html`<input type="hidden" name="order_id" value="${order.id}">` : ""}`,
       order ? html`<p>Enter only the copies in front of you. Leave a book blank if it has not come. The shipping notice is the supplier's word, not a count.</p>${
