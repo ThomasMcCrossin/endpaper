@@ -13,7 +13,7 @@ npm run build --workspace @endpaper/pos   # writes packages/pos/dist/
 
 ## Server contract
 
-The server must implement two endpoints. [`@endpaper/worker`](../worker/README.md#till) does; `test/support/receiver.ts` is a small reference for the second.
+The server must implement four endpoints. [`@endpaper/worker`](../worker/README.md#till) does; `test/support/receiver.ts` is a small reference for `POST /api/pos/sales`.
 
 ### `GET /api/pos/catalogue`
 
@@ -32,7 +32,7 @@ A Quebec store may add `"qst_number"` to `store`. Receipts print it under the GS
 
 Receipts start in French when `province` is `QC` and in English otherwise. The cashier can pick the other language; the pick lasts until the page is reloaded.
 
-A store not registered for GST/HST sends `"gst_hst_number": null`. The till then charges no GST or HST and leaves the registration line off receipts. A missing or empty number is refused.
+A store not registered for GST/HST sends `"gst_hst_number": null`. The till then charges no GST or HST and leaves the registration line off receipts. In Quebec it charges no QST either, unless `qst_number` is sent. A missing or empty number is refused.
 
 `tax_class` is `book`, `standard`, `zero` or `exempt`. SKUs must be unique. A SKU made only of digits must not be 10, 12, 13, 15 or 18 long, or 11, 14, 16, 17 or more than 18, because those read as barcodes or partial barcodes.
 
@@ -53,6 +53,21 @@ Headers: `Content-Type: application/json`, `Idempotency-Key: <sale_id>`. The bod
 - `401` or `403`: the till stops sending, keeps everything, and links to `/admin/login?next=till` on the same origin. The server should return to the till after sign-in.
 - `408`, `425`, `429`, other `409`, `5xx`: retried with backoff. `Retry-After` is honoured.
 - Any other `4xx`: the sale is parked for a person, with `message` shown. Later sales still go.
+
+### `GET /api/pos/sales/lookup?receipt_number=…`
+
+Returns the stored sale matching `receipt_number`, every prior refund against it, and what copies, amounts and per-card balances remain refundable. Answers `404` when no sale matches, or `409` (`ambiguous_receipt`) with candidate `sale_id`s when two registers issued the same receipt number (retry with `&sale_id=…`).
+
+### `POST /api/pos/refunds`
+
+Headers: `Content-Type: application/json`, `Idempotency-Key: <refund_id>`. The body is one `endpaper.pos_refund_request/1` document (`RefundRequest` in `src/refund.ts`). Refunds are **online only** and are never queued in IndexedDB: the server must check what was already refunded on the sale before recording another refund.
+
+- Returning copies in pieces uses the original sale's discounted amounts and tax rules (`computeReturnTax`) so successive partial refunds add up to the exact sale total.
+- 5-cent cash rounding applies only to the non-card remainder when cash is refunded.
+- Card refunds record the terminal approval code and can never exceed what that card paid on the original sale.
+- Card money goes back to the card: across all refunds, cash cannot exceed the sale's cash part (`cash_part_cents`, the total less what cards paid), in exact cents before rounding. A signed-in manager or owner can give more, and the refund records `card_money_as_cash_cents`; anyone else gets `409 cash_needs_manager`. A till can warn before using the card terminal with `cardMoneyAsCash(saleCash(refundable), cents_to_be_paid_in_cash)`, and passes `manager` to `buildRefundRequest` when one is signed in. The server decides from the sign-in.
+- Each line records `restock_quantity` (`0..quantity`); un-restocked copies are damaged and stay off the shelf.
+- Replaying the same `Idempotency-Key` with the same body answers `200 {"refund_id": "...", "status": "already_accepted", "refund": ...}`; a different body answers `409 idempotency_conflict`; exceeding remaining copies or card limits answers `409`.
 
 ## How sales are kept
 
@@ -82,11 +97,13 @@ A new version waits. The Update button appears when the cart is empty. If every 
 
 ## Not built
 
-- Returns, refunds, voids of completed sales
-- Gift cards, store credit, deposits, special orders
-- Customer accounts, tax-exempt customers, sales to another province
+- Till screen UI for refunds (rules, receipt model, online client and server contract are in `src/refund.ts`)
+- Till screen UI for gift cards and store credit (rules, code handling, bilingual card slip, online client and server contract are in `src/stored-value.ts`; [`@endpaper/worker`](../worker/README.md#gift-cards-and-store-credit) serves it)
+- Refunds without a receipt or separate sale voids (a mistaken sale is undone by refunding all of it)
+- Deposits, special orders
+- Tax-exempt customers, sales to another province
 - Stock levels
-- Cash drawer control, cash counts, end-of-day reports
+- A screen for counting the cash drawer (the rules are in `src/drawer.ts`; [`@endpaper/worker`](../worker/README.md#cash-drawer) serves it), cash drawer control, end-of-day reports
 - Direct receipt printer commands (receipts use browser print, 80 mm)
 - A French user interface (only receipts are in French)
 - Sign-in itself; the server owns it (the till only links to it)

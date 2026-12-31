@@ -42,6 +42,8 @@ export interface StoreProfile {
   features: { gift_cards: boolean; events: boolean; shipping: boolean };
   /** false: the store is not registered for GST/HST and charges neither. Missing means registered. */
   gst_hst_registered?: boolean;
+  /** false: a Quebec store registered for neither GST nor QST, which charges no QST either. */
+  qst_registered?: boolean;
   gift_card_denominations_cents: readonly number[];
   shipping_rate_cents: number;
 }
@@ -137,6 +139,8 @@ export type OrderLine =
       unit_price_cents: number;
       amount_cents: number;
       tax_class: TaxClass;
+      /** True when shown to the shopper as a special order (none free on the shelf). */
+      special_order?: boolean;
     }
   | {
       kind: "gift_card";
@@ -189,6 +193,12 @@ export interface OrderPort {
    * A `rejected` answer must not use up the key: the storefront sends it again with the next try.
    */
   submit(order: OrderSubmission): Promise<OrderResult>;
+  /**
+   * Optional replay check before re-rendering a changed checkout: if this key already placed an order
+   * (for example, the shopper's own first submit held the last copy), return that result so a retry
+   * redirects to the existing order instead of saying the book sold out.
+   */
+  lookup?(order: OrderSubmission): Promise<Extract<OrderResult, { status: "accepted" | "already_placed" }> | null>;
 }
 
 export interface StorefrontOptions {

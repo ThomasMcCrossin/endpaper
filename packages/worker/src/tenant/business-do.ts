@@ -3,6 +3,7 @@ import type { EmailProvider, EmailProviderConfig } from "@endpaper/contracts";
 import type { SftpConnect } from "@endpaper/edi";
 import { setOwnerKeyHash } from "../auth.ts";
 import { nextBackup, noteChange, runScheduledBackup, type SnapshotStore } from "../backup.ts";
+import { type BackupArchive, r2BackupArchive } from "../backup-storage.ts";
 import { type SftpIdentity, type TenantContext, timeOrderedId, type Vault } from "../context.ts";
 import { durableDriver } from "../db/durable-driver.ts";
 import { migrate } from "../db/migrations.ts";
@@ -10,10 +11,12 @@ import { Sql } from "../db/sql.ts";
 import { readSetting, writeSetting } from "../db/store.ts";
 import { duePolls, pollPartner } from "../edi/inbound.ts";
 import { flushOutbound, nextWake } from "../edi/outbound.ts";
+import { createBuiltinSftp } from "../edi/sftp-client.ts";
 import { type Env, TENANT_HEADER } from "../env.ts";
 import { errorResponse, secure, unexpected } from "../http.ts";
 import { nextDigestAt, sendDigest } from "../notifications/digest.ts";
 import { createEmailProvider } from "../notifications/email.ts";
+import { flushOrderEmails, nextOrderEmailAt } from "../notifications/order-emails.ts";
 import { createVault } from "../vault.ts";
 import { handleTenant } from "./router.ts";
 
@@ -29,13 +32,15 @@ export class BusinessDO extends DurableObject<Env> {
   private readonly driver;
   private vault: Promise<Vault | null> | null = null;
   private readonly running = new Set<string>();
+  /** The scheduled backup now being stored, which an erase has to wait for. */
+  private backingUp: Promise<void> | null = null;
 
   /**
-   * Opens SFTP sessions for this deployment. The Worker bundles no SSH client: subclass this object
-   * and assign a connector to exchange files over SFTP. It receives the tenant and partner it acts
-   * for and must not let one store's settings reach a private network.
+   * Opens SFTP sessions for this deployment. Defaults to the built-in SSH2 client over Workers
+   * outbound TCP sockets (`cloudflare:sockets` / `node:net`). Subclass this object and override
+   * `sftp` to use your own connector (or set it to `null` to disable SFTP).
    */
-  protected sftp: ((identity: SftpIdentity) => SftpConnect) | null = null;
+  protected sftp: ((identity: SftpIdentity) => SftpConnect) | null = (identity) => createBuiltinSftp(identity);
 
   /**
    * Builds the sender for a store's email settings. Resend, Postmark and practice email are built in:
@@ -54,6 +59,12 @@ export class BusinessDO extends DurableObject<Env> {
     super(ctx, env);
     this.driver = durableDriver(ctx.storage);
     migrate(new Sql(this.driver));
+  }
+
+  /** Active backup target: a subclass `snapshots` hook wins over the configured R2 bucket. */
+  private backupTarget(): SnapshotStore | BackupArchive | null {
+    if (this.snapshots) return this.snapshots;
+    return this.env.BACKUPS ? r2BackupArchive(this.env.BACKUPS) : null;
   }
 
   /** A fresh row count per request, over the one database. */
@@ -75,6 +86,7 @@ export class BusinessDO extends DurableObject<Env> {
       fetch: outgoing,
       email: this.email,
       snapshots: this.snapshots,
+      backups: this.snapshots ? null : (this.env.BACKUPS ? r2BackupArchive(this.env.BACKUPS) : null),
     };
   }
 
@@ -103,7 +115,7 @@ export class BusinessDO extends DurableObject<Env> {
     if (request.method === "POST") {
       try {
         // An import that stops part way answers 409 and keeps what it had written.
-        if (this.snapshots && (response.status < 400 || response.status === 409 || response.status === 500)) noteChange(context);
+        if (this.backupTarget() && (response.status < 400 || response.status === 409 || response.status === 500)) noteChange(context);
       } catch (error) { console.error("noting a change failed", error); }
       try { await this.schedule(context); } catch (error) { console.error("setting the alarm failed", error); }
     }
@@ -122,7 +134,7 @@ export class BusinessDO extends DurableObject<Env> {
   private async schedule(context: TenantContext, failed = false): Promise<void> {
     // It may have been suspended or closed while the request ran.
     if (this.record()?.status !== "active") return;
-    const wake = [nextWake(context), nextDigestAt(context), this.snapshots && nextBackup(context)].filter((at) => at !== null).sort()[0] ?? null;
+    const wake = [nextWake(context), nextDigestAt(context), nextOrderEmailAt(context), this.backupTarget() && nextBackup(context)].filter((at) => at !== null).sort()[0] ?? null;
     const current = await this.ctx.storage.getAlarm();
     if (wake === null && !failed) { if (current !== null) await this.ctx.storage.deleteAlarm(); return; }
     const soonest = Date.now() + (failed ? RETRY_MS : 1_000);
@@ -146,17 +158,23 @@ export class BusinessDO extends DurableObject<Env> {
         await step(`mailbox check for ${partner}`, async () => {
           const { fetched, held } = await pollPartner(context, partner);
           // A file set aside unread is held, not fetched, and its record is all that is left of it.
-          if ((fetched || held) && this.snapshots) noteChange(context);
+          if ((fetched || held) && this.backupTarget()) noteChange(context);
         });
       }
     });
     if (this.record()?.status !== "active") return;
     await step("sending", async () => {
       let changed = true; // a send that throws may have saved something first
-      try { changed = Object.values(await flushOutbound(context)).some(Boolean); } finally { if (changed && this.snapshots) noteChange(context); }
+      try { changed = Object.values(await flushOutbound(context)).some(Boolean); } finally { if (changed && this.backupTarget()) noteChange(context); }
     });
     await step("daily email", async () => { await sendDigest(context); });
-    await step("backup", async () => { if (this.snapshots && this.record()?.status === "active") await runScheduledBackup(context, this.snapshots); });
+    await step("order emails", async () => { await flushOrderEmails(context); });
+    await step("backup", async () => {
+      const target = this.backupTarget();
+      if (!target || this.record()?.status !== "active") return;
+      this.backingUp = runScheduledBackup(context, target);
+      await this.backingUp;
+    });
     try {
       await this.schedule(context, failed);
     } catch (error) {
@@ -196,10 +214,15 @@ export class BusinessDO extends DurableObject<Env> {
 
   /** Erase everything. The platform API allows it only for a closed tenant. */
   async purge(): Promise<void> {
+    // A copy still uploading would land after the copies are deleted, so let it finish first.
+    await this.backingUp?.catch(() => undefined);
     // Checked here too: the store may have been resumed since the platform API looked.
-    const status = this.record()?.status ?? "closed";
+    const tenant = this.record();
+    const status = tenant?.status ?? "closed";
     if (status !== "closed") throw new Error(`This store is ${status}, so it was not erased.`);
     await this.ctx.storage.deleteAlarm();
+    // Delete R2 copies before erasing the tenant record, so a partial failure can be retried.
+    if (this.env.BACKUPS && tenant?.tenant_id) await r2BackupArchive(this.env.BACKUPS).purge(tenant.tenant_id);
     await this.ctx.storage.deleteAll();
     // The object may keep running, so leave it an empty database rather than none.
     migrate(new Sql(this.driver));

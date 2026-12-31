@@ -26,7 +26,7 @@ The command has no way to write to a store. Relative paths are resolved from the
 | `--date-order mdy\|dmy` | Needed for dates such as `03/04/2025`. |
 | `--delimiter comma\|semicolon\|tab\|pipe` | Overrides detection. Applies to every file. |
 | `--map kind.field=Header` | Chooses a column. `kind` is `catalogue`, `inventory`, `customers` or `credit`. Repeatable. |
-| `--allow-existing-balances` | Lets the import replace non-zero stock or credit. |
+| `--allow-existing-balances` | Lets the import replace non-zero stock, or an existing store credit balance. |
 | `--show-pii` | Shows customer details in the report. |
 
 Exit codes: `0` no errors, `1` errors found, `2` usage problem.
@@ -46,7 +46,7 @@ The exact field names for `--map` are in `src/profiles.ts`.
 
 - A file that lacks a required column is not imported.
 - Money is read exactly to cents. More than two decimals is an error. A unit cost may have extra trailing zeros.
-- A negative price, cost or credit balance is an error. Negative stock is kept with a warning.
+- A negative price, cost or credit balance is an error. A price of zero is kept with a warning. Negative stock is kept with a warning.
 - An ISBN-10 becomes an ISBN-13. An `ISBN`, `ISBN-10` or `ISBN-13` label, a `="..."` wrapper and other kinds of dash are removed first. A code that is clearly not an ISBN is kept as a SKU, with its own dashes and any label. A 12-digit code is treated as a UPC.
 - An ISBN that a spreadsheet turned into `9.78E+12` cannot be repaired. Export it again as text.
 - Marketing consent is true only for `yes`, `y`, `true`, `1` or `oui`. Blank is never consent.
@@ -56,6 +56,8 @@ The exact field names for `--map` are in `src/profiles.ts`.
 - If an existing item's SKU is the ISBN cell as written (for example `ISBN 978...`) and no item has the cleaned code, the row is that item, with a warning. If both exist, the row is blocked. A valid ISBN written with only digits, spaces and hyphens is not compared with SKUs.
 - If an item is stored by its SKU alone and the row has that SKU with a labelled ISBN, the item is updated and the ISBN is not added, with a warning.
 - When the ISBN column holds something else, such as `N/A` or a UPC, and the row has its own SKU, only the SKU is used.
+- A placeholder (`N/A`, `none`, `null`, `nil`, `unknown`, `TBD`, `TBA`, any run of zeros, or only punctuation or symbols) in the ISBN or SKU column is ignored, with a warning, when the other column holds a real code. So a SKU such as `0000` is not matched from a row that also has a real code. A row whose only identifier is a placeholder is still read as that SKU.
+- A barcode that lost its leading zero to a spreadsheet is kept as it is. If the row has no ISBN to scan, there is also a warning, because a scan will not find it.
 - A partial publication date, such as a year alone, is left blank with a warning.
 - Identical rows are counted once. Rows that conflict are errors. Stock and credit rows must be identical in every column to be counted once.
 
@@ -64,7 +66,7 @@ The exact field names for `--map` are in `src/profiles.ts`.
 The plan lists creates, updates with before and after values, unchanged records and blocked rows.
 
 - A blank or missing value does not erase existing data. Consent is the exception: a mapped, blank consent cell sets it to false.
-- Stock and credit are opening balances. They replace, never add. A different balance on top of a non-zero one is blocked unless you allow it. So is stock for an item that already has stock at a location the file does not name. Allowing it leaves that other location as it is.
+- Stock and credit are opening balances. They replace, never add. A different stock count on top of a non-zero one is blocked unless you allow it. A different store credit balance for a customer who already has one, even $0.00, is blocked unless you allow it, because a zero may mean the credit was spent. So is stock for an item that already has stock at a location the file does not name. Allowing it leaves that other location as it is.
 - Totals (units, stock value at cost, store credit) are added up from the source rows, including duplicates and rows rejected for other reasons. Compare them with the old system's report.
 - The same content gives the same plan id, whatever the row order.
 

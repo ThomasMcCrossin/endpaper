@@ -40,7 +40,7 @@ export interface LineProgress {
 const CODE_ORDER: readonly ExceptionCode[] = [
   "ORDER_REJECTED", "NOT_ACKNOWLEDGED", "ACK_SHORT", "BACKORDERED", "CANCELLED", "SUBSTITUTED",
   "SHIPPED_OVER_ORDER", "SHIPPED_NOT_ACKNOWLEDGED", "COUNTED_OVER_ORDER", "INVOICED_NOT_SHIPPED", "INVOICED_OVER_SHIPPED",
-  "PRICE_ABOVE_ORDER", "NOT_ORDERED", "INVOICE_ARITHMETIC", "CURRENCY_MISMATCH",
+  "INVOICED_CLOSED", "PRICE_ABOVE_ORDER", "NOT_ORDERED", "INVOICE_ARITHMETIC", "CURRENCY_MISMATCH",
 ];
 /**
  * Exceptions which do not stop an order from being complete: expected answers from a supplier, and
@@ -54,15 +54,21 @@ const SETTLED: ReadonlySet<ExceptionCode> = new Set([
 const none = (): LineProgress => ({ acknowledged: null, backordered: 0, cancelled: 0, substituted: 0, substitute_isbns: [], shipped: 0, invoiced: 0 });
 const byText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
-function progressOf(facts: readonly OrderFact[]): Map<string, LineProgress> {
-  const out = new Map<string, LineProgress>();
-  const standing = new Map<string, OrderFact>(); // ISBN -> a line of the 855 whose answer stands
+/** ISBN -> a line of the 855 whose answer stands. */
+function standing855(facts: readonly OrderFact[]): Map<string, OrderFact> {
+  const standing = new Map<string, OrderFact>();
   for (const fact of facts) {
     if (fact.st01 !== "855" || !fact.isbn13) continue;
     const latest = standing.get(fact.isbn13);
     // By arrival: one filed late, after a stay in the wrong mailbox, does not undo a newer answer.
     if (!latest || (byText(fact.received_at ?? "", latest.received_at ?? "") || byText(fact.transaction_id, latest.transaction_id)) > 0) standing.set(fact.isbn13, fact);
   }
+  return standing;
+}
+
+function progressOf(facts: readonly OrderFact[]): Map<string, LineProgress> {
+  const out = new Map<string, LineProgress>();
+  const standing = standing855(facts);
   for (const fact of facts) {
     if (!fact.isbn13) continue;
     const line = out.get(fact.isbn13) ?? none();
@@ -82,55 +88,170 @@ function progressOf(facts: readonly OrderFact[]): Map<string, LineProgress> {
   return out;
 }
 
+/** Copies still open (on the way) for a line: ordered less substituted, received and closed short. */
+export const openLineCopies = (ordered: number, substituted: number, received: number, closed: number): number =>
+  Math.max(0, ordered - substituted - received - closed);
+
+/** Closed copies of this book itself: closures beyond its open copies are of its substitutes. */
+function closedOwnCopies(ordered: number, substituted: number, received: number, closed: number): number {
+  const sub = Math.min(substituted, ordered);
+  return closed - Math.min(sub, Math.max(0, closed - Math.max(0, ordered - sub - received)));
+}
+
+/** Closed copies that turned up and were counted anyway. A closed substitute is not a copy of this book. */
+export function closedReceivedCopies(ordered: number, substituted: number, received: number, closed: number): number {
+  const sub = Math.min(substituted, ordered);
+  const own = closedOwnCopies(ordered, substituted, received, closed);
+  return Math.min(own, Math.max(0, received - Math.max(0, ordered - sub - own)));
+}
+
+/** Supplier-cancelled copies that are still open and have not yet been closed by staff. */
+export const supplierCancelledOpen = (ordered: number, substituted: number, received: number, closed: number, cancelled: number): number =>
+  Math.min(openLineCopies(ordered, substituted, received, closed), Math.max(0, cancelled - closed));
+
+/**
 /**
  * Which counted copies stand in for substituted ones, by ordered ISBN, with an ISBN on two lines totalled.
- * The copies to spare are those not on the order and those beyond an ordered book's quantity, and each stands in
- * once. Where the 855 names a replacement, only that ISBN stands in; otherwise any copy to spare does.
+ * The copies to spare are those not on the order and those of an ordered book beyond what is due of it under its
+ * own ISBN, and each stands in once. A substituted copy may be filled by the book's own ISBN (it may arrive after
+ * all) or by those its 855 names, or by any if it names none.
  */
-function standIns(lines: readonly { isbn13: string; qty: number }[], progress: ReadonlyMap<string, LineProgress>, received: ReadonlyMap<string, number>) {
+function standIns(
+  lines: readonly { isbn13: string; qty: number }[],
+  progress: ReadonlyMap<string, LineProgress>,
+  received: ReadonlyMap<string, number>,
+  closed: ReadonlyMap<string, number> = new Map(),
+) {
   const ordered = new Map<string, number>();
   for (const { isbn13, qty } of lines) ordered.set(isbn13, (ordered.get(isbn13) ?? 0) + qty);
   const books = new Map([...ordered].map(([isbn13, qty]) => {
     const p = progress.get(isbn13) ?? none();
-    const due = Math.max(0, qty - p.cancelled - p.substituted);
+    const sub = Math.min(p.substituted, qty);
+    const due = qty - sub;
     const arrived = received.get(isbn13) ?? 0;
-    // The ordered book may arrive after all, in place of its own substitute.
-    const own = Math.max(0, Math.min(arrived - due, p.substituted, qty - p.cancelled - due));
     return [isbn13, {
-      qty, due, arrived, own, wanted: Math.min(p.substituted, qty) - own, named: p.substitute_isbns,
-      billed: Math.max(0, p.invoiced - arrived), stoodIn: 0, lent: 0, used: 0,
+      isbn13, due, arrived, sub, named: p.substitute_isbns,
+      billedSubs: Math.max(0, Math.min(sub, p.invoiced - Math.min(arrived, due))),
+      // Closures beyond the open copies of the book itself are of its substitutes.
+      closedSubs: Math.min(sub, Math.max(0, (closed.get(isbn13) ?? 0) - Math.max(0, due - arrived))),
+      taken: new Map<string, number>(), // the copies standing in for this book, by the ISBN counted
+      own: 0, open: 0, stoodIn: 0, lent: 0, used: 0,
     }];
   }));
-  const spare = new Map<string, number>(); // books not on the order are used first
-  for (const [isbn13, count] of received) if (!ordered.has(isbn13)) spare.set(isbn13, count);
-  for (const [isbn13, { qty, arrived }] of books) spare.set(isbn13, Math.max(0, arrived - qty));
+  type Book = typeof books extends Map<string, infer B> ? B : never;
+  const free = new Map<string, number>(); // books not on the order are used before spare copies of ordered ones
+  for (const [isbn13, count] of received) if (!ordered.has(isbn13)) free.set(isbn13, count);
+  for (const { isbn13, arrived, due } of books.values()) free.set(isbn13, Math.max(0, arrived - due));
+  const anyCopy = [...free.keys()];
+  const sourcesOf = (book: Book): string[] => [book.isbn13, ...(book.named.length ? book.named : anyCopy)];
 
-  // Named replacements first, the fewest names first. In each group, billed copies still missing come first.
-  const byNames = [...books.values()].sort((a, b) => a.named.length - b.named.length);
-  for (const group of [byNames.filter((book) => book.named.length), byNames.filter((book) => !book.named.length)]) {
-    for (const billedOnly of [true, false]) {
-      for (const book of group) {
-        for (const isbn13 of book.named.length ? book.named : [...spare.keys()]) {
-          const need = (billedOnly ? Math.min(book.wanted, book.billed) : book.wanted) - book.stoodIn;
-          const take = Math.max(0, Math.min(need, spare.get(isbn13) ?? 0));
-          if (!take) continue;
-          spare.set(isbn13, spare.get(isbn13)! - take);
-          book.stoodIn += take;
-          const source = books.get(isbn13);
-          if (!source) continue;
-          source.used += take;
-          // A copy covering another line's bill no longer covers its own.
-          if (billedOnly) source.lent += take;
+  /** Gives `book` up to `want` more copies, moving other books on to other copies where that frees one. */
+  const fill = (book: Book, want: number, sources: (taker: Book) => string[]): void => {
+    while (want > 0) {
+      // Breadth first: how each ISBN was reached, and by which book that wants it.
+      const by = new Map<string, Book>(), gives = new Map<Book, string>();
+      const queue = [book];
+      let found: string | undefined;
+      for (let i = 0; i < queue.length && found === undefined; i += 1) {
+        const taker = queue[i]!;
+        for (const isbn13 of sources(taker)) {
+          if (by.has(isbn13)) continue;
+          by.set(isbn13, taker);
+          if ((free.get(isbn13) ?? 0) > 0) { found = isbn13; break; }
+          for (const holder of books.values()) {
+            if (holder === book || gives.has(holder) || !holder.taken.get(isbn13)) continue;
+            gives.set(holder, isbn13);
+            queue.push(holder);
+          }
         }
       }
+      if (found === undefined) return;
+      let count = Math.min(want, free.get(found)!);
+      for (let taker = by.get(found)!; taker !== book; taker = by.get(gives.get(taker)!)!)
+        count = Math.min(count, taker.taken.get(gives.get(taker)!)!);
+      free.set(found, free.get(found)! - count);
+      for (let isbn13 = found; ;) {
+        const taker = by.get(isbn13)!;
+        taker.taken.set(isbn13, (taker.taken.get(isbn13) ?? 0) + count);
+        if (taker === book) break;
+        isbn13 = gives.get(taker)!;
+        taker.taken.set(isbn13, taker.taken.get(isbn13)! - count);
+      }
+      want -= count;
+    }
+  };
+  const total = (book: Book): number => [...book.taken.values()].reduce((sum, count) => sum + count, 0);
+
+  // Priority, the only statement of it: substituted copies the supplier has billed, then unbilled ones, and in each
+  // those still awaited before closed ones. Within a step a book's own copies are tried first, then named
+  // replacements (fewest names first), then unnamed ones. Filling a later demand never empties an earlier one,
+  // though it may move it to another copy, so chains and cycles of replacements are all filled.
+  const inTurn = [...books.values()].sort((a, b) => (a.named.length || Infinity) - (b.named.length || Infinity));
+  const steps: ((book: Book) => number)[] = [
+    (book) => Math.min(book.billedSubs, book.sub - book.closedSubs),
+    (book) => book.billedSubs,
+    (book) => Math.max(book.billedSubs, book.sub - book.closedSubs),
+    (book) => book.sub,
+  ];
+  for (const upTo of steps) {
+    for (const sources of [(book: Book) => [book.isbn13], sourcesOf])
+      for (const book of inTurn) fill(book, upTo(book) - total(book), (taker) => (taker === book ? sources(taker) : sourcesOf(taker)));
+  }
+
+  for (const book of books.values()) {
+    book.own = book.taken.get(book.isbn13) ?? 0;
+    book.stoodIn = total(book) - book.own;
+    book.open = Math.max(0, book.sub - book.own - book.closedSubs);
+    // Copies of other ordered books covering this one's bill no longer cover their own. Its own copies and books not
+    // on the order count toward the bill first.
+    let borrowed = Math.min(total(book), book.billedSubs) - book.own;
+    for (const [isbn13, count] of book.taken) if (!books.has(isbn13)) borrowed -= count;
+    for (const [isbn13, count] of book.taken) {
+      const source = books.get(isbn13);
+      if (!source || source === book) continue;
+      source.used += count;
+      const lent = Math.max(0, Math.min(borrowed, count));
+      source.lent += lent;
+      borrowed -= lent;
     }
   }
   return books;
 }
 
-/** Copies the supplier is replacing that have not been counted. */
-export function substitutesToCome(lines: readonly { isbn13: string; qty: number }[], progress: ReadonlyMap<string, LineProgress>, received: ReadonlyMap<string, number>): number {
-  return [...standIns(lines, progress, received).values()].reduce((sum, book) => sum + book.wanted - book.stoodIn, 0);
+/**
+ * Shares each ISBN's open copies across the lines that name it, once. Counts fill the earlier lines first,
+ * so what is open goes to the later ones.
+ */
+export function shareAcrossLines(lines: readonly { isbn13: string; qty: number }[], open: (isbn13: string, ordered: number) => number): number[] {
+  const left = new Map<string, number>();
+  for (const { isbn13, qty } of lines) left.set(isbn13, (left.get(isbn13) ?? 0) + qty);
+  for (const [isbn13, ordered] of left) left.set(isbn13, open(isbn13, ordered));
+  const shares = new Array<number>(lines.length);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const { isbn13, qty } = lines[i]!;
+    shares[i] = Math.min(qty, left.get(isbn13)!);
+    left.set(isbn13, left.get(isbn13)! - shares[i]!);
+  }
+  return shares;
+}
+
+/** Copies the supplier is replacing that have not been counted or closed short, by ordered ISBN. */
+export function substitutesLeft(
+  lines: readonly { isbn13: string; qty: number }[],
+  progress: ReadonlyMap<string, LineProgress>,
+  received: ReadonlyMap<string, number>,
+  closed: ReadonlyMap<string, number> = new Map(),
+): Map<string, number> {
+  return new Map([...standIns(lines, progress, received, closed)].map(([isbn13, book]) => [isbn13, Math.max(0, book.open - book.stoodIn)]));
+}
+
+export function substitutesToCome(
+  lines: readonly { isbn13: string; qty: number }[],
+  progress: ReadonlyMap<string, LineProgress>,
+  received: ReadonlyMap<string, number>,
+  closed: ReadonlyMap<string, number> = new Map(),
+): number {
+  return [...substitutesLeft(lines, progress, received, closed).values()].reduce((sum, count) => sum + count, 0);
 }
 
 /** Compares exact dollar fractions with whole cents, so no amount passes through a float. */
@@ -139,15 +260,22 @@ function above(numerator: string | null, denominator: string | null, cents: numb
   return BigInt(numerator) * 100n > BigInt(cents) * BigInt(denominator);
 }
 
-/** `received` is the copies counted for each ISBN. It is never added to what the documents say shipped. */
-export function reconcile({ order, lines, facts, received = new Map() }: {
-  order: ReconcileOrder; lines: readonly ReconcileLine[]; facts: readonly OrderFact[]; received?: ReadonlyMap<string, number>;
+const basis = (line: ReconcileLine): string => (line.price_basis === "NT" ? "net" : "list");
+const overpriced = (line: ReconcileLine, fact: OrderFact): boolean => (line.price_basis === "NT"
+  ? above(fact.net_numerator, fact.net_denominator, line.unit_price_cents)
+  : above(fact.list_numerator, fact.list_denominator, line.unit_price_cents));
+
+/** `received` is the copies counted for each ISBN; `closed` is copies closed short by staff. */
+export function reconcile({ order, lines, facts, received = new Map(), closed = new Map() }: {
+  order: ReconcileOrder; lines: readonly ReconcileLine[]; facts: readonly OrderFact[];
+  received?: ReadonlyMap<string, number>; closed?: ReadonlyMap<string, number>;
 }): { status: OrderStatus; exceptions: OrderException[]; counted: boolean } {
   const sorted = [...facts].sort((a, b) => byText(a.transaction_id, b.transaction_id) || a.ordinal - b.ordinal);
   const progress = progressOf(sorted);
   const has855 = sorted.some((fact) => fact.st01 === "855");
   const has856 = sorted.some((fact) => fact.st01 === "856");
   const has810 = sorted.some((fact) => fact.st01 === "810");
+  const confirmed = standing855(sorted);
   const found: { at: number; isbn: string; exception: OrderException }[] = [];
   const add = (at: number, code: ExceptionCode, message: string, isbn13: string | null = null, transaction_id: string | null = null) => {
     if (found.some((f) => f.exception.code === code && f.exception.isbn13 === isbn13 && f.exception.transaction_id === transaction_id)) return;
@@ -164,28 +292,36 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
       add(-1, "INVOICE_ARITHMETIC", "An invoice total does not add up from its lines, freight and tax. Check it against the supplier's copy before paying.", null, fact.transaction_id);
   }
 
-  const ordered = new Set(lines.map((line) => line.isbn13));
+  const ordered = new Map<string, number>(); // an ISBN may be on two lines
+  for (const { isbn13, qty } of lines) ordered.set(isbn13, (ordered.get(isbn13) ?? 0) + qty);
   const inOrder = [...lines].sort((a, b) => a.line_no - b.line_no);
   const anyCounted = [...received.values()].some((n) => n > 0);
-  const books = standIns(inOrder, progress, received);
+  const books = standIns(inOrder, progress, received, closed);
   let unexplained = false; // more counted than due, and no shipping notice says that many shipped
   let counted = inOrder.length > 0; // nothing is left to count
   inOrder.forEach((line, at) => {
     const isbn = line.isbn13;
     const p = progress.get(isbn) ?? none();
+    const c = closed.get(isbn) ?? 0;
     const answered = p.acknowledged !== null;
     const accounted = (p.acknowledged ?? 0) + p.backordered + p.cancelled + p.substituted;
     const arrived = received.get(isbn) ?? 0;
-    const due = Math.max(0, line.qty - p.cancelled - p.substituted);
-    const outstanding = due - Math.max(p.shipped, arrived); // neither shipped nor arrived
     const book = books.get(isbn)!;
+    const awaited = Math.max(0, book.due - c); // of this book, on every line naming it
+    const outstanding = awaited - Math.max(p.shipped, arrived); // neither shipped nor arrived
     const say = (code: ExceptionCode, message: string, transaction_id: string | null = null) => add(at, code, `Line ${line.line_no} (${isbn}): ${message}`, isbn, transaction_id);
 
-    if (has855 && !answered) say("NOT_ACKNOWLEDGED", "the supplier's acknowledgement leaves this book out. Ask them whether it is coming.");
-    if (answered && accounted < line.qty) say("ACK_SHORT", `the supplier answered for ${accounted} of ${line.qty} copies. Ask about the rest.`);
-    if (p.backordered > 0 && outstanding > 0) say("BACKORDERED", `${Math.min(p.backordered, outstanding)} of ${line.qty} copies are backordered.`);
-    if (p.cancelled > 0) say("CANCELLED", `${p.cancelled} of ${line.qty} copies are cancelled. Order them elsewhere if you still need them.`);
+    if (has855 && !answered && c < line.qty) say("NOT_ACKNOWLEDGED", "the supplier's acknowledgement leaves this book out. Ask them whether it is coming.");
+    if (answered && accounted < line.qty - c) say("ACK_SHORT", `the supplier answered for ${accounted} of ${line.qty} copies. Ask about the rest.`);
+    const backorderedLeft = Math.min(p.backordered, outstanding, Math.max(0, (p.acknowledged ?? 0) + p.backordered - Math.max(p.shipped, arrived)));
+    if (backorderedLeft > 0) say("BACKORDERED", `${backorderedLeft} of ${line.qty} copies are backordered.`);
+    if (p.cancelled > c) say("CANCELLED", `${p.cancelled - c} of ${line.qty} copies are cancelled by the supplier. Close them if they are not coming, or order elsewhere if you still need them.`);
     if (p.substituted > 0) say("SUBSTITUTED", `${p.substituted} of ${line.qty} copies will be replaced with another edition or item. Check that you want it.`);
+    // Until the bill says what is really charged, or the books are all here and only the bill is left to check.
+    const answer = confirmed.get(isbn);
+    if (answer && p.invoiced === 0 && arrived < awaited && (p.acknowledged ?? 0) + p.backordered > 0
+      && (!answer.currency || answer.currency === order.currency) && overpriced(line, answer))
+      say("PRICE_ABOVE_ORDER", `confirmed at a higher ${basis(line)} price than the order's. Ask the supplier about it now, before the bill comes.`, answer.transaction_id);
     if (p.shipped > line.qty) say("SHIPPED_OVER_ORDER", `${p.shipped} copies shipped but ${line.qty} were ordered. Count the box and contact the supplier about the extra.`);
     if (has855 && p.shipped > (p.acknowledged ?? 0) + p.backordered)
       say("SHIPPED_NOT_ACKNOWLEDGED", `${p.shipped} copies shipped, more than the supplier's acknowledgement said would come. Check the box when it arrives.`);
@@ -199,9 +335,22 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
 
     for (const fact of sorted) {
       if (fact.st01 !== "810" || fact.isbn13 !== isbn) continue;
-      // Once any copies on the order are counted the bill is checked against the count alone:
-      // a shipment notice may never come, and uncounted lines stay blank on the receiving screen.
-      if (anyCounted) {
+      // A bill covering closed copies that were never received is always pointed out, capped at unreceived closed copies.
+      const unreceivedClosed = Math.max(0, closedOwnCopies(ordered.get(isbn)!, p.substituted, arrived, c) - closedReceivedCopies(ordered.get(isbn)!, p.substituted, arrived, c));
+      const billedClosed = unreceivedClosed > 0 ? Math.min(unreceivedClosed, Math.max(0, p.invoiced - Math.max(have, awaited))) : 0;
+      if (billedClosed > 0) {
+        const uncounted = Math.max(0, p.invoiced - have - billedClosed);
+        const rest = uncounted === 0 ? "" : uncounted === 1
+          ? " 1 other billed copy has not been counted: do not pay for it unless it arrives."
+          : ` ${uncounted} other billed copies have not been counted: do not pay for them unless they arrive.`;
+        say(
+          "INVOICED_CLOSED",
+          `billed for ${p.invoiced} ${p.invoiced === 1 ? "copy" : "copies"}, including ${billedClosed} closed ${billedClosed === 1 ? "copy that was" : "copies that were"} never received. Ask the supplier for a credit.${rest}`,
+          fact.transaction_id,
+        );
+      } else if (anyCounted || (c > 0 && p.invoiced > awaited)) {
+        // Once any copies on the order are counted the bill is checked against the count alone:
+        // a shipment notice may never come, and uncounted lines stay blank on the receiving screen.
         if (p.invoiced > have)
           say(
             "INVOICED_OVER_SHIPPED",
@@ -216,15 +365,12 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
         say("INVOICED_NOT_SHIPPED", `billed for ${p.invoiced} copies with no shipment notice. Do not pay until the books arrive.`, fact.transaction_id);
       else if (p.shipped > 0 && p.invoiced > p.shipped)
         say("INVOICED_OVER_SHIPPED", `billed for ${p.invoiced} copies but ${p.shipped} shipped. Ask the supplier for a credit.`, fact.transaction_id);
-      const overpriced = line.price_basis === "NT"
-        ? above(fact.net_numerator, fact.net_denominator, line.unit_price_cents)
-        : above(fact.list_numerator, fact.list_denominator, line.unit_price_cents);
-      if (overpriced && (!fact.currency || fact.currency === order.currency))
-        say("PRICE_ABOVE_ORDER", `the invoice's ${line.price_basis === "NT" ? "net" : "list"} price is higher than the order's. Check it with the supplier before paying.`, fact.transaction_id);
+      if (overpriced(line, fact) && (!fact.currency || fact.currency === order.currency))
+        say("PRICE_ABOVE_ORDER", `the invoice's ${basis(line)} price is higher than the order's. Check it with the supplier before paying.`, fact.transaction_id);
     }
-    if (arrived < book.due) counted = false;
+    if (arrived < awaited) counted = false;
   });
-  if (substitutesToCome(lines, progress, received) > 0) counted = false;
+  if (substitutesToCome(lines, progress, received, closed) > 0) counted = false;
 
   const extras = lines.length + 1;
   for (const fact of sorted) {
@@ -238,10 +384,13 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
     || byText(a.exception.transaction_id ?? "", b.exception.transaction_id ?? ""));
   const exceptions = found.map((f) => f.exception);
 
+  const anyClosed = inOrder.some((line) => (closed.get(line.isbn13) ?? 0) > 0);
+  const shortOfOrdered = [...books.values()].some((book) => book.arrived < book.due) || substitutesToCome(lines, progress, received) > 0;
+
   let status: OrderStatus;
   if (order.status === "draft" || order.status === "frozen") status = order.status;
   else if (order.ack_result === "rejected" && !sorted.length && !anyCounted) status = "rejected";
-  else if (counted && !unexplained && exceptions.every((e) => SETTLED.has(e.code))) status = "complete";
+  else if (counted && !unexplained && exceptions.every((e) => SETTLED.has(e.code))) status = anyClosed && shortOfOrdered ? "closed" : "complete";
   else status = has810 ? "invoiced" : has856 ? "shipping" : has855 ? "acknowledged" : "sent";
   return { status, exceptions, counted };
 }
@@ -262,6 +411,12 @@ export function lineProgress(ctx: TenantContext, order_id: string): Map<string, 
 export function receivedCopies(ctx: TenantContext, order_id: string): Map<string, number> {
   const rows = ctx.sql.all<{ isbn13: string; received: number }>("SELECT isbn13, received FROM order_received WHERE order_id = ?", order_id);
   return new Map(rows.map((row) => [row.isbn13, row.received]));
+}
+
+/** Copies closed short by staff for every ISBN on the order. */
+export function closedCopies(ctx: TenantContext, order_id: string): Map<string, number> {
+  const rows = ctx.sql.all<{ isbn13: string; closed: number }>("SELECT isbn13, closed FROM order_closed WHERE order_id = ?", order_id);
+  return new Map(rows.map((row) => [row.isbn13, row.closed]));
 }
 
 /** An invoice agrees when nothing on any of its orders is held against it and every PO it names is ours. */
@@ -289,7 +444,7 @@ export function recomputeOrder(ctx: TenantContext, order_id: string): void {
       "SELECT line_no, isbn13, qty, price_basis, unit_price_cents FROM order_lines WHERE order_id = ? ORDER BY line_no", order_id,
     );
     const facts = readFacts(ctx, order_id);
-    const { status, exceptions, counted } = reconcile({ order, lines, facts, received: receivedCopies(ctx, order_id) });
+    const { status, exceptions, counted } = reconcile({ order, lines, facts, received: receivedCopies(ctx, order_id), closed: closedCopies(ctx, order_id) });
     ctx.sql.run(
       "UPDATE orders SET status = ?, exceptions = ?, exception_count = ?, counted = ?, updated_at = ? WHERE id = ?",
       status, JSON.stringify(exceptions), exceptions.length, Number(counted), nowIso(ctx), order_id,

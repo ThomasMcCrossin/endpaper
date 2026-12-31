@@ -2,11 +2,11 @@
 // Durable Object, so nothing here can name another store.
 import {
   ADMIN_CSS, ADMIN_JS, backupsPage, booksPage, type BooksView, brandCss, closedStorePage, countPage, errorPage, filePage, type FormState, inboundPage, invoicesPage, loginPage,
-  openOrdersPage, orderFormPage, orderPage, ordersPage, outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, receiptPage, receiptsPage,
-  type OrderStatus, type Role, SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrdersPage, staffMemberPage, staffPage, taxReviewPage,
+  openOrdersPage, orderFormPage, orderPage, ordersPage, outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, receiptPage, receiptsPage, reorderPage,
+  type OrderStatus, type Role, SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrderDetailPage, shopOrdersPage, staffMemberPage, staffPage, taxReviewPage,
 } from "@endpaper/admin";
 import { assertSameOrigin, authenticate, clearedCookie, requireRole, sessionCookie, sessionToken, signIn, signOut } from "../auth.ts";
-import { backupStatus, exportBackup, MAX_BACKUP_BYTES, restoreBackup } from "../backup.ts";
+import { backupStatus, exportBackup, getStoredBackup, listStoredBackups, MAX_BACKUP_BYTES, restoreBackup, restoreStoredBackup } from "../backup.ts";
 import { MAX_X12_BYTES, normalizeIsbn } from "@endpaper/edi";
 import { journalDay, journalResponse, revisionsResponse } from "../books/filing.ts";
 import { webhookUrl } from "../books/notice.ts";
@@ -22,16 +22,25 @@ import { getOrder, listOrders } from "../edi/orders.ts";
 import { flushOutbound, getOutbound, listOutbound } from "../edi/outbound.ts";
 import { directory, getPartner, invalid, listPartners } from "../edi/partners.ts";
 import { findBySscc, getShipment, listInvoices, listShipments } from "../edi/receiving.ts";
+import { getReorderRun, getReorderView, listReorderRules } from "../edi/reorder.ts";
 import { getSendHold } from "../edi/holds.ts";
-import { AppError, conflict, MethodError, notFound } from "../errors.ts";
+import { AppError, conflict, MethodError, notFound, RateLimitError } from "../errors.ts";
 import { errorJson, formTree, formValues, json, matchPath, MAX_FORM_BYTES, MAX_RESTORE_FORM_BYTES, MAX_UPLOAD_BYTES, page, type Params, readBody, readChunks, readForm, readJson, seeOther } from "../http.ts";
 import { posApp } from "../pos-app.ts";
 import { posCatalogue } from "../pos/catalogue.ts";
+import { createCustomer, getCustomer, listCustomers } from "../pos/customers.ts";
+import { closeDrawer, correctCount, currentDrawer, getDrawer, listDrawers, moveCash, openDrawer, uncountedCash } from "../pos/drawers.ts";
+import { getRefund, listRefunds, lookupSaleForRefund, recordRefund } from "../pos/refunds.ts";
+import {
+  acknowledgeRestoreWarning, adjustStoredValue, cashOutSmallBalance, getAccount, issueManualStoredValue,
+  listAccounts, listFlaggedEntries, lookupStoredValue, replaceGiftCard, resolveRestoreFlag, storedValueSummary,
+} from "../pos/stored-value.ts";
 import { getOpenOrder, getReceipt, listOpenOrders, listReceipts, stockImportedSince } from "../receiving.ts";
 import { listSales, recordSale } from "../pos/sales.ts";
 import { getSetup } from "../setup/steps.ts";
 import { localDate } from "../setup/tax-preview.ts";
-import { listShopOrders, orderPort } from "../shop/orders.ts";
+import { emailConfigured } from "../notifications/deliver.ts";
+import { getShopOrder, listShopOrders, orderPort } from "../shop/orders.ts";
 import { createStorefront, closedForTax, storefrontSource } from "../shop/source.ts";
 import { getStaff, listStaff } from "../staff.ts";
 import { ACTIONS, type Action } from "./actions.ts";
@@ -42,7 +51,7 @@ function paging(url: URL): PageRequest {
   const limit = url.searchParams.get("limit");
   return { cursor: url.searchParams.get("cursor"), ...(limit ? { limit: /^\d{1,3}$/.test(limit) ? Number(limit) : MAX_PAGE + 1 } : {}) };
 }
-const ORDER_STATUSES: Record<OrderStatus, true> = { draft: true, frozen: true, sent: true, acknowledged: true, shipping: true, invoiced: true, complete: true, rejected: true };
+const ORDER_STATUSES: Record<OrderStatus, true> = { draft: true, frozen: true, sent: true, acknowledged: true, shipping: true, invoiced: true, closed: true, complete: true, rejected: true };
 function orderFilter(url: URL) {
   const pick = (name: string) => url.searchParams.get(name) || undefined; // the filter form sends blanks
   const status = pick("status");
@@ -91,6 +100,29 @@ async function download(ctx: TenantContext): Promise<Response> {
   return new Response(body, { headers: { "content-type": "application/json; charset=utf-8", "content-disposition": `attachment; filename="${filename}"`, "x-endpaper-sha256": sha256 } });
 }
 
+async function downloadCopy(ctx: TenantContext, id: string): Promise<Response> {
+  const copy = await getStoredBackup(ctx, id);
+  const name = copy.filename.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "endpaper-backup.json";
+  return new Response(copy.stream(), {
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "content-disposition": `attachment; filename="${name}"`,
+      ...(copy.sha256 ? { "x-endpaper-sha256": copy.sha256 } : {}),
+    },
+  });
+}
+
+async function backupOverview(ctx: TenantContext) {
+  const status = backupStatus(ctx);
+  const hold = getSendHold(ctx);
+  try {
+    const { supported, copies } = await listStoredBackups(ctx);
+    return { ...status, hold, ...(supported ? { copies } : {}) };
+  } catch (error) {
+    return { ...status, hold, copies: [], list_error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 // The last item is the least role that may read it. Left out, only the owner may.
 type Row<T> = readonly [path: string, value: T, access?: Role | undefined];
 const READS: readonly Row<Reader>[] = [
@@ -100,6 +132,9 @@ const READS: readonly Row<Reader>[] = [
   ["/edi/partners/:id", (ctx, { id }) => getPartner(ctx, id!), "associate"],
   ["/edi/orders", (ctx, _params, url) => listOrders(ctx, { ...orderFilter(url), ...paging(url) } as Parameters<typeof listOrders>[1]), "associate"],
   ["/edi/orders/:id", (ctx, { id }) => getOrder(ctx, id!), "associate"],
+  ["/edi/reorder", (ctx, _params, url) => getReorderView(ctx, url.searchParams.get("run")), "associate"],
+  ["/edi/reorder/runs/:id", (ctx, { id }) => getReorderRun(ctx, id!), "associate"],
+  ["/edi/reorder/rules", (ctx) => ({ items: listReorderRules(ctx) }), "associate"],
   ["/edi/lookup/:isbn", (ctx, { isbn }) => {
     const isbn13 = normalizeIsbn(isbn!);
     if (!isbn13) throw invalid("isbn", "This is not a valid ISBN.");
@@ -121,24 +156,66 @@ const READS: readonly Row<Reader>[] = [
   ["/receiving/receipts/:id", (ctx, { id }) => getReceipt(ctx, id!), "associate"],
   ["/pos/catalogue", (ctx) => posCatalogue(ctx), "associate"],
   ["/pos/sales", (ctx, _params, url) => listSales(ctx, paging(url)), "manager"],
+  ["/pos/sales/lookup", (ctx, _params, url) => {
+    const found = lookupSaleForRefund(ctx, { receipt_number: url.searchParams.get("receipt_number"), sale_id: url.searchParams.get("sale_id") });
+    return found.kind === "found"
+      ? found.lookup
+      : json({ error: "ambiguous_receipt", message: "More than one sale has that receipt number. Choose the sale to refund.", sales: found.sales }, 409);
+  }, "associate"],
+  ["/pos/refunds", (ctx, _params, url) => listRefunds(ctx, { sale_id: url.searchParams.get("sale_id") || undefined, ...paging(url) }), "manager"],
+  ["/pos/refunds/:id", (ctx, { id }) => getRefund(ctx, id!), "associate"],
+  ["/pos/drawers", (ctx, _params, url) => listDrawers(ctx, paging(url)), "manager"],
+  ["/pos/drawers/current", (ctx, _params, url) => currentDrawer(ctx, url.searchParams.get("register_id")), "associate"],
+  ["/pos/drawers/uncounted", (ctx, _params, url) => uncountedCash(ctx, url.searchParams.get("date")), "manager"],
+  ["/pos/drawers/:id", (ctx, { id }) => getDrawer(ctx, id!), "associate"],
+  ["/pos/customers", (ctx, _params, url) => listCustomers(ctx, { query: url.searchParams.get("q"), ...paging(url) }), "associate"],
+  ["/pos/customers/:id", (ctx, { id }) => getCustomer(ctx, id!), "associate"],
+  ["/pos/stored-value/accounts/:id", (ctx, { id }) => getAccount(ctx, id!), "associate"],
+  ["/stored-value/accounts", (ctx, _params, url) => {
+    const rawKind = url.searchParams.get("kind");
+    if (rawKind && rawKind !== "gift_card" && rawKind !== "store_credit") {
+      throw new AppError(400, "bad_filter", "Use kind=gift_card or kind=store_credit.");
+    }
+    const kind: "gift_card" | "store_credit" | undefined =
+      rawKind === "gift_card" || rawKind === "store_credit" ? rawKind : undefined;
+    return listAccounts(ctx, {
+      ...paging(url),
+      ...(kind ? { kind } : {}),
+      ...(url.searchParams.has("open_only") ? { open_only: true } : {}),
+      ...(url.searchParams.has("restore_flagged") ? { restore_flagged: true } : {}),
+    });
+  }, "manager"],
+  ["/stored-value/summary", (ctx) => storedValueSummary(ctx), "manager"],
+  ["/stored-value/flagged", (ctx, _params, url) => listFlaggedEntries(ctx, paging(url)), "manager"],
   ["/catalogue/review", (ctx, _params, url) => listNeedsReview(ctx, paging(url)), "manager"],
   ["/shop/orders", (ctx, _params, url) => listShopOrders(ctx, shopFilter(url)), "associate"],
+  ["/shop/orders/:id", (ctx, { id }) => getShopOrder(ctx, id!), "associate"],
   // The owner alone, like every row that names no role.
   ["/books/journal", (ctx, _params, url) => journalResponse(ctx, url)],
   ["/books/journal/revisions", (ctx, _params, url) => revisionsResponse(ctx, url)],
   ["/setup", (ctx) => getSetup(ctx)],
   ["/staff", (ctx) => ({ items: listStaff(ctx) })],
   ["/staff/:id", (ctx, { id }) => getStaff(ctx, id!)],
-  ["/admin/backup", (ctx) => ({ ...backupStatus(ctx, ctx.snapshots !== null), hold: getSendHold(ctx) })],
+  ["/admin/backup", (ctx) => backupOverview(ctx)],
   ["/admin/backup/export", (ctx) => download(ctx)],
+  ["/admin/backup/copies/:id", (ctx, { id }) => downloadCopy(ctx, id!)],
 ];
 
 const NO_FORM: FormState = { values: {}, errors: {} };
 type Screen = (ctx: TenantContext, shell: Shell, params: Params, url: URL, form: FormState) => string | Response | Promise<string | Response>;
 const booksScreen: Screen = async (ctx, shell, _params, url, form) =>
   booksPage(shell, await books(ctx, url, form.values.date), { command_id: form.values.command_id || ctx.id("file") }, form);
-const backups = (ctx: TenantContext, shell: Shell, form: FormState): string =>
-  backupsPage(shell, { status: backupStatus(ctx, ctx.snapshots !== null), store_name: storeName(ctx), hold: getSendHold(ctx), form });
+const backups = async (ctx: TenantContext, shell: Shell, form: FormState): Promise<string> => {
+  const data = await backupOverview(ctx);
+  return backupsPage(shell, {
+    status: data,
+    store_name: storeName(ctx),
+    hold: data.hold,
+    form,
+    ...("copies" in data ? { copies: data.copies } : {}),
+    ...("list_error" in data ? { list_error: data.list_error } : {}),
+  });
+};
 const taxReview: Screen = (ctx, shell, _params, url, form) => taxReviewPage(shell, listNeedsReview(ctx, paging(url)), form);
 const SCREENS: readonly Row<Screen>[] = [
   ["/edi", (ctx, shell) => overviewPage(shell, overview(ctx)), "associate"],
@@ -155,15 +232,31 @@ const SCREENS: readonly Row<Screen>[] = [
     const filter = orderFilter(url);
     return ordersPage(shell, listOrders(ctx, { ...filter, ...paging(url) } as Parameters<typeof listOrders>[1]), filter, listPartners(ctx));
   }, "associate"],
+  ["/edi/reorder", (ctx, shell, _params, url, form) => reorderPage(shell, getReorderView(ctx, url.searchParams.get("run")), { command_id: ctx.id("rr"), form }), "associate"],
   ["/edi/orders/new", (ctx, shell, _params, _url, form) => orderFormPage(shell, {
     order: null, partners: listPartners(ctx), form, next_po: suggestedPoNumber(ctx, form.values.partner_id),
     // An error on the id means it is spent: keeping it would refuse every later save of what is typed.
     command_id: (!form.errors.command_id && form.values.command_id) || ctx.id("order"),
   }), "associate"],
-  ["/edi/orders/:id", (ctx, shell, { id }) => orderPage(shell, getOrder(ctx, id!)), "associate"],
+  ["/edi/orders/:id", (ctx, shell, { id }) => {
+    const order = getOrder(ctx, id!);
+    return orderPage(shell, order, {
+      environment: getPartner(ctx, order.partner_id).environment,
+      close_command_id: ctx.id("cl"),
+      reopen_command_id: ctx.id("ro"),
+      supplier_close_command_id: ctx.id("sc"),
+    });
+  }, "associate"],
   ["/edi/orders/:id/edit", (ctx, shell, { id }, _url, form) => orderFormPage(shell, { order: getOrder(ctx, id!), partners: listPartners(ctx), form }), "associate"],
   ["/edi/outbound", (ctx, shell, _params, url) => outboundPage(shell, listOutbound(ctx, paging(url))), "associate"],
-  ["/edi/outbound/:id", (ctx, shell, { id }, url) => { const row = getOutbound(ctx, id!); return outboundDetailPage(shell, row, heldBack(ctx, row.file_id) ? null : inspect(ctx, row.file_id, url)); }, "associate"],
+  ["/edi/outbound/:id", (ctx, shell, { id }, url) => {
+    const row = getOutbound(ctx, id!);
+    const partner = getPartner(ctx, row.partner_id);
+    const orders = row.kind === "850"
+      ? ctx.sql.all<{ id: string; po_number: string }>("SELECT id, po_number FROM orders WHERE outbound_id = ? ORDER BY po_number", row.id)
+      : [];
+    return outboundDetailPage(shell, row, heldBack(ctx, row.file_id) ? null : inspect(ctx, row.file_id, url), { partner_status: partner.status, orders });
+  }, "associate"],
   ["/edi/inbound", (ctx, shell, _params, url) => inboundPage(shell, listFiles(ctx, { direction: "inbound", ...paging(url) })), "associate"],
   ["/edi/files/:id", (ctx, shell, { id }, url) => filePage(shell, getFile(ctx, id!), heldBack(ctx, id!) ? null : inspect(ctx, id!, url)), "associate"],
   ["/edi/files/:id/raw", (ctx, _shell, { id }) => rawFile(ctx, id!), "associate"],
@@ -173,12 +266,13 @@ const SCREENS: readonly Row<Screen>[] = [
   // The count form posts here, so a refused count is shown again from what was typed.
   ["/receiving", (ctx, shell, _params, url, form) => (form === NO_FORM
     ? openOrdersPage(shell, listOpenOrders(ctx, paging(url)))
-    : countPage(shell, { order: form.values.order_id ? getOpenOrder(ctx, form.values.order_id) : null, command_id: form.values.command_id || ctx.id("count"), form })), "associate"],
+    : countPage(shell, { order: form.values.order_id ? getOpenOrder(ctx, form.values.order_id) : null, command_id: form.values.command_id || ctx.id("count"), close_command_id: ctx.id("sc"), form })), "associate"],
   ["/receiving/new", (ctx, shell, _params, _url, form) => countPage(shell, { order: null, command_id: ctx.id("count"), form }), "associate"],
-  ["/receiving/:id", (ctx, shell, { id }, _url, form) => countPage(shell, { order: getOpenOrder(ctx, id!), command_id: ctx.id("count"), form }), "associate"],
+  ["/receiving/:id", (ctx, shell, { id }, _url, form) => countPage(shell, { order: getOpenOrder(ctx, id!), command_id: ctx.id("count"), close_command_id: ctx.id("sc"), form }), "associate"],
   ["/receiving/receipts", (ctx, shell, _params, url) => receiptsPage(shell, listReceipts(ctx, receiptFilter(url)), receiptFilter(url)), "associate"],
   ["/receiving/receipts/:id", (ctx, shell, { id }) => { const receipt = getReceipt(ctx, id!); return receiptPage(shell, receipt, stockImportedSince(ctx, receipt)); }, "associate"],
-  ["/shop/orders", (ctx, shell, _params, url) => shopOrdersPage(shell, listShopOrders(ctx, shopFilter(url)), { all: url.searchParams.has("all") }), "associate"],
+  ["/shop/orders", (ctx, shell, _params, url) => shopOrdersPage(shell, listShopOrders(ctx, shopFilter(url)), { all: url.searchParams.has("all"), emailConfigured: emailConfigured(ctx) }), "associate"],
+  ["/shop/orders/:id", (ctx, shell, { id }) => shopOrderDetailPage(shell, getShopOrder(ctx, id!), { emailConfigured: emailConfigured(ctx) }), "associate"],
   ["/staff", (ctx, shell, _params, _url, form) => staffPage(shell, listStaff(ctx), form)],
   ["/staff/:id", (ctx, shell, { id }, _url, form) => staffMemberPage(shell, getStaff(ctx, id!), form)],
   ["/backups", (ctx, shell, _params, _url, form) => backups(ctx, shell, form)],
@@ -245,6 +339,23 @@ async function allowed<T>(ctx: TenantContext, role: Role, read: () => Promise<T>
   return body;
 }
 
+/** The till's drawer, customer and stored-value JSON commands. */
+type PosWriteResult = { status: 200 | 201; body: unknown };
+const POS_WRITES: readonly Row<(ctx: TenantContext, id: string, input: unknown) => PosWriteResult>[] = [
+  ["/pos/drawers", (ctx, _id, input) => openDrawer(ctx, input), "associate"],
+  ["/pos/drawers/:id/movements", moveCash, "associate"],
+  ["/pos/drawers/:id/close", closeDrawer, "associate"],
+  ["/pos/drawers/:id/corrections", correctCount, "associate"],
+  ["/pos/customers", (ctx, _id, input) => createCustomer(ctx, input), "associate"],
+  ["/pos/stored-value/lookup", (ctx, _id, input) => ({ status: 200 as const, body: lookupStoredValue(ctx, input) }), "associate"],
+  ["/pos/stored-value/issue", (ctx, _id, input) => issueManualStoredValue(ctx, input), "associate"],
+  ["/pos/stored-value/:id/adjust", adjustStoredValue, "associate"],
+  ["/pos/stored-value/:id/replace", replaceGiftCard, "associate"],
+  ["/pos/stored-value/:id/cash-out", cashOutSmallBalance, "associate"],
+  ["/pos/stored-value/:id/resolve-restore", resolveRestoreFlag, "associate"],
+  ["/stored-value/restore-warning/acknowledge", (ctx) => ({ status: 200 as const, body: acknowledgeRestoreWarning(ctx) })],
+];
+
 const reading = (request: Request): boolean => request.method === "GET" || request.method === "HEAD";
 type Match = { params: Params } | null;
 /** An address with no route table of its own, such as an upload. */
@@ -261,11 +372,13 @@ function checkMethod(request: Request, read: Match, write: Match, what: string):
   if (!methods.includes(request.method)) throw new MethodError(methods);
 }
 const only = (request: Request, ...methods: string[]): void => { if (!methods.includes(request.method)) throw new MethodError(methods); };
-const API_UPLOADS = ["/edi/inbound", "/pos/sales", "/admin/backup/restore", "/import/preview"];
+const API_UPLOADS = ["/edi/inbound", "/pos/sales", "/pos/refunds", "/admin/backup/restore", "/import/preview"];
 
 async function api(ctx: TenantContext, request: Request, url: URL): Promise<Response> {
   const path = url.pathname.slice("/api".length);
-  checkMethod(request, find(READS, path), API_UPLOADS.includes(path) ? EXACT : find(ACTION_TABLE, path), "That address");
+  const posWrite = find(POS_WRITES, path);
+  const restoreCopy = matchPath("/admin/backup/copies/:id/restore", path);
+  checkMethod(request, find(READS, path), API_UPLOADS.includes(path) ? EXACT : restoreCopy ? { params: restoreCopy } : posWrite ?? find(ACTION_TABLE, path), "That address");
   if (reading(request)) {
     const found = find(READS, path)!;
     requireRole(ctx, found.access);
@@ -280,8 +393,22 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
     const { status, body } = await recordSale(ctx, request.headers.get("idempotency-key"), await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES)));
     return json(body, status);
   }
+  if (path === "/pos/refunds") {
+    const { status, body } = await recordRefund(ctx, request.headers.get("idempotency-key"), await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES)));
+    return json(body, status);
+  }
+  if (posWrite) {
+    const input = await allowed(ctx, posWrite.access, () => readJson(request));
+    const { status, body } = posWrite.value(ctx, posWrite.params.id ?? "", input);
+    return json(body, status);
+  }
   if (path === "/admin/backup/restore") {
     return json(await restoreBackup(ctx, await allowed(ctx, "owner", () => readChunks(request, MAX_BACKUP_BYTES)), { confirm: url.searchParams.get("confirm") }));
+  }
+  if (restoreCopy) {
+    const input = await allowed(ctx, "owner", () => readJson(request));
+    const confirm = typeof input === "object" && input !== null ? (input as { confirm?: unknown }).confirm : undefined;
+    return json(await restoreStoredBackup(ctx, restoreCopy.id!, { confirm }));
   }
   if (path === "/import/preview") return json(await previewImport(ctx, await allowed(ctx, "owner", () => readImportForm(request))));
   const found = find(ACTION_TABLE, path)!;
@@ -302,8 +429,19 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
     const file = (await allowed(ctx, "manager", () => readForm(request, MAX_UPLOAD_BYTES))).get("file");
     if (file === null || typeof file === "string" || !file.size) return redirect("/admin/edi/inbound", "error", "Choose a file to upload.");
     const result = await receive(ctx, new Uint8Array(await file.arrayBuffer()), file.name);
-    return redirect(`/admin/edi/files/${result.file_id}`, result.status === "held" ? "error" : "ok",
-      result.duplicate ? "This exact file was already here, so nothing changed." : result.status === "held" ? "The file is stored but was not processed. See why below." : "The file is processed.");
+    if (result.duplicate) return redirect(`/admin/edi/files/${result.file_id}`, "ok", "This exact file was already here, so nothing changed.");
+    if (result.status === "held") return redirect(`/admin/edi/files/${result.file_id}`, "error", "The file is stored but was not processed. See why below.");
+    if (result.status === "processed") {
+      const heldDocs = getFile(ctx, result.file_id).transactions.filter((t) => t.status === "held").length;
+      if (heldDocs > 0) {
+        return redirect(
+          `/admin/edi/files/${result.file_id}`,
+          "error",
+          `The file was read, but ${heldDocs === 1 ? "1 document is held and needs" : `${heldDocs} documents are held and need`} review below.`,
+        );
+      }
+    }
+    return redirect(`/admin/edi/files/${result.file_id}`, "ok", "The file is processed.");
   }
   if (path === "/backups/restore") {
     const form = await allowed(ctx, "owner", () => readForm(request, MAX_RESTORE_FORM_BYTES)), file = form.get("file"), confirm = form.get("confirm");
@@ -313,7 +451,19 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
     } catch (error) {
       if (!(error instanceof AppError)) throw error;
       const values = { confirm: typeof confirm === "string" ? confirm : "" };
-      return page(backups(ctx, shell(ctx, request, "/admin/backups"), { values, errors: error.fields, message: error.message }), error.status);
+      return page(await backups(ctx, shell(ctx, request, "/admin/backups"), { values, errors: error.fields, message: error.message }), error.status);
+    }
+    return redirect("/admin/edi", "ok", "The backup is restored. Nothing goes to any supplier until you release the hold below.");
+  }
+  const restoreCopy = matchPath("/backups/copies/:id/restore", path);
+  if (restoreCopy) {
+    const form = await allowed(ctx, "owner", () => readForm(request, MAX_FORM_BYTES)), confirm = form.get("confirm");
+    try {
+      await restoreStoredBackup(ctx, restoreCopy.id!, { confirm });
+    } catch (error) {
+      if (!(error instanceof AppError)) throw error;
+      const values = { confirm: typeof confirm === "string" ? confirm : "", copy_id: restoreCopy.id! };
+      return page(await backups(ctx, shell(ctx, request, "/admin/backups"), { values, errors: error.fields, message: error.message }), error.status);
     }
     return redirect("/admin/edi", "ok", "The backup is restored. Nothing goes to any supplier until you release the hold below.");
   }
@@ -321,6 +471,8 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
   if (!found) throw notFound("That page");
   const form = await allowed(ctx, found.access, () => readForm(request));
   let values = formValues(form), tree = formTree(form);
+  // Secret fields must never be written back into an HTML form when re-rendering after an error.
+  for (const secretField of ["credential", "credential_key", "credential_passphrase", "secret"]) delete values[secretField];
   // An action with a screen at its own route is a form: it can be shown again with what was typed.
   const own = SCREENS.find(([pattern]) => pattern === found.value.path);
   const screen = own && find([own], path);
@@ -355,6 +507,9 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
 }
 /** Where a failed button came from: `/edi/outbound/x/release` -> its detail page. */
 function backTo(path: string): string {
+  const reorderRun = matchPath("/edi/reorder/runs/:id/lines", path) ?? matchPath("/edi/reorder/runs/:id/drafts", path);
+  if (reorderRun) return `/admin/edi/reorder?run=${reorderRun.id}`;
+  if (path.startsWith("/edi/reorder")) return "/admin/edi/reorder";
   const parent = path.split("/").slice(0, -1).join("/");
   return find(SCREENS, parent) ? `/admin${parent}` : parent.startsWith("/shop/orders") ? "/admin/shop/orders" : parent.startsWith("/books") ? "/admin/books" : parent.startsWith("/edi/orders") ? "/admin/edi/orders" : parent.startsWith("/edi/transactions") ? "/admin/edi/inbound" : "/admin/edi";
 }
@@ -362,7 +517,8 @@ function backTo(path: string): string {
 async function admin(ctx: TenantContext, request: Request, url: URL): Promise<Response> {
   const path = url.pathname.slice("/admin".length);
   const screen = find(SCREENS, path);
-  const action = path === "/edi/inbound" || path === "/backups/restore" ? EXACT : find(ACTION_TABLE, path);
+  const restoreCopy = matchPath("/backups/copies/:id/restore", path);
+  const action = path === "/edi/inbound" || path === "/backups/restore" ? EXACT : restoreCopy ? { params: restoreCopy } : find(ACTION_TABLE, path);
   // A setup step that exists is spelled out on both sides, though the routes say `:step`.
   const step = SETUP_STEPS.includes(screen?.params.step as SetupStep);
   checkMethod(request, step || path === "" || path === "/" || path === "/setup" ? EXACT : screen, step && action ? EXACT : action, "That page");
@@ -419,6 +575,7 @@ export async function handleTenant(ctx: TenantContext, request: Request): Promis
     if (!(error instanceof AppError)) throw error;
     const response = failed(ctx, url, isApi, error);
     if (error instanceof MethodError) response.headers.set("allow", error.allow);
+    if (error instanceof RateLimitError) response.headers.set("retry-after", String(error.retryAfterSeconds));
     return response;
   }
 }

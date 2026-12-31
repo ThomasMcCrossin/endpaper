@@ -9,13 +9,13 @@ import type { TenantContext } from "../context.ts";
 import { readSetting } from "../db/store.ts";
 import { AppError } from "../errors.ts";
 import { page } from "../http.ts";
-import { gstRegistered } from "../setup/steps.ts";
+import { gstRegistered, notCollected } from "../setup/steps.ts";
 
 const DEFAULT_ACCENT = "#1f4e5f";
 const MAX_TITLES = 100;
 const MAX_WORDS = 8;
-// Exactly the order of the catalogue_listed index.
-const SHELF_ORDER = "ORDER BY in_stock DESC, publication_date DESC, id DESC";
+// Exactly the order of the catalogue_listed_available index.
+const SHELF_ORDER = "ORDER BY available_in_stock DESC, publication_date DESC, id DESC";
 
 /** Binding text is free-form in imports, so compare it without case, spaces or hyphens. */
 function format(text: string | null): BookFormat {
@@ -37,7 +37,7 @@ function toTitle(item: CatalogueItem): Title {
     ...(item.publication_date ? { publication_date: item.publication_date } : {}),
     price_cents: item.price_cents,
     tax_class: item.tax_class as TaxClass, // listed items are never needs_review
-    availability: item.on_hand !== null && item.on_hand > 0 ? { status: "in_stock", quantity: item.on_hand } : { status: "special_order" },
+    availability: item.free !== null && item.free > 0 ? { status: "in_stock", quantity: item.free } : { status: "special_order" },
     language: /^(9782|97910)/.test(isbn13) ? "fr" : "en",
     categories: [],
   };
@@ -50,7 +50,8 @@ export const listedItem = (ctx: TenantContext, isbn13: string): CatalogueItem | 
 function profile(ctx: TenantContext, origin: string): StoreProfile {
   const setup = readSetting<Setup>(ctx.sql, "setup.profile");
   if (!setup) throw new AppError(409, "store_not_set_up", "Save the store profile before opening the online store.");
-  const registered = gstRegistered(readSetting<TaxSettings>(ctx.sql, "setup.tax"));
+  const tax = readSetting<TaxSettings>(ctx.sql, "setup.tax");
+  const registered = gstRegistered(tax);
   if (registered === null) {
     throw new AppError(409, "tax_not_set", "Our online store is closed for now. Please visit us in person. / Notre boutique en ligne est fermée pour le moment. Venez nous voir en magasin.");
   }
@@ -72,6 +73,7 @@ function profile(ctx: TenantContext, origin: string): StoreProfile {
     brand: { accent: brand?.accent ?? DEFAULT_ACCENT },
     features: { gift_cards: false, events: false, shipping: false },
     gst_hst_registered: registered,
+    ...(notCollected(setup.province, tax).includes("QST") ? { qst_registered: false } : {}),
     gift_card_denominations_cents: [],
     shipping_rate_cents: 0,
   };

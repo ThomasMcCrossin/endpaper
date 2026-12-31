@@ -4,13 +4,18 @@ import type { Role } from "@endpaper/admin";
 import type { EmailProvider, EmailProviderConfig } from "@endpaper/contracts";
 import type { SftpConnect } from "@endpaper/edi";
 import type { SnapshotStore } from "./backup.ts";
+import type { BackupArchive } from "./backup-storage.ts";
 import type { Sql } from "./db/sql.ts";
 
 export interface SftpIdentity {
   tenant_id: string;
   partner_id: string;
-  /** The partner's stored credential, already unsealed. */
+  /** The partner's stored credential (password or private key), already unsealed. */
   credential: string;
+  /** Optional passphrase for an encrypted private key, already unsealed. */
+  passphrase?: string;
+  /** True when the owner enabled legacy SSH algorithms for this supplier. */
+  allow_legacy_ciphers?: boolean;
 }
 
 /** Who is making a request. The owner key acts as `OWNER`; everyone else is a row in `staff`. */
@@ -37,8 +42,10 @@ export interface TenantContext {
   readonly fetch: (url: string, init: RequestInit) => Promise<Response>;
   /** Builds the sender for the store's email settings. Null when this deployment has none for that kind. */
   readonly email: (config: EmailProviderConfig) => EmailProvider | null;
-  /** Takes the scheduled backups. Null when this deployment keeps none. */
+  /** Takes the scheduled backups via a custom subclass hook. Null when none is overridden. */
   readonly snapshots: SnapshotStore | null;
+  /** Configured backup storage (such as Cloudflare R2). Null when none is bound or when a custom hook is used. */
+  readonly backups: BackupArchive | null;
 }
 
 export interface Vault {

@@ -5,9 +5,10 @@ import { z } from "zod";
 import { type TenantContext, nowIso } from "../context.ts";
 import { cursorId, deleteSetting, type PageRequest, pageLimit, readSetting, toPage, writeSetting } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
+import { listOrderClosures } from "./close-short.ts";
 import { getSendHold, mayHaveBeenSent, settleMayHaveBeenSent } from "./holds.ts";
 import { invalid, parseInput, storeIdentity } from "./partners.ts";
-import { lineProgress, receivedCopies } from "./reconcile.ts";
+import { closedCopies, closedReceivedCopies, lineProgress, openLineCopies, receivedCopies, shareAcrossLines, substitutesLeft, supplierCancelledOpen } from "./reconcile.ts";
 
 export interface OrderRow {
   id: string; partner_id: string; po_number: string; order_date: string; currency: "CAD" | "USD";
@@ -224,21 +225,24 @@ export function deleteOrder(ctx: TenantContext, id: string): void {
 export function reopenRejected(ctx: TenantContext, id: string): OrderDetail {
   ctx.sql.tx(() => {
     if (readOrderRow(ctx, id).status !== "rejected") throw conflict("order_not_rejected", "Only a rejected order can be reopened.");
+    ctx.sql.run("DELETE FROM order_closed WHERE order_id = ?", id);
     ctx.sql.run(
-      "UPDATE orders SET status = 'draft', outbound_id = NULL, st02 = NULL, ack_result = NULL, exceptions = '[]', exception_count = 0, updated_at = ? WHERE id = ?",
+      "UPDATE orders SET status = 'draft', outbound_id = NULL, st02 = NULL, ack_result = NULL, exceptions = '[]', exception_count = 0, counted = 0, updated_at = ? WHERE id = ?",
       nowIso(ctx), id,
     );
   });
   return getOrder(ctx, id);
 }
 
-type NamedOrderRow = OrderRow & { partner_name: string };
-const NAMED = "SELECT *, (SELECT name FROM partners WHERE partners.id = orders.partner_id) AS partner_name FROM orders";
+type NamedOrderRow = OrderRow & { partner_name: string; closed_units: number };
+const NAMED = `SELECT *, (SELECT name FROM partners WHERE partners.id = orders.partner_id) AS partner_name,
+  (SELECT coalesce(sum(closed), 0) FROM order_closed WHERE order_closed.order_id = orders.id) AS closed_units FROM orders`;
 
 function summary(row: NamedOrderRow, asked: Set<string>): OrderSummary {
   return {
     id: row.id, partner_id: row.partner_id, partner_name: row.partner_name, po_number: row.po_number, order_date: row.order_date,
     currency: row.currency, status: row.status, line_count: row.line_count, unit_count: row.unit_count,
+    closed_units: row.closed_units,
     exception_count: row.exception_count, outbound_id: row.outbound_id, created_at: row.created_at, updated_at: row.updated_at, actor_id: row.actor_id, actor_name: row.actor_name,
     may_have_been_sent: row.status === "draft" && asked.has(row.id),
   };
@@ -247,23 +251,48 @@ function summary(row: NamedOrderRow, asked: Set<string>): OrderSummary {
 export function getOrder(ctx: TenantContext, id: string): OrderDetail {
   const row = ctx.sql.get<NamedOrderRow>(`${NAMED} WHERE id = ?`, id);
   if (!row) throw notFound("The purchase order");
-  const progress = lineProgress(ctx, id), received = receivedCopies(ctx, id);
-  const documents = ctx.sql.all<{ transaction_id: string; file_id: string; st01: string; reference: string; status: TransactionStatus; received_at: string }>(
-    `SELECT t.id AS transaction_id, t.file_id, t.st01, t.reference, t.status, t.received_at
-     FROM transaction_orders o CROSS JOIN transactions t ON t.id = o.transaction_id WHERE o.order_id = ? ORDER BY o.transaction_id`,
+  const progress = lineProgress(ctx, id), received = receivedCopies(ctx, id), closed = closedCopies(ctx, id);
+  const rawLines = orderLines(ctx, id);
+  const orderedByIsbn = new Map<string, number>();
+  for (const line of rawLines) orderedByIsbn.set(line.isbn13, (orderedByIsbn.get(line.isbn13) ?? 0) + line.qty);
+  let cancelledOpen = 0;
+  for (const [isbn13, qty] of orderedByIsbn) {
+    const p = progress.get(isbn13);
+    cancelledOpen += supplierCancelledOpen(qty, p?.substituted ?? 0, received.get(isbn13) ?? 0, closed.get(isbn13) ?? 0, p?.cancelled ?? 0);
+  }
+  const documents: OrderDocument[] = ctx.sql.all<{
+    transaction_id: string; file_id: string; st01: string; reference: string; status: TransactionStatus; received_at: string; has_shipment: number;
+  }>(
+    `SELECT t.id AS transaction_id, t.file_id, t.st01, t.reference, t.status, t.received_at,
+       (s.transaction_id IS NOT NULL) AS has_shipment
+     FROM transaction_orders o CROSS JOIN transactions t ON t.id = o.transaction_id
+     LEFT JOIN shipments s ON s.transaction_id = t.id WHERE o.order_id = ? ORDER BY o.transaction_id`,
     id,
-  ) satisfies OrderDocument[];
+  ).map(({ has_shipment, ...doc }) => ({ ...doc, ...(doc.st01 === "856" ? { has_shipment: has_shipment === 1 } : {}) }));
+  const subsLeft = substitutesLeft(rawLines, progress, received, closed);
+  const outstanding = shareAcrossLines(rawLines, (isbn13, ordered) =>
+    openLineCopies(ordered, progress.get(isbn13)?.substituted ?? 0, received.get(isbn13) ?? 0, closed.get(isbn13) ?? 0) + (subsLeft.get(isbn13) ?? 0));
   return {
     ...summary(row, mayHaveBeenSent(ctx)),
     backorder: row.backorder, promo_code: row.promo_code, cancel_after: row.cancel_after,
-    lines: orderLines(ctx, id).map(({ qty, ...line }) => ({
-      ...line,
-      ordered: qty,
-      ...(progress.get(line.isbn13) ?? { acknowledged: null, backordered: 0, cancelled: 0, substituted: 0, shipped: 0, invoiced: 0 }),
-      received: received.get(line.isbn13) ?? 0,
-    })),
+    supplier_cancelled_open: cancelledOpen,
+    lines: rawLines.map(({ qty, ...line }, at) => {
+      const p = progress.get(line.isbn13) ?? { acknowledged: null, backordered: 0, cancelled: 0, substituted: 0, shipped: 0, invoiced: 0 };
+      const rec = received.get(line.isbn13) ?? 0;
+      const cl = closed.get(line.isbn13) ?? 0;
+      return {
+        ...line,
+        ordered: qty,
+        ...p,
+        received: rec,
+        closed: cl,
+        closed_received: closedReceivedCopies(qty, p.substituted, rec, cl),
+        outstanding: outstanding[at]!,
+      };
+    }),
     exceptions: JSON.parse(row.exceptions) as OrderException[],
     documents,
+    closures: listOrderClosures(ctx, id),
   };
 }
 

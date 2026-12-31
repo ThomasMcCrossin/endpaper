@@ -55,13 +55,29 @@ export interface Deployment {
 const ENTRY = `
 import { DurableObject } from "cloudflare:workers";
 import worker, { BusinessDO as Base, TenantRegistry } from "./index.ts";
+import { createBuiltinSftp } from "./edi/sftp-client.ts";
 export { TenantRegistry };
 export class BusinessDO extends Base {
   taken = [];
   snapshots = SNAPSHOTS ? async ({ chunks, ...about }) => { this.taken.push({ ...about, text: await new Blob(chunks).text() }); } : null;
+  sftp = ALLOW_LOOPBACK_SFTP
+    ? (identity) => {
+        const inner = createBuiltinSftp(identity, { allowLoopbackForTest: true });
+        return (conn) => inner(conn.host === "sftp.localtest.invalid" ? { ...conn, host: "127.0.0.1" } : conn);
+      }
+    : ((identity) => createBuiltinSftp(identity));
   async testSql(query, bindings) {
     if (query === "SNAPSHOTS") return this.taken;
     if (query === "UNSET") { await this.ctx.storage.deleteAlarm(); return []; }
+    if (query === "COPIES") return (await this.env.BACKUPS.list()).objects.map((object) => object.key);
+    if (query === "SLOW_UPLOADS") {
+      const bucket = this.env.BACKUPS;
+      this.env = { ...this.env, BACKUPS: {
+        put: async (...args) => { await new Promise((done) => setTimeout(done, 2000)); return bucket.put(...args); },
+        list: (options) => bucket.list(options), get: (key) => bucket.get(key), delete: (keys) => bucket.delete(keys),
+      } };
+      return [];
+    }
     if (query === "PURGE") { await this.purge(); return []; }
     if (query === "ALARM") { const at = await this.ctx.storage.getAlarm(); await this.alarm(); return [{ at }]; }
     return this.ctx.storage.sql.exec(query, ...bindings).toArray();
@@ -76,22 +92,56 @@ export default {
   },
 };`;
 
-/** `snapshots` keeps scheduled backups in memory; read them with the query `SNAPSHOTS`. `credentialKey` replaces the good one. */
-export async function deploy(options: { snapshots?: boolean; credentialKey?: string } = {}): Promise<Deployment> {
+const NODE_BUILTINS = [
+  "assert", "buffer", "child_process", "crypto", "dns", "events", "fs", "http", "https",
+  "net", "os", "path", "process", "stream", "string_decoder", "timers", "tls", "tty", "url", "util", "zlib",
+];
+
+/** `snapshots` keeps scheduled backups in memory; `r2` binds a real Miniflare R2 bucket (`BACKUPS`); `rateLimits` binds Miniflare rate limiters. */
+export async function deploy(options: {
+  snapshots?: boolean;
+  r2?: boolean;
+  credentialKey?: string;
+  rateLimits?: { checkout: number; search: number; sitemap: number };
+  allowLoopbackSftp?: boolean;
+} = {}): Promise<Deployment> {
   const src = fileURLToPath(new URL("../../src/", import.meta.url));
   const bundle = await build({
-    define: { SNAPSHOTS: String(options.snapshots ?? false) },
+    define: {
+      SNAPSHOTS: String(options.snapshots ?? false),
+      ALLOW_LOOPBACK_SFTP: String(options.allowLoopbackSftp ?? false),
+    },
     stdin: { contents: ENTRY, resolveDir: src, loader: "ts" },
-    bundle: true, write: false, format: "esm", target: "es2022", conditions: ["workerd", "worker", "browser"], external: ["cloudflare:workers"],
+    bundle: true, write: false, format: "esm", target: "es2022", conditions: ["workerd", "worker", "browser"],
+    banner: { js: 'import { createRequire as __cr } from "node:module"; const require = __cr(import.meta.url);' },
+    external: ["cloudflare:workers", "cloudflare:sockets", "node:*", ...NODE_BUILTINS],
+    plugins: [{
+      name: "stub-optional-native-addons",
+      setup(b) {
+        b.onResolve({ filter: /(cpu-features|\.node$)/ }, (args) => ({ path: args.path, namespace: "native-stub" }));
+        b.onLoad({ filter: /.*/, namespace: "native-stub" }, () => ({ contents: "throw new Error('native bindings disabled in Workers');", loader: "js" }));
+      },
+    }],
   });
   const text = (value: string) => ({ type: "text" as const, value });
+  const rateLimit = (namespace: string, limit: number) => ({ type: "rate-limit" as const, namespace, simple: { limit, period: 60 as const } });
   const mf = new Miniflare({
     workers: [{
       config: {
         name: "endpaper",
         compatibilityDate: "2026-12-01",
         manifest: { mainModule: "index.js", modules: { "index.js": { type: "esm", contents: bundle.outputFiles[0]!.text } } },
-        env: { PLATFORM_ADMIN_TOKEN: text(PLATFORM_TOKEN), PLATFORM_HOSTNAME: text("platform.test"), CREDENTIAL_KEY: text(options.credentialKey ?? Buffer.alloc(32, 7).toString("base64")) },
+        env: {
+          PLATFORM_ADMIN_TOKEN: text(PLATFORM_TOKEN),
+          PLATFORM_HOSTNAME: text("platform.test"),
+          CREDENTIAL_KEY: text(options.credentialKey ?? Buffer.alloc(32, 7).toString("base64")),
+          ...(options.r2 ? { BACKUPS: { type: "r2" as const, name: "endpaper-backups" } } : {}),
+          ...(options.rateLimits ? {
+            LIMIT_CHECKOUT: rateLimit("1001", options.rateLimits.checkout),
+            LIMIT_SEARCH: rateLimit("1002", options.rateLimits.search),
+            LIMIT_SITEMAP: rateLimit("1003", options.rateLimits.sitemap),
+          } : {}),
+        },
         exports: { BusinessDO: { type: "durable-object", storage: "sqlite" }, TenantRegistry: { type: "durable-object", storage: "sqlite" } },
       },
     }],

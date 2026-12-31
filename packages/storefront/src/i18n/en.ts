@@ -72,7 +72,7 @@ export const en = {
   delivery: "Delivery",
   pickup: "Pick up in store",
   shipping: "Ship to me",
-  pickupUnpaid: "Pick up in store. Pay when you collect.",
+  pickupUnpaid: "In-stock copies are held for pickup. Pay at the shop when you collect — no payment is taken online.",
   province: "Province or territory",
   provinces: {
     AB: "Alberta",
@@ -115,6 +115,7 @@ export const en = {
   errorCity: "Enter a city.",
   errorProvince: "Choose a province or territory.",
   errorPostal: "Enter a Canadian postal code, such as A1A 1A1.",
+  soldOut: "The last copy just sold. You can still place this order, and we will order the book in for you.",
   orderChanged: "Your cart changed. Check the order below, then place it.",
   totalChanged: (total: string) =>
     `The total is now ${total}. Check the summary, then place your order.`,

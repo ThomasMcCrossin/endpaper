@@ -3,6 +3,7 @@
 import { type Env, objects, TENANT_HEADER } from "./env.ts";
 import { AppError } from "./errors.ts";
 import { errorResponse, json, secure, unexpected } from "./http.ts";
+import { checkRateLimit } from "./shop/rate-limit.ts";
 import { cloudflareCustomHostnames } from "./tenancy/custom-hostnames.ts";
 import { HostCache, isLocalHost, normalizeHostname } from "./tenancy/hosts.ts";
 import { handlePlatform } from "./tenancy/platform.ts";
@@ -10,6 +11,7 @@ import { REGISTRY_NAME, remoteDirectory } from "./tenancy/registry-do.ts";
 
 export { BusinessDO } from "./tenant/business-do.ts";
 export type { SnapshotStore } from "./backup.ts";
+export type { BackupArchive, Snapshot } from "./backup-storage.ts";
 export type { SftpIdentity } from "./context.ts";
 export { TenantRegistry } from "./tenancy/registry-do.ts";
 
@@ -37,6 +39,8 @@ async function route(request: Request, env: Env, ctx: ExecutionContext, url: URL
   }
   const found = host ? await hosts.resolve(host, (name) => directory.resolveHost(name)) : null;
   if (!found) return secure(new Response("No store uses this address.", { status: 404 }));
+  const limited = await checkRateLimit(request, url, found.tenant_id, env);
+  if (limited) return secure(limited);
   const forwarded = new Request(request, { redirect: "manual" });
   forwarded.headers.set(TENANT_HEADER, found.tenant_id);
   return tenant(found.tenant_id).fetch(forwarded);

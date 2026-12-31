@@ -93,12 +93,6 @@ export const ALLOWED = [
     value: ["10", "0", "0", "5"].join("."),
     reason: "Tests that a partner host on a private address is refused.",
   },
-  {
-    file: "packages/worker/test/platform.test.ts",
-    rule: "private-ipv4",
-    value: ["10", "0", "0", "1"].join("."),
-    reason: "Tests that a tenant hostname on a private address is refused.",
-  },
 ];
 
 /** A problem that stops the check from giving an answer (exit code 2). */

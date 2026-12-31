@@ -18,6 +18,11 @@ export interface CheckoutValues {
 
 export type Errors = Partial<Record<FieldName, keyof Messages & `error${string}`>>;
 
+/**
+ * No looser than the email message contract, or an order is taken that can never be emailed; each
+ * domain label also keeps the HTML spec's limits. The checkout form is novalidate, so this is the only check.
+ */
+const EMAIL = /^(?!\.)(?!.*\.\.)[A-Za-z0-9_'+\-.]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,}$/;
 const POSTAL = /^[ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTV-Z] ?\d[ABCEGHJ-NPRSTV-Z]\d$/i;
 
 export function provinceOr(value: string | null | undefined, store: StoreProfile): Province {
@@ -46,7 +51,7 @@ export function readCheckout(
   };
   const errors: Errors = {};
   if (values.name === "" || values.name.length > 120) errors.name = "errorName";
-  if (values.email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(values.email)) {
+  if (values.email.length > 254 || !EMAIL.test(values.email)) {
     errors.email = "errorEmail";
   }
   if (values.phone !== "" && !/^(?=(?:\D*\d){7})[\d\s()+.-]{7,30}$/.test(values.phone)) {

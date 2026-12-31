@@ -1,19 +1,70 @@
-import { html } from "../html.ts";
-import { when } from "../format.ts";
-import type { BackupStatus, SendHold } from "../models.ts";
-import { facts, formBlock, layout, linkButton, mark, pageHead, section, textField, type FormState, type Shell } from "../ui.ts";
+import { html, url, type SafeHtml } from "../html.ts";
+import { byteSize, when } from "../format.ts";
+import type { BackupStatus, SendHold, StoredBackup } from "../models.ts";
+import { emptyState, facts, formBlock, layout, linkButton, mark, pageHead, section, table, textField, type FormState, type Shell } from "../ui.ts";
 
-function scheduledCopies(status: BackupStatus) {
-  if (!status.scheduled) return html`<p>This installation keeps no scheduled copies, so download a backup regularly and keep it somewhere safe.</p>`;
+function scheduledCopies(status: BackupStatus): SafeHtml {
+  if (!status.scheduled) {
+    return html`<p>${mark("warn", "Not configured")} This installation keeps no automatic copies, so download a backup regularly and keep it somewhere safe.</p>${facts([
+      ["Where copies go", "Not configured"],
+      ["Last good copy", when(status.last_at, "None yet")],
+      ["Size of last copy", status.last_size_bytes !== null ? byteSize(status.last_size_bytes) : "None yet"],
+    ])}`;
+  }
   return html`${status.last_error ? html`<p>${mark("bad", "Last copy failed")} ${status.last_error}</p>` : ""}${facts([
-    ["Last copy", when(status.last_at, "None yet")],
+    ["Where copies go", status.destination ?? "Configured"],
+    ["Last good copy", when(status.last_at, "None yet")],
+    ["Size of last copy", status.last_size_bytes !== null ? byteSize(status.last_size_bytes) : "None yet"],
     ["Next copy", when(status.next_at, "None planned")],
     ["SHA-256 of last copy", status.last_sha256 ? html`<code class="hash">${status.last_sha256}</code>` : "None yet"],
   ])}`;
 }
 
-export function backupsPage(shell: Shell, data: { status: BackupStatus; store_name: string; hold: SendHold | null; form: FormState }): string {
-  const { status, store_name, hold, form } = data;
+function storedCopiesSection(
+  copies: StoredBackup[],
+  store_name: string,
+  form: FormState,
+  list_error?: string | null,
+): SafeHtml {
+  if (list_error) return html`<p>${mark("bad", "Could not list stored copies")} ${list_error}</p>`;
+  if (!copies.length) return emptyState("No stored copies yet.", "The first automatic copy is saved once the store changes.");
+  return table(
+    "Stored copies",
+    [{ label: "When" }, { label: "Size" }, { label: "SHA-256" }, { label: "Actions" }],
+    copies.map((copy) => {
+      const active = form.values.copy_id === copy.id;
+      const copyForm: FormState = active ? form : { values: {}, errors: {} };
+      return {
+        cells: [
+          when(copy.created_at),
+          byteSize(copy.byte_length),
+          copy.sha256 ? html`<code class="hash">${copy.sha256.slice(0, 12)}</code>` : html`<span class="muted">Unknown</span>`,
+          html`<div class="actions">${linkButton(url`/api/admin/backup/copies/${copy.id}`, "Download")}</div>
+<details${active ? html` open` : ""}><summary>Restore this copy</summary>
+<div class="real"><p><strong>Restoring replaces everything in the store.</strong> Sending to suppliers stops until the owner releases it on the overview.</p>${formBlock(copyForm, url`/admin/backups/copies/${copy.id}/restore`, [
+            textField(copyForm, "confirm", "Store name", { hint: `Type ${store_name} exactly to confirm.`, required: true }),
+            html`<button class="danger">Replace everything with this copy</button>`,
+          ])}</div></details>`,
+        ],
+      };
+    }),
+  );
+}
+
+export function backupsPage(
+  shell: Shell,
+  data: {
+    status: BackupStatus;
+    copies?: StoredBackup[];
+    list_error?: string | null;
+    store_name: string;
+    hold: SendHold | null;
+    form: FormState;
+  },
+): string {
+  const { status, copies, list_error, store_name, hold, form } = data;
+  const uploadForm: FormState = form.values.copy_id ? { values: {}, errors: {} } : form;
+  const showStored = copies !== undefined || Boolean(list_error);
   return layout(shell, "Backups", [
     pageHead("Backups", "Keep a copy of your store's records, or put one back."),
     hold?.reason === "restore"
@@ -22,12 +73,13 @@ export function backupsPage(shell: Shell, data: { status: BackupStatus; store_na
     section("Download a backup", html`<p>${linkButton("/api/admin/backup/export", "Download backup", true)}</p>
 <p>The file leaves out supplier passwords and API keys, and sign-in keys. It still holds your store's records, so keep it private.</p>`),
     section("Scheduled copies", scheduledCopies(status)),
+    showStored ? section("Stored copies", storedCopiesSection(copies ?? [], store_name, form, list_error)) : "",
     section(
       "Restore from a backup",
       html`<div class="real"><p><strong>Restoring replaces everything in the store.</strong> Anything added since the backup was made is lost, so download a backup first.</p>
-<p>Sending to suppliers stops until the owner releases it on the overview. Restores through this page take files up to 20 MB.</p>${formBlock(form, "/admin/backups/restore", [
-        html`<div class="field"><label for="f-file">Backup file</label><input id="f-file" name="file" type="file" required>${form.errors.file ? html`<p class="field-error">${form.errors.file}</p>` : ""}</div>`,
-        textField(form, "confirm", "Store name", { hint: `Type ${store_name} exactly to confirm.`, required: true }),
+<p>Sending to suppliers stops until the owner releases it on the overview. Restores through this page take files up to 20 MB.</p>${formBlock(uploadForm, "/admin/backups/restore", [
+        html`<div class="field"><label for="f-file">Backup file</label><input id="f-file" name="file" type="file" required>${uploadForm.errors.file ? html`<p class="field-error">${uploadForm.errors.file}</p>` : ""}</div>`,
+        textField(uploadForm, "confirm", "Store name", { hint: `Type ${store_name} exactly to confirm.`, required: true }),
         html`<button class="danger">Replace everything with this backup</button>`,
       ], { multipart: true })}</div>`,
     ),

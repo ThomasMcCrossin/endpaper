@@ -1,20 +1,27 @@
 // The failure and retry queue: everything that is waiting for a person, from indexes that hold only
 // open work. Reads are bounded however much history a store has.
-import type { AttentionItem, EdiOverview, StoreProfile, TaxSettings } from "@endpaper/admin";
+import type { AttentionItem, EdiOverview, OrderStatus, StoreProfile, TaxSettings } from "@endpaper/admin";
 import type { EmailMessage } from "@endpaper/contracts";
+import { backupAttention } from "../backup.ts";
+import { lateDays } from "../books/late-sales.ts";
 import type { TenantContext } from "../context.ts";
 import { readSetting } from "../db/store.ts";
 import { localInstant, nextDate } from "../local-time.ts";
 import { gstRegistered } from "../setup/steps.ts";
+import { shopOrderAttention } from "../shop/orders.ts";
 import { localDate } from "../setup/tax-preview.ts";
 import { getSendHold } from "./holds.ts";
 import { listFiles, mailboxDown } from "./inbound.ts";
 import { listOutbound } from "./outbound.ts";
 import { listPartners } from "./partners.ts";
+import { closedCopies, lineProgress, receivedCopies, substitutesToCome } from "./reconcile.ts";
 
 const EACH = 20;
 const ACK_OVERDUE_MS = 24 * 3_600_000;
 const REPLY_OVERDUE_MS = 72 * 3_600_000;
+/** Longer than ground delivery takes anywhere the books are likely to come from. */
+const DELIVERY_OVERDUE_MS = 14 * 86_400_000;
+const DELIVERY_DROPPED_MS = 90 * 86_400_000;
 const RECENT_MS = 7 * 86_400_000;
 /** One or two failed checks are often a passing outage. */
 const MAILBOX_CHECKS = 3;
@@ -54,8 +61,52 @@ function flagged(flag: string, receipt: string): { title: string; detail: string
   };
   return {
     title: `Check the tax on ${receipt}`,
-    detail: `${flag === "store_settings" ? "The till went by another province or GST/HST registration than your store has now." : "The till used other tax rates than this version of Endpaper."} Update that till by reopening it online, and have whoever does the books check the tax.`,
+    detail: `${flag === "store_settings" ? "The till went by another province or GST/HST registration (or QST number) than your store has now." : "The till used other tax rates than this version of Endpaper."} Update that till by reopening it online, and have whoever does the books check the tax.`,
   };
+}
+
+export interface Undelivered { id: string; partner_id: string; po_number: string; status: OrderStatus; updated_at: string }
+
+/**
+ * Orders with nothing new for two weeks where copies the supplier said would come have not been counted or
+ * closed short. Copies on backorder have no date to be late for, a bill for more than was counted is already
+ * a difference, and a practice supplier sends no books. Still dropped after three months if left unclosed.
+ */
+export function undeliveredOrders(ctx: TenantContext): Undelivered[] {
+  const now = ctx.now().getTime();
+  // One statement for all of them, as this runs on every page. A later confirmation can lower an earlier one,
+  // so what it finds is then checked against the answer that stands. Closed copies cap what is still expected
+  // from the supplier without double-subtracting copies the supplier already left out of its confirmation.
+  const rows = ctx.sql.all<Undelivered>(
+    `SELECT id, partner_id, po_number, status, updated_at FROM orders INDEXED BY orders_receivable
+     WHERE counted = 0 AND status IN ('sent', 'acknowledged', 'shipping', 'invoiced') AND status <> 'sent' AND updated_at < ? AND updated_at >= ?
+       AND exceptions NOT LIKE '%"INVOICED_OVER_SHIPPED"%' AND exceptions NOT LIKE '%"INVOICED_NOT_SHIPPED"%' AND exceptions NOT LIKE '%"INVOICED_CLOSED"%'
+       AND partner_id NOT IN (SELECT id FROM partners WHERE environment = 'sandbox')
+       AND EXISTS (SELECT 1 FROM order_facts f WHERE f.order_id = orders.id AND f.isbn13 IS NOT NULL
+         GROUP BY f.isbn13 HAVING min(
+           max(sum(f.shipping), sum(f.shipped), sum(f.invoiced)),
+           max(0, coalesce((SELECT sum(l.qty) FROM order_lines l WHERE l.order_id = orders.id AND l.isbn13 = f.isbn13)
+             - coalesce((SELECT closed FROM order_closed c WHERE c.order_id = orders.id AND c.isbn13 = f.isbn13), 0), 999999999))
+         ) > coalesce((SELECT received FROM order_received r WHERE r.order_id = orders.id AND r.isbn13 = f.isbn13), 0))
+     ORDER BY id DESC LIMIT ?`,
+    new Date(now - DELIVERY_OVERDUE_MS).toISOString(), new Date(now - DELIVERY_DROPPED_MS).toISOString(), 2 * EACH);
+  return rows.filter((row) => {
+    const received = receivedCopies(ctx, row.id);
+    const closed = closedCopies(ctx, row.id);
+    const ordered = new Map<string, number>();
+    const lines = ctx.sql.all<{ isbn13: string; qty: number }>("SELECT isbn13, qty FROM order_lines WHERE order_id = ?", row.id);
+    for (const line of lines) {
+      ordered.set(line.isbn13, (ordered.get(line.isbn13) ?? 0) + line.qty);
+    }
+    const progress = lineProgress(ctx, row.id);
+    // A replacement's ISBN is not on the order. It is no longer expected once closing has taken the substitutes off.
+    const replacementsClosed = substitutesToCome(lines, progress, received, closed) === 0 && substitutesToCome(lines, progress, received) > 0;
+    return [...progress].some(([isbn13, line]) => {
+      const qty = ordered.get(isbn13);
+      const cap = qty === undefined ? (replacementsClosed ? 0 : Infinity) : Math.max(0, qty - (closed.get(isbn13) ?? 0));
+      return Math.min(Math.max(line.acknowledged ?? 0, line.shipped, line.invoiced), cap) > (received.get(isbn13) ?? 0);
+    });
+  });
 }
 
 /** A published store that has not answered about GST/HST sells nothing, and nothing else says so. */
@@ -83,14 +134,32 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
   const refs = (row: Sent) => (JSON.parse(row.refs) as string[]).join(", ");
   const closed = taxNotSet(ctx);
   if (closed) items.push(closed);
+  const backup = backupAttention(ctx);
+  if (backup) items.push(backup);
   const digest = digestProblem(ctx);
   if (digest) items.push(digest);
+  const shopAttention = shopOrderAttention(ctx);
+  if (shopAttention.truncated) truncated = true;
+  items.push(...shopAttention.items);
   take(sql.all<{ command_id: string; receipt_number: string; business_date: string; received_at: string; flag: string }>(
     "SELECT command_id, receipt_number, business_date, received_at, flag FROM sales WHERE flag IS NOT NULL AND received_at >= ? ORDER BY received_at DESC LIMIT ?",
     new Date(ctx.now().getTime() - RECENT_MS).toISOString(), EACH + 1), (row) => ({
     kind: "sale_flagged", ...flagged(row.flag, `receipt ${row.receipt_number} of ${row.business_date}`),
     ref_id: row.command_id, partner_name: null, since: row.received_at,
   }));
+  take(lateDays(ctx), ({ date, since, sales, refunds, drawer, stored_value }) => {
+    const changed = [stored_value && "gift card or store credit balances", drawer && "a cash drawer"].filter(Boolean).join(" and ");
+    return {
+      kind: "books_changed",
+      title: !sales && !refunds ? `${changed.charAt(0).toUpperCase()}${changed.slice(1)} changed for ${date} after it was filed`
+        : !refunds ? `More sales arrived for ${date} after it was filed`
+        : sales ? `More sales and refunds arrived for ${date} after it was filed`
+        : `Refunds were recorded for ${date} after it was filed`,
+      detail: !sales && !refunds ? "The filed journal does not include the change, so check the day and file it again."
+        : `${!refunds ? "As when a till was offline. The filed journal is short by them" : "The filed journal does not include them"}${changed ? `, and ${changed} changed too` : ""}, so check the day and file it again.`,
+      ref_id: date, partner_name: null, since,
+    };
+  });
   // Those three statuses share a partial index, which SQLite uses only when its whole condition is repeated.
   const columns = "id, partner_id, filename, refs, last_error, ack_status, created_at, sent_at, acknowledged_at";
 
@@ -135,6 +204,11 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
     kind: "reply_overdue", title: `No reply yet to ${row.po_number}`, detail: "It was sent more than three days ago. Ask the supplier when to expect it.",
     ref_id: row.outbound_id, partner_name: partner(row.partner_id), since: row.sent_at,
   }));
+  take(undeliveredOrders(ctx), (row) => ({
+    kind: "delivery_overdue", title: `Books on ${row.po_number} have not been counted`,
+    detail: `The supplier ${row.status === "acknowledged" ? "confirmed them" : row.status === "shipping" ? "said they shipped" : "billed for them"} more than two weeks ago. If they came, count them against the order. If not, ask where they are, and do not pay for them yet.`,
+    ref_id: row.id, partner_name: partner(row.partner_id), since: row.updated_at,
+  }));
   // A paused supplier is not checked, and one who moved to uploads has no mailbox.
   const down = partners.filter((p) => p.status === "active" && p.transport.kind !== "manual").flatMap((p) => {
     const state = mailboxDown(ctx, p.id);
@@ -160,7 +234,7 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
     ref_id: row.id, partner_name: partner(row.partner_id), since: row.created_at,
   }));
   take(sql.all<{ id: string; partner_id: string; po_number: string; exception_count: number; updated_at: string }>(
-    "SELECT id, partner_id, po_number, exception_count, updated_at FROM orders WHERE exception_count > 0 AND status NOT IN ('complete', 'rejected') ORDER BY id DESC LIMIT ?", EACH + 1), (row) => ({
+    "SELECT id, partner_id, po_number, exception_count, updated_at FROM orders WHERE exception_count > 0 AND status NOT IN ('complete', 'closed', 'rejected') ORDER BY id DESC LIMIT ?", EACH + 1), (row) => ({
     kind: "order_exceptions", title: `${row.po_number} has ${row.exception_count} ${row.exception_count === 1 ? "difference" : "differences"} to check`,
     detail: "What was confirmed, shipped, billed or counted does not match the order.", ref_id: row.id, partner_name: partner(row.partner_id), since: row.updated_at,
   }));

@@ -198,10 +198,15 @@ function stripLabel(text: string): string {
 /** Spreadsheets write ="978..." to keep a number as text. */
 export const unwrapCell = (text: string): string => text.trim().replace(/^="(.*)"$/s, "$1").trim();
 
+// Text people and spreadsheets write for "no code": N/A, #N/A, none, 0, --.
+const isPlaceholder = (text: string) => /^(?:na|none|null|nil|unknown|tb[ad]|0*)$/i.test(text.replace(/[^\p{L}\p{N}]/gu, ""));
+
 /** Reads a cell from an ISBN or barcode column. A non-ISBN code comes back as `sku`. */
 export function parseIdentifier(text: string): Parsed<ItemRef> {
   const unwrapped = unwrapCell(text);
   const value = stripLabel(unwrapped.replace(/[\p{Pd}\u2212]/gu, "-"));
+  // Nine or ten zeros would otherwise read as an ISBN-10.
+  if (isPlaceholder(value)) return ok({ isbn13: null, sku: unwrapped });
   if (SCIENTIFIC.test(value)) return scientific();
   if (/^\d{9,13}[.,]0+$/.test(value)) {
     return no("isbn_as_decimal", "The identifier was saved as a decimal number.", "Export again with this column formatted as text.");
@@ -275,6 +280,10 @@ interface RowContext {
 
 const optional = (row: RowContext, field: string): string | null => row.get(field) || null;
 
+/** Eleven digits that a zero in front makes a 12-digit barcode, check digit and all. */
+const lostZero = (code: string): boolean =>
+  /^\d{11}$/.test(code) && [...code].reduce((sum, digit, at) => sum + Number(digit) * (at % 2 ? 3 : 1), 0) % 10 === 0;
+
 function itemRef(row: RowContext): ItemRef | null {
   let isbn13: string | null = null;
   let other: string | null = null;
@@ -290,16 +299,30 @@ function itemRef(row: RowContext): ItemRef | null {
     row.take("sku", scientific());
     return null;
   }
+  // Beside a real identifier, a placeholder must not match an item that happens to have it as its SKU.
+  if (other && sku && isPlaceholder(other)) {
+    row.warn("isbn", "not_an_isbn", "The ISBN cell is not an ISBN and was ignored in favour of the SKU.", "Check the value.");
+    other = null;
+  } else if (barcode && sku && isPlaceholder(sku)) {
+    row.warn("sku", "not_a_sku", "The SKU cell is a placeholder and was ignored in favour of the ISBN cell.", "Leave the cell blank.");
+    sku = null;
+  }
   if (sku && !isbn13 && /^97[89]\d{10}$/.test(sku) && normalizeIsbn(sku)) {
     isbn13 = sku;
     sku = null;
   }
+  let from = "sku";
   if (other) {
     if (sku) row.warn("isbn", "not_an_isbn", "The ISBN cell is not an ISBN and was ignored in favour of the SKU.", "Check the value.");
     else {
-      row.warn("isbn", "not_an_isbn", "This is not an ISBN and was kept as a SKU.", "Check the value.");
+      if (!lostZero(other)) row.warn("isbn", "not_an_isbn", "This is not an ISBN and was kept as a SKU.", "Check the value.");
       sku = other;
+      from = "isbn";
     }
+  }
+  if (sku && !isbn13 && lostZero(sku)) {
+    row.warn(from, "barcode_lost_leading_zero", "With a zero in front this is a valid barcode. A spreadsheet probably dropped it, and a scan will not find the item.",
+      "Add the zero and format the column as text before the first import. Once the item is in the store, the longer code makes a second item.");
   }
   if (!isbn13 && !sku) return row.error(barcode ? "isbn" : "sku", "identifier_missing", "The row has no ISBN or SKU.", "Add one.");
   return { isbn13, sku };
@@ -316,6 +339,8 @@ const PARSERS: { [K in ImportKind]: (row: RowContext) => RecordOf[K] | null } = 
     const ref = itemRef(row);
     const title = row.get("title") || row.error("title", "title_missing", "The title is blank.", "Add a title.");
     const price_cents = row.get("price") ? money(row, "price") : row.error("price", "price_missing", "The price is blank.", "Add a price.");
+    // Many systems export a missing price as 0.00.
+    if (price_cents === 0) row.warn("price", "price_zero", "The price is zero, so the item would sell for nothing.", "Add the price, unless it is free.");
     const dateText = row.get("publication_date");
     let publication_date: string | null = null;
     if (dateText) {

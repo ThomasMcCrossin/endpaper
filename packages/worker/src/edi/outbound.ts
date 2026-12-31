@@ -272,7 +272,9 @@ export const noteMayHaveReached = (ctx: TenantContext, id: string): void => writ
 const settleDoubt = (ctx: TenantContext, id: string): void => deleteSetting(ctx.sql, doubtKey(id));
 
 function requireActive(partner: Partner): void {
-  if (partner.status !== "active") throw conflict("partner_not_active", `${partner.name} is not active. Activate the partner, then send.`);
+  if (partner.status === "active") return;
+  const what = partner.status === "paused" ? "is paused. Resume this supplier" : "is not switched on yet. Switch this supplier on";
+  throw conflict("partner_not_active", `${partner.name} ${what} under Suppliers, then send.`);
 }
 
 function requireStatus(row: NamedRow, allowed: OutboundStatus[], action: string): void {
@@ -539,7 +541,7 @@ export async function flushOutbound(ctx: TenantContext, limit = 10): Promise<Flu
       const kind = record(ctx, row, outcome);
       if (kind) result[kind] += 1;
       // The rest are still due, and the next wake is a fresh start for them.
-      if (outcome?.error instanceof TimedOut) break;
+      if (outcome?.error instanceof TimedOut || (outcome?.error as { timedOut?: boolean } | null)?.timedOut) break;
     } finally {
       ctx.running.delete(job);
     }

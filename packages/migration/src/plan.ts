@@ -472,7 +472,9 @@ export async function planImport({ files, existing: given = emptySnapshot(), opt
     for (const row of dedupe<CreditEntry>("store_credit", resolved, (e) => e.customer, true)) {
       const record = row.record;
       const old = before.get(record.customer);
-      if (old && old.balance_cents !== 0 && old.balance_cents !== record.balance_cents && !allow) {
+      // Block overwriting any existing store-credit account whose balance differs — even when $0.00,
+      // because a zero balance may mean previously imported credit was fully spent.
+      if (old && old.balance_cents !== record.balance_cents && !allow) {
         blockBalance("store_credit", record.customer, row);
       } else commit("store_credit", record.customer, row.line, old, record);
     }

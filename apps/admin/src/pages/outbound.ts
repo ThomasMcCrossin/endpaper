@@ -1,7 +1,7 @@
 import { html, url, type SafeHtml } from "../html.ts";
 import { byteSize, documentName, environmentName, when } from "../format.ts";
-import type { InspectorView, OutboundInterchange, OutboundStatus, Page } from "../models.ts";
-import { action, canSee, emptyState, environmentMark, facts, layout, linkButton, mark, pageHead, pager, section, table, type Shell } from "../ui.ts";
+import type { InspectorView, OutboundInterchange, OutboundStatus, Page, PartnerStatus } from "../models.ts";
+import { action, canSee, emptyState, environmentMark, facts, layout, linkButton, mark, orderLink, pageHead, pager, section, table, type Shell } from "../ui.ts";
 import { ackStatusMark, outboundStatusMark } from "../status.ts";
 import { inspector } from "./inspector.ts";
 
@@ -81,10 +81,26 @@ function controls(o: OutboundInterchange, manages: boolean): SafeHtml | "" {
   }
 }
 
-export function outboundDetailPage(shell: Shell, o: OutboundInterchange, view: InspectorView | null): string {
+export function outboundDetailPage(
+  shell: Shell,
+  o: OutboundInterchange,
+  view: InspectorView | null,
+  options?: { partner_status?: PartnerStatus; orders?: { id: string; po_number: string }[] },
+): string {
+  const refs = options?.orders?.length
+    ? o.references.map((ref, i) => {
+        const ord = options.orders!.find((x) => x.po_number === ref);
+        return html`${i ? ", " : ""}${ord ? orderLink(ord.id, ord.po_number) : ref}`;
+      })
+    : o.references.join(", ");
+  const partnerBlocked = (o.status === "frozen" || o.status === "queued" || o.status === "failed") && options?.partner_status && options.partner_status !== "active";
   return layout(shell, `${documentName(o.kind)} to ${o.partner_name}`, [
-    pageHead(`${documentName(o.kind)} to ${o.partner_name}`, html`${outboundStatusMark(o.status)} ${environmentMark(o.environment)} ${o.references.join(", ")}`),
-    html`<div class="status-block"><p>${(o.may_have_arrived && EXPLAIN_DOUBT[o.status]) || EXPLAIN[o.status]}</p>${o.last_error ? html`<p>${mark("bad", "Last problem")} ${o.last_error}</p>` : ""}${controls(o, canSee(shell, "manager"))}</div>`,
+    pageHead(`${documentName(o.kind)} to ${o.partner_name}`, html`${outboundStatusMark(o.status)} ${environmentMark(o.environment)} ${refs}`),
+    html`<div class="status-block"><p>${(o.may_have_arrived && EXPLAIN_DOUBT[o.status]) || EXPLAIN[o.status]}</p>${o.last_error ? html`<p>${mark("bad", "Last problem")} ${o.last_error}</p>` : ""}${
+      partnerBlocked
+        ? html`<p>${mark("warn", options!.partner_status === "paused" ? "Supplier paused" : "Supplier not switched on")} ${o.partner_name} must be switched on before files can go out.${canSee(shell, "owner") ? html` <a href="${url`/admin/edi/partners/${o.partner_id}`}">Open supplier settings</a>` : " Ask the owner to switch this supplier on."}</p>`
+        : ""
+    }${controls(o, canSee(shell, "manager"))}</div>`,
     facts([
       ["Supplier's reply", ackStatusMark(o.ack_status)],
       ["Mode", environmentName(o.environment)],
@@ -99,7 +115,7 @@ export function outboundDetailPage(shell: Shell, o: OutboundInterchange, view: I
       facts([
         ["Name", html`<code>${o.filename}</code>`],
         ["Size", byteSize(o.byte_length)],
-        ["ISA13 / GS06", html`<code>${o.isa13} / ${o.gs06}</code>`],
+        ["Interchange / group no. (ISA13 / GS06)", html`<code>${o.isa13} / ${o.gs06}</code>`],
         ["SHA-256", html`<code class="hash">${o.sha256}</code>`],
       ]),
       view ? html`<p><a href="${url`/admin/edi/files/${o.file_id}/raw`}">Download raw file</a></p>` : "",

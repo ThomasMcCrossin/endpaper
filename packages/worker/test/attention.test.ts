@@ -1,12 +1,15 @@
-import { VirtualPartnerTransport } from "@endpaper/edi";
+import { type VirtualPartnerConfig, VirtualPartnerTransport } from "@endpaper/edi";
 import { describe, expect, it } from "vitest";
 import { readBytes, writeSetting } from "../src/db/store.ts";
 import { attention, overview } from "../src/edi/attention.ts";
 import { ingestFile } from "../src/edi/inbound.ts";
 import { createOrder } from "../src/edi/orders.ts";
-import { freezeOrders, releaseOutbound } from "../src/edi/outbound.ts";
+import { freezeOrders, markDelivered, releaseOutbound } from "../src/edi/outbound.ts";
 import { activatePartner, createPartner } from "../src/edi/partners.ts";
+import { receiveCount } from "../src/receiving.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
+
+const ISBN = "9780000000019";
 
 async function setup() {
   const ctx = testTenant();
@@ -16,10 +19,25 @@ async function setup() {
   });
   const { id } = await createPartner(ctx, { name: "Maple Book Distribution", san: "2000024", environment: "sandbox", transport: { kind: "manual" }, auto_997: false });
   activatePartner(ctx, id);
-  const order = createOrder(ctx, { partner_id: id, po_number: "PO-1", lines: [{ isbn13: "9780000000019", qty: 1, unit_price_cents: 1000 }] });
+  const order = createOrder(ctx, { partner_id: id, po_number: "PO-1", lines: [{ isbn13: ISBN, qty: 1, unit_price_cents: 1000 }] });
   const [out] = await freezeOrders(ctx, { partner_id: id, order_ids: [order.id] });
   releaseOutbound(ctx, out!.id);
   return { ctx, partner: id, order: order.id, out: out!.id, bytes: readBytes(ctx.sql, out!.file_id) };
+}
+/** The same order with a live supplier, once these documents have come in. */
+async function answered(documents: string[], config: VirtualPartnerConfig = {}) {
+  const store = await setup();
+  const { ctx, partner, out, bytes } = store;
+  await markDelivered(ctx, out);
+  const practice = new VirtualPartnerTransport({ ...config, now: ctx.now });
+  await practice.put({ filename: "850.edi", payload: bytes });
+  const files = await practice.list();
+  for (const type of documents) {
+    const { id, filename } = files.find((file) => file.document_type === type)!;
+    await ingestFile(ctx, { bytes: await practice.get(id), filename, source: "upload" });
+  }
+  ctx.sql.run("UPDATE partners SET environment = 'production' WHERE id = ?", partner);
+  return store;
 }
 const kinds = (ctx: TestTenant) => attention(ctx).items.map((item) => item.kind);
 
@@ -77,6 +95,31 @@ describe("what needs a person", () => {
     expect(kinds(ctx)).toEqual([]);
     ctx.at("2026-12-24T15:00:01.000Z");
     expect(attention(ctx).items).toMatchObject([{ kind: "reply_overdue", ref_id: out }]);
+  });
+
+  it("asks where promised books are from two weeks to three months after the last news", async () => {
+    const { ctx, partner, order } = await answered(["855", "856", "810"]);
+    const chased = () => attention(ctx).items.filter((item) => item.kind === "delivery_overdue");
+    ctx.at("2027-01-04T15:00:00.000Z");
+    expect(chased()).toEqual([]);
+    ctx.at("2027-01-04T15:00:01.000Z");
+    expect(chased()).toMatchObject([{ ref_id: order, partner_name: "Maple Book Distribution", since: "2026-12-21T15:00:00.000Z" }]);
+    // Left unclosed, it is dropped in the end.
+    ctx.at("2027-03-21T15:00:01.000Z");
+    expect(chased()).toEqual([]);
+    ctx.at("2027-01-05T15:00:00.000Z");
+    ctx.sql.run("UPDATE partners SET environment = 'sandbox' WHERE id = ?", partner);
+    expect(chased()).toEqual([]);
+    ctx.sql.run("UPDATE partners SET environment = 'production' WHERE id = ?", partner);
+    receiveCount(ctx, { command_id: "count-1", order_id: order, lines: [{ isbn13: ISBN, quantity: 1, title: "A book" }] });
+    ctx.at("2027-01-25T15:00:00.000Z");
+    expect(chased()).toEqual([]);
+  });
+
+  it("does not chase books on backorder, which have no date to be late for", async () => {
+    const { ctx } = await answered(["855"], { backorderByIsbn: { [ISBN]: 1 } });
+    ctx.at("2027-01-10T15:00:00.000Z");
+    expect(kinds(ctx)).not.toContain("delivery_overdue");
   });
 
   it("counts items without a tax class in one line", () => {

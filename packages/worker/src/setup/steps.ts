@@ -5,12 +5,13 @@ import {
   type SetupState, type SetupStep, type StoreProfile, type TaxSettings,
 } from "@endpaper/admin";
 import { Identifier, IsoDate, isIanaTimezone, postingBatchId } from "@endpaper/contracts";
-import { PROVINCES, isProvince, type TaxKind } from "@endpaper/domain";
+import { PROVINCES, isProvince, type Province, type TaxKind } from "@endpaper/domain";
 import { isValidSan } from "@endpaper/edi";
+import { notCollected as notCollectedBy } from "@endpaper/pos/sale";
 import { z } from "zod";
 import { type TenantContext, nowIso } from "../context.ts";
 import { deleteSetting, readSetting, writeSetting } from "../db/store.ts";
-import { directory, findPartnerByMailbox, invalid, listPartners, parseInput, type PreparedPartner, preparePartner } from "../edi/partners.ts";
+import { activatePartner, directory, findPartnerByMailbox, getPartner, invalid, listPartners, parseInput, type PreparedPartner, preparePartner } from "../edi/partners.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { deleteCredential, hasCredential, readCredential, sealCredential } from "../vault.ts";
 import {
@@ -36,8 +37,11 @@ const credentialName = (area: ProviderArea): string => `provider:${area}`;
 export const gstRegistered = (tax: TaxSettings | null): boolean | null =>
   tax?.gst_hst_registered ?? (tax?.gst_hst_number ? true : null);
 
-/** What a store that is not registered for GST/HST does not collect. */
-export const NOT_REGISTERED: readonly TaxKind[] = ["GST", "HST"];
+/** What the store does not charge, once it has said whether it is registered for GST/HST. */
+export const notCollected = (province: string, tax: TaxSettings | null): TaxKind[] => notCollectedBy({
+  gst_hst_number: gstRegistered(tax) ? "registered" : null, province: province as Province,
+  ...(province === "QC" && tax?.provincial_tax_number ? { qst_number: tax.provincial_tax_number } : {}),
+});
 
 export function getSetup(ctx: TenantContext): SetupState {
   const read = <T>(key: string) => readSetting<T>(ctx.sql, `setup.${key}`);
@@ -317,7 +321,11 @@ async function saveSuppliers(ctx: TenantContext, input: unknown): Promise<void> 
     // Sending the same form twice adds nothing.
     if (existing && existing.san === partner.san && existing.distributor_id === partner.distributor_id
       && (partner.distributor_id !== null || existing.name === partner.name)) return;
-    at(index, () => partner.insert());
+    const id = at(index, () => partner.insert());
+    if (partner.environment === "sandbox" && readSetting(ctx.sql, "setup.profile")
+      && getPartner(ctx, id).transport.kind === "virtual") {
+      activatePartner(ctx, id);
+    }
   }));
 }
 

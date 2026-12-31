@@ -30,6 +30,7 @@ export const canSee = (shell: Shell, role: Role): boolean => ROLES.indexOf(shell
 // The third entry is the least role that is shown the link.
 const NAV: [string, string, Role?][] = [
   ["/admin/edi", "Overview"],
+  ["/admin/edi/reorder", "Friday Reorder"],
   ["/admin/edi/orders", "Orders"],
   ["/admin/edi/outbound", "Sent"],
   ["/admin/edi/inbound", "Received"],
@@ -86,7 +87,7 @@ export function layout(shell: Shell, title: string, body: Child): string {
     )}</ul></nav>
 <form method="post" action="/admin/logout" class="signout"><p class="muted">${shell.actor.name}</p><button>Sign out</button></form>
 </header>
-<main id="main">
+<main id="main" tabindex="-1">
 ${shell.published || !canSee(shell, "owner") ? "" : html`<p class="banner">Your online store is not published yet. <a href="/admin/setup/publish">Finish store setup</a></p>`}
 ${shell.notice ? html`<p class="notice ${shell.notice.kind === "ok" ? "ok" : "bad"}" role="${shell.notice.kind === "ok" ? "status" : "alert"}">${shell.notice.kind === "ok" ? "Done: " : "Problem: "}${shell.notice.text}</p>` : ""}
 ${body}
@@ -208,11 +209,13 @@ export function textField(form: FormState, name: string, label: string, options:
   }${options.required ? raw(" required") : ""}${attrs}>${after}</div>`;
 }
 
-export function textArea(form: FormState, name: string, label: string, options: { hint?: Child; rows?: number } = {}): SafeHtml {
+export function textArea(form: FormState, name: string, label: string, options: { hint?: Child; rows?: number; secret?: boolean } = {}): SafeHtml {
   const { attrs, after } = describe(form, name, options.hint);
+  // Secrets are never written back into a page.
+  const value = options.secret ? "" : (form.values[name] ?? "");
   // A browser drops the first newline inside a textarea, so one is added for it to drop.
   return html`<div class="field">${labelFor(name, label)}<textarea id="${fieldId(name)}" name="${name}" rows="${options.rows ?? 5}" autocomplete="off" spellcheck="false"${attrs}>
-${form.values[name] ?? ""}</textarea>${after}</div>`;
+${value}</textarea>${after}</div>`;
 }
 
 export function selectField(form: FormState, name: string, label: string, choices: [string, string][], options: FieldOptions = {}): SafeHtml {

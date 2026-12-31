@@ -1,8 +1,8 @@
 import { html, raw, url, type SafeHtml } from "../html.ts";
-import { documentName, dollars, environmentName, formatDate, money, plural, when } from "../format.ts";
-import type { ExceptionCode, OrderDetail, OrderLine, OrderSummary, Page, Partner } from "../models.ts";
+import { documentName, dollars, environmentName, formatDate, money, plural, poLabel, when } from "../format.ts";
+import type { CloseReason, Environment, ExceptionCode, OrderClosure, OrderDetail, OrderException, OrderLine, OrderSummary, Page, Partner } from "../models.ts";
 import {
-  action, canSee, emptyState, facts, formBlock, layout, linkButton, mark, orderLink, pageHead, pager, section, selectField, table, textArea, textField,
+  action, canSee, emptyState, environmentMark, facts, formBlock, layout, linkButton, mark, orderLink, pageHead, pager, section, selectField, table, textArea, textField,
   type FormState, type Shell,
 } from "../ui.ts";
 import { ORDER_STATUS, orderStatusMark, transactionStatusMark } from "../status.ts";
@@ -116,7 +116,7 @@ export function orderFormPage(shell: Shell, data: { order: OrderDetail | null; p
       textField(form, "order_date", "Order date", { value: order?.order_date ?? "", type: "date" }),
       selectField(form, "currency", "Currency", [["CAD", "Canadian dollars"], ["USD", "US dollars"]], { value: order?.currency ?? "CAD" }),
       html`</div><div class="row">`,
-      selectField(form, "backorder", "If a title is out of stock", [["O", "Backorder it, including titles not yet published (O)"], ["Y", "Backorder it if out of stock (Y)"], ["B", "Backorder new titles only (B)"], ["N", "Do not backorder (N)"]], { value: order?.backorder ?? "O" }),
+      selectField(form, "backorder", "If a title is out of stock", [["O", "Backorder out-of-stock and upcoming titles"], ["Y", "Backorder if out of stock"], ["B", "Backorder upcoming titles only"], ["N", "Do not backorder"]], { value: order?.backorder ?? "O" }),
       textField(form, "promo_code", "Promotion code (optional)", { value: order?.promo_code ?? "" }),
       textField(form, "cancel_after", "Cancel if not shipped by (optional)", { value: order?.cancel_after ?? "", type: "date" }),
       html`</div>`,
@@ -144,16 +144,71 @@ const EXCEPTIONS: Record<ExceptionCode, string> = {
   COUNTED_OVER_ORDER: "Counted too many",
   INVOICED_NOT_SHIPPED: "Billed, not shipped",
   INVOICED_OVER_SHIPPED: "Billed more than shipped",
+  INVOICED_CLOSED: "Billed for closed copies",
   PRICE_ABOVE_ORDER: "Price higher than ordered",
   NOT_ORDERED: "Not on your order",
   INVOICE_ARITHMETIC: "Invoice does not add up",
   CURRENCY_MISMATCH: "Wrong currency",
 };
 
-export function orderPage(shell: Shell, order: OrderDetail): string {
+const CLOSE_REASON_LABEL: Record<CloseReason, string> = {
+  out_of_print: "Out of print",
+  cancelled_by_supplier: "Cancelled by supplier",
+  cancelled_by_us: "Cancelled by us",
+  ordered_elsewhere: "Ordered elsewhere",
+  other: "Other",
+};
+
+const copies = (count: number): string => plural(count, "copy", "copies");
+
+function closureText(c: OrderClosure): SafeHtml {
+  const what = c.kind === "close"
+    ? `Closed ${copies(c.unit_count)} — ${CLOSE_REASON_LABEL[c.reason as CloseReason] ?? c.reason}`
+    : `Reopened ${copies(c.unit_count)}`;
+  const who = c.actor_name ?? "Not recorded";
+  const detail = c.lines.length === 1
+    ? html`<code>${c.lines[0]!.isbn13}</code>`
+    : html`${c.lines.map((l, i) => html`${i ? ", " : ""}<code>${l.isbn13}</code> (${l.quantity})`)}`;
+  return html`${what}${c.note ? html` · “${c.note}”` : ""}<small>By ${who} · ${detail}</small>`;
+}
+
+function exceptionLabel(e: OrderException, order: OrderDetail): string {
+  if (e.code === "INVOICED_OVER_SHIPPED") {
+    if (/none have been counted/i.test(e.message)) return "Billed, not counted yet";
+    if (/have been counted/i.test(e.message)) return "Billed more than counted";
+    if (order.lines.some((l) => l.received > 0)) {
+      const line = e.isbn13 ? order.lines.find((l) => l.isbn13 === e.isbn13) : undefined;
+      if (line && line.received === 0) return "Billed, not counted yet";
+      return "Billed more than counted";
+    }
+  }
+  return EXCEPTIONS[e.code];
+}
+
+export function orderPage(
+  shell: Shell,
+  order: OrderDetail,
+  options?: {
+    environment?: Environment;
+    close_command_id?: string;
+    reopen_command_id?: string;
+    supplier_close_command_id?: string;
+  },
+): string {
   const base = url`/admin/edi/orders/${order.id}`;
   const outbound = order.outbound_id ? url`/admin/edi/outbound/${order.outbound_id}` : null;
   const manages = canSee(shell, "manager");
+  const practice = options?.environment === "sandbox";
+  const receivable = !practice && (order.status === "sent" || order.status === "acknowledged" || order.status === "shipping" || order.status === "invoiced");
+  const canCloseStatus = order.status !== "draft" && order.status !== "frozen" && order.status !== "rejected";
+  const lineOpen = (l: OrderLine) => l.outstanding ?? Math.max(0, l.ordered - l.substituted - l.received - (l.closed ?? 0));
+  const openLines = order.lines.filter((l) => lineOpen(l) > 0);
+  const openUnits = openLines.reduce((sum, l) => sum + lineOpen(l), 0);
+  const closedLines = order.lines.filter((l) => (l.closed ?? 0) > 0);
+  const closedUnits = order.closed_units ?? closedLines.reduce((sum, l) => sum + (l.closed ?? 0), 0);
+  const closedArrived = order.lines.reduce((sum, l) => sum + (l.closed_received ?? 0), 0);
+  const cancelledOpen = order.supplier_cancelled_open ?? 0;
+  const closures = order.closures ?? [];
   const actions = [
     order.status === "draft" ? linkButton(`${base}/edit`, "Edit order") : null,
     manages && order.status === "draft" && !order.may_have_been_sent ? action("/admin/edi/orders/freeze", "Prepare to send", { tone: "primary", hidden: { partner_id: order.partner_id, order_ids: order.id } }) : null,
@@ -161,29 +216,38 @@ export function orderPage(shell: Shell, order: OrderDetail): string {
     manages && order.status === "rejected" ? action(`${base}/reopen`, "Reopen as draft", { tone: "primary" }) : null,
     order.status === "frozen" && outbound ? linkButton(outbound, manages ? "Review and release" : "See the file waiting to go", manages) : null,
     order.status !== "frozen" && outbound ? linkButton(outbound, "See the sent file") : null,
-    order.status !== "draft" && order.status !== "frozen" ? linkButton(url`/admin/receiving/receipts?order_id=${order.id}`, "Counts for this order") : null,
+    !practice && (receivable || order.status === "closed") ? linkButton(url`/admin/receiving/${order.id}`, order.status === "closed" ? "Count late delivery" : "Count delivery", receivable) : null,
+    !practice && order.status !== "draft" && order.status !== "frozen" ? linkButton(url`/admin/receiving/receipts?order_id=${order.id}`, "Counts for this order") : null,
   ];
   const differs = new Set(order.exceptions.map((e) => e.isbn13).filter(Boolean));
   const short = (n: number) => (n ? html`<strong>${n}</strong>` : html`<span class="muted">0</span>`);
+  const closeId = options?.close_command_id ?? `cl-${order.id}`;
+  const reopenId = options?.reopen_command_id ?? `ro-${order.id}`;
+  const supplierCloseId = options?.supplier_close_command_id ?? `sc-${order.id}`;
 
   return layout(shell, `Order ${order.po_number}`, [
-    pageHead(`Order ${order.po_number}`, html`${orderStatusMark(order.status)} to ${order.partner_name}`, actions.some(Boolean) ? actions : null),
+    pageHead(`Order ${order.po_number}`, html`${orderStatusMark(order.status)}${options?.environment ? html` ${environmentMark(options.environment)}` : ""} to ${order.partner_name}`, actions.some(Boolean) ? actions : null),
     order.may_have_been_sent ? html`<div class="real"><p><strong>The supplier may already have this order.</strong> They have files from you that the restored backup does not. Sending it again can mean a double order.</p>
-${manages ? html`<p>Ask about PO ${order.po_number}. If they have it, delete this draft.</p>
+${manages ? html`<p>Ask about ${poLabel(order.po_number)}. If they have it, delete this draft.</p>
 <form method="post" action="/admin/edi/orders/freeze"><input type="hidden" name="partner_id" value="${order.partner_id}"><input type="hidden" name="order_ids" value="${order.id}"><label class="check"><input type="checkbox" name="confirm_not_received" value="true" required><span>The supplier told me they did not receive it</span></label><button class="danger">Prepare to send</button></form>` : html`<p>A manager or the owner decides what happens next.</p>`}</div>` : "",
     facts([
       ["Ordered on", formatDate(order.order_date)],
       ["Created by", order.actor_name ?? "Not recorded"],
       ["Copies", `${order.unit_count} across ${plural(order.line_count, "title")}`],
+      ...(closedUnits > 0 ? [["Closed short", closedArrived > 0 ? `${copies(closedUnits)} (${copies(closedArrived)} arrived anyway)` : copies(closedUnits)] as [string, string]] : []),
       ["Currency", order.currency],
       ["Cancel after", order.cancel_after ? formatDate(order.cancel_after) : "No date"],
       ["Promotion", order.promo_code ?? "None"],
     ]),
+    canCloseStatus && cancelledOpen > 0
+      ? html`<div class="banner"><p><strong>The supplier's file says ${copies(cancelledOpen)} ${cancelledOpen === 1 ? "is" : "are"} cancelled.</strong> Endpaper does not close copies by itself. Closing here updates Endpaper only and sends nothing to ${order.partner_name}.</p>
+<form method="post" action="${base}/close" class="actions"><input type="hidden" name="command_id" value="${supplierCloseId}"><input type="hidden" name="reason" value="cancelled_by_supplier"><input type="hidden" name="mode" value="supplier_cancelled"><button class="primary">Close ${copies(cancelledOpen)} cancelled by supplier</button></form></div>`
+      : "",
     order.exceptions.length
       ? section(
           `What is different (${order.exceptions.length})`,
           html`<ul class="exceptions">${order.exceptions.map(
-            (e) => html`<li>${mark(e.code === "ORDER_REJECTED" ? "bad" : "warn", EXCEPTIONS[e.code])}<p>${e.message}${e.isbn13 ? html` <code>${e.isbn13}</code>` : ""}</p></li>`,
+            (e) => html`<li>${mark(e.code === "ORDER_REJECTED" ? "bad" : "warn", exceptionLabel(e, order))}<p>${e.message}${e.isbn13 && !e.message.includes(e.isbn13) ? html` <code>${e.isbn13}</code>` : ""}</p></li>`,
           )}</ul>`,
         )
       : "",
@@ -191,11 +255,11 @@ ${manages ? html`<p>Ask about PO ${order.po_number}. If they have it, delete thi
       "Titles",
       table(
         "Order lines",
-        [{ label: "Title" }, { label: "Price", numeric: true }, { label: "Ordered", numeric: true }, { label: "Confirmed", numeric: true }, { label: "Backordered", numeric: true }, { label: "Cancelled", numeric: true }, { label: "Substituted", numeric: true }, { label: "Shipped", numeric: true }, { label: "Billed", numeric: true }],
+        [{ label: "Title" }, { label: "Price", numeric: true }, { label: "Ordered", numeric: true }, { label: "Confirmed", numeric: true }, { label: "Backordered", numeric: true }, { label: "Cancelled", numeric: true }, { label: "Substituted", numeric: true }, { label: "Shipped", numeric: true }, { label: "Counted", numeric: true }, { label: "Closed", numeric: true }, { label: "Billed", numeric: true }],
         order.lines.map((l) => ({
           flag: differs.has(l.isbn13) ? "warn" : undefined,
           cells: [
-            html`${differs.has(l.isbn13) ? html`<span class="sr">Differs: </span>` : ""}${l.description || "Untitled"}<small><code>${l.isbn13}</code></small>`,
+            html`${differs.has(l.isbn13) ? html`<span class="sr">Differs: </span>` : ""}${l.description || "Untitled"}<small><code>${l.isbn13}</code></small>${(l.closed_received ?? 0) > 0 ? html` ${mark("ok", `${l.closed_received} closed arrived`)}` : ""}`,
             html`${money(l.unit_price_cents)}<small>${l.price_basis === "SR" ? "list" : "net"}</small>`,
             l.ordered,
             l.acknowledged ?? html`<span class="muted">Waiting</span>`,
@@ -203,16 +267,66 @@ ${manages ? html`<p>Ask about PO ${order.po_number}. If they have it, delete thi
             short(l.cancelled),
             short(l.substituted),
             l.shipped,
+            l.received,
+            short(l.closed ?? 0),
             l.invoiced,
           ],
         })),
       ),
     ),
+    canCloseStatus && (openUnits > 0 || closedUnits > 0)
+      ? section(
+          openUnits > 0 ? "Close open copies" : "Reopen closed copies",
+          html`<p class="muted">Closing copies here does not tell the supplier, and Endpaper sends nothing. Contact ${order.partner_name} if they might still ship.</p>${
+            openUnits > 0
+              ? html`<form method="post" action="${base}/close" class="form">
+<input type="hidden" name="command_id" value="${closeId}">
+<div class="row">
+<div class="field"><label for="f-close-line">Which copies</label><select id="f-close-line" name="line_isbn"><option value="">All remaining open copies (${openUnits})</option>${openLines.map(
+                  (l) => html`<option value="${l.isbn13}">Line ${l.line_no} · ${l.description || l.isbn13} (${lineOpen(l)} open)</option>`,
+                )}</select></div>
+<div class="field"><label for="f-close-reason">Reason</label><select id="f-close-reason" name="reason" required><option value="">Choose a reason</option>${Object.entries(CLOSE_REASON_LABEL).map(
+                  ([value, label]) => html`<option value="${value}">${label}</option>`,
+                )}</select></div>
+</div>
+<div class="row">
+<div class="field"><label for="f-close-note">Note</label><input id="f-close-note" name="note" type="text" maxlength="500" autocomplete="off"><p class="hint">Required when choosing Other. Optional for other reasons.</p></div>
+<div class="field short"><label for="f-close-qty">Copies (optional)</label><input id="f-close-qty" name="quantity" type="text" inputmode="numeric" autocomplete="off"><p class="hint">Single line only. Leave blank for all open.</p></div>
+</div>
+<p class="actions"><button class="danger">Close copies short</button></p>
+</form>`
+              : ""
+          }${
+            closedUnits > 0
+              ? html`<details class="stop"><summary>Undo a close (reopen closed copies)</summary>
+<form method="post" action="${base}/reopen-short" class="form">
+<input type="hidden" name="command_id" value="${reopenId}">
+<div class="row">
+<div class="field"><label for="f-reopen-line">Which closed copies</label><select id="f-reopen-line" name="line_isbn"><option value="">All closed copies (${closedUnits})</option>${closedLines.map(
+                  (l) => html`<option value="${l.isbn13}">Line ${l.line_no} · ${l.description || l.isbn13} (${l.closed} closed)</option>`,
+                )}</select></div>
+<div class="field"><label for="f-reopen-note">Reason for reopening (optional)</label><input id="f-reopen-note" name="note" type="text" maxlength="500" autocomplete="off"></div>
+</div>
+<p class="actions"><button>Reopen closed copies</button></p>
+</form></details>`
+              : ""
+          }`,
+          "close-short",
+        )
+      : "",
+    closures.length
+      ? section(
+          "Closed copies",
+          html`<ol class="timeline">${closures.map(
+            (c) => html`<li><span class="muted">${when(c.created_at)}</span><span>${closureText(c)}</span>${mark(c.kind === "close" ? "off" : "wait", c.kind === "close" ? "Closed" : "Reopened")}</li>`,
+          )}</ol>`,
+        )
+      : "",
     section(
       "Paper trail",
       order.documents.length
         ? html`<ol class="timeline">${[...order.documents].sort((a, b) => a.received_at.localeCompare(b.received_at)).map(
-            (d) => html`<li><span class="muted">${when(d.received_at)}</span><a href="${url`/admin/edi/files/${d.file_id}`}">${documentName(d.st01)} ${d.reference}</a>${transactionStatusMark(d.status)}</li>`,
+            (d) => html`<li><span class="muted">${when(d.received_at)}</span><span><a href="${url`/admin/edi/files/${d.file_id}`}">${documentName(d.st01)} ${d.reference}</a>${d.st01 === "856" && d.status === "applied" && d.has_shipment !== false ? html` · <a href="${url`/admin/edi/shipments/${d.transaction_id}`}">See boxes</a>` : ""}</span>${transactionStatusMark(d.status)}</li>`,
           )}</ol>`
         : emptyState("No replies from the supplier yet.", order.status === "draft" ? (manages ? "Prepare the order to send it." : "A manager or the owner sends it.") : "Their confirmation, shipping notice and invoice will be listed here."),
     ),

@@ -123,6 +123,12 @@ describe("the order lifecycle", () => {
     expect(getOrder(ctx, id).exceptions).toMatchObject([{ code: "SUBSTITUTED" }]);
   });
 
+  it("flags a confirmation at a higher list price than the order's", async () => {
+    const { ctx, id, docs } = await ordered();
+    await upload(ctx, edit(docs["855"], (t) => t.replace("CTP**SLP*20.00*", "CTP**SLP*25.00*")));
+    expect(getOrder(ctx, id).exceptions).toMatchObject([{ code: "PRICE_ABOVE_ORDER", isbn13: A }]);
+  });
+
   it("takes only the replacement the acknowledgement names as a substitute", async () => {
     const { ctx, id, docs } = await ordered(2);
     const ack = (qty: number, code: string, named: string[]) =>
@@ -337,8 +343,8 @@ describe("live and practice partners", () => {
       const file = partner_id ? await collect(ctx, bytes, partner_id) : await upload(ctx, bytes);
       return getFile(ctx, file.file_id);
     };
-    // A live partner still being set up has been sent nothing, so it cannot be the one answering.
-    expect(await reply("PO-0", "P")).toMatchObject({ status: "processed", partner_id: sandbox.id });
+    // A file marked live is the live side's, even while that side is still being set up.
+    expect(await reply("PO-0", "P")).toMatchObject({ status: "processed", partner_id: production.id });
     confirmSan(ctx, production.id);
     activatePartner(ctx, production.id);
     expect(await reply("PO-1", "P")).toMatchObject({ status: "processed", partner_id: production.id });

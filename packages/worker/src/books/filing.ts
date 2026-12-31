@@ -5,7 +5,10 @@ import { z } from "zod";
 import { nowIso, type TenantContext } from "../context.ts";
 import { parseInput } from "../edi/partners.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
+import { drawerDay } from "../pos/drawers.ts";
+import { storedValueDay } from "../pos/stored-value.ts";
 import { buildJournal, isProvisional, requireDate } from "./journal.ts";
+import { clearLateSales, lateDays } from "./late-sales.ts";
 
 const filingSchema = z.strictObject({
   date: z.string({ error: "Choose the day to file." }),
@@ -64,23 +67,35 @@ export async function fileJournal(ctx: TenantContext, input: unknown): Promise<{
   if (answered) return answered;
 
   if (isProvisional(ctx, date) && confirm_provisional !== true) {
-    const message = "Today is not over yet. Confirm that you want to file it now; later sales will need a new revision.";
+    const message = "Today is not over yet. Confirm that you want to file it now; later sales, refunds, cash drawer changes and gift card or store credit corrections will need a new revision.";
     throw new AppError(409, "day_not_over", message, { confirm_provisional: message });
   }
-  const { batch, sale_count } = await buildJournal(ctx, date, true);
+  const { batch, sale_count, refund_count, drawer, stored_value } = await buildJournal(ctx, date, true);
   if (draft_sha256 !== undefined && draft_sha256 !== await computePayloadSha256({ ...batch, final: false })) {
     throw conflict("amounts_changed", "The amounts changed since you opened this day, so nothing was filed. Check them again, then file.");
   }
-  return ctx.sql.tx(() => {
+  const result = ctx.sql.tx(() => {
     const raced = replay();
     if (raced) return raced;
-    // Otherwise a slower filing could store fewer sales as the newer revision.
-    if (ctx.sql.get<{ count: number }>("SELECT count(*) AS count FROM sales WHERE business_date = ?", date)!.count !== sale_count) {
-      throw conflict("sales_arrived", "More sales arrived while this day was being filed. Check the amounts, then file it again.");
+    // Otherwise a slower filing could store fewer sales or refunds as the newer revision.
+    if (
+      ctx.sql.get<{ count: number }>("SELECT count(*) AS count FROM sales WHERE business_date = ?", date)!.count !== sale_count
+      || ctx.sql.get<{ count: number }>("SELECT count(*) AS count FROM refunds WHERE business_date = ?", date)!.count !== refund_count
+    ) {
+      throw conflict("sales_arrived", "More sales or refunds arrived while this day was being filed. Check the amounts, then file it again.");
+    }
+    if (JSON.stringify(drawerDay(ctx, date)) !== JSON.stringify(drawer)) {
+      throw conflict("drawer_changed", "A cash drawer changed while this day was being filed. Check the amounts, then file it again.");
+    }
+    if (JSON.stringify(storedValueDay(ctx, date)) !== JSON.stringify(stored_value)) {
+      throw conflict("stored_value_changed", "Stored value changed while this day was being filed. Check the amounts, then file it again.");
     }
     const latest = readFiled(ctx, date, null)?.filing;
     if (latest?.payload_sha256 === batch.payload_sha256) {
-      throw conflict("nothing_changed", `Nothing has changed since revision ${latest.revision}, so there is nothing new to file.`);
+      // The rebuilt day is what was filed, so it is no longer to be filed again, as when late changes cancel out.
+      // Refused outside the transaction, which would otherwise roll this back.
+      clearLateSales(ctx, date);
+      return { unchanged: latest.revision };
     }
     // A new id is a new batch to BorealBooks, not a correction, and both would be posted.
     if (latest && latest.batch_id !== batch.batch_id) {
@@ -91,8 +106,13 @@ export async function fileJournal(ctx: TenantContext, input: unknown): Promise<{
       "INSERT INTO journal_filings (business_date, revision, command_id, batch_id, payload_sha256, reason, filed_at, body) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
       date, revision, command_id, batch.batch_id, batch.payload_sha256, reason, nowIso(ctx), JSON.stringify(batch),
     );
+    clearLateSales(ctx, date);
     return { status: 201 as const, filing: readFiled(ctx, date, revision)!.filing };
   });
+  if ("unchanged" in result) {
+    throw conflict("nothing_changed", `Nothing has changed since revision ${result.unchanged}, so there is nothing new to file.`);
+  }
+  return result;
 }
 
 export async function journalDay(ctx: TenantContext, date: string, shown: { draft: boolean; revision: number | null }): Promise<JournalDay> {
@@ -101,7 +121,11 @@ export async function journalDay(ctx: TenantContext, date: string, shown: { draf
   const latest = revisions[0];
   // A filed batch differs from the draft only in `final`, which is inside the hash.
   const changed_since_filed = latest !== undefined && latest.payload_sha256 !== await computePayloadSha256({ ...draft, final: true });
-  const common = { date, provisional: isProvisional(ctx, date), revisions, changed_since_filed, sale_count, collected_orders };
+  const listed = lateDays(ctx).some((day) => day.date === date);
+  const common = {
+    date, provisional: isProvisional(ctx, date), revisions, changed_since_filed, sale_count, collected_orders,
+    ...(listed && { listed_to_file_again: true }),
+  };
   if (shown.draft || (shown.revision === null && !latest)) return { ...common, status: "draft", revision: null, batch: draft };
   const filed = readFiled(ctx, date, shown.revision);
   if (!filed) throw notFound("That revision of the journal");

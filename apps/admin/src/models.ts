@@ -42,10 +42,23 @@ export interface Stamp { actor_id: string | null; actor_name: string | null }
 /** The deployment's scheduled copies, when it has somewhere to put them. */
 export interface BackupStatus {
   scheduled: boolean;
+  /** Where scheduled copies are stored, e.g. "Cloudflare R2", or null when off. */
+  destination: string | null;
   last_at: string | null;
+  /** Size in bytes of the last good scheduled copy, or null if none yet. */
+  last_size_bytes: number | null;
   last_sha256: string | null;
   last_error: string | null;
   next_at: string | null;
+}
+
+/** One backup file held in the deployment's backup storage. */
+export interface StoredBackup {
+  id: string;
+  created_at: string;
+  filename: string;
+  byte_length: number;
+  sha256: string | null;
 }
 
 // --- Trading partners --------------------------------------------------------------------------
@@ -55,11 +68,40 @@ export interface SftpTransportSettings {
   host: string;
   port: number;
   username: string;
+  /** OpenSSH SHA256 fingerprint confirmed by the owner, or empty while awaiting first-use confirmation. */
   known_host_fingerprint: string;
+  /** Allow older SSH ciphers/KEX/host-key algorithms for legacy supplier servers. Default off. */
+  allow_legacy_ciphers?: boolean;
   folders: { inbound: string; outbound: string; archive: string; rejected?: string };
 }
 /** `virtual` is the built-in practice partner. `manual` means a person moves the files. */
 export type TransportSettings = { kind: "virtual" } | { kind: "manual" } | SftpTransportSettings;
+
+export type SftpCheckStatus = "ok" | "warn" | "fail" | "skipped";
+
+export interface SftpFolderCheck {
+  label: "inbound" | "outbound" | "archive" | "rejected";
+  path: string;
+  status: "ok" | "fail";
+  detail: string;
+}
+
+export interface SftpTestResult {
+  ok: boolean;
+  checked_at: string;
+  host: string;
+  port: number;
+  observed_fingerprint: string | null;
+  observed_key_type: string | null;
+  needs_fingerprint_confirmation: boolean;
+  fingerprint_changed: boolean;
+  steps: {
+    reach: { status: SftpCheckStatus; detail: string };
+    fingerprint: { status: SftpCheckStatus; detail: string };
+    sign_in: { status: SftpCheckStatus; detail: string };
+    folders: { status: SftpCheckStatus; detail: string; items: SftpFolderCheck[] };
+  };
+}
 
 /** `setup` cannot send; `paused` keeps what is queued and sends nothing. */
 export type PartnerStatus = "setup" | "active" | "paused";
@@ -84,6 +126,8 @@ export interface Partner {
   auto_997: boolean;
   /** Null checks the mailbox only when someone asks. */
   poll_minutes: number | null;
+  /** Optional minimum order amount in CAD cents, shown on Friday Reorder. */
+  min_order_cents?: number | null;
   status: PartnerStatus;
   /** When the owner confirmed the SAN with the distributor. Required before production. */
   san_confirmed_at: string | null;
@@ -106,11 +150,37 @@ export interface DirectoryEntry {
 // --- Purchase orders ---------------------------------------------------------------------------
 
 /**
- * draft -> frozen (its 850 bytes are fixed) -> sent -> acknowledged -> shipping -> invoiced -> complete.
- * Documents move an order as far as invoiced. Counting the books makes it complete, unless every copy was cancelled.
+ * draft -> frozen (its 850 bytes are fixed) -> sent -> acknowledged -> shipping -> invoiced -> complete (or closed when closed short).
+ * Documents move an order as far as invoiced. Counting the books makes it complete; closing remaining copies short makes it closed.
  * A cancelled interchange returns its orders to draft.
  */
-export type OrderStatus = "draft" | "frozen" | "sent" | "acknowledged" | "shipping" | "invoiced" | "complete" | "rejected";
+export type OrderStatus = "draft" | "frozen" | "sent" | "acknowledged" | "shipping" | "invoiced" | "closed" | "complete" | "rejected";
+
+export const CLOSE_REASONS = [
+  "out_of_print",
+  "cancelled_by_supplier",
+  "cancelled_by_us",
+  "ordered_elsewhere",
+  "other",
+] as const;
+export type CloseReason = (typeof CLOSE_REASONS)[number];
+
+export interface OrderClosureLine {
+  isbn13: string;
+  quantity: number;
+}
+
+export interface OrderClosure extends Stamp {
+  id: string;
+  command_id: string;
+  order_id: string;
+  kind: "close" | "reopen";
+  reason: CloseReason | "reopened";
+  note: string | null;
+  unit_count: number;
+  lines: OrderClosureLine[];
+  created_at: string;
+}
 
 export interface OrderSummary extends Stamp {
   id: string;
@@ -122,6 +192,8 @@ export interface OrderSummary extends Stamp {
   status: OrderStatus;
   line_count: number;
   unit_count: number;
+  /** Copies closed short on this order, when any. */
+  closed_units?: number;
   exception_count: number;
   outbound_id: string | null;
   created_at: string;
@@ -146,12 +218,18 @@ export interface OrderLine {
   invoiced: number;
   /** Copies counted by hand. Never taken from a document. */
   received: number;
+  /** Copies closed short by staff. */
+  closed?: number;
+  /** Closed copies that arrived and were counted anyway. */
+  closed_received?: number;
+  /** Copies still to come: ordered less counted, substituted and closed. */
+  outstanding?: number;
 }
 
 export type ExceptionCode =
   | "ORDER_REJECTED" | "NOT_ACKNOWLEDGED" | "ACK_SHORT" | "BACKORDERED" | "CANCELLED" | "SUBSTITUTED"
   | "SHIPPED_OVER_ORDER" | "SHIPPED_NOT_ACKNOWLEDGED" | "COUNTED_OVER_ORDER" | "INVOICED_NOT_SHIPPED" | "INVOICED_OVER_SHIPPED"
-  | "PRICE_ABOVE_ORDER" | "NOT_ORDERED" | "INVOICE_ARITHMETIC" | "CURRENCY_MISMATCH";
+  | "INVOICED_CLOSED" | "PRICE_ABOVE_ORDER" | "NOT_ORDERED" | "INVOICE_ARITHMETIC" | "CURRENCY_MISMATCH";
 
 export interface OrderException {
   code: ExceptionCode;
@@ -167,15 +245,20 @@ export interface OrderDocument {
   reference: string;
   status: TransactionStatus;
   received_at: string;
+  /** False for an applied 856 cancellation notice that has no shipment record. */
+  has_shipment?: boolean;
 }
 
 export interface OrderDetail extends OrderSummary {
   backorder: "O" | "B" | "Y" | "N";
   promo_code: string | null;
   cancel_after: string | null;
+  /** Copies the supplier's 855/later file marked cancelled that have not yet been closed by staff. */
+  supplier_cancelled_open?: number;
   lines: OrderLine[];
   exceptions: OrderException[];
   documents: OrderDocument[];
+  closures?: OrderClosure[];
 }
 
 // --- Outbound queue ----------------------------------------------------------------------------
@@ -286,7 +369,9 @@ export interface EdiFileDetail extends EdiFileSummary {
 
 export interface ReceivingItem {
   isbn13: string | null;
+  title?: string | null;
   po_number: string | null;
+  order_id?: string | null;
   quantity: number | null;
   /** False when the order it names does not list this ISBN. */
   ordered: boolean;
@@ -316,6 +401,7 @@ export interface ShipmentDetail extends Shipment {
 
 export interface Invoice {
   transaction_id: string;
+  file_id?: string;
   partner_id: string;
   partner_name: string;
   environment: Environment;
@@ -323,6 +409,8 @@ export interface Invoice {
   invoice_date: string;
   currency: string | null;
   po_numbers: string[];
+  /** Orders in this store that the invoice names, when known. */
+  orders?: { id: string; po_number: string }[];
   total_cents: number | null;
   /** Declared total less the total worked out from lines, freight and tax. Null when it cannot be. */
   residual_cents: number | null;
@@ -339,11 +427,18 @@ export interface OpenOrderLine {
   /** 0 for a book that a shipping notice or a count names but the order does not. */
   ordered: number;
   acknowledged: number | null;
+  backordered?: number;
+  cancelled?: number;
+  substituted?: number;
   /** Copies the shipping notices (856) list. A hint only: null when no notice has come for this order. */
   expected: number | null;
   /** Copies counted so far. */
   received: number;
-  /** Copies still to come: ordered less counted, cancelled and substituted. */
+  /** Copies closed short by staff. */
+  closed?: number;
+  /** Closed copies that arrived and were counted anyway. */
+  closed_received?: number;
+  /** Copies still to come: ordered less counted, substituted and closed. */
   outstanding: number;
   in_catalogue: boolean;
   /** The selling price: the catalogue's, else the order's Canadian list price, else null. */
@@ -360,6 +455,10 @@ export interface OpenOrder {
   ordered: number;
   expected: number | null;
   received: number;
+  /** Total copies closed short on this order. */
+  closed?: number;
+  /** Supplier-cancelled copies not yet closed by staff. */
+  supplier_cancelled_open?: number;
   /** The lines' copies still to come, and substitutes not yet counted. */
   outstanding: number;
   shipments: { transaction_id: string; shipment_id: string; carton_count: number }[];
@@ -370,8 +469,12 @@ export interface ReceiptLine {
   isbn13: string;
   title: string;
   quantity: number;
-  /** Stock right after this count. */
+  /** Physical stock on the shelf right after this count. */
   on_hand: number;
+  /** Copies held for online orders right after this count (0 on older receipts). */
+  held?: number;
+  /** Copies free to sell right after this count. */
+  free?: number;
   on_order: boolean;
   /** The count put this book in the catalogue. */
   added: boolean;
@@ -413,13 +516,14 @@ export interface ReceivingResult {
 // --- Failure and retry queue -------------------------------------------------------------------
 
 export type AttentionKind = "send_failed" | "send_unknown" | "manual_delivery" | "ack_overdue" | "ack_rejected" | "file_held" | "document_held" | "ack_due" | "order_exceptions"
-  | "reply_overdue" | "tax_review" | "digest_failed" | "tax_not_set" | "sale_flagged" | "mailbox_failing";
+  | "reply_overdue" | "delivery_overdue" | "tax_review" | "digest_failed" | "tax_not_set" | "sale_flagged" | "books_changed" | "mailbox_failing" | "backup_problem"
+  | "shop_order_short" | "shop_order_overdue" | "shop_order_email_failed";
 
 export interface AttentionItem {
   kind: AttentionKind;
   title: string;
   detail: string;
-  /** What to open: the order for `order_exceptions`, the obligation for `ack_due`, the file for `file_held` and `document_held`, the sale for `sale_flagged`, the supplier for `mailbox_failing`, empty for `tax_review`, `digest_failed` and `tax_not_set`, else the outbound file. */
+  /** What to open: the order for `order_exceptions` and `delivery_overdue`, the obligation for `ack_due`, the file for `file_held` and `document_held`, the sale for `sale_flagged`, the day for `books_changed`, the supplier for `mailbox_failing`, empty for `tax_review`, `digest_failed` and `tax_not_set`, else the outbound file. */
   ref_id: string;
   partner_name: string | null;
   since: string;
@@ -466,7 +570,7 @@ export interface JournalBatchView {
 }
 export interface JournalDay {
   date: string;
-  /** The day is not over at the store, so more sales may come. */
+  /** The day is not over at the store, so more sales or refunds may come. */
   provisional: boolean;
   /** What `batch` is: the live draft, or one filed revision. */
   status: JournalStatus;
@@ -476,6 +580,8 @@ export interface JournalDay {
   revisions: JournalRevision[];
   /** Something is filed, and filing now would make a different journal. */
   changed_since_filed: boolean;
+  /** Something late reached this day after it was filed, even if it has since cancelled out. Filing clears it. */
+  listed_to_file_again?: boolean;
   sale_count: number;
   /** Online orders handed over this day. They are paid at the till, so the till sales already hold them. */
   collected_orders: { count: number; total_cents: number };
@@ -491,19 +597,57 @@ export interface BooksView {
 
 // --- Online store orders -----------------------------------------------------------------------
 
-export type ShopOrderStatus = "open" | "collected" | "cancelled";
+export type ShopOrderStatus = "open" | "ready" | "collected" | "cancelled";
+export type ShopOrderEmailKind = "order_received" | "shop_new_order" | "ready_for_pickup";
+export type ShopOrderEmailStatus = "queued" | "sending" | "retry" | "sent" | "failed" | "review" | "unconfigured" | "dismissed";
+
+export interface ShopOrderEmailSummary {
+  id: string;
+  kind: ShopOrderEmailKind;
+  recipient: string;
+  locale: string;
+  status: ShopOrderEmailStatus;
+  attempts: number;
+  error: string | null;
+  sent_at: string | null;
+  updated_at: string;
+}
+
+export interface ShopOrderLine {
+  isbn13: string;
+  title: string;
+  quantity: number;
+  unit_price_cents: number;
+  amount_cents: number;
+  /** Copies currently held for this order (0 for special orders or closed orders). */
+  held_quantity: number;
+  /** Held copies no longer covered by shelf stock because shelf stock dropped. */
+  short_quantity: number;
+  /** True when the line had no copies held (placed as a special order). */
+  special_order: boolean;
+  /** Current stock figures for this title, when known. */
+  stock?: { on_hand: number | null; held: number; free: number | null };
+}
+
 /** An order from the online store: collected and paid for at the till. */
 export interface ShopOrder {
   id: string;
   /** What the shopper was given, such as W-12. */
   reference: string;
   status: ShopOrderStatus;
+  locale: "en-CA" | "fr-CA";
   created_at: string;
+  ready_at: string | null;
   closed_at: string | null;
+  /** Set when shelf stock dropped below held copies for at least one line on this order. */
+  stock_short_at: string | null;
+  /** True when the order has been open or ready for more than 7 days. */
+  overdue: boolean;
   customer: { name: string; email: string; phone?: string };
-  lines: { isbn13: string; title: string; quantity: number; unit_price_cents: number; amount_cents: number }[];
+  lines: ShopOrderLine[];
   tax_cents: number;
   total_cents: number;
+  emails: ShopOrderEmailSummary[];
 }
 
 // --- Raw X12 inspector -------------------------------------------------------------------------
@@ -566,6 +710,141 @@ export interface TaxReviewItem {
   tax_class: string;
   publication_date: string | null;
   on_hand: number | null;
+}
+
+// --- Friday Reorder ----------------------------------------------------------------------------
+
+export interface ReorderSettings {
+  lookback_weeks: number;
+  cover_weeks: number;
+}
+
+export type ReorderFlagKind =
+  | "stock_never_counted"
+  | "negative_stock"
+  | "bulk_sale"
+  | "partial_stock"
+  | "added_recently"
+  | "in_draft_order"
+  | "no_price";
+
+export interface ReorderFlag {
+  kind: ReorderFlagKind;
+  message: string;
+}
+
+export interface ReorderTitleRule {
+  isbn13: string;
+  title: string | null;
+  never_suggest: boolean;
+  min_stock: number | null;
+  partner_id: string | null;
+  partner_name: string | null;
+  updated_at: string;
+  updated_by_id: string | null;
+  updated_by_name: string | null;
+}
+
+export type ReorderSupplierWarningKind = "bill_problem" | "late_delivery" | "cancelled_copies";
+
+export interface ReorderSupplierWarning {
+  kind: ReorderSupplierWarningKind;
+  label: string;
+  detail: string;
+  href: string;
+}
+
+export interface ReorderLine {
+  isbn13: string;
+  title: string;
+  publisher: string | null;
+  partner_id: string | null;
+  partner_source: "title_rule" | "last_ordered" | "none";
+  gross_sold: number;
+  returned: number;
+  net_sold: number;
+  on_hand: number | null;
+  held: number;
+  free_to_sell: number;
+  on_order: number;
+  min_stock: number | null;
+  min_stock_by: string | null;
+  suggested_qty: number;
+  order_qty: number;
+  skipped: boolean;
+  unit_cost_cents: number | null;
+  list_price_cents: number | null;
+  draft_price_basis: "NT" | "SR" | null;
+  draft_price_cents: number | null;
+  reason: string;
+  flags: ReorderFlag[];
+  draft_order_id: string | null;
+}
+
+export interface ReorderDraftLink {
+  partner_id: string;
+  order_id: string;
+  po_number: string | null;
+  status: OrderStatus | "deleted";
+  created_at: string;
+}
+
+export interface ReorderSupplierGroup {
+  partner: Pick<Partner, "id" | "name" | "environment" | "status" | "min_order_cents">;
+  lines: ReorderLine[];
+  active_title_count: number;
+  skipped_title_count: number;
+  total_copies: number;
+  known_cost_cents: number;
+  unknown_cost_count: number;
+  missing_price_count: number;
+  warnings: ReorderSupplierWarning[];
+  draft: ReorderDraftLink | null;
+}
+
+export interface ReorderRunSummary extends Stamp {
+  id: string;
+  lookback_weeks: number;
+  cover_weeks: number;
+  as_of_date: string;
+  window_start_date: string;
+  status: "open" | "drafted" | "closed";
+  title_count: number;
+  draft_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ReorderRun extends Stamp {
+  /** Null when computed as a read-only preview before any run is saved. */
+  id: string | null;
+  lookback_weeks: number;
+  cover_weeks: number;
+  as_of_date: string;
+  window_start_date: string;
+  history_start_date: string | null;
+  history_days: number;
+  sales_count: number;
+  non_isbn_sold_count: number;
+  status: "preview" | "open" | "drafted" | "closed";
+  created_at: string;
+  updated_at: string;
+  suppliers: ReorderSupplierGroup[];
+  unassigned: ReorderLine[];
+  total_active_titles: number;
+  total_skipped_titles: number;
+  total_copies: number;
+  known_cost_cents: number;
+  unknown_cost_count: number;
+}
+
+export interface ReorderView {
+  settings: ReorderSettings;
+  today: string;
+  run: ReorderRun;
+  partners: Pick<Partner, "id" | "name" | "environment" | "status" | "min_order_cents">[];
+  rules: ReorderTitleRule[];
+  recent_runs: ReorderRunSummary[];
 }
 
 // --- Setup wizard ------------------------------------------------------------------------------

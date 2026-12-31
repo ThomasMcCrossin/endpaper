@@ -104,10 +104,13 @@ function route(ctx: TenantContext, staged: StagedFile, partner_id: string | unde
     return held("This file mixes more than one sender or both test and live data. Ask the supplier to send them separately.");
   const { sender_id, usage } = interchanges[0]!;
   if (usage !== "P" && usage !== "T") return held("This file does not say whether it is test or live data. Ask the supplier to correct it.");
-  // The partner a file was collected for wins; otherwise production comes first,
-  // unless it is still being set up and has sent nothing to be answered.
+  // The partner a file was collected for wins. An uploaded file marked live is the live side's when there is
+  // one, set up or not. A practice side on its own takes it, because a supplier's test system may mark files
+  // live (inboundUsageAccepted). The exception is a receipt that fits no live order file, below. Failing
+  // that, production comes first, unless it is still being set up and has sent nothing to be answered.
   const found = sendersOf(ctx, sender_id, usage);
-  const partner = found.find((p) => p.id === partner_id) ?? found.find((p) => p.status !== "setup") ?? found[0];
+  const uploadedLive = !partner_id && usage === "P" ? found.find((p) => p.environment === "production") : undefined;
+  const partner = uploadedLive ?? found.find((p) => p.id === partner_id) ?? found.find((p) => p.status !== "setup") ?? found[0];
   if (!partner) {
     const kind = usage === "P" ? "live" : "test";
     return held(`No trading partner is set up for ${kind} files from ${sender_id}. Add or update the partner, then process the file again.`);
@@ -180,8 +183,9 @@ function strayed(ctx: TenantContext, first: { id: string; partner_id: string | n
   if (partner_id ? !senders.includes(partner_id) : !senders.length) return false;
   if (first.hold_reason !== null) return !(was && senders.includes(was));
   // Read under the supplier's other side, live or practice, which knew none of its orders, not even as
-  // drafts. An upload names no side, so it only ever moves a file to the live one.
-  const toLive = found.some((p) => p.environment === "production" && p.status !== "setup" && p.id !== was);
+  // drafts. An upload names no side, so it only ever moves a file to the live one, set up or not, as `route`
+  // would. A test file has no live sender.
+  const toLive = found.some((p) => p.environment === "production" && p.id !== was);
   return (!!partner_id || toLive) && !ctx.sql.get(
     `SELECT t.id FROM transactions t WHERE t.file_id = ? AND (t.status NOT IN ('held', 'dismissed')
        OR EXISTS (SELECT 1 FROM transaction_orders o WHERE o.transaction_id = t.id)

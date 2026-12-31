@@ -134,8 +134,23 @@ describe("till sales", () => {
       ["ITEM.3", "9780000000026", undefined], ["ITEM.4", undefined, "012345678905"],
     ]);
     expect(sold.map(
-      (i) => resolveLine(ctx.sql, { sku: i.sku, isbn: i.isbn ?? null, barcode: null }),
+      (i) => resolveLine(ctx.sql, { sku: i.sku, isbn: i.isbn ?? null, barcode: i.barcode ?? null }),
     )).toEqual(["sku:0-00-000002-7", "sku:012345678905"]);
+  });
+
+  it.each([
+    ["012345678905", null, "0012345678905", null], ["0012345678905", null, "0012345678905", null],
+    ["0-00-000002-7", "9780000000026", null, null], ["012345678905", null, "0012345678905", "9780000000026"],
+  ])("takes stock of goods typed in after a scan the till did not know, stored as %s", (sku, isbn, barcode, isbn13) => {
+    const ctx = store();
+    add(ctx, { sku, isbn13 });
+    const item = isbn13 ?? `sku:${sku}`;
+    ctx.sql.tx(() => putStock(ctx.sql, { item, location: "floor", on_hand: 5, unit_cost_cents: null }));
+    const typed = sale.addItem(sale.emptyCart(), {
+      sku: null, isbn, barcode, title: "Mug", unit_cents: 1500, tax_class: "standard",
+    });
+    post(ctx, ring(ctx, undefined, typed));
+    expect(getItem(ctx.sql, item)!.on_hand).toBe(4);
   });
 
   it("refuses an altered amount and stores nothing", () => {
@@ -148,6 +163,15 @@ describe("till sales", () => {
     ];
     for (const change of changes) expect(refusal(ctx, altered(doc, change))).toBe("totals_mismatch");
     expect(listSales(ctx).items).toEqual([]);
+  });
+
+  it("goes by the ISBN or barcode when a restore gave the item's number to another", () => {
+    const ctx = store();
+    add(ctx, { isbn13: "9780000000026" });
+    // ITEM.1 is the first book's number here, but the sale was of something else.
+    const sold = (isbn: string | null, barcode: string | null) => resolveLine(ctx.sql, { sku: "ITEM.1", isbn, barcode });
+    expect([sold(ISBN, null), sold("9780000000026", null), sold("9780000000033", null), sold(null, "0012345678905"), sold(null, null)])
+      .toEqual([ISBN, "9780000000026", null, null, null]);
   });
 
   it("refuses a card number where an approval code belongs", () => {
@@ -189,6 +213,23 @@ describe("till sales", () => {
     expect([doc.store.gst_hst_number, doc.totals.tax_cents]).toEqual([null, 70]);
     expect(post(ctx, doc).status).toBe(201);
     expect(flags(ctx)).toEqual([null]);
+  });
+
+  it("charges QST in a Quebec store with no GST number only while it has a QST number", () => {
+    const ctx = store("QC");
+    const qst = (provincial_tax_number: string | null) => writeSetting(ctx, "setup.tax", {
+      gst_hst_registered: false, gst_hst_number: null, provincial_tax_number, confirmed_at: "2026-12-01T00:00:00.000Z",
+    });
+    qst(null);
+    const neither = ring(ctx);
+    qst("1000000000TQ0001");
+    const only = ring(ctx);
+    // 9.975% of the $10.01 tote. Books bear no QST.
+    expect([neither.totals.tax_cents, only.totals.tax_cents]).toEqual([0, 100]);
+    expect(post(ctx, only).status).toBe(201);
+    // Rung up before the till heard of the number.
+    expect(post(ctx, neither).status).toBe(201);
+    expect(flags(ctx).sort()).toEqual([null, "store_settings"].sort());
   });
 
   it("records and flags a sale that adds up only at old rates", () => {

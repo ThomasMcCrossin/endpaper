@@ -24,7 +24,7 @@ export function tillTotals(
   now: Date,
 ): CartTotals | null {
   if (!profile || clockProblem(now, catalogueAt)) return null;
-  return cartTotals(cart, profile.province, storeDate(now, profile.time_zone), profile.gst_hst_number);
+  return cartTotals(cart, profile.province, storeDate(now, profile.time_zone), profile.gst_hst_number, profile.qst_number);
 }
 
 function dateAndTime(instant: Date, timeZone: string | undefined): string {
@@ -89,6 +89,18 @@ export function editingAfter(editing: string | null, cart: Cart, source: CartSou
 
 export function heldMessage(item: NeedsReviewItem): string {
   return `Tax class not set: ${item.title || item.sku}. A manager must set it before it can be sold.`;
+}
+
+/** Explains 5-cent Canadian cash rounding when cash due differs from the exact balance owed. */
+export function cashRoundingNote(
+  cashDue: number,
+  owing: number,
+  money: (cents: number) => string,
+): string | null {
+  const diff = cashDue - owing;
+  if (diff === 0) return null;
+  const delta = diff > 0 ? `+${money(diff)}` : `−${money(-diff)}`;
+  return `Includes ${delta} cash rounding (card pays ${money(owing)}).`;
 }
 
 const ADVICE: Record<NotSaved["advice"], string> = {

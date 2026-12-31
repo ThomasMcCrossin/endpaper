@@ -252,11 +252,394 @@ const V7 = [
 ];
 
 const V8 = [
+  // Look up a stored sale by its printed receipt number to start a refund.
+  `CREATE INDEX sales_receipt ON sales (receipt_number)`,
+  // One row per refund, keyed by the till's idempotency key (`command_id`). `request_body` is the request
+  // for replay comparison; `body` is the stored RefundDocument JSON.
+  `CREATE TABLE refunds (
+    command_id TEXT PRIMARY KEY, refund_number TEXT NOT NULL UNIQUE, sale_id TEXT NOT NULL, receipt_number TEXT NOT NULL,
+    refunded_at TEXT NOT NULL, business_date TEXT NOT NULL, tax_cents INTEGER NOT NULL, total_cents INTEGER NOT NULL,
+    reason TEXT NOT NULL, request_body TEXT NOT NULL, body TEXT NOT NULL, received_at TEXT NOT NULL,
+    actor_id TEXT, actor_name TEXT
+  )`,
+  // All refunds against one sale, for computing what is still refundable.
+  `CREATE INDEX refunds_sale ON refunds (sale_id)`,
+  // One day's refunds, for its journal and filing.
+  `CREATE INDEX refunds_day ON refunds (business_date, received_at)`,
+];
+
+const V9 = [
+  // The till a refund was made on, and the drawer its cash came out of. Null on refunds from before drawers.
+  `ALTER TABLE refunds ADD COLUMN register_id TEXT`,
+  `ALTER TABLE refunds ADD COLUMN drawer_id TEXT`,
+  `CREATE INDEX refunds_drawer ON refunds (drawer_id) WHERE drawer_id IS NOT NULL`,
+  // A till's sales by the time they were rung up, for finding a drawer's sales. See pos/drawers.ts.
+  `CREATE INDEX sales_drawer ON sales (register_id, sold_at)`,
+  // One row per drawer, as it stands now. `starts_at` and `ends_at` are by the till's clock, `business_date`
+  // is the day it was counted. See pos/drawers.ts.
+  `CREATE TABLE drawers (
+    id TEXT PRIMARY KEY, drawer_number TEXT NOT NULL UNIQUE, register_id TEXT NOT NULL, starts_at TEXT NOT NULL, ends_at TEXT,
+    opening_cents INTEGER NOT NULL, counted_cents INTEGER, left_cents INTEGER, business_date TEXT, previous_id TEXT,
+    clock_off INTEGER NOT NULL, late_at TEXT
+  )`,
+  `CREATE UNIQUE INDEX drawers_open ON drawers (register_id) WHERE ends_at IS NULL`,
+  `CREATE INDEX drawers_till ON drawers (register_id, starts_at)`,
+  `CREATE INDEX drawers_day ON drawers (business_date) WHERE business_date IS NOT NULL`,
+  // Every open, cash in or out, count and correction, as sent. Rows are only ever added.
+  `CREATE TABLE drawer_events (
+    command_id TEXT PRIMARY KEY, drawer_id TEXT NOT NULL, kind TEXT NOT NULL, cents INTEGER NOT NULL, left_cents INTEGER,
+    opening_cents INTEGER, reason TEXT NOT NULL, business_date TEXT NOT NULL, received_at TEXT NOT NULL,
+    actor_id TEXT, actor_name TEXT, request TEXT NOT NULL
+  )`,
+  `CREATE INDEX drawer_events_drawer ON drawer_events (drawer_id)`,
+  `CREATE INDEX drawer_events_moved ON drawer_events (business_date) WHERE kind IN ('in', 'out')`,
+];
+
+const V10 = [
+  // One unified stored-value ledger for gift cards and named customer store credit.
+  `CREATE TABLE stored_value_accounts (
+    id TEXT PRIMARY KEY,
+    account_number TEXT NOT NULL UNIQUE,
+    kind TEXT NOT NULL CHECK (kind IN ('gift_card', 'store_credit')),
+    status TEXT NOT NULL CHECK (status IN ('active', 'replaced')),
+    customer_id TEXT,
+    code_hash TEXT UNIQUE,
+    code_last4 TEXT,
+    balance_cents INTEGER NOT NULL DEFAULT 0 CHECK (balance_cents >= 0),
+    replaced_by TEXT,
+    replaces_id TEXT,
+    restore_flagged INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE UNIQUE INDEX sv_accounts_customer ON stored_value_accounts (customer_id) WHERE kind = 'store_credit'`,
+  `CREATE INDEX sv_accounts_kind ON stored_value_accounts (kind, id)`,
+  `CREATE INDEX sv_accounts_open_all ON stored_value_accounts (id) WHERE balance_cents > 0`,
+  `CREATE INDEX sv_accounts_open ON stored_value_accounts (kind, id) WHERE balance_cents > 0`,
+  `CREATE INDEX sv_accounts_restore ON stored_value_accounts (id) WHERE restore_flagged = 1`,
+  `CREATE INDEX sv_accounts_restore_kind ON stored_value_accounts (kind, id) WHERE restore_flagged = 1`,
+
+  // Append-only ledger: every balance change records who, when, why, and the sale or refund behind it.
+  `CREATE TABLE stored_value_entries (
+    id TEXT PRIMARY KEY,
+    seq INTEGER NOT NULL UNIQUE,
+    command_id TEXT NOT NULL,
+    entry_index INTEGER NOT NULL DEFAULT 0,
+    account_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('gift_card', 'store_credit')),
+    entry_type TEXT NOT NULL,
+    delta_cents INTEGER NOT NULL,
+    balance_after_cents INTEGER NOT NULL CHECK (balance_after_cents >= 0),
+    business_date TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    actor_id TEXT,
+    actor_name TEXT,
+    reason TEXT NOT NULL,
+    sale_id TEXT,
+    line_id TEXT,
+    refund_id TEXT,
+    register_id TEXT,
+    drawer_id TEXT,
+    related_account_id TEXT,
+    flagged INTEGER NOT NULL DEFAULT 0,
+    cash_paid_cents INTEGER,
+    cash_rounding_cents INTEGER
+  )`,
+  `CREATE UNIQUE INDEX sv_entries_cmd ON stored_value_entries (command_id, entry_index)`,
+  `CREATE INDEX sv_entries_account ON stored_value_entries (account_id, seq)`,
+  `CREATE INDEX sv_entries_day ON stored_value_entries (business_date, seq)`,
+  `CREATE INDEX sv_entries_sale ON stored_value_entries (sale_id) WHERE sale_id IS NOT NULL`,
+  `CREATE INDEX sv_entries_refund ON stored_value_entries (refund_id) WHERE refund_id IS NOT NULL`,
+  `CREATE INDEX sv_entries_flagged ON stored_value_entries (seq) WHERE flagged = 1`,
+  `CREATE INDEX sv_entries_drawer ON stored_value_entries (drawer_id) WHERE drawer_id IS NOT NULL`,
+  `CREATE TRIGGER sv_entries_fixed BEFORE UPDATE ON stored_value_entries BEGIN SELECT RAISE(ABORT, 'Stored value ledger entries never change.'); END`,
+
+  // Idempotency store for standalone stored-value and customer commands.
+  `CREATE TABLE stored_value_commands (
+    command_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    request TEXT NOT NULL,
+    response TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  ) WITHOUT ROWID`,
+
+  // Maintained totals per kind so summary reads visit two rows instead of scanning the table.
+  `CREATE TABLE stored_value_summary (
+    kind TEXT PRIMARY KEY,
+    active_count INTEGER NOT NULL DEFAULT 0,
+    open_count INTEGER NOT NULL DEFAULT 0,
+    balance_cents INTEGER NOT NULL DEFAULT 0,
+    flagged_count INTEGER NOT NULL DEFAULT 0,
+    restore_flagged_count INTEGER NOT NULL DEFAULT 0
+  ) WITHOUT ROWID`,
+  `INSERT INTO stored_value_summary (kind) VALUES ('gift_card')`,
+  `INSERT INTO stored_value_summary (kind) VALUES ('store_credit')`,
+
+  // Indexed lookups on the existing customers table for store credit at the till.
+  `CREATE INDEX customers_name ON customers (name COLLATE NOCASE, source_id) WHERE name IS NOT NULL`,
+  `CREATE INDEX customers_email ON customers (email COLLATE NOCASE) WHERE email IS NOT NULL`,
+  `CREATE INDEX customers_card ON customers (card_code) WHERE card_code IS NOT NULL`,
+
+  // Migrate any pre-V10 imported store_credit balances into the unified ledger.
+  `INSERT INTO stored_value_accounts (
+     id, account_number, kind, status, customer_id, balance_cents, created_at, updated_at
+   )
+   SELECT
+     'sv_mig_' || row_number() OVER (ORDER BY customer),
+     'SC-' || row_number() OVER (ORDER BY customer),
+     'store_credit',
+     'active',
+     customer,
+     balance_cents,
+     strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+     strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+   FROM store_credit /* every row */
+   WHERE balance_cents >= 0`,
+
+  `INSERT INTO stored_value_entries (
+     id, seq, command_id, entry_index, account_id, kind, entry_type, delta_cents, balance_after_cents,
+     business_date, created_at, reason
+   )
+   SELECT
+     'sve_mig_' || row_number() OVER (ORDER BY customer_id),
+     row_number() OVER (ORDER BY customer_id),
+     'mig:store_credit:' || customer_id,
+     0,
+     id,
+     'store_credit',
+     'import',
+     balance_cents,
+     balance_cents,
+     substr(created_at, 1, 10),
+     created_at,
+     'Imported store credit balance'
+   FROM stored_value_accounts /* every row */
+   WHERE kind = 'store_credit' AND balance_cents > 0`,
+
+  `INSERT INTO counters (name, value)
+   SELECT 'sv_store_credit', n FROM (SELECT count(*) AS n FROM stored_value_accounts /* every row */ WHERE kind = 'store_credit') WHERE n > 0
+   ON CONFLICT (name) DO UPDATE SET value = max(value, excluded.value)`,
+
+  `INSERT INTO counters (name, value)
+   SELECT 'sv_entry', n FROM (SELECT count(*) AS n FROM stored_value_entries /* every row */) WHERE n > 0
+   ON CONFLICT (name) DO UPDATE SET value = max(value, excluded.value)`,
+
+  `UPDATE stored_value_summary
+   SET active_count = (SELECT count(*) FROM stored_value_accounts /* every row */ WHERE kind = 'store_credit' AND status = 'active'),
+       open_count = (SELECT count(*) FROM stored_value_accounts /* every row */ WHERE kind = 'store_credit' AND balance_cents > 0),
+       balance_cents = COALESCE((SELECT sum(balance_cents) FROM stored_value_accounts /* every row */ WHERE kind = 'store_credit'), 0)
+   WHERE kind = 'store_credit'`,
+];
+
+const V11 = [
+  // Append-only record of copies closed short or reopened on a sent supplier order.
+  `CREATE TABLE order_closures (
+    id TEXT PRIMARY KEY,
+    command_id TEXT NOT NULL UNIQUE,
+    order_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('close', 'reopen')),
+    reason TEXT NOT NULL,
+    note TEXT,
+    unit_count INTEGER NOT NULL CHECK (unit_count > 0),
+    lines TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    actor_id TEXT,
+    actor_name TEXT
+  ) WITHOUT ROWID`,
+  `CREATE INDEX order_closures_order ON order_closures (order_id, id)`,
+  // Current closed-short copies per order and ISBN. Kept apart from order_facts and order_received.
+  `CREATE TABLE order_closed (
+    order_id TEXT NOT NULL,
+    isbn13 TEXT NOT NULL,
+    closed INTEGER NOT NULL CHECK (closed > 0),
+    PRIMARY KEY (order_id, isbn13)
+  ) WITHOUT ROWID`,
+  // Indexed lookup of open supplier orders for a given ISBN (on-order / reorder figures).
+  `CREATE INDEX order_lines_isbn ON order_lines (isbn13, order_id)`,
+  // Closed-short orders without unsettled differences leave the open-differences queue.
+  `DROP INDEX orders_to_check`,
+  `CREATE INDEX orders_to_check ON orders (id) WHERE exception_count > 0 AND status NOT IN ('complete', 'closed', 'rejected')`,
+  // Supplier-cancelled copies used to count as settled. On finished orders they are all recorded as closed short,
+  // whether or not some arrived anyway, so that nothing reopens them. Staff can see and undo each record. Other
+  // orders still short of such copies have them to come again.
+  `CREATE TABLE upgrade_closed (order_id TEXT NOT NULL, isbn13 TEXT NOT NULL, closed INTEGER NOT NULL, short INTEGER NOT NULL, finished INTEGER NOT NULL)`,
+  `INSERT INTO upgrade_closed (order_id, isbn13, closed, short, finished)
+   WITH answers AS (
+     SELECT f.order_id, f.isbn13, f.cancelled, f.substituted,
+       rank() OVER (PARTITION BY f.order_id, f.isbn13 ORDER BY coalesce(t.received_at, '') DESC, f.transaction_id DESC) AS age
+     FROM order_facts f LEFT JOIN transactions t ON t.id = f.transaction_id
+     WHERE f.st01 = '855' AND f.isbn13 IS NOT NULL AND f.order_id IN (SELECT id FROM orders WHERE counted = 1 /* every row */)
+   ), standing AS (
+     SELECT order_id, isbn13, sum(cancelled) AS cancelled, sum(substituted) AS substituted
+     FROM answers WHERE age = 1 GROUP BY order_id, isbn13
+   )
+   SELECT s.order_id, s.isbn13, min(s.cancelled, l.qty - min(s.substituted, l.qty)),
+     coalesce(r.received, 0) < l.qty - min(s.substituted, l.qty),
+     (SELECT status = 'complete' FROM orders o WHERE o.id = s.order_id)
+   FROM standing s /* every row */
+   JOIN (SELECT order_id, isbn13, sum(qty) AS qty FROM order_lines GROUP BY order_id, isbn13) l ON l.order_id = s.order_id AND l.isbn13 = s.isbn13
+   LEFT JOIN order_received r ON r.order_id = s.order_id AND r.isbn13 = s.isbn13
+   WHERE min(s.cancelled, l.qty - min(s.substituted, l.qty)) > 0`,
+  `INSERT INTO order_closed (order_id, isbn13, closed) SELECT order_id, isbn13, closed FROM upgrade_closed /* every row */ WHERE finished`,
+  `INSERT INTO order_closures (id, command_id, order_id, kind, reason, note, unit_count, lines, body, created_at)
+   SELECT 'cl_0_' || o.id, 'upgrade-' || o.id, o.id, 'close', 'cancelled_by_supplier',
+     'Recorded on upgrade: the order was already finished.', sum(c.closed),
+     json_group_array(json_object('isbn13', c.isbn13, 'quantity', c.closed)), '{}', o.updated_at
+   FROM upgrade_closed c /* every row */ JOIN orders o ON o.id = c.order_id WHERE c.finished GROUP BY o.id`,
+  `UPDATE orders SET
+     status = CASE WHEN id IN (SELECT order_id FROM upgrade_closed /* every row */ WHERE short AND finished) THEN 'closed' ELSE status END,
+     exceptions = (SELECT json_group_array(json(e.value)) FROM json_each(orders.exceptions) e WHERE json_extract(e.value, '$.code') <> 'CANCELLED'),
+     exception_count = (SELECT count(*) FROM json_each(orders.exceptions) e WHERE json_extract(e.value, '$.code') <> 'CANCELLED')
+   WHERE id IN (SELECT order_id FROM upgrade_closed /* every row */ WHERE finished)`,
+  `UPDATE orders SET counted = 0 WHERE id IN (SELECT order_id FROM upgrade_closed /* every row */ WHERE short AND NOT finished)`,
+  `DROP TABLE upgrade_closed`,
+];
+
+const V12 = [
+  // Online order stock holds, readiness, shortage flags, and transactional emails.
+  `ALTER TABLE catalogue_items ADD COLUMN held INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE catalogue_items ADD COLUMN available_in_stock INTEGER GENERATED ALWAYS AS (coalesce(on_hand, 0) - held > 0) VIRTUAL`,
+  `CREATE INDEX catalogue_listed_available ON catalogue_items (available_in_stock DESC, publication_date DESC, id DESC, isbn13) WHERE isbn13 IS NOT NULL AND tax_class <> 'needs_review'`,
+
+  `ALTER TABLE shop_orders ADD COLUMN ready_at TEXT`,
+  `ALTER TABLE shop_orders ADD COLUMN stock_short_at TEXT`,
+  `CREATE INDEX shop_orders_active ON shop_orders (id) WHERE status IN ('open', 'ready')`,
+  `CREATE INDEX shop_orders_active_created ON shop_orders (created_at, id) WHERE status IN ('open', 'ready')`,
+  `CREATE INDEX shop_orders_flagged ON shop_orders (id) WHERE status IN ('open', 'ready') AND stock_short_at IS NOT NULL`,
+
+  `CREATE TABLE shop_order_holds (
+    order_id TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    short_qty INTEGER NOT NULL DEFAULT 0 CHECK (short_qty >= 0),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (order_id, item_key)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX shop_order_holds_item ON shop_order_holds (item_key, created_at, order_id)`,
+  // Orders already open get holds too, oldest first. A line the shelf covers only in part is held whole,
+  // with the rest recorded as short. A line it covers not at all stays a special order.
+  `INSERT INTO shop_order_holds (order_id, item_key, quantity, short_qty, created_at)
+   WITH wanted AS (
+     SELECT o.id AS order_id, json_extract(l.value, '$.isbn13') AS item_key, sum(json_extract(l.value, '$.quantity')) AS quantity, o.created_at
+     FROM shop_orders AS o /* every row */, json_each(o.body, '$.lines') AS l
+     WHERE o.status = 'open' AND json_extract(l.value, '$.kind') = 'book'
+     GROUP BY o.id, item_key
+   ), queued AS (
+     SELECT *, coalesce(sum(quantity) OVER (PARTITION BY item_key ORDER BY created_at, order_id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS ahead
+     FROM wanted
+   )
+   SELECT order_id, item_key, quantity, max(0, quantity - (on_hand - ahead)), queued.created_at
+   FROM queued JOIN catalogue_items ON key = item_key WHERE on_hand - ahead > 0`,
+  `UPDATE catalogue_items SET held = (SELECT sum(quantity) FROM shop_order_holds WHERE item_key = key)
+   WHERE key IN (SELECT item_key FROM shop_order_holds /* every row */)`,
+  `UPDATE shop_orders SET stock_short_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+   WHERE id IN (SELECT order_id FROM shop_order_holds /* every row */ WHERE short_qty > 0)`,
+
+  `CREATE TABLE shop_order_emails (
+    id TEXT PRIMARY KEY,
+    order_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('order_received', 'shop_new_order', 'ready_for_pickup')),
+    recipient TEXT NOT NULL,
+    locale TEXT NOT NULL,
+    service TEXT,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'sending', 'retry', 'sent', 'failed', 'review', 'unconfigured', 'dismissed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    maybe_sent INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT,
+    message_json TEXT NOT NULL,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    sent_at TEXT
+  ) WITHOUT ROWID`,
+  `CREATE UNIQUE INDEX shop_order_emails_once ON shop_order_emails (order_id, kind)`,
+  `CREATE INDEX shop_order_emails_due ON shop_order_emails (next_attempt_at) WHERE status IN ('queued', 'retry', 'sending')`,
+  `CREATE INDEX shop_order_emails_failed ON shop_order_emails (updated_at, id) WHERE status IN ('failed', 'review')`,
+];
+
+const V13 = [
+  // Optional supplier minimum order in cents (CAD), shown on Friday Reorder when stored.
+  `ALTER TABLE partners ADD COLUMN min_order_cents INTEGER`,
+  // When a catalogue item was first added, when known (null for items from before this step).
+  `ALTER TABLE catalogue_items ADD COLUMN created_at TEXT`,
+  // Indexed range scan of non-voided delivery counts in a lookback window.
+  `CREATE INDEX receipts_received ON receipts (received_at) WHERE voided_at IS NULL`,
+  // Per-title standing reorder rules: never suggest, always keep at least N, or preferred supplier.
+  `CREATE TABLE reorder_rules (
+    isbn13 TEXT PRIMARY KEY,
+    never_suggest INTEGER NOT NULL DEFAULT 0 CHECK (never_suggest IN (0, 1)),
+    min_stock INTEGER CHECK (min_stock IS NULL OR min_stock > 0),
+    partner_id TEXT,
+    updated_at TEXT NOT NULL,
+    updated_by_id TEXT,
+    updated_by_name TEXT,
+    CHECK (NOT (never_suggest = 1 AND min_stock IS NOT NULL))
+  ) WITHOUT ROWID`,
+  `CREATE INDEX reorder_rules_min_stock ON reorder_rules (isbn13) WHERE min_stock IS NOT NULL`,
+  `CREATE INDEX reorder_rules_never ON reorder_rules (isbn13) WHERE never_suggest = 1`,
+  // One row per Friday Reorder run. `command_id` keeps starting a run idempotent.
+  `CREATE TABLE reorder_runs (
+    id TEXT PRIMARY KEY,
+    command_id TEXT UNIQUE,
+    lookback_weeks INTEGER NOT NULL CHECK (lookback_weeks BETWEEN 1 AND 52),
+    cover_weeks INTEGER NOT NULL CHECK (cover_weeks BETWEEN 1 AND 52),
+    as_of_date TEXT NOT NULL,
+    window_start_date TEXT NOT NULL,
+    history_start_date TEXT,
+    sales_count INTEGER NOT NULL DEFAULT 0,
+    non_isbn_sold_count INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL CHECK (status IN ('open', 'drafted', 'closed')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    actor_id TEXT,
+    actor_name TEXT
+  ) WITHOUT ROWID`,
+  `CREATE INDEX reorder_runs_open ON reorder_runs (id) WHERE status = 'open'`,
+  // Suggested titles in a run, their exact formula inputs, user edits, and one-run skips.
+  `CREATE TABLE reorder_run_lines (
+    run_id TEXT NOT NULL,
+    isbn13 TEXT NOT NULL,
+    title TEXT NOT NULL,
+    publisher TEXT,
+    partner_id TEXT,
+    partner_source TEXT NOT NULL CHECK (partner_source IN ('title_rule', 'last_ordered', 'none')),
+    gross_sold INTEGER NOT NULL,
+    returned INTEGER NOT NULL,
+    net_sold INTEGER NOT NULL,
+    on_hand INTEGER,
+    held INTEGER NOT NULL DEFAULT 0,
+    free_to_sell INTEGER NOT NULL,
+    on_order INTEGER NOT NULL,
+    min_stock INTEGER,
+    min_stock_by TEXT,
+    suggested_qty INTEGER NOT NULL,
+    order_qty INTEGER NOT NULL,
+    skipped INTEGER NOT NULL DEFAULT 0 CHECK (skipped IN (0, 1)),
+    unit_cost_cents INTEGER,
+    list_price_cents INTEGER,
+    draft_price_basis TEXT CHECK (draft_price_basis IN ('NT', 'SR')),
+    draft_price_cents INTEGER,
+    flags TEXT NOT NULL DEFAULT '[]',
+    draft_order_id TEXT,
+    PRIMARY KEY (run_id, isbn13)
+  ) WITHOUT ROWID`,
+  // At most one draft order per supplier per run, so drafting twice never orders twice.
+  `CREATE TABLE reorder_run_drafts (
+    run_id TEXT NOT NULL,
+    partner_id TEXT NOT NULL,
+    order_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, partner_id)
+  ) WITHOUT ROWID`,
+];
+
+const V14 = [
   // The replacement ISBNs an 855 names, separated by spaces. Null when it names none, and on facts filed before this.
   `ALTER TABLE order_facts ADD COLUMN substitute_isbns TEXT`,
 ];
 
-export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8];
+export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14];
 
 export function migrate(sql: Sql): void {
   sql.run("CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");

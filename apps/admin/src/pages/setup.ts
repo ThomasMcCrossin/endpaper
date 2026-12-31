@@ -40,23 +40,24 @@ function exampleTable(caption: string, book: TaxExample, merchandise: TaxExample
   })));
 }
 
-/** The same example for a store that collects no GST or HST. */
-function unregistered(item: TaxExample): TaxExample {
-  const components = item.components.filter((c) => c.kind !== "GST" && c.kind !== "HST");
+/** The same example for a store that collects no GST or HST, nor QST without a number for it. */
+function unregistered(item: TaxExample, qst: boolean): TaxExample {
+  const components = item.components.filter((c) => c.kind !== "GST" && c.kind !== "HST" && (qst || c.kind !== "QST"));
   return { ...item, components, tax_cents: components.reduce((sum, c) => sum + c.collected_cents, 0) };
 }
 
 /** Both cases are shown, so whichever is chosen below, the owner confirms what will be charged. */
-function taxTable(preview: TaxPreview): SafeHtml {
+function taxTable(preview: TaxPreview, qst: boolean): SafeHtml {
   const { book, merchandise } = preview;
-  return html`<h3>What customers in ${preview.province} will pay</h3>
-<h4>If your store is registered for GST/HST</h4>
+  return html`<h2>What customers in ${preview.province} will pay</h2>
+<h3>If your store is registered for GST/HST</h3>
 ${exampleTable("Tax examples for a registered store", book, merchandise)}
 <p>${book.rebate_cents > 0
     ? `Printed books get a rebate: ${money(book.rebate_cents)} of the provincial part on this ${money(book.price_cents)} book is taken off at the till, so the customer does not pay it.`
     : "There is no book rebate to take off here. Books are charged only the taxes listed above."}</p>
-<h4>If your store is not registered for GST/HST</h4>
-${exampleTable("Tax examples for a store that is not registered", unregistered(book), unregistered(merchandise))}
+<h3>If your store is not registered for GST/HST</h3>
+${exampleTable("Tax examples for a store that is not registered", unregistered(book, qst), unregistered(merchandise, qst))}
+${preview.province === "QC" && !qst ? html`<p>If you have a QST number without a GST number, enter it below and QST is charged.</p>` : ""}
 <p class="muted">Rates as of ${preview.date}. Ask your accountant if anything looks wrong.</p>`;
 }
 
@@ -130,13 +131,13 @@ function stepBody(state: SetupState, step: SetupStep, form: FormState): SafeHtml
     case "tax": {
       const t = state.tax;
       return [
-        state.tax_preview ? taxTable(state.tax_preview) : emptyState("No rates to show yet.", html`<a href="/admin/setup/profile">Save your store profile first</a>, then the rates for your province appear here.`),
+        state.tax_preview ? taxTable(state.tax_preview, !!t?.provincial_tax_number) : emptyState("No rates to show yet.", html`<a href="/admin/setup/profile">Save your store profile first</a>, then the rates for your province appear here.`),
         radios(form, "gst_hst_registered", "GST/HST registration", [
           ["true", "Registered for GST/HST"],
           ["false", "Not registered: charge no GST or HST"],
         ], t?.gst_hst_registered === false ? "false" : t?.gst_hst_number ? "true" : ""),
         textField(form, "gst_hst_number", "GST/HST number", { value: t?.gst_hst_number ?? "", hint: "Needed if you are registered. Leave it empty if you are not." }),
-        textField(form, "provincial_tax_number", "Provincial tax number", { value: t?.provincial_tax_number ?? "", hint: "Only if your province has its own sales tax registration." }),
+        textField(form, "provincial_tax_number", "Provincial tax number", { value: t?.provincial_tax_number ?? "", hint: state.profile?.province === "QC" ? "Your QST number. Without a GST number, QST is charged only while there is one here." : "Only if your province has its own sales tax registration." }),
         html`<div id="f-confirmed" tabindex="-1">${checkbox("confirmed", "I have checked these taxes and they are right for my store", form.values.confirmed === "true" || (!Object.keys(form.values).length && !!t), "true", raw(" required"))}${form.errors.confirmed ? html`<p class="field-error">${form.errors.confirmed}</p>` : ""}</div>`,
       ];
     }

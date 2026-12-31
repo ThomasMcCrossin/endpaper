@@ -27,7 +27,11 @@ export function dollars(cents: number): string {
 export const money = (cents: number | null, currency?: string | null): string =>
   cents === null ? "Not stated" : `${cents < 0 ? "-" : ""}$${dollars(Math.abs(cents))}${currency ? ` ${currency}` : ""}`;
 
-export const byteSize = (bytes: number): string => (bytes < 1024 ? `${bytes} bytes` : `${(bytes / 1024).toFixed(1)} KB`);
+export const byteSize = (bytes: number): string => (
+  bytes < 1024 ? `${bytes} bytes`
+    : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KB`
+    : `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+);
 
 export const plural = (count: number, one: string, many = `${one}s`): string => `${count} ${count === 1 ? one : many}`;
 
@@ -42,3 +46,8 @@ export const DOCUMENT_NAMES: Record<DocumentType, string> = {
 export const documentName = (code: string): string => `${(DOCUMENT_NAMES as Record<string, string>)[code] ?? "Document"} (${code})`;
 
 export const environmentName = (environment: Environment): string => (environment === "production" ? "Live" : "Practice");
+
+export const poLabel = (po: string): string => {
+  const trimmed = po.trim();
+  return /^PO\b/i.test(trimmed) ? trimmed : `PO ${trimmed}`;
+};

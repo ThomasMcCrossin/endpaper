@@ -69,10 +69,16 @@ export async function priceCart(
   return result;
 }
 
+/** A book with none on the shelf. The last copy may sell in the shop while someone is checking out. */
+export const isSpecialOrder = (line: PricedLine): boolean => line.kind === "book" && line.title.availability.status === "special_order";
+
 /** What the shopper was shown, so checkout can tell when the order is no longer the one on screen. */
 export function cartSnapshot(lines: readonly PricedLine[]): string {
-  return lines.map((line) => `${line.key}:${line.quantity}:${line.amount_cents}`).join(".");
+  return lines.map((line) => `${line.key}:${line.quantity}:${line.amount_cents}${isSpecialOrder(line) ? ":s" : ""}`).join(".");
 }
+
+/** A snapshot without which books were special orders. */
+export const withoutMarks = (snapshot: string): string => snapshot.replaceAll(":s", "");
 
 export interface TaxRow {
   kind: TaxKind;
@@ -102,7 +108,8 @@ export function storeDate(now: Date, timezone: string): string {
 
 /** The taxes this store does not charge. */
 export function notCollected(store: StoreProfile): TaxKind[] {
-  return store.gst_hst_registered === false ? ["GST", "HST"] : [];
+  if (store.gst_hst_registered !== false) return [];
+  return store.qst_registered === false ? ["GST", "HST", "QST"] : ["GST", "HST"];
 }
 
 export function computeTotals(input: {
@@ -167,6 +174,7 @@ export function orderLines(lines: readonly PricedLine[]): OrderLine[] {
           unit_price_cents: line.title.price_cents,
           amount_cents: line.amount_cents,
           tax_class: line.title.tax_class,
+          special_order: isSpecialOrder(line),
         }
       : {
           kind: "gift_card",
