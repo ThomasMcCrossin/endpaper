@@ -1,0 +1,33 @@
+{
+  "name": "@endpaper/playground",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-only",
+  "description": "One offline web page that opens a book-trade EDI file and explains it, without uploading anything",
+  "author": "Endpaper contributors",
+  "homepage": "https://github.com/ThomasMcCrossin/endpaper/tree/main/apps/playground#readme",
+  "bugs": "https://github.com/ThomasMcCrossin/endpaper/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ThomasMcCrossin/endpaper.git",
+    "directory": "apps/playground"
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@endpaper/edi": "0.1.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.0",
+    "vitest": "^5.1.2",
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.28.0"
+  }
+}

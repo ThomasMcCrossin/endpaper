@@ -25,6 +25,7 @@
     "endpaper": "node packages/edi/src/cli.ts",
     "edi:demo": "tsx packages/edi/src/demo.ts",
     "edi:pack": "npm run pack --workspace @endpaper/edi",
+    "playground:build": "npm run build -w @endpaper/playground",
     "check:oss": "node scripts/check-oss-hygiene.mjs"
   },
   "devDependencies": {
