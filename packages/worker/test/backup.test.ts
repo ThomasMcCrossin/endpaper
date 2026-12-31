@@ -172,9 +172,12 @@ describe("restore", () => {
       "staff", "journal_filings", "journal_notices", "order_commands", "refunds", "drawers", "drawer_events",
       "stored_value_accounts", "stored_value_entries", "stored_value_commands", "stored_value_summary",
       "order_closures", "order_closed", "shop_order_holds", "shop_order_emails",
+      "reorder_rules", "reorder_runs", "reorder_run_lines", "reorder_run_drafts",
     ];
     const lines = batches(textOf((await exportBackup(ctx)).chunks)).filter(([name]) => !newer.includes(name)).map(([name, columns, rows]) => {
-      const keep = columns.map((column) => !/^(actor_id|actor_name|flag|voided_.*|held|ready_at|stock_short_at)$/.test(column));
+      const keep = columns.map((column) =>
+        !/^(actor_id|actor_name|flag|voided_.*|held|ready_at|stock_short_at|min_order_cents)$/.test(column)
+        && !(name === "catalogue_items" && column === "created_at"));
       return JSON.stringify([name, columns.filter((_, i) => keep[i]), rows.map((row) => row.filter((_, i) => keep[i]))]);
     });
     const other = testTenant();

@@ -150,7 +150,7 @@ export function receiveCount(ctx: TenantContext, input: unknown): ReceivingResul
     if (Object.keys(fields).length) throw new AppError(422, "invalid", "Some books need a change before they can be counted in. Nothing was added.", fields);
 
     const lines: ReceiptLine[] = books.map(({ line: { isbn13, quantity }, item: found, create, settle }) => {
-      if (create) putItem(ctx.sql, isbn13, create);
+      if (create) putItem(ctx.sql, isbn13, create, nowIso(ctx));
       // A copy in hand is good evidence that the item carrying this ISBN as its SKU is this book.
       if (found && found.key !== isbn13) adoptIsbn(ctx.sql, found, isbn13);
       if (settle) putItem(ctx.sql, isbn13, { ...toRecord(getItem(ctx.sql, isbn13)!), tax_class: settle });

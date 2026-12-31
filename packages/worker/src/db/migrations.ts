@@ -558,7 +558,83 @@ const V12 = [
   `CREATE INDEX shop_order_emails_failed ON shop_order_emails (updated_at, id) WHERE status IN ('failed', 'review')`,
 ];
 
-export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12];
+const V13 = [
+  // Optional supplier minimum order in cents (CAD), shown on Friday Reorder when stored.
+  `ALTER TABLE partners ADD COLUMN min_order_cents INTEGER`,
+  // When a catalogue item was first added, when known (null for items from before this step).
+  `ALTER TABLE catalogue_items ADD COLUMN created_at TEXT`,
+  // Indexed range scan of non-voided delivery counts in a lookback window.
+  `CREATE INDEX receipts_received ON receipts (received_at) WHERE voided_at IS NULL`,
+  // Per-title standing reorder rules: never suggest, always keep at least N, or preferred supplier.
+  `CREATE TABLE reorder_rules (
+    isbn13 TEXT PRIMARY KEY,
+    never_suggest INTEGER NOT NULL DEFAULT 0 CHECK (never_suggest IN (0, 1)),
+    min_stock INTEGER CHECK (min_stock IS NULL OR min_stock > 0),
+    partner_id TEXT,
+    updated_at TEXT NOT NULL,
+    updated_by_id TEXT,
+    updated_by_name TEXT,
+    CHECK (NOT (never_suggest = 1 AND min_stock IS NOT NULL))
+  ) WITHOUT ROWID`,
+  `CREATE INDEX reorder_rules_min_stock ON reorder_rules (isbn13) WHERE min_stock IS NOT NULL`,
+  `CREATE INDEX reorder_rules_never ON reorder_rules (isbn13) WHERE never_suggest = 1`,
+  // One row per Friday Reorder run. `command_id` keeps starting a run idempotent.
+  `CREATE TABLE reorder_runs (
+    id TEXT PRIMARY KEY,
+    command_id TEXT UNIQUE,
+    lookback_weeks INTEGER NOT NULL CHECK (lookback_weeks BETWEEN 1 AND 52),
+    cover_weeks INTEGER NOT NULL CHECK (cover_weeks BETWEEN 1 AND 52),
+    as_of_date TEXT NOT NULL,
+    window_start_date TEXT NOT NULL,
+    history_start_date TEXT,
+    sales_count INTEGER NOT NULL DEFAULT 0,
+    non_isbn_sold_count INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL CHECK (status IN ('open', 'drafted', 'closed')),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    actor_id TEXT,
+    actor_name TEXT
+  ) WITHOUT ROWID`,
+  `CREATE INDEX reorder_runs_open ON reorder_runs (id) WHERE status = 'open'`,
+  // Suggested titles in a run, their exact formula inputs, user edits, and one-run skips.
+  `CREATE TABLE reorder_run_lines (
+    run_id TEXT NOT NULL,
+    isbn13 TEXT NOT NULL,
+    title TEXT NOT NULL,
+    publisher TEXT,
+    partner_id TEXT,
+    partner_source TEXT NOT NULL CHECK (partner_source IN ('title_rule', 'last_ordered', 'none')),
+    gross_sold INTEGER NOT NULL,
+    returned INTEGER NOT NULL,
+    net_sold INTEGER NOT NULL,
+    on_hand INTEGER,
+    held INTEGER NOT NULL DEFAULT 0,
+    free_to_sell INTEGER NOT NULL,
+    on_order INTEGER NOT NULL,
+    min_stock INTEGER,
+    min_stock_by TEXT,
+    suggested_qty INTEGER NOT NULL,
+    order_qty INTEGER NOT NULL,
+    skipped INTEGER NOT NULL DEFAULT 0 CHECK (skipped IN (0, 1)),
+    unit_cost_cents INTEGER,
+    list_price_cents INTEGER,
+    draft_price_basis TEXT CHECK (draft_price_basis IN ('NT', 'SR')),
+    draft_price_cents INTEGER,
+    flags TEXT NOT NULL DEFAULT '[]',
+    draft_order_id TEXT,
+    PRIMARY KEY (run_id, isbn13)
+  ) WITHOUT ROWID`,
+  // At most one draft order per supplier per run, so drafting twice never orders twice.
+  `CREATE TABLE reorder_run_drafts (
+    run_id TEXT NOT NULL,
+    partner_id TEXT NOT NULL,
+    order_id TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, partner_id)
+  ) WITHOUT ROWID`,
+];
+
+export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13];
 
 export function migrate(sql: Sql): void {
   sql.run("CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");

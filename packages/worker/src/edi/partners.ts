@@ -63,6 +63,7 @@ const partnerSchema = z.object({
   max_po_length: z.number({ error: "Enter a length from 1 to 22." }).int("Enter a length from 1 to 22.").min(1, "Enter a length from 1 to 22.").max(22, "Enter a length from 1 to 22.").default(22),
   auto_997: z.boolean({ error: "Choose yes or no." }).default(true),
   poll_minutes: z.number({ error: "Enter 15 to 1440 minutes." }).int("Enter 15 to 1440 minutes.").min(15, "Enter 15 to 1440 minutes.").max(1440, "Enter 15 to 1440 minutes.").nullable().default(null),
+  min_order_cents: z.number({ error: "Enter a minimum order amount, such as 150.00." }).int("Enter a minimum order amount, such as 150.00.").min(1, "Enter a minimum order above zero, or leave blank.").max(100_000_000, "Enter a smaller minimum order.").nullable().default(null),
   credential: z.string().min(1, "Enter the password or private key.").max(20_000, "This is too long to be a password or key.").optional(),
 });
 type PartnerInput = z.output<typeof partnerSchema>;
@@ -70,7 +71,7 @@ type PartnerInput = z.output<typeof partnerSchema>;
 interface PartnerRow {
   id: string; name: string; distributor_id: string | null; san: string; mailbox_id: string; qualifier: string;
   environment: Environment; transport: string; supports_multi_st: number; documents: string; max_po_length: number;
-  auto_997: number; poll_minutes: number | null; status: PartnerStatus; san_confirmed_at: string | null;
+  auto_997: number; poll_minutes: number | null; min_order_cents: number | null; status: PartnerStatus; san_confirmed_at: string | null;
   last_polled_at: string | null; next_poll_at: string | null; last_error: string | null; created_at: string; updated_at: string;
 }
 
@@ -82,7 +83,7 @@ function mapPartner(ctx: TenantContext, row: PartnerRow): Partner {
     has_credential: hasCredential(ctx, credentialName(row.id)),
     supports_multi_st: row.supports_multi_st === 1,
     documents: JSON.parse(row.documents) as DocumentType[],
-    max_po_length: row.max_po_length, auto_997: row.auto_997 === 1, poll_minutes: row.poll_minutes, status: row.status,
+    max_po_length: row.max_po_length, auto_997: row.auto_997 === 1, poll_minutes: row.poll_minutes, min_order_cents: row.min_order_cents ?? null, status: row.status,
     san_confirmed_at: row.san_confirmed_at, last_polled_at: row.last_polled_at, last_error: row.last_error,
     created_at: row.created_at, updated_at: row.updated_at,
   };
@@ -151,7 +152,7 @@ function assertMailboxFree(ctx: TenantContext, mailbox: string, environment: Env
 
 const columns = (input: PartnerInput, mailbox: string) => [
   input.name, input.distributor_id, input.san, mailbox, input.qualifier, input.environment, JSON.stringify(input.transport),
-  input.supports_multi_st ? 1 : 0, JSON.stringify(input.documents), input.max_po_length, input.auto_997 ? 1 : 0, input.poll_minutes,
+  input.supports_multi_st ? 1 : 0, JSON.stringify(input.documents), input.max_po_length, input.auto_997 ? 1 : 0, input.poll_minutes, input.min_order_cents,
 ] as const;
 
 export interface PreparedPartner { name: string; san: string; distributor_id: string | null; mailbox_id: string; environment: Environment; insert(): string }
@@ -172,8 +173,8 @@ export async function preparePartner(ctx: TenantContext, input: unknown): Promis
       storeCredential?.();
       ctx.sql.run(
         `INSERT INTO partners (name, distributor_id, san, mailbox_id, qualifier, environment, transport, supports_multi_st, documents,
-          max_po_length, auto_997, poll_minutes, id, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'setup', ?, ?)`,
+          max_po_length, auto_997, poll_minutes, min_order_cents, id, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'setup', ?, ?)`,
         ...columns(data, mailbox), id, nowIso(ctx), nowIso(ctx),
       );
       return id;
@@ -199,7 +200,7 @@ function planUpdate(ctx: TenantContext, id: string, input: unknown) {
     name: current.name, distributor_id: current.distributor_id, san: current.san, mailbox_id: current.mailbox_id,
     qualifier: current.qualifier, environment: current.environment, transport: current.transport,
     supports_multi_st: current.supports_multi_st, documents: current.documents, max_po_length: current.max_po_length,
-    auto_997: current.auto_997, poll_minutes: current.poll_minutes, ...changes,
+    auto_997: current.auto_997, poll_minutes: current.poll_minutes, min_order_cents: current.min_order_cents ?? null, ...changes,
   });
   checkTransport(data);
   const used = ctx.sql.get("SELECT 1 FROM outbound WHERE partner_id = ? LIMIT 1", id) !== null;
@@ -228,7 +229,7 @@ export async function updatePartner(ctx: TenantContext, id: string, input: unkno
     const at = nowIso(ctx);
     ctx.sql.run(
       `UPDATE partners SET name = ?, distributor_id = ?, san = ?, mailbox_id = ?, qualifier = ?, environment = ?, transport = ?,
-        supports_multi_st = ?, documents = ?, max_po_length = ?, auto_997 = ?, poll_minutes = ?, updated_at = ? WHERE id = ?`,
+        supports_multi_st = ?, documents = ?, max_po_length = ?, auto_997 = ?, poll_minutes = ?, min_order_cents = ?, updated_at = ? WHERE id = ?`,
       ...columns(next, mailbox), at, id,
     );
     if (sanChanged) ctx.sql.run("UPDATE partners SET san_confirmed_at = NULL WHERE id = ?", id);

@@ -28,7 +28,10 @@ describe("close-short admin screens", () => {
     expect(page).toContain("Close 2 copies cancelled by supplier");
     expect(page).toContain('name="mode" value="supplier_cancelled"');
     expect(page).toContain("Billed for closed copies");
-    expect(page).toContain("Close-short record");
+    expect(page).toContain("<h2>Closed copies</h2>");
+    expect(page).not.toContain("Close-short record");
+    expect(page).toContain('<select id="f-close-reason" name="reason" required><option value="">Choose a reason</option>');
+    expect(page).toContain('<form method="post" action="/admin/edi/orders/r1/close" class="actions">');
     expect(page).toContain("Out of print");
     expect(page).toContain("Undo a close (reopen closed copies)");
     expect(page).toContain("/admin/edi/orders/r1/reopen-short");

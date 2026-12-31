@@ -65,14 +65,14 @@ function flagged(flag: string, receipt: string): { title: string; detail: string
   };
 }
 
-interface Undelivered { id: string; partner_id: string; po_number: string; status: OrderStatus; updated_at: string }
+export interface Undelivered { id: string; partner_id: string; po_number: string; status: OrderStatus; updated_at: string }
 
 /**
  * Orders with nothing new for two weeks where copies the supplier said would come have not been counted or
  * closed short. Copies on backorder have no date to be late for, a bill for more than was counted is already
  * a difference, and a practice supplier sends no books. Still dropped after three months if left unclosed.
  */
-function undelivered(ctx: TenantContext): Undelivered[] {
+export function undeliveredOrders(ctx: TenantContext): Undelivered[] {
   const now = ctx.now().getTime();
   // One statement for all of them, as this runs on every page. A later confirmation can lower an earlier one,
   // so what it finds is then checked against the answer that stands. Closed copies cap what is still expected
@@ -204,7 +204,7 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
     kind: "reply_overdue", title: `No reply yet to ${row.po_number}`, detail: "It was sent more than three days ago. Ask the supplier when to expect it.",
     ref_id: row.outbound_id, partner_name: partner(row.partner_id), since: row.sent_at,
   }));
-  take(undelivered(ctx), (row) => ({
+  take(undeliveredOrders(ctx), (row) => ({
     kind: "delivery_overdue", title: `Books on ${row.po_number} have not been counted`,
     detail: `The supplier ${row.status === "acknowledged" ? "confirmed them" : row.status === "shipping" ? "said they shipped" : "billed for them"} more than two weeks ago. If they came, count them against the order. If not, ask where they are, and do not pay for them yet.`,
     ref_id: row.id, partner_name: partner(row.partner_id), since: row.updated_at,

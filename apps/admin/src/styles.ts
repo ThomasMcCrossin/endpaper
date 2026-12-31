@@ -68,7 +68,7 @@ section > * + *:not(h2) { margin-block-start: 0.75rem; }
 .notice.ok { border-inline-start-color: var(--ok); }
 .notice.bad, .error-summary { border-inline-start: 5px solid var(--bad); }
 .hold { border: 2px solid var(--bad); }
-.hold > * + *, .status-block > * + *, .real > * + * { margin-block-start: 0.7rem; }
+.hold > * + *, .banner > * + *, .status-block > * + *, .real > * + * { margin-block-start: 0.7rem; }
 .real { border: 2px dashed var(--bad); }
 .choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 17rem), 1fr)); gap: 1rem; }
 .choices form { border-block-start: 1px solid var(--rule); padding-block-start: 0.7rem; display: grid; gap: 0.6rem; justify-items: start; align-content: start; }
@@ -229,6 +229,46 @@ pre.raw { overflow: auto; max-block-size: 24rem; background: var(--sheet); borde
 .sscc { font-size: 1rem; letter-spacing: 0.04em; overflow-wrap: anywhere; }
 .items .qty { display: inline-block; min-width: 3rem; text-align: end; font-variant-numeric: tabular-nums; }
 
+/* Friday Reorder */
+.reorder-proxy-form { margin-block: 0; }
+.reorder-bar { display: flex; flex-wrap: wrap; gap: 0.75rem 1rem; align-items: end; padding: 0.85rem 1rem; background: var(--sheet); border: 1px solid var(--rule); }
+.reorder-bar .field.short input { max-inline-size: 6rem; font-variant-numeric: tabular-nums; }
+.reorder-formula { flex: 1 1 100%; }
+.reorder-supplier { padding-block-start: 0.5rem; }
+.reorder-supplier-head { display: flex; flex-wrap: wrap; gap: 0.5rem 1rem; justify-content: space-between; align-items: baseline; margin-block-end: 0.5rem; }
+.reorder-supplier-head h2 { margin-block-end: 0; overflow-wrap: anywhere; }
+.reorder-warning-list { list-style: none; padding: 0; display: grid; gap: 0.4rem; }
+.reorder-warning-list li { display: flex; flex-wrap: wrap; gap: 0.35rem 0.65rem; align-items: baseline; }
+.reorder-title { min-inline-size: 14rem; overflow-wrap: anywhere; }
+.reorder-title.is-skipped { opacity: 0.72; }
+.reorder-book-name { overflow-wrap: anywhere; }
+.reorder-meta { font-size: 0.82rem; color: var(--muted); margin-block-start: 0.1rem; }
+.reorder-reason { font-size: 0.875rem; margin-block-start: 0.25rem; }
+.reorder-flags { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; margin-block-start: 0.3rem; }
+.reorder-flags li .mark { white-space: normal; }
+.reorder-qty { inline-size: 4.5rem; text-align: end; font-variant-numeric: tabular-nums; padding-block: 0.3rem; }
+.reorder-small-btn { padding: 0.35rem 0.6rem; font-size: 0.82rem; white-space: nowrap; }
+@media (min-width: 44.01rem) {
+  .reorder-supplier table { table-layout: fixed; }
+  .reorder-supplier th:nth-child(2), .reorder-supplier td:nth-child(2) { inline-size: 4.5rem; }
+  .reorder-supplier th:nth-child(3), .reorder-supplier td:nth-child(3) { inline-size: 5.75rem; }
+  .reorder-supplier th:nth-child(4), .reorder-supplier td:nth-child(4) { inline-size: 4.5rem; white-space: nowrap; }
+  .reorder-supplier th:nth-child(5), .reorder-supplier td:nth-child(5) { inline-size: 6.25rem; }
+  .reorder-supplier th:nth-child(6), .reorder-supplier td:nth-child(6) { inline-size: 7.25rem; }
+  .reorder-supplier th:nth-child(7), .reorder-supplier td:nth-child(7) { inline-size: 8.25rem; }
+}
+.reorder-rule { margin-block-start: 0.35rem; }
+.reorder-rule summary { cursor: pointer; font-size: 0.82rem; color: var(--link); padding-block: 0.15rem; }
+.reorder-rule-form { margin-block-start: 0.5rem; padding: 0.65rem 0.75rem; background: var(--paper); border: 1px solid var(--rule); display: grid; gap: 0.6rem; max-inline-size: 28rem; }
+.reorder-rule-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: 0.6rem; }
+.reorder-footer { margin-block-start: 0.75rem; }
+.reorder-missing-price { margin-block-end: 0.5rem; }
+.reorder-assign-stack { display: grid; gap: 0.4rem; min-inline-size: 12rem; }
+.reorder-assign { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; }
+.reorder-assign select { flex: 1 1 8.5rem; min-inline-size: 0; }
+.reorder-assign-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.reorder-add-rule { margin-block-start: 0.75rem; padding: 0.85rem 1rem; background: var(--sheet); border: 1px solid var(--rule); display: grid; gap: 0.75rem; }
+
 /* Narrow screens */
 @media (max-width: 60rem) {
   .app { display: block; }
@@ -245,12 +285,17 @@ pre.raw { overflow: auto; max-block-size: 24rem; background: var(--sheet); borde
   button, .button, input:not([type="checkbox"]):not([type="radio"]), select { min-block-size: 44px; }
   .check { min-block-size: 44px; padding-block: 0.6rem; align-items: start; }
   .stop summary, .rawbox summary { padding-block: 0.65rem; min-block-size: 44px; }
+  .reorder-rule summary { padding-block: 0.55rem; min-block-size: 44px; display: inline-flex; align-items: center; }
 }
 @media (max-width: 44rem) {
+  .reorder-title { min-inline-size: 0; }
+  .reorder-assign-stack { min-inline-size: 0; inline-size: 100%; }
+  .reorder-qty { inline-size: 6rem; text-align: start; }
   table.reflow, table.reflow tbody, table.reflow tr, table.reflow td { display: block; width: 100%; }
   table.reflow thead { display: block; position: absolute; width: 1px; height: 1px; overflow: clip; clip-path: inset(50%); white-space: nowrap; }
   table.reflow tr { border-block-end: 1.5px solid var(--edge); padding-block: 0.35rem; }
   table.reflow td { display: grid; grid-template-columns: 7rem minmax(0, 1fr); column-gap: 0.75rem; border: 0; padding-block: 0.15rem; text-align: start; overflow-wrap: anywhere; justify-items: start; }
+  table.reflow td .mark { white-space: normal; }
   table.reflow td::before { content: attr(data-label); color: var(--muted); font-size: 0.78rem; grid-row: span 3; }
   table.reflow td[data-label="Include"] { align-items: center; }
   table.reflow td > * { grid-column: 2; }

@@ -30,6 +30,7 @@ export const canSee = (shell: Shell, role: Role): boolean => ROLES.indexOf(shell
 // The third entry is the least role that is shown the link.
 const NAV: [string, string, Role?][] = [
   ["/admin/edi", "Overview"],
+  ["/admin/edi/reorder", "Friday Reorder"],
   ["/admin/edi/orders", "Orders"],
   ["/admin/edi/outbound", "Sent"],
   ["/admin/edi/inbound", "Received"],

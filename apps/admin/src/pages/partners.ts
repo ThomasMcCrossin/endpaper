@@ -1,5 +1,5 @@
 import { html, url, type SafeHtml } from "../html.ts";
-import { DOCUMENT_NAMES, documentName, when } from "../format.ts";
+import { dollars, DOCUMENT_NAMES, documentName, when } from "../format.ts";
 import type { DirectoryEntry, DocumentType, Partner } from "../models.ts";
 import {
   action, checkbox, emptyState, environmentMark, facts, fieldset, formBlock, layout, linkButton, mark, pageHead, radios, section, table,
@@ -103,6 +103,7 @@ export function partnerFormPage(shell: Shell, data: { partner: Partner | null; d
       html`<div class="row">`,
       textField(form, "max_po_length", "Longest PO number they accept", { value: String(partner?.max_po_length ?? 22), inputmode: "numeric", wrap: "short" }),
       textField(form, "poll_minutes", "Check their mailbox every (minutes)", { value: partner?.poll_minutes == null ? "" : String(partner.poll_minutes), inputmode: "numeric", wrap: "short", hint: "Leave empty to check only when you ask." }),
+      textField(form, "min_order", "Minimum order, CAD (optional)", { value: partner?.min_order_cents == null ? "" : dollars(partner.min_order_cents).replace(/,/g, ""), inputmode: "decimal", wrap: "short", hint: "Shown on Friday Reorder. Leave empty if none." }),
       html`</div>`,
     ]),
     html`<p class="actions"><button class="primary">${partner ? "Save changes" : "Add supplier"}</button> <a href="/admin/edi/partners">Cancel</a></p>`,
