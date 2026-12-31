@@ -8,6 +8,7 @@ import type { TenantContext } from "../context.ts";
 import { readSetting } from "../db/store.ts";
 import { localInstant, nextDate } from "../local-time.ts";
 import { gstRegistered } from "../setup/steps.ts";
+import { shopOrderAttention } from "../shop/orders.ts";
 import { localDate } from "../setup/tax-preview.ts";
 import { getSendHold } from "./holds.ts";
 import { listFiles, mailboxDown } from "./inbound.ts";
@@ -137,6 +138,9 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
   if (backup) items.push(backup);
   const digest = digestProblem(ctx);
   if (digest) items.push(digest);
+  const shopAttention = shopOrderAttention(ctx);
+  if (shopAttention.truncated) truncated = true;
+  items.push(...shopAttention.items);
   take(sql.all<{ command_id: string; receipt_number: string; business_date: string; received_at: string; flag: string }>(
     "SELECT command_id, receipt_number, business_date, received_at, flag FROM sales WHERE flag IS NOT NULL AND received_at >= ? ORDER BY received_at DESC LIMIT ?",
     new Date(ctx.now().getTime() - RECENT_MS).toISOString(), EACH + 1), (row) => ({

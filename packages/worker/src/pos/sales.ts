@@ -301,10 +301,11 @@ export function recordSale(
     // A sale of nothing leaves the day's journal as it was.
     if (sale.totals.total_cents !== 0) noteLateSale(ctx, sale.business_date);
     noteDrawerSale(ctx, sale);
+    const saleNow = nowIso(ctx);
     for (const line of sale.lines) {
       if (line.stored_value) continue;
       const item = resolveLine(ctx.sql, line);
-      if (item !== null) takeStock(ctx.sql, item, line.quantity);
+      if (item !== null) takeStock(ctx.sql, item, line.quantity, saleNow);
     }
     return {
       status: 201 as const,

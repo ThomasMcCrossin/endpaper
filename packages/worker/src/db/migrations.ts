@@ -496,7 +496,69 @@ const V11 = [
   `DROP TABLE upgrade_closed`,
 ];
 
-export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11];
+const V12 = [
+  // Online order stock holds, readiness, shortage flags, and transactional emails.
+  `ALTER TABLE catalogue_items ADD COLUMN held INTEGER NOT NULL DEFAULT 0`,
+  `ALTER TABLE catalogue_items ADD COLUMN available_in_stock INTEGER GENERATED ALWAYS AS (coalesce(on_hand, 0) - held > 0) VIRTUAL`,
+  `CREATE INDEX catalogue_listed_available ON catalogue_items (available_in_stock DESC, publication_date DESC, id DESC, isbn13) WHERE isbn13 IS NOT NULL AND tax_class <> 'needs_review'`,
+
+  `ALTER TABLE shop_orders ADD COLUMN ready_at TEXT`,
+  `ALTER TABLE shop_orders ADD COLUMN stock_short_at TEXT`,
+  `CREATE INDEX shop_orders_active ON shop_orders (id) WHERE status IN ('open', 'ready')`,
+  `CREATE INDEX shop_orders_active_created ON shop_orders (created_at, id) WHERE status IN ('open', 'ready')`,
+  `CREATE INDEX shop_orders_flagged ON shop_orders (id) WHERE status IN ('open', 'ready') AND stock_short_at IS NOT NULL`,
+
+  `CREATE TABLE shop_order_holds (
+    order_id TEXT NOT NULL,
+    item_key TEXT NOT NULL,
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    short_qty INTEGER NOT NULL DEFAULT 0 CHECK (short_qty >= 0),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (order_id, item_key)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX shop_order_holds_item ON shop_order_holds (item_key, created_at, order_id)`,
+  // Orders already open get holds too, oldest first. A line the shelf covers only in part is held whole,
+  // with the rest recorded as short. A line it covers not at all stays a special order.
+  `INSERT INTO shop_order_holds (order_id, item_key, quantity, short_qty, created_at)
+   WITH wanted AS (
+     SELECT o.id AS order_id, json_extract(l.value, '$.isbn13') AS item_key, sum(json_extract(l.value, '$.quantity')) AS quantity, o.created_at
+     FROM shop_orders AS o /* every row */, json_each(o.body, '$.lines') AS l
+     WHERE o.status = 'open' AND json_extract(l.value, '$.kind') = 'book'
+     GROUP BY o.id, item_key
+   ), queued AS (
+     SELECT *, coalesce(sum(quantity) OVER (PARTITION BY item_key ORDER BY created_at, order_id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS ahead
+     FROM wanted
+   )
+   SELECT order_id, item_key, quantity, max(0, quantity - (on_hand - ahead)), queued.created_at
+   FROM queued JOIN catalogue_items ON key = item_key WHERE on_hand - ahead > 0`,
+  `UPDATE catalogue_items SET held = (SELECT sum(quantity) FROM shop_order_holds WHERE item_key = key)
+   WHERE key IN (SELECT item_key FROM shop_order_holds /* every row */)`,
+  `UPDATE shop_orders SET stock_short_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+   WHERE id IN (SELECT order_id FROM shop_order_holds /* every row */ WHERE short_qty > 0)`,
+
+  `CREATE TABLE shop_order_emails (
+    id TEXT PRIMARY KEY,
+    order_id TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('order_received', 'shop_new_order', 'ready_for_pickup')),
+    recipient TEXT NOT NULL,
+    locale TEXT NOT NULL,
+    service TEXT,
+    status TEXT NOT NULL CHECK (status IN ('queued', 'sending', 'retry', 'sent', 'failed', 'review', 'unconfigured', 'dismissed')),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    maybe_sent INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT,
+    message_json TEXT NOT NULL,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    sent_at TEXT
+  ) WITHOUT ROWID`,
+  `CREATE UNIQUE INDEX shop_order_emails_once ON shop_order_emails (order_id, kind)`,
+  `CREATE INDEX shop_order_emails_due ON shop_order_emails (next_attempt_at) WHERE status IN ('queued', 'retry', 'sending')`,
+  `CREATE INDEX shop_order_emails_failed ON shop_order_emails (updated_at, id) WHERE status IN ('failed', 'review')`,
+];
+
+export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12];
 
 export function migrate(sql: Sql): void {
   sql.run("CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");

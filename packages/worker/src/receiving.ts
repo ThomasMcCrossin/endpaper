@@ -160,7 +160,10 @@ export function receiveCount(ctx: TenantContext, input: unknown): ReceivingResul
         order.id, isbn13, quantity,
       );
       const item = getItem(ctx.sql, isbn13)!;
-      return { isbn13, title: item.title, quantity, on_hand: item.on_hand!, on_order: ordered.has(isbn13), added: create !== null, needs_review: item.tax_class === "needs_review" };
+      return {
+        isbn13, title: item.title, quantity, on_hand: item.on_hand!, held: item.held, free: item.free ?? Math.max(0, item.on_hand!),
+        on_order: ordered.has(isbn13), added: create !== null, needs_review: item.tax_class === "needs_review",
+      };
     });
     if (order) recomputeOrder(ctx, order.id);
 

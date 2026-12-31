@@ -1,6 +1,10 @@
 import type { BusinessDO } from "./tenant/business-do.ts";
 import type { TenantRegistry } from "./tenancy/registry-do.ts";
 
+export interface RateLimiter {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
+}
+
 /** Bindings from cloudflare.config.ts. Every one is optional except where a comment says so. */
 export interface Env {
   /** Bearer token for `/platform/*`. Provisioning is off without it. */
@@ -14,6 +18,10 @@ export interface Env {
   SAAS_API_TOKEN?: string;
   /** Private R2 bucket for automatic daily backups, one prefix per store. */
   BACKUPS?: R2Bucket;
+  /** Edge rate limiters for public storefront endpoints. */
+  LIMIT_CHECKOUT?: RateLimiter;
+  LIMIT_SEARCH?: RateLimiter;
+  LIMIT_SITEMAP?: RateLimiter;
 }
 
 /** Durable Object classes this Worker exports, as `ctx.exports` presents them. */

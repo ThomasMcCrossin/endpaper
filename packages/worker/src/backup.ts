@@ -476,6 +476,16 @@ export async function restoreBackup(
     // Never silently bring spent stored value back: detect rolled-back balances, flag revived accounts, and record a plain warning.
     const stored_value_warning = reconcileStoredValueAfterRestore(ctx, svBefore, own, hash);
 
+    // Never resend online order emails that were pending at backup time: they may already have gone out.
+    sql.run(
+      `UPDATE shop_order_emails
+       SET status = 'review', next_attempt_at = NULL,
+           error = 'Restored from a backup while sending was pending, so it was not sent again.',
+           updated_at = ?
+       WHERE status IN ('queued', 'retry', 'sending') /* every row */`,
+      nowIso(ctx),
+    );
+
     // Stops all sending: the partners have seen files and numbers this backup knows nothing about.
     deleteSetting(sql, "send_hold");
     const hold = placeSendHold(ctx, { reason: "restore", note: `Restored from a backup (${hash.slice(0, 12)}).` });

@@ -14,8 +14,8 @@ import { gstRegistered } from "../setup/steps.ts";
 const DEFAULT_ACCENT = "#1f4e5f";
 const MAX_TITLES = 100;
 const MAX_WORDS = 8;
-// Exactly the order of the catalogue_listed index.
-const SHELF_ORDER = "ORDER BY in_stock DESC, publication_date DESC, id DESC";
+// Exactly the order of the catalogue_listed_available index.
+const SHELF_ORDER = "ORDER BY available_in_stock DESC, publication_date DESC, id DESC";
 
 /** Binding text is free-form in imports, so compare it without case, spaces or hyphens. */
 function format(text: string | null): BookFormat {
@@ -37,7 +37,7 @@ function toTitle(item: CatalogueItem): Title {
     ...(item.publication_date ? { publication_date: item.publication_date } : {}),
     price_cents: item.price_cents,
     tax_class: item.tax_class as TaxClass, // listed items are never needs_review
-    availability: item.on_hand !== null && item.on_hand > 0 ? { status: "in_stock", quantity: item.on_hand } : { status: "special_order" },
+    availability: item.free !== null && item.free > 0 ? { status: "in_stock", quantity: item.free } : { status: "special_order" },
     language: /^(9782|97910)/.test(isbn13) ? "fr" : "en",
     categories: [],
   };

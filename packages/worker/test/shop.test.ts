@@ -1,9 +1,11 @@
 import type { CatalogueRecord } from "@endpaper/migration";
 import type { OrderSubmission } from "@endpaper/storefront";
 import { describe, expect, it } from "vitest";
-import { getItem, putItem, putStock, setTaxClass, toRecord } from "../src/catalogue/items.ts";
+import { addStock, getItem, putItem, putStock, returnStock, setTaxClass, takeStock, toRecord } from "../src/catalogue/items.ts";
+import { buildBackup, restoreBackup } from "../src/backup.ts";
+import { migrate } from "../src/db/migrations.ts";
 import { writeSetting } from "../src/db/store.ts";
-import { closeShopOrder, listShopOrders, orderPort } from "../src/shop/orders.ts";
+import { closeShopOrder, getShopOrder, listShopOrders, markShopOrderReady, orderPort, shopOrderAttention } from "../src/shop/orders.ts";
 import { storefrontSource } from "../src/shop/source.ts";
 import { handleTenant } from "../src/tenant/router.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
@@ -66,6 +68,19 @@ function shop() {
       "SELECT body FROM shop_orders WHERE command_id = ?", key,
     )!.body) as OrderSubmission;
   return { ctx, get, post, fill, orders, sent };
+}
+
+/** The store as the previous version left it, then upgraded. */
+function upgradeFromV11(ctx: TestTenant) {
+  for (const statement of [
+    "DROP TABLE shop_order_holds", "DROP TABLE shop_order_emails",
+    "DROP INDEX catalogue_listed_available", "ALTER TABLE catalogue_items DROP COLUMN available_in_stock",
+    "ALTER TABLE catalogue_items DROP COLUMN held",
+    "DROP INDEX shop_orders_active", "DROP INDEX shop_orders_active_created", "DROP INDEX shop_orders_flagged",
+    "ALTER TABLE shop_orders DROP COLUMN ready_at", "ALTER TABLE shop_orders DROP COLUMN stock_short_at",
+    "UPDATE schema_version SET version = 11",
+  ]) ctx.sql.run(statement);
+  migrate(ctx.sql);
 }
 
 describe("online orders", () => {
@@ -144,9 +159,11 @@ describe("online orders", () => {
     const stock = (on_hand: number) => ctx.sql.tx(() => putStock(
       ctx.sql, { item: SHELF, location: "floor", on_hand, unit_cost_cents: null },
     ));
-    stock(1);
+    // First order holds 2 copies, so on_hand = 3 leaves only 1 free (not enough for 2).
+    stock(3);
     expect(await port.submit(another)).toEqual({ status: "rejected", reason: "out_of_stock" });
-    stock(2);
+    // on_hand = 4 leaves 2 free, so the total mismatch is caught instead.
+    stock(4);
     expect(await port.submit({ ...another, total_cents: another.total_cents + 1 }))
       .toEqual({ status: "rejected", reason: "price_changed" });
     putItem(ctx.sql, SHELF, { ...toRecord(getItem(ctx.sql, SHELF)!), price_cents: 2500 });
@@ -213,5 +230,191 @@ describe("online orders", () => {
     ]) await expect(search(query), query).resolves.toBeDefined();
     expect(await search("harbour OR phare")).toEqual([]);
     expect(await search('*-"')).toEqual([]);
+  });
+
+  it("holds in-stock copies atomically so two shoppers cannot both claim the last copy", async () => {
+    const { ctx, post, fill, orders } = shop();
+    ctx.sql.tx(() => putStock(ctx.sql, { item: SHELF, location: "floor", on_hand: 1, unit_cost_cents: null }));
+    // Both shoppers open checkout while 1 copy is free.
+    const shopperA = await fill(1);
+    const shopperB = await fill(1);
+    expect(shopperA.form).not.toContain("Special order");
+    expect(shopperB.form).not.toContain("Special order");
+
+    const first = await post("/checkout", shopperA.fields, shopperA.cookie);
+    expect([first.status, first.headers.get("location")]).toEqual([303, "/order-received?ref=W-1"]);
+    expect(getItem(ctx.sql, SHELF)).toMatchObject({ on_hand: 1, held: 1, free: 0 });
+
+    // Second shopper is told plainly and can place it as a special order.
+    const secondTry = await post("/checkout", shopperB.fields, shopperB.cookie);
+    expect(secondTry.status).toBe(200);
+    const body = await secondTry.text();
+    expect(body).toContain("The last copy just sold.");
+    expect(body).toContain("Special order");
+    expect(orders()).toHaveLength(1);
+
+    const updatedCart = /name="cart" value="([^"]*)"/.exec(body)![1]!;
+    const secondConfirm = await post("/checkout", { ...shopperB.fields, cart: updatedCart }, shopperB.cookie);
+    expect([secondConfirm.status, secondConfirm.headers.get("location")]).toEqual([303, "/order-received?ref=W-2"]);
+    expect(getItem(ctx.sql, SHELF)).toMatchObject({ on_hand: 1, held: 1, free: 0 });
+
+    const [w2, w1] = orders();
+    expect(w1!.lines[0]).toMatchObject({ held_quantity: 1, special_order: false });
+    expect(w2!.lines[0]).toMatchObject({ held_quantity: 0, special_order: true });
+
+    // Cancelling W-1 releases the hold; collecting also releases holds.
+    closeShopOrder(ctx, w1!.id, "cancelled");
+    expect(getItem(ctx.sql, SHELF)).toMatchObject({ on_hand: 1, held: 0, free: 1 });
+  });
+
+  it("refuses a concurrent orderPort.submit when the last copy was just held", async () => {
+    const { ctx, post, fill, sent } = shop();
+    ctx.sql.tx(() => putStock(ctx.sql, { item: SHELF, location: "floor", on_hand: 1, unit_cost_cents: null }));
+    const { cookie, fields } = await fill(1);
+    await post("/checkout", fields, cookie);
+    const first = sent(fields.key!);
+    const port = orderPort(ctx);
+    expect(await port.submit({ ...first, idempotency_key: "raced-second" })).toEqual({ status: "rejected", reason: "out_of_stock" });
+    expect(getItem(ctx.sql, SHELF)).toMatchObject({ on_hand: 1, held: 1, free: 0 });
+  });
+
+  it("never blocks the till, flags short online orders, and clears the flag when stock returns or holds close", async () => {
+    const { ctx, post, fill, orders } = shop();
+    const { cookie, fields } = await fill(1);
+    await post("/checkout", fields, cookie);
+    const orderId = orders()[0]!.id;
+    expect(getItem(ctx.sql, SHELF)).toMatchObject({ on_hand: 2, held: 1, free: 1 });
+
+    // Till sells 1 copy: still 1 on shelf for the 1 held -> not short yet.
+    ctx.sql.tx(() => takeStock(ctx.sql, SHELF, 1, "2026-12-21T16:00:00.000Z"));
+    expect(getItem(ctx.sql, SHELF)).toMatchObject({ on_hand: 1, held: 1, free: 0 });
+    expect(getShopOrder(ctx, orderId).stock_short_at).toBeNull();
+
+    // Till sells the held copy: never blocked, order is flagged, never auto-cancelled.
+    ctx.sql.tx(() => takeStock(ctx.sql, SHELF, 1, "2026-12-21T17:00:00.000Z"));
+    expect(getItem(ctx.sql, SHELF)).toMatchObject({ on_hand: 0, held: 1, free: 0 });
+    const flagged = getShopOrder(ctx, orderId);
+    expect(flagged.status).toBe("open");
+    expect(flagged.stock_short_at).toBe("2026-12-21T17:00:00.000Z");
+    expect(flagged.lines[0]).toMatchObject({ held_quantity: 1, short_quantity: 1, stock: { on_hand: 0, held: 1, free: 0 } });
+    expect(shopOrderAttention(ctx).items).toEqual([
+      expect.objectContaining({ kind: "shop_order_short", ref_id: orderId }),
+    ]);
+
+    // Refund or receiving restocks 1 copy -> shortage clears automatically.
+    ctx.sql.tx(() => returnStock(ctx.sql, SHELF, 1, "2026-12-21T18:00:00.000Z"));
+    expect(getShopOrder(ctx, orderId).stock_short_at).toBeNull();
+    expect(shopOrderAttention(ctx).items).toEqual([]);
+
+    // Receiving more stock increases free stock while preserving the hold.
+    ctx.sql.tx(() => addStock(ctx.sql, SHELF, 2, "2026-12-21T19:00:00.000Z"));
+    expect(getItem(ctx.sql, SHELF)).toMatchObject({ on_hand: 3, held: 1, free: 2 });
+
+    // Ready -> collected releases hold.
+    const ready = markShopOrderReady(ctx, orderId);
+    expect(ready.status).toBe("ready");
+    expect(getItem(ctx.sql, SHELF)).toMatchObject({ on_hand: 3, held: 1, free: 2 });
+    closeShopOrder(ctx, orderId, "collected");
+    expect(getItem(ctx.sql, SHELF)).toMatchObject({ on_hand: 3, held: 0, free: 3 });
+  });
+
+  it("points out active orders still waiting after 7 days without cancelling them", async () => {
+    const { ctx, post, fill, orders } = shop();
+    const { cookie, fields } = await fill(1);
+    await post("/checkout", fields, cookie);
+    const id = orders()[0]!.id;
+    expect(getShopOrder(ctx, id).overdue).toBe(false);
+    expect(shopOrderAttention(ctx).items).toEqual([]);
+
+    ctx.at("2026-12-28T15:00:01.000Z");
+    expect(getShopOrder(ctx, id).overdue).toBe(true);
+    expect(getShopOrder(ctx, id).status).toBe("open");
+    expect(shopOrderAttention(ctx).items).toEqual([
+      expect.objectContaining({ kind: "shop_order_overdue", ref_id: id }),
+    ]);
+  });
+
+  it("preserves holds across backup and restore", async () => {
+    const { ctx, post, fill, orders } = shop();
+    const { cookie, fields } = await fill(1);
+    await post("/checkout", fields, cookie);
+    const id = orders()[0]!.id;
+    const backup = await buildBackup(ctx);
+
+    const restored = testTenant();
+    await restoreBackup(restored, backup.chunks, { confirm: "Endpaper" });
+    expect(getItem(restored.sql, SHELF)).toMatchObject({ on_hand: 2, held: 1, free: 1 });
+    expect(getShopOrder(restored, id).lines[0]).toMatchObject({ held_quantity: 1, short_quantity: 0 });
+  });
+
+  it("holds an arrived special order when it is marked ready, and not before the copy is in", async () => {
+    const { ctx, post, fill, orders, sent } = shop();
+    const stock = (on_hand: number) => ctx.sql.tx(() => putStock(ctx.sql, { item: SHELF, location: "floor", on_hand, unit_cost_cents: null }));
+    stock(0);
+    const { cookie, fields } = await fill(1);
+    await post("/checkout", fields, cookie);
+    const { id } = orders()[0]!;
+    expect(() => markShopOrderReady(ctx, id)).toThrow(expect.objectContaining({ status: 409, code: "not_in_stock" }));
+    stock(1);
+    markShopOrderReady(ctx, id);
+    expect(getItem(ctx.sql, SHELF)).toMatchObject({ on_hand: 1, held: 1, free: 0 });
+    const bob = { ...sent(fields.key!), idempotency_key: "bob", lines: sent(fields.key!).lines.map((l) => ({ ...l, special_order: false })) };
+    expect(await orderPort(ctx).submit(bob)).toEqual({ status: "rejected", reason: "out_of_stock" });
+  });
+
+  it("holds copies for orders that were already open before the upgrade, oldest first", async () => {
+    const { ctx, post, fill, orders } = shop();
+    const { cookie, fields } = await fill(2);
+    await post("/checkout", fields, cookie);
+    const { id } = orders()[0]!;
+    upgradeFromV11(ctx);
+    expect(getItem(ctx.sql, SHELF)).toMatchObject({ on_hand: 2, held: 2, free: 0 });
+    expect(getShopOrder(ctx, id).lines[0]).toMatchObject({ held_quantity: 2, special_order: false });
+  });
+
+  it("records what the shelf no longer covers when an open order is upgraded", async () => {
+    const { ctx, post, fill, orders } = shop();
+    const { cookie, fields } = await fill(2);
+    await post("/checkout", fields, cookie);
+    const { id } = orders()[0]!;
+    ctx.sql.tx(() => putStock(ctx.sql, { item: SHELF, location: "floor", on_hand: 1, unit_cost_cents: null }));
+    upgradeFromV11(ctx);
+    expect(getShopOrder(ctx, id).lines[0]).toMatchObject({ held_quantity: 2, short_quantity: 1 });
+    expect(shopOrderAttention(ctx).items).toEqual([expect.objectContaining({ kind: "shop_order_short", ref_id: id })]);
+  });
+
+  it("answers a double submit with the same order when its own hold leaves fewer copies free", async () => {
+    const { ctx, post, fill } = shop();
+    ctx.sql.tx(() => putStock(ctx.sql, { item: SHELF, location: "floor", on_hand: 3, unit_cost_cents: null }));
+    const { cookie, fields } = await fill(2);
+    for (let i = 0; i < 2; i += 1) {
+      expect((await post("/checkout", fields, cookie)).headers.get("location")).toBe("/order-received?ref=W-1");
+    }
+  });
+
+  it("asks again for an address no email could be sent to", async () => {
+    const { post, fill, orders } = shop();
+    const { cookie, fields } = await fill(1);
+    for (const email of ["a..b@example.com", ".pat@example.com", "pat@-x.example.com"]) {
+      expect((await post("/checkout", { ...fields, email }, cookie)).status, email).toBe(422);
+    }
+    expect(orders()).toEqual([]);
+  });
+
+  it("keeps a ready order's copy claimed when a never-counted title is counted afterwards", async () => {
+    const { ctx, post, fill, orders, sent } = shop();
+    ctx.sql.run("DELETE FROM inventory WHERE item = ?", SHELF);
+    ctx.sql.run("UPDATE catalogue_items SET on_hand = NULL WHERE key = ?", SHELF);
+    const { cookie, fields } = await fill(1);
+    await post("/checkout", fields, cookie);
+    const { id } = orders()[0]!;
+    markShopOrderReady(ctx, id);
+    ctx.sql.tx(() => addStock(ctx.sql, SHELF, 1));
+    expect(getItem(ctx.sql, SHELF)).toMatchObject({ on_hand: 1, held: 1, free: 0 });
+    const bob = { ...sent(fields.key!), idempotency_key: "bob", lines: sent(fields.key!).lines.map((l) => ({ ...l, special_order: false })) };
+    expect(await orderPort(ctx).submit(bob)).toEqual({ status: "rejected", reason: "out_of_stock" });
+    expect(getShopOrder(ctx, id).stock_short_at).toBeNull();
+    closeShopOrder(ctx, id, "collected");
+    expect(getItem(ctx.sql, SHELF)).toMatchObject({ held: 0, free: 1 });
   });
 });

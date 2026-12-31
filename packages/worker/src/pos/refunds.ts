@@ -342,11 +342,12 @@ export function recordRefund(
 
     // A $0 refund changes no money in the day's journal, just like a $0 sale.
     if (doc.totals.total_cents !== 0) noteLateRefund(ctx, doc.business_date);
+    const refundNow = nowIso(ctx);
     for (const line of doc.lines) {
       if (line.stored_value) continue;
       if (line.restock_quantity > 0) {
         const item = resolveLine(ctx.sql, line);
-        if (item !== null) returnStock(ctx.sql, item, line.restock_quantity);
+        if (item !== null) returnStock(ctx.sql, item, line.restock_quantity, refundNow);
       }
     }
     return { status: 201 as const, body: { refund_id: doc.refund_id, status: "accepted" as const, refund: doc } };

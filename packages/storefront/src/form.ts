@@ -18,9 +18,11 @@ export interface CheckoutValues {
 
 export type Errors = Partial<Record<FieldName, keyof Messages & `error${string}`>>;
 
-// The HTML spec's pattern for type="email", except that the domain needs a dot. The checkout
-// form is novalidate, so this is the only check.
-const EMAIL = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$/;
+/**
+ * No looser than the email message contract, or an order is taken that can never be emailed; each
+ * domain label also keeps the HTML spec's limits. The checkout form is novalidate, so this is the only check.
+ */
+const EMAIL = /^(?!\.)(?!.*\.\.)[A-Za-z0-9_'+\-.]*[A-Za-z0-9_+-]@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,}$/;
 const POSTAL = /^[ABCEGHJ-NPRSTVXY]\d[ABCEGHJ-NPRSTV-Z] ?\d[ABCEGHJ-NPRSTV-Z]\d$/i;
 
 export function provinceOr(value: string | null | undefined, store: StoreProfile): Province {

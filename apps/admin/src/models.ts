@@ -438,8 +438,12 @@ export interface ReceiptLine {
   isbn13: string;
   title: string;
   quantity: number;
-  /** Stock right after this count. */
+  /** Physical stock on the shelf right after this count. */
   on_hand: number;
+  /** Copies held for online orders right after this count (0 on older receipts). */
+  held?: number;
+  /** Copies free to sell right after this count. */
+  free?: number;
   on_order: boolean;
   /** The count put this book in the catalogue. */
   added: boolean;
@@ -481,7 +485,8 @@ export interface ReceivingResult {
 // --- Failure and retry queue -------------------------------------------------------------------
 
 export type AttentionKind = "send_failed" | "send_unknown" | "manual_delivery" | "ack_overdue" | "ack_rejected" | "file_held" | "document_held" | "ack_due" | "order_exceptions"
-  | "reply_overdue" | "delivery_overdue" | "tax_review" | "digest_failed" | "tax_not_set" | "sale_flagged" | "books_changed" | "mailbox_failing" | "backup_problem";
+  | "reply_overdue" | "delivery_overdue" | "tax_review" | "digest_failed" | "tax_not_set" | "sale_flagged" | "books_changed" | "mailbox_failing" | "backup_problem"
+  | "shop_order_short" | "shop_order_overdue" | "shop_order_email_failed";
 
 export interface AttentionItem {
   kind: AttentionKind;
@@ -561,19 +566,57 @@ export interface BooksView {
 
 // --- Online store orders -----------------------------------------------------------------------
 
-export type ShopOrderStatus = "open" | "collected" | "cancelled";
+export type ShopOrderStatus = "open" | "ready" | "collected" | "cancelled";
+export type ShopOrderEmailKind = "order_received" | "shop_new_order" | "ready_for_pickup";
+export type ShopOrderEmailStatus = "queued" | "sending" | "retry" | "sent" | "failed" | "review" | "unconfigured" | "dismissed";
+
+export interface ShopOrderEmailSummary {
+  id: string;
+  kind: ShopOrderEmailKind;
+  recipient: string;
+  locale: string;
+  status: ShopOrderEmailStatus;
+  attempts: number;
+  error: string | null;
+  sent_at: string | null;
+  updated_at: string;
+}
+
+export interface ShopOrderLine {
+  isbn13: string;
+  title: string;
+  quantity: number;
+  unit_price_cents: number;
+  amount_cents: number;
+  /** Copies currently held for this order (0 for special orders or closed orders). */
+  held_quantity: number;
+  /** Held copies no longer covered by shelf stock because shelf stock dropped. */
+  short_quantity: number;
+  /** True when the line had no copies held (placed as a special order). */
+  special_order: boolean;
+  /** Current stock figures for this title, when known. */
+  stock?: { on_hand: number | null; held: number; free: number | null };
+}
+
 /** An order from the online store: collected and paid for at the till. */
 export interface ShopOrder {
   id: string;
   /** What the shopper was given, such as W-12. */
   reference: string;
   status: ShopOrderStatus;
+  locale: "en-CA" | "fr-CA";
   created_at: string;
+  ready_at: string | null;
   closed_at: string | null;
+  /** Set when shelf stock dropped below held copies for at least one line on this order. */
+  stock_short_at: string | null;
+  /** True when the order has been open or ready for more than 7 days. */
+  overdue: boolean;
   customer: { name: string; email: string; phone?: string };
-  lines: { isbn13: string; title: string; quantity: number; unit_price_cents: number; amount_cents: number }[];
+  lines: ShopOrderLine[];
   tax_cents: number;
   total_cents: number;
+  emails: ShopOrderEmailSummary[];
 }
 
 // --- Raw X12 inspector -------------------------------------------------------------------------

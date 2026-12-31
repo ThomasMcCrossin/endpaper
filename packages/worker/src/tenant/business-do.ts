@@ -15,6 +15,7 @@ import { type Env, TENANT_HEADER } from "../env.ts";
 import { errorResponse, secure, unexpected } from "../http.ts";
 import { nextDigestAt, sendDigest } from "../notifications/digest.ts";
 import { createEmailProvider } from "../notifications/email.ts";
+import { flushOrderEmails, nextOrderEmailAt } from "../notifications/order-emails.ts";
 import { createVault } from "../vault.ts";
 import { handleTenant } from "./router.ts";
 
@@ -132,7 +133,7 @@ export class BusinessDO extends DurableObject<Env> {
   private async schedule(context: TenantContext, failed = false): Promise<void> {
     // It may have been suspended or closed while the request ran.
     if (this.record()?.status !== "active") return;
-    const wake = [nextWake(context), nextDigestAt(context), this.backupTarget() && nextBackup(context)].filter((at) => at !== null).sort()[0] ?? null;
+    const wake = [nextWake(context), nextDigestAt(context), nextOrderEmailAt(context), this.backupTarget() && nextBackup(context)].filter((at) => at !== null).sort()[0] ?? null;
     const current = await this.ctx.storage.getAlarm();
     if (wake === null && !failed) { if (current !== null) await this.ctx.storage.deleteAlarm(); return; }
     const soonest = Date.now() + (failed ? RETRY_MS : 1_000);
@@ -166,6 +167,7 @@ export class BusinessDO extends DurableObject<Env> {
       try { changed = Object.values(await flushOutbound(context)).some(Boolean); } finally { if (changed && this.backupTarget()) noteChange(context); }
     });
     await step("daily email", async () => { await sendDigest(context); });
+    await step("order emails", async () => { await flushOrderEmails(context); });
     await step("backup", async () => {
       const target = this.backupTarget();
       if (!target || this.record()?.status !== "active") return;

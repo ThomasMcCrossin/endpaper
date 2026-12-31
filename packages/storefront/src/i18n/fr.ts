@@ -74,7 +74,7 @@ export const fr: Messages = {
   delivery: "Mode de livraison",
   pickup: "Ramassage en librairie",
   shipping: "Expédition à domicile",
-  pickupUnpaid: "Ramassage en librairie. Vous payez au moment de venir chercher votre commande.",
+  pickupUnpaid: "Les exemplaires en stock sont réservés pour le ramassage. Vous payez en librairie au moment de venir chercher votre commande — aucun paiement n’est pris en ligne.",
   province: "Province ou territoire",
   provinces: {
     AB: "Alberta",

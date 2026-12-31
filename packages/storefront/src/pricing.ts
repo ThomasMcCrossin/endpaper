@@ -173,6 +173,7 @@ export function orderLines(lines: readonly PricedLine[]): OrderLine[] {
           unit_price_cents: line.title.price_cents,
           amount_cents: line.amount_cents,
           tax_class: line.title.tax_class,
+          special_order: isSpecialOrder(line),
         }
       : {
           kind: "gift_card",

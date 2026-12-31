@@ -11,7 +11,7 @@ export { outboundPage, outboundDetailPage } from "./pages/outbound.ts";
 export { inboundPage, filePage } from "./pages/inbound.ts";
 export { inspector } from "./pages/inspector.ts";
 export { EXTRA_ROWS_FROM, openOrdersPage, countPage, receiptPage, receiptsPage, shipmentsPage, shipmentPage, invoicesPage } from "./pages/receiving.ts";
-export { shopOrdersPage } from "./pages/shop-orders.ts";
+export { shopOrdersPage, shopOrderDetailPage } from "./pages/shop-orders.ts";
 export { booksPage } from "./pages/books.ts";
 export { CONNECTED_PROVIDERS, setupPage } from "./pages/setup.ts";
 export { taxReviewPage } from "./pages/tax-review.ts";

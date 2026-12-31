@@ -3,7 +3,7 @@
 import {
   ADMIN_CSS, ADMIN_JS, backupsPage, booksPage, type BooksView, brandCss, closedStorePage, countPage, errorPage, filePage, type FormState, inboundPage, invoicesPage, loginPage,
   openOrdersPage, orderFormPage, orderPage, ordersPage, outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, receiptPage, receiptsPage,
-  type OrderStatus, type Role, SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrdersPage, staffMemberPage, staffPage, taxReviewPage,
+  type OrderStatus, type Role, SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrderDetailPage, shopOrdersPage, staffMemberPage, staffPage, taxReviewPage,
 } from "@endpaper/admin";
 import { assertSameOrigin, authenticate, clearedCookie, requireRole, sessionCookie, sessionToken, signIn, signOut } from "../auth.ts";
 import { backupStatus, exportBackup, getStoredBackup, listStoredBackups, MAX_BACKUP_BYTES, restoreBackup, restoreStoredBackup } from "../backup.ts";
@@ -38,7 +38,8 @@ import { getOpenOrder, getReceipt, listOpenOrders, listReceipts, stockImportedSi
 import { listSales, recordSale } from "../pos/sales.ts";
 import { getSetup } from "../setup/steps.ts";
 import { localDate } from "../setup/tax-preview.ts";
-import { listShopOrders, orderPort } from "../shop/orders.ts";
+import { emailConfigured } from "../notifications/deliver.ts";
+import { getShopOrder, listShopOrders, orderPort } from "../shop/orders.ts";
 import { createStorefront, closedForTax, storefrontSource } from "../shop/source.ts";
 import { getStaff, listStaff } from "../staff.ts";
 import { ACTIONS, type Action } from "./actions.ts";
@@ -184,6 +185,7 @@ const READS: readonly Row<Reader>[] = [
   ["/stored-value/flagged", (ctx, _params, url) => listFlaggedEntries(ctx, paging(url)), "manager"],
   ["/catalogue/review", (ctx, _params, url) => listNeedsReview(ctx, paging(url)), "manager"],
   ["/shop/orders", (ctx, _params, url) => listShopOrders(ctx, shopFilter(url)), "associate"],
+  ["/shop/orders/:id", (ctx, { id }) => getShopOrder(ctx, id!), "associate"],
   // The owner alone, like every row that names no role.
   ["/books/journal", (ctx, _params, url) => journalResponse(ctx, url)],
   ["/books/journal/revisions", (ctx, _params, url) => revisionsResponse(ctx, url)],
@@ -264,7 +266,8 @@ const SCREENS: readonly Row<Screen>[] = [
   ["/receiving/:id", (ctx, shell, { id }, _url, form) => countPage(shell, { order: getOpenOrder(ctx, id!), command_id: ctx.id("count"), close_command_id: ctx.id("sc"), form }), "associate"],
   ["/receiving/receipts", (ctx, shell, _params, url) => receiptsPage(shell, listReceipts(ctx, receiptFilter(url)), receiptFilter(url)), "associate"],
   ["/receiving/receipts/:id", (ctx, shell, { id }) => { const receipt = getReceipt(ctx, id!); return receiptPage(shell, receipt, stockImportedSince(ctx, receipt)); }, "associate"],
-  ["/shop/orders", (ctx, shell, _params, url) => shopOrdersPage(shell, listShopOrders(ctx, shopFilter(url)), { all: url.searchParams.has("all") }), "associate"],
+  ["/shop/orders", (ctx, shell, _params, url) => shopOrdersPage(shell, listShopOrders(ctx, shopFilter(url)), { all: url.searchParams.has("all"), emailConfigured: emailConfigured(ctx) }), "associate"],
+  ["/shop/orders/:id", (ctx, shell, { id }) => shopOrderDetailPage(shell, getShopOrder(ctx, id!), { emailConfigured: emailConfigured(ctx) }), "associate"],
   ["/staff", (ctx, shell, _params, _url, form) => staffPage(shell, listStaff(ctx), form)],
   ["/staff/:id", (ctx, shell, { id }, _url, form) => staffMemberPage(shell, getStaff(ctx, id!), form)],
   ["/backups", (ctx, shell, _params, _url, form) => backups(ctx, shell, form)],
