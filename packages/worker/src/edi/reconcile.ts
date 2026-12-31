@@ -15,6 +15,8 @@ export interface OrderFact {
   backordered: number;
   cancelled: number;
   substituted: number;
+  /** On an 855 fact, the replacement ISBNs it names, separated by spaces. */
+  substitute_isbns?: string | null;
   shipped: number;
   invoiced: number;
   net_numerator: string | null;
@@ -30,6 +32,7 @@ export interface LineProgress {
   backordered: number;
   cancelled: number;
   substituted: number;
+  substitute_isbns: string[];
   shipped: number;
   invoiced: number;
 }
@@ -48,7 +51,7 @@ const SETTLED: ReadonlySet<ExceptionCode> = new Set([
   "BACKORDERED", "CANCELLED", "SUBSTITUTED", "ACK_SHORT", "NOT_ACKNOWLEDGED", "SHIPPED_OVER_ORDER", "SHIPPED_NOT_ACKNOWLEDGED", "COUNTED_OVER_ORDER",
 ]);
 
-const none = (): LineProgress => ({ acknowledged: null, backordered: 0, cancelled: 0, substituted: 0, shipped: 0, invoiced: 0 });
+const none = (): LineProgress => ({ acknowledged: null, backordered: 0, cancelled: 0, substituted: 0, substitute_isbns: [], shipped: 0, invoiced: 0 });
 const byText = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 function progressOf(facts: readonly OrderFact[]): Map<string, LineProgress> {
@@ -70,6 +73,7 @@ function progressOf(facts: readonly OrderFact[]): Map<string, LineProgress> {
       line.backordered += fact.backordered;
       line.cancelled += fact.cancelled;
       line.substituted += fact.substituted;
+      line.substitute_isbns = [...new Set([...line.substitute_isbns, ...(fact.substitute_isbns?.split(" ") ?? [])])].filter(Boolean);
     } else {
       line.shipped += fact.shipped;
       line.invoiced += fact.invoiced;
@@ -79,39 +83,54 @@ function progressOf(facts: readonly OrderFact[]): Map<string, LineProgress> {
 }
 
 /**
- * Copies the supplier is replacing that have not been counted. The replacement's ISBN is not on the order, so
- * any counted copy beyond what its own line is due stands for one.
+ * Which counted copies stand in for substituted ones, by ordered ISBN, with an ISBN on two lines totalled.
+ * The copies to spare are those not on the order and those beyond an ordered book's quantity, and each stands in
+ * once. Where the 855 names a replacement, only that ISBN stands in; otherwise any copy to spare does.
  */
-export function substitutesToCome(lines: readonly { isbn13: string; qty: number }[], progress: ReadonlyMap<string, LineProgress>, received: ReadonlyMap<string, number>): number {
-  let substituted = 0, surplus = [...received.values()].reduce((sum, count) => sum + count, 0);
-  for (const { isbn13, qty } of lines) {
-    const p = progress.get(isbn13) ?? none();
-    substituted += Math.min(p.substituted, qty);
-    surplus -= Math.min(received.get(isbn13) ?? 0, Math.max(0, qty - p.cancelled - p.substituted));
-  }
-  return Math.max(0, substituted - surplus);
-}
-
-/**
- * Copies of ordered books counted beyond what is due, by ISBN. A replacement edition is not on the order, so
- * books not on it stand for substitutes first, and surplus of an ordered book only for those left over.
- */
-function countedOver(lines: readonly ReconcileLine[], progress: ReadonlyMap<string, LineProgress>, received: ReadonlyMap<string, number>): Map<string, { due: number; over: number }> {
-  const ordered = new Map<string, number>(); // an ISBN may be on two lines
+function standIns(lines: readonly { isbn13: string; qty: number }[], progress: ReadonlyMap<string, LineProgress>, received: ReadonlyMap<string, number>) {
+  const ordered = new Map<string, number>();
   for (const { isbn13, qty } of lines) ordered.set(isbn13, (ordered.get(isbn13) ?? 0) + qty);
-  let standing = lines.reduce((sum, { isbn13, qty }) => sum + Math.min(progress.get(isbn13)?.substituted ?? 0, qty), 0);
-  for (const [isbn13, count] of received) if (!ordered.has(isbn13)) standing -= count;
-  standing = Math.max(0, standing);
-  const out = new Map<string, { due: number; over: number }>();
-  for (const [isbn13, qty] of ordered) {
+  const books = new Map([...ordered].map(([isbn13, qty]) => {
     const p = progress.get(isbn13) ?? none();
     const due = Math.max(0, qty - p.cancelled - p.substituted);
-    const surplus = Math.max(0, (received.get(isbn13) ?? 0) - due);
-    const covered = Math.min(surplus, standing);
-    standing -= covered;
-    if (surplus > covered) out.set(isbn13, { due, over: surplus - covered });
+    const arrived = received.get(isbn13) ?? 0;
+    // The ordered book may arrive after all, in place of its own substitute.
+    const own = Math.max(0, Math.min(arrived - due, p.substituted, qty - p.cancelled - due));
+    return [isbn13, {
+      qty, due, arrived, own, wanted: Math.min(p.substituted, qty) - own, named: p.substitute_isbns,
+      billed: Math.max(0, p.invoiced - arrived), stoodIn: 0, lent: 0, used: 0,
+    }];
+  }));
+  const spare = new Map<string, number>(); // books not on the order are used first
+  for (const [isbn13, count] of received) if (!ordered.has(isbn13)) spare.set(isbn13, count);
+  for (const [isbn13, { qty, arrived }] of books) spare.set(isbn13, Math.max(0, arrived - qty));
+
+  // Named replacements first, the fewest names first. In each group, billed copies still missing come first.
+  const byNames = [...books.values()].sort((a, b) => a.named.length - b.named.length);
+  for (const group of [byNames.filter((book) => book.named.length), byNames.filter((book) => !book.named.length)]) {
+    for (const billedOnly of [true, false]) {
+      for (const book of group) {
+        for (const isbn13 of book.named.length ? book.named : [...spare.keys()]) {
+          const need = (billedOnly ? Math.min(book.wanted, book.billed) : book.wanted) - book.stoodIn;
+          const take = Math.max(0, Math.min(need, spare.get(isbn13) ?? 0));
+          if (!take) continue;
+          spare.set(isbn13, spare.get(isbn13)! - take);
+          book.stoodIn += take;
+          const source = books.get(isbn13);
+          if (!source) continue;
+          source.used += take;
+          // A copy covering another line's bill no longer covers its own.
+          if (billedOnly) source.lent += take;
+        }
+      }
+    }
   }
-  return out;
+  return books;
+}
+
+/** Copies the supplier is replacing that have not been counted. */
+export function substitutesToCome(lines: readonly { isbn13: string; qty: number }[], progress: ReadonlyMap<string, LineProgress>, received: ReadonlyMap<string, number>): number {
+  return [...standIns(lines, progress, received).values()].reduce((sum, book) => sum + book.wanted - book.stoodIn, 0);
 }
 
 /** Compares exact dollar fractions with whole cents, so no amount passes through a float. */
@@ -148,10 +167,7 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
   const ordered = new Set(lines.map((line) => line.isbn13));
   const inOrder = [...lines].sort((a, b) => a.line_no - b.line_no);
   const anyCounted = [...received.values()].some((n) => n > 0);
-  const excess = countedOver(inOrder, progress, received);
-  // A substitute may be billed under the ordered ISBN but counted under its own, which is not on the order.
-  // Each such copy stands for one billed copy only.
-  let replacements = [...received].reduce((sum, [isbn13, count]) => sum + (ordered.has(isbn13) ? 0 : count), 0);
+  const books = standIns(inOrder, progress, received);
   let unexplained = false; // more counted than due, and no shipping notice says that many shipped
   let counted = inOrder.length > 0; // nothing is left to count
   inOrder.forEach((line, at) => {
@@ -162,6 +178,7 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
     const arrived = received.get(isbn) ?? 0;
     const due = Math.max(0, line.qty - p.cancelled - p.substituted);
     const outstanding = due - Math.max(p.shipped, arrived); // neither shipped nor arrived
+    const book = books.get(isbn)!;
     const say = (code: ExceptionCode, message: string, transaction_id: string | null = null) => add(at, code, `Line ${line.line_no} (${isbn}): ${message}`, isbn, transaction_id);
 
     if (has855 && !answered) say("NOT_ACKNOWLEDGED", "the supplier's acknowledgement leaves this book out. Ask them whether it is coming.");
@@ -172,16 +189,13 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
     if (p.shipped > line.qty) say("SHIPPED_OVER_ORDER", `${p.shipped} copies shipped but ${line.qty} were ordered. Count the box and contact the supplier about the extra.`);
     if (has855 && p.shipped > (p.acknowledged ?? 0) + p.backordered)
       say("SHIPPED_NOT_ACKNOWLEDGED", `${p.shipped} copies shipped, more than the supplier's acknowledgement said would come. Check the box when it arrives.`);
-    const extra = excess.get(isbn);
-    if (extra) {
+    if (arrived - book.due - book.own - book.used > 0) {
       if (p.shipped < arrived) unexplained = true;
-      say("COUNTED_OVER_ORDER", `${arrived} copies have been counted but ${extra.due} ${extra.due === 1 ? "is" : "are"} due. If that was a typing mistake, cancel the count and enter it again. If the extra copies are really there, cancel it, count what was ordered, and record the rest as a delivery without an order.`);
+      say("COUNTED_OVER_ORDER", `${arrived} copies have been counted but ${book.due} ${book.due === 1 ? "is" : "are"} due. If that was a typing mistake, cancel the count and enter it again. If the extra copies are really there, cancel it, count what was ordered, and record the rest as a delivery without an order.`);
     }
 
-    // What was counted for this line, with the substitutes that stand for billed copies still missing.
-    const stoodIn = Math.max(0, Math.min(replacements, p.substituted, line.qty, p.invoiced - arrived));
-    replacements -= stoodIn;
-    const have = arrived + stoodIn;
+    // What was counted toward this book's bill, substitutes included.
+    const have = arrived - book.lent + book.stoodIn;
 
     for (const fact of sorted) {
       if (fact.st01 !== "810" || fact.isbn13 !== isbn) continue;
@@ -208,7 +222,7 @@ export function reconcile({ order, lines, facts, received = new Map() }: {
       if (overpriced && (!fact.currency || fact.currency === order.currency))
         say("PRICE_ABOVE_ORDER", `the invoice's ${line.price_basis === "NT" ? "net" : "list"} price is higher than the order's. Check it with the supplier before paying.`, fact.transaction_id);
     }
-    if (arrived < due) counted = false;
+    if (arrived < book.due) counted = false;
   });
   if (substitutesToCome(lines, progress, received) > 0) counted = false;
 

@@ -251,7 +251,12 @@ const V7 = [
     ON CONFLICT (key) DO NOTHING`,
 ];
 
-export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7];
+const V8 = [
+  // The replacement ISBNs an 855 names, separated by spaces. Null when it names none, and on facts filed before this.
+  `ALTER TABLE order_facts ADD COLUMN substitute_isbns TEXT`,
+];
+
+export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8];
 
 export function migrate(sql: Sql): void {
   sql.run("CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");

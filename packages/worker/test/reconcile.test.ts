@@ -91,6 +91,39 @@ describe("reconcile", () => {
     expect(held(at([C, 5]))).toEqual([A, B]);
   });
 
+  it("lets only a named replacement stand in for the line that names it", () => {
+    const lines = [line(1, A, 2)];
+    const facts = [fact("t1", "855", A, { shipping: 1, substituted: 1, substitute_isbns: C }), fact("t2", "810", A, { invoiced: 2 })];
+    const at = (...counts: [string, number][]) => reconcile({ order, lines, facts, received: counted(...counts) });
+    const extra = at([A, 1], [B, 1]);
+    expect([codes(extra), extra.status, extra.counted]).toEqual([["SUBSTITUTED", "INVOICED_OVER_SHIPPED"], "invoiced", false]);
+    const named = at([A, 1], [C, 1]);
+    expect([codes(named), named.status]).toEqual([["SUBSTITUTED"], "complete"]);
+  });
+
+  it("accepts surplus of an ordered book as the substitute, once", () => {
+    const lines = [line(1, A, 2), line(2, B, 2)];
+    const facts = [
+      fact("t1", "855", A, { shipping: 1, substituted: 1 }), fact("t1", "855", B, { ordinal: 1, shipping: 2 }),
+      fact("t2", "810", A, { invoiced: 2 }), fact("t2", "810", B, { ordinal: 1, invoiced: 2 }),
+    ];
+    const at = (bills: OrderFact[], b: number) => reconcile({ order, lines, facts: bills, received: counted([A, 1], [B, b]) });
+    expect(at(facts, 3)).toMatchObject({ status: "complete" });
+    expect(codes(at(facts, 3))).toEqual(["SUBSTITUTED"]);
+    // Billed for a third copy of B as well, the one spare copy cannot cover both bills.
+    const billedTwice = [...facts.slice(0, 3), fact("t2", "810", B, { ordinal: 1, invoiced: 3 })];
+    expect(at(billedTwice, 3).exceptions).toContainEqual(expect.objectContaining({ code: "INVOICED_OVER_SHIPPED", isbn13: B }));
+  });
+
+  it("totals an ordered book on two lines", () => {
+    const lines = [line(1, A, 1), line(2, A, 1)];
+    const facts = [fact("t1", "855", A, { shipping: 1, substituted: 1 }), fact("t2", "810", A, { invoiced: 2 })];
+    const full = reconcile({ order, lines, facts, received: counted([A, 1], [C, 1]) });
+    expect([codes(full), full.status]).toEqual([["SUBSTITUTED"], "complete"]);
+    // Half of an order for two lines of one book is not all of it.
+    expect(reconcile({ order, lines, facts: [], received: counted([A, 1]) }).counted).toBe(false);
+  });
+
   it("settles backordered, cancelled and substituted copies", () => {
     const lines = [line(1, A, 4)];
     const facts = [fact("t1", "855", A, { shipping: 1, backordered: 1, cancelled: 1, substituted: 1 })];
