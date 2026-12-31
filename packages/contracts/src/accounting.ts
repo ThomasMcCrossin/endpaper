@@ -100,14 +100,6 @@ export function centsToDecimal(cents: number): string {
   return bigintCentsToDecimal(BigInt(cents));
 }
 
-/** Exact conversion from a two-decimal string to integer cents; never goes through a float. */
-export function decimalToCents(value: string): number {
-  const cents = parseDecimalToBigInt(value);
-  const result = Number(cents);
-  if (!Number.isSafeInteger(result)) throw new RangeError("decimal amount is outside the safe integer range");
-  return result;
-}
-
 export const TAX_KINDS = ["GST", "HST", "PST", "RST", "QST"] as const;
 export const TaxKind = z.enum(TAX_KINDS);
 export type TaxKind = z.infer<typeof TaxKind>;

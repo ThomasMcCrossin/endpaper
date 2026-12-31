@@ -260,7 +260,7 @@ export function bookPage(page: Page, title: Title, categories: readonly Category
     body: html`${crumbs.nav}
 <article class="product">${cover(page, title, true)}
 <div class="details stack">
-<div class="flow"><h1 lang="${title.language}">${title.title}</h1>${title.subtitle ? html`<p>${title.subtitle}</p>` : null}<p>${t.by(byline)}</p></div>
+<div class="flow"><h1 lang="${title.language}">${title.title}</h1>${title.subtitle ? html`<p class="subtitle">${title.subtitle}</p>` : null}<p>${t.by(byline)}</p></div>
 <div class="flow">${price(page, title)}<p>${availability(page, title, true)}</p>
 ${sellable ? html`<form method="post" action="${page.href("/cart")}">
 <input type="hidden" name="action" value="add"><input type="hidden" name="item" value="${title.isbn13}">
@@ -298,7 +298,10 @@ export function eventPage(page: Page, event: StoreEvent): Document {
     { name: t.events, path: "/events" },
     { name: event.title, path },
   ]);
-  const where = `${store.name}, ${store.address.street}, ${store.address.city}`;
+  const { street, city, province, postal_code } = store.address;
+  // The street, city and postal code may still be blank.
+  const list = (parts: string[], separator = ", ") => parts.filter(Boolean).join(separator);
+  const where = list([store.name, street, city]);
   return {
     title: `${event.title} — ${store.name}`,
     description: event.description.replace(/\s+/g, " ").slice(0, 160),
@@ -315,7 +318,7 @@ export function eventPage(page: Page, event: StoreEvent): Document {
         location: {
           "@type": "Place",
           name: store.name,
-          address: `${store.address.street}, ${store.address.city}, ${store.address.province} ${store.address.postal_code}`,
+          address: list([street, city, list([province, postal_code], " ")]),
         },
         url: absoluteUrl(page, page.href(path)),
       },

@@ -48,6 +48,10 @@ describe("build", () => {
     }
   });
 
+  it("carries the samples", () => {
+    for (const name of ["850-purchase-order.edi", "810-total-does-not-match.edi", "997-missing-ak9.edi"]) expect(html).toContain(name);
+  });
+
   it("refuses to write over files", () => {
     for (const target of [out, path.join(out, "index.html"), ""])
       expect(() => execFileSync(process.execPath, [script, target], { stdio: "pipe" })).toThrow();
