@@ -129,6 +129,23 @@ describe("the order lifecycle", () => {
     expect(getOrder(ctx, id).exceptions).toMatchObject([{ code: "PRICE_ABOVE_ORDER", isbn13: A }]);
   });
 
+  it("takes only the replacement the acknowledgement names as a substitute", async () => {
+    const { ctx, id, docs } = await ordered(2);
+    const ack = (qty: number, code: string, named: string[]) =>
+      ["ACK", "IA", qty, "UN", "", "", "", ...named, ...Array<string>(23 - 3 - named.length).fill(""), "BI", "ACK", code].join("*");
+    await upload(ctx, edit(docs["855"], (t) => t.replace(/^ACK.*$/m, [ack(1, "AC", []), ack(1, "AN", ["RR", "9780000000033"])].join("\n"))
+      .replace(/^SE\*(\d+)/m, (_, n: string) => `SE*${Number(n) + 1}`)));
+    await upload(ctx, docs["810"]);
+    const count = (isbn13: string) => {
+      ctx.sql.run("INSERT INTO order_received (order_id, isbn13, received) VALUES (?, ?, 1)", id, isbn13);
+      recomputeOrder(ctx, id);
+      return getOrder(ctx, id);
+    };
+    count(A);
+    expect(count(B).exceptions.map((e) => e.code)).toEqual(["SUBSTITUTED", "INVOICED_OVER_SHIPPED"]);
+    expect(count("9780000000033")).toMatchObject({ status: "complete", exceptions: [{ code: "SUBSTITUTED" }] });
+  });
+
   it("ignores the same bytes again and does not count the same documents in a new envelope", async () => {
     const { ctx, id, bytes, docs } = await ordered();
     const again = await answers(bytes, { lastSequence: 500 });

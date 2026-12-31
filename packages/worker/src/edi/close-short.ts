@@ -7,7 +7,7 @@ import { type TenantContext, nowIso } from "../context.ts";
 import { conflict } from "../errors.ts";
 import { getOrder, orderLines, readOrderRow } from "./orders.ts";
 import { invalid, parseInput } from "./partners.ts";
-import { closedCopies, lineProgress, openLineCopies, receivedCopies, recomputeOrder, substitutesToCome, supplierCancelledOpen } from "./reconcile.ts";
+import { closedCopies, lineProgress, openLineCopies, receivedCopies, recomputeOrder, substitutesLeft, supplierCancelledOpen } from "./reconcile.ts";
 
 const commandId = z.string({ error: "This form has no usable id." }).regex(/^[A-Za-z0-9_-]{1,64}$/, "This form has no usable id.");
 const noteField = z.string().trim().max(500, "Use 500 characters or fewer.").nullable().optional().transform((v) => v || null);
@@ -137,33 +137,22 @@ export function closeOrderShort(ctx: TenantContext, orderId: string, input: unkn
     const progress = lineProgress(ctx, orderId);
     const received = receivedCopies(ctx, orderId);
     const closed = closedCopies(ctx, orderId);
-    let subsLeft = substitutesToCome(rawLines, progress, received, closed);
+    const subsLeft = substitutesLeft(rawLines, progress, received, closed);
 
-    const openOf = (isbn13: string, consumeSubs: boolean): number => {
-      const qty = ordered.get(isbn13) ?? 0;
-      const sub = Math.min(progress.get(isbn13)?.substituted ?? 0, qty);
-      const rec = received.get(isbn13) ?? 0;
-      const cl = closed.get(isbn13) ?? 0;
-      const openOrig = openLineCopies(qty, sub, rec, cl);
-      const closedSubs = Math.min(sub, Math.max(0, cl - Math.max(0, qty - sub - rec)));
-      const openSub = Math.min(Math.max(0, sub - closedSubs), subsLeft);
-      if (consumeSubs) subsLeft -= openSub;
-      return openOrig + openSub;
-    };
+    const openOf = (isbn13: string): number =>
+      openLineCopies(ordered.get(isbn13) ?? 0, progress.get(isbn13)?.substituted ?? 0, received.get(isbn13) ?? 0, closed.get(isbn13) ?? 0)
+      + (subsLeft.get(isbn13) ?? 0);
 
     const applied: OrderClosureLine[] = [];
     if (data.lines) {
       for (const [isbn13, requested] of mergeTargets(data.lines)) {
         if (!ordered.has(isbn13)) throw invalid("lines", `ISBN ${isbn13} is not on ${po}.`);
-        const open = openOf(isbn13, false);
+        const open = openOf(isbn13);
         if (open === 0) throw conflict("nothing_to_close", `ISBN ${isbn13} on ${po} has no open copies left to close.`);
         const qty = requested ?? open;
         if (qty > open) {
           throw conflict("quantity_changed", `Only ${open} ${open === 1 ? "copy" : "copies"} of ${isbn13} ${open === 1 ? "is" : "are"} still open on ${po}. Refresh the page and try again.`);
         }
-        const sub = Math.min(progress.get(isbn13)?.substituted ?? 0, ordered.get(isbn13) ?? 0);
-        const openOrig = openLineCopies(ordered.get(isbn13) ?? 0, sub, received.get(isbn13) ?? 0, closed.get(isbn13) ?? 0);
-        subsLeft = Math.max(0, subsLeft - Math.max(0, qty - openOrig));
         applied.push({ isbn13, quantity: qty });
       }
     } else if (data.mode === "supplier_cancelled") {
@@ -177,7 +166,7 @@ export function closeOrderShort(ctx: TenantContext, orderId: string, input: unkn
       }
     } else {
       for (const [isbn13] of ordered) {
-        const open = openOf(isbn13, true);
+        const open = openOf(isbn13);
         if (open > 0) applied.push({ isbn13, quantity: open });
       }
       if (!applied.length) {

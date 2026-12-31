@@ -516,6 +516,44 @@ describe("close short and reopen", () => {
     expect(codes).not.toContain("INVOICED_CLOSED");
   });
 
+  it("shows and closes the substitute still awaited on the line whose named replacement has not arrived", async () => {
+    const { ctx, order } = await sentOrder([{ isbn13: A, qty: 1, unit_price_cents: 2495, description: "One" }, { isbn13: B, qty: 1, unit_price_cents: 2495, description: "Two" }]);
+    for (const [ordinal, isbn13, named] of [[0, A, "9780000000033"], [1, B, "9780000000040"]] as const)
+      ctx.sql.run(
+        `INSERT INTO order_facts (order_id, transaction_id, ordinal, st01, isbn13, substituted, substitute_isbns)
+         VALUES (?, 'tx_855', ?, '855', ?, 1, ?)`,
+        order.id, ordinal, isbn13, named,
+      );
+    recomputeOrder(ctx, order.id);
+    receiveCount(ctx, { command_id: "cnt-rep", order_id: order.id, lines: [{ isbn13: "9780000000033", quantity: 1, title: "Replacement", price_cents: 2495, tax_class: "book" }] });
+
+    expect(getOrder(ctx, order.id).lines.map((line) => line.outstanding)).toEqual([0, 1]);
+    const { closure } = closeOrderShort(ctx, order.id, { command_id: "cl-named", reason: "out_of_print" });
+    expect(closure.lines).toEqual([{ isbn13: B, quantity: 1 }]);
+  });
+
+  it("counts one substitution once for a book on two lines, on the order, the receiving list and close short", async () => {
+    const { ctx, order } = await sentOrder([
+      { isbn13: A, qty: 1, unit_price_cents: 2495, description: "One" }, { isbn13: B, qty: 1, unit_price_cents: 2495, description: "Two" },
+    ]);
+    // New orders take one line per ISBN; stored ones may still have two.
+    ctx.sql.run("UPDATE order_lines SET isbn13 = ? WHERE order_id = ? AND line_no = 2", A, order.id);
+    ctx.sql.run(
+      `INSERT INTO order_facts (order_id, transaction_id, ordinal, st01, isbn13, shipping, substituted)
+       VALUES (?, 'tx_855', 0, '855', ?, 1, 1)`,
+      order.id, A,
+    );
+    recomputeOrder(ctx, order.id);
+    const outstanding = () => getOrder(ctx, order.id).lines.map((line) => line.outstanding);
+
+    expect(outstanding()).toEqual([1, 1]);
+    expect(listOpenOrders(ctx).items[0]!.outstanding).toBe(2);
+    receiveCount(ctx, { command_id: "cnt-rep", order_id: order.id, lines: [{ isbn13: "9780000000033", quantity: 1, title: "Replacement", price_cents: 2495, tax_class: "book" }] });
+    expect(outstanding()).toEqual([0, 1]);
+    expect(listOpenOrders(ctx).items[0]!.outstanding).toBe(1);
+    expect(closeOrderShort(ctx, order.id, { command_id: "cl-dup", reason: "out_of_print" }).closure.unit_count).toBe(1);
+  });
+
   it("caps the billed-for-closed exception count at the number of unreceived closed copies", async () => {
     const { ctx, partner, order } = await sentOrder([
       { isbn13: A, qty: 5, unit_price_cents: 2495, description: "Small Harbours" },

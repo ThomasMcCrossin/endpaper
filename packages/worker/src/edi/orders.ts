@@ -8,7 +8,7 @@ import { AppError, conflict, notFound } from "../errors.ts";
 import { listOrderClosures } from "./close-short.ts";
 import { getSendHold, mayHaveBeenSent, settleMayHaveBeenSent } from "./holds.ts";
 import { invalid, parseInput, storeIdentity } from "./partners.ts";
-import { closedCopies, closedReceivedCopies, lineProgress, openLineCopies, receivedCopies, substitutesToCome, supplierCancelledOpen } from "./reconcile.ts";
+import { closedCopies, closedReceivedCopies, lineProgress, openLineCopies, receivedCopies, shareAcrossLines, substitutesLeft, supplierCancelledOpen } from "./reconcile.ts";
 
 export interface OrderRow {
   id: string; partner_id: string; po_number: string; order_date: string; currency: "CAD" | "USD";
@@ -269,19 +269,17 @@ export function getOrder(ctx: TenantContext, id: string): OrderDetail {
      LEFT JOIN shipments s ON s.transaction_id = t.id WHERE o.order_id = ? ORDER BY o.transaction_id`,
     id,
   ).map(({ has_shipment, ...doc }) => ({ ...doc, ...(doc.st01 === "856" ? { has_shipment: has_shipment === 1 } : {}) }));
-  let subsLeft = substitutesToCome(rawLines, progress, received, closed);
+  const subsLeft = substitutesLeft(rawLines, progress, received, closed);
+  const outstanding = shareAcrossLines(rawLines, (isbn13, ordered) =>
+    openLineCopies(ordered, progress.get(isbn13)?.substituted ?? 0, received.get(isbn13) ?? 0, closed.get(isbn13) ?? 0) + (subsLeft.get(isbn13) ?? 0));
   return {
     ...summary(row, mayHaveBeenSent(ctx)),
     backorder: row.backorder, promo_code: row.promo_code, cancel_after: row.cancel_after,
     supplier_cancelled_open: cancelledOpen,
-    lines: rawLines.map(({ qty, ...line }) => {
+    lines: rawLines.map(({ qty, ...line }, at) => {
       const p = progress.get(line.isbn13) ?? { acknowledged: null, backordered: 0, cancelled: 0, substituted: 0, shipped: 0, invoiced: 0 };
       const rec = received.get(line.isbn13) ?? 0;
       const cl = closed.get(line.isbn13) ?? 0;
-      const sub = Math.min(p.substituted, qty);
-      const closedSubs = Math.min(sub, Math.max(0, cl - Math.max(0, qty - sub - rec)));
-      const openSub = Math.min(Math.max(0, sub - closedSubs), subsLeft);
-      subsLeft -= openSub;
       return {
         ...line,
         ordered: qty,
@@ -289,7 +287,7 @@ export function getOrder(ctx: TenantContext, id: string): OrderDetail {
         received: rec,
         closed: cl,
         closed_received: closedReceivedCopies(qty, p.substituted, rec, cl),
-        outstanding: openLineCopies(qty, p.substituted, rec, cl) + openSub,
+        outstanding: outstanding[at]!,
       };
     }),
     exceptions: JSON.parse(row.exceptions) as OrderException[],

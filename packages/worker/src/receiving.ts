@@ -10,7 +10,7 @@ import { nowIso, type TenantContext } from "./context.ts";
 import { cursorId, type PageRequest, pageLimit, readSetting, toPage } from "./db/store.ts";
 import { orderLines, type OrderRow, readOrderRow } from "./edi/orders.ts";
 import { getPartner, invalid, parseInput } from "./edi/partners.ts";
-import { closedCopies, closedReceivedCopies, lineProgress, openLineCopies, receivedCopies, recomputeOrder, substitutesToCome, supplierCancelledOpen } from "./edi/reconcile.ts";
+import { closedCopies, closedReceivedCopies, lineProgress, openLineCopies, receivedCopies, recomputeOrder, shareAcrossLines, substitutesToCome, supplierCancelledOpen } from "./edi/reconcile.ts";
 import { AppError, conflict, notFound } from "./errors.ts";
 
 const NOTHING_COUNTED = "Enter how many copies you counted for at least one book.";
@@ -208,13 +208,15 @@ function openOrder(ctx: TenantContext, row: NamedOrderRow): OpenOrder {
       expected: hasNotice ? at?.shipped ?? 0 : null, received: counted,
       closed: cl,
       closed_received: on ? closedReceivedCopies(on.qty, at?.substituted ?? 0, counted, cl) : 0,
-      outstanding: on ? openLineCopies(on.qty, at?.substituted ?? 0, counted, cl) : 0,
+      outstanding: 0,
       in_catalogue: found.length > 0, price_cents: item?.price_cents ?? (found.length ? null : listPrice(row, on)),
     };
   };
   const listed = new Set(ordered.map((line) => line.isbn13));
   const extras = new Set([...noticed.flatMap(({ isbn13 }) => isbn13 ?? []), ...received.keys()].filter((isbn13) => !listed.has(isbn13)));
-  const lines = [...ordered.map((line) => view(line.isbn13, line)), ...[...extras].map((isbn13) => view(isbn13))];
+  const open = shareAcrossLines(ordered, (isbn13, qty) =>
+    openLineCopies(qty, progress.get(isbn13)?.substituted ?? 0, received.get(isbn13) ?? 0, closed.get(isbn13) ?? 0));
+  const lines = [...ordered.map((line, at) => ({ ...view(line.isbn13, line), outstanding: open[at]! })), ...[...extras].map((isbn13) => view(isbn13))];
   const total = (of: (line: OpenOrderLine) => number): number => lines.reduce((sum, line) => sum + of(line), 0);
   const orderedByIsbn = new Map<string, number>();
   for (const line of ordered) orderedByIsbn.set(line.isbn13, (orderedByIsbn.get(line.isbn13) ?? 0) + line.qty);

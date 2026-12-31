@@ -36,6 +36,7 @@ interface FactRow {
   backordered?: number;
   cancelled?: number;
   substituted?: number;
+  substitute_isbns?: readonly string[];
   shipped?: number;
   invoiced?: number;
   net?: Exact810 | null;
@@ -169,6 +170,7 @@ function facts855(poa: Edi855, orders: Map<string, Order>): FactRow[] {
       substituted: line.qty_substituted,
       net: inCents(line.unit_cost_cents),
       list: inCents(line.list_cents),
+      substitute_isbns: line.substitute_isbns,
       currency: summary.currency_raw,
     });
   }
@@ -304,11 +306,11 @@ function linkOrders(ctx: TenantContext, transaction_id: string, orders: Iterable
 function writeFacts(ctx: TenantContext, input: DocumentInput, rows: readonly FactRow[]): void {
   rows.forEach((r, ordinal) => ctx.sql.run(
     `INSERT INTO order_facts (order_id, transaction_id, ordinal, st01, isbn13, shipping, backordered, cancelled, substituted, shipped, invoiced,
-       net_numerator, net_denominator, list_numerator, list_denominator, currency)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       net_numerator, net_denominator, list_numerator, list_denominator, currency, substitute_isbns)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     r.order_id, input.transaction_id, ordinal, input.staged.st01, r.isbn13, r.shipping ?? 0, r.backordered ?? 0, r.cancelled ?? 0,
     r.substituted ?? 0, r.shipped ?? 0, r.invoiced ?? 0, r.net?.numerator ?? null, r.net?.denominator ?? null,
-    r.list?.numerator ?? null, r.list?.denominator ?? null, r.currency,
+    r.list?.numerator ?? null, r.list?.denominator ?? null, r.currency, r.substitute_isbns?.join(" ") || null,
   ));
 }
 

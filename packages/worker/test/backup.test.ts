@@ -176,7 +176,7 @@ describe("restore", () => {
     ];
     const lines = batches(textOf((await exportBackup(ctx)).chunks)).filter(([name]) => !newer.includes(name)).map(([name, columns, rows]) => {
       const keep = columns.map((column) =>
-        !/^(actor_id|actor_name|flag|voided_.*|held|ready_at|stock_short_at|min_order_cents)$/.test(column)
+        !/^(actor_id|actor_name|flag|voided_.*|held|ready_at|stock_short_at|min_order_cents|substitute_isbns)$/.test(column)
         && !(name === "catalogue_items" && column === "created_at"));
       return JSON.stringify([name, columns.filter((_, i) => keep[i]), rows.map((row) => row.filter((_, i) => keep[i]))]);
     });

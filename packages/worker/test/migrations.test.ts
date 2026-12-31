@@ -161,6 +161,15 @@ describe("upgrade to closing short", () => {
   });
 });
 
+describe("upgrade to named replacements", () => {
+  it("keeps acknowledgements filed before it, with no replacement named", () => {
+    const sql = databaseAt(13);
+    sql.run("INSERT INTO order_facts (order_id, transaction_id, ordinal, st01, isbn13, substituted) VALUES ('o1', 't1', 0, '855', '9780000000019', 1)");
+    migrate(sql);
+    expect(sql.all("SELECT substituted, substitute_isbns FROM order_facts WHERE order_id = 'o1'")).toEqual([{ substituted: 1, substitute_isbns: null }]);
+  });
+});
+
 describe("tenant storage", () => {
   it("hands out each control number once and never goes back", () => {
     const { sql } = testTenant();
