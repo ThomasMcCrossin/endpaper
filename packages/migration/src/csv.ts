@@ -18,8 +18,8 @@ export const DEFAULT_CSV_LIMITS: CsvLimits = {
 };
 
 export interface CsvOptions {
-  delimiter?: Delimiter;
-  limits?: Partial<CsvLimits>;
+  delimiter?: Delimiter | undefined;
+  limits?: Partial<CsvLimits> | undefined;
 }
 
 export interface CsvRow {

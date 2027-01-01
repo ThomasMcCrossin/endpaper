@@ -9,7 +9,7 @@ export interface ExplainedSegment {
 }
 export interface ExplainContext {
   /** ST01 of the document the segment is in. */
-  transaction?: string;
+  transaction?: string | undefined;
 }
 
 const MAX_QUOTED = 60;

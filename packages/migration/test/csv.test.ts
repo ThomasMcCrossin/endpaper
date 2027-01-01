@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { readCsv, writeCsv } from "../src/index.ts";
 
-const utf8 = (text: string) => new TextEncoder().encode(text);
 const codes = (data: Uint8Array | string, limits = {}) => readCsv(data, { limits }).findings.map((f) => f.code);
 
 describe("reading CSV", () => {
