@@ -17,6 +17,10 @@ export interface OfflinePin {
 }
 
 export interface TillState {
+  /** Stable id of this till device. */
+  readonly till_id?: string;
+  /** Change number of this till, bumped on every change that affects it. */
+  readonly seq?: number;
   /** What the owner called this till. */
   readonly till: string;
   /** Off: the till sells with nobody signed in. */

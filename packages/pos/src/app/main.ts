@@ -5,7 +5,7 @@ import { receiptHtml, receiptModel } from "../receipt.ts";
 import * as sale from "../sale.ts";
 import { createScanCollector, parseScan, type UnreadableReason } from "../scan.ts";
 import { clockProblem } from "../clock.ts";
-import { OFFLINE_REAUTH_MESSAGE } from "../pin-pad.ts";
+import { OFFLINE_REAUTH_MESSAGE, parseTillHeaders } from "../pin-pad.ts";
 import { statusLine } from "../status.ts";
 import { openStore, requestPersistence, type OpenCart, type PosStore, type StoredSale } from "../store.ts";
 import { createSync, httpTransport } from "../sync.ts";
@@ -146,14 +146,14 @@ export async function start(options: AppOptions = {}): Promise<void> {
       if (panel.kind === "find") scanInput.focus({ preventScroll: true });
       else byId("panel").querySelector<HTMLElement>("h2")?.focus();
     },
-    onBroadcast: (message) => {
-      channel?.postMessage(message);
-    },
   });
 
   const sync = createSync({
     store,
-    transport: httpTransport({ onUnauthorized: () => void pins.confirmUnauthorized() }),
+    transport: httpTransport({
+      onUnauthorized: () => void pins.confirmUnauthorized(),
+      onTillHeaders: (headers) => pins.observeHeaders(headers),
+    }),
     locks: navigator.locks as never,
     onChange: () => void renderStatus(),
   });
@@ -759,10 +759,10 @@ export async function start(options: AppOptions = {}): Promise<void> {
     isTrustedTill: () => pins.isTrustedTill(),
     isOfflinePin: () => pins.isOfflinePin(),
     onUnauthorized: () => void pins.confirmUnauthorized(),
-    onLocked: (msg) => pins.onServerLocked(msg),
+    onLocked: (msg, info) => pins.onServerLocked(msg, info),
+    onTillHeaders: (headers) => pins.observeHeaders(headers),
     onNeedsReauth: () => pins.onNeedsReauth(),
     isLocked: () => pins.locked,
-    markTurn: () => pins.markTurn(),
     requestApproval: (submit) => pins.requestApproval(submit),
     onSaved: () => {
       channel?.postMessage("changed");
@@ -848,6 +848,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
     triedAt = Date.now();
     try {
       const response = await fetch("/api/pos/catalogue", { cache: "no-store" });
+      pins.observeHeaders(parseTillHeaders(response.headers));
       if (response.status === 401) {
         await pins.confirmUnauthorized();
         signedOut = catalogueRefused = true;
@@ -1031,7 +1032,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   }, 15_000);
   if (channel) {
     channel.onmessage = async (event: MessageEvent) => {
-      if (pins.handleBroadcast(event.data)) return;
+      if (event.data !== "changed") return;
       open = await store.loadCart();
       profile = await store.profile();
       catalogueAt = await store.catalogueAt();

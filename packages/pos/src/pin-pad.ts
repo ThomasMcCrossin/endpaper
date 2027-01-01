@@ -4,8 +4,7 @@ import type { OfflinePin, TillPerson, TillState } from "./till-state.ts";
 export const TILL_STATE_KEY = "till_state";
 export const OFFLINE_TRIES_KEY = "pin_tries";
 export const LAST_ACTIVITY_KEY = "last_activity_at";
-export const LOCK_UNSENT_KEY = "lock_unsent";
-export const LOCK_EPOCH_KEY = "lock_epoch";
+export const LOCKED_HERE_KEY = "locked_here";
 
 const IN_A_ROW = 5;
 const FIRST_WAIT_MS = 30_000;
@@ -35,10 +34,29 @@ export interface TillApiError {
   waitSeconds?: number;
 }
 
-/** A snapshot of the till's shared lock counter taken when a request starts. */
-export interface TurnMark {
-  /** True only while no lock, unlock, person change, settings change or till removal has happened since. */
-  isCurrent(): Promise<boolean>;
+/** A till state reply carrying the server's till id and change number. */
+export interface NumberedTillState extends TillState {
+  readonly till_id: string;
+  readonly seq: number;
+}
+
+/** Trusted-till headers attached to every `/api/*` response. */
+export interface TillHeaders {
+  readonly till_id: string | null;
+  readonly seq: number | null;
+}
+
+export function parseTillHeaders(headers: { get(name: string): string | null } | undefined | null): TillHeaders {
+  if (!headers || typeof headers.get !== "function") return { till_id: null, seq: null };
+  const rawId = headers.get("x-till-id");
+  const till_id = rawId !== null && rawId.trim() !== "" ? rawId.trim() : null;
+  const rawSeq = headers.get("x-till-seq");
+  let seq: number | null = null;
+  if (rawSeq !== null && /^\d+$/.test(rawSeq.trim())) {
+    const parsed = Number(rawSeq.trim());
+    if (Number.isSafeInteger(parsed) && parsed >= 0) seq = parsed;
+  }
+  return { till_id, seq };
 }
 
 export const EMPTY_OFFLINE_TRIES: OfflinePinTries = { fails: 0, wait_until: null, recent: [] };
@@ -52,11 +70,16 @@ export const OFFLINE_APPROVAL_MESSAGE =
 export const SALE_OPEN_PIN_MESSAGE =
   "A sale is open. The next PIN carries it on.";
 
-/** Validates a JSON reply from `/api/till/state` or `/api/till/unlock`. */
-export function parseTillState(raw: unknown): TillState | null {
+/** Validates a JSON reply from `/api/till/state`, `/api/till/unlock`, or `/api/till/lock`. */
+export function parseTillState(raw: unknown): NumberedTillState | null {
   if (typeof raw !== "object" || raw === null) return null;
   const value = raw as Record<string, unknown>;
   if (
+    typeof value.till_id !== "string" ||
+    value.till_id.trim() === "" ||
+    typeof value.seq !== "number" ||
+    !Number.isSafeInteger(value.seq) ||
+    value.seq < 0 ||
     typeof value.till !== "string" ||
     typeof value.pins !== "boolean" ||
     (value.pin_length !== 4 && value.pin_length !== 6) ||
@@ -95,6 +118,8 @@ export function parseTillState(raw: unknown): TillState | null {
     });
   }
   return {
+    till_id: value.till_id,
+    seq: value.seq,
     till: value.till,
     pins: value.pins,
     pin_length: value.pin_length,

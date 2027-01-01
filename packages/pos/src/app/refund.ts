@@ -1,5 +1,5 @@
 import type { MoneyLocale } from "@endpaper/domain";
-import type { TurnMark } from "../pin-pad.ts";
+import type { TillHeaders } from "../pin-pad.ts";
 import { cashToGive, createRefundDesk, type RefundPlan } from "../refund-desk.ts";
 import { MAX_REFUND_REASON, refundReceiptHtml, refundReceiptModel, type RefundDocument } from "../refund.ts";
 import { parseCents, type SaleDocument, type SaleTender } from "../sale.ts";
@@ -24,10 +24,10 @@ export interface RefundScreenOptions {
   isTrustedTill?: () => boolean;
   isOfflinePin?: () => boolean;
   onUnauthorized?: () => void;
-  onLocked?: (message: string) => void;
+  onLocked?: (message: string, info?: { headers: TillHeaders; requestStaffId: string | null }) => void;
+  onTillHeaders?: (headers: TillHeaders) => void;
   onNeedsReauth?: () => void;
   isLocked?: () => boolean;
-  markTurn?: () => TurnMark;
   requestApproval?: (submit: (pin: string) => Promise<ApprovalSubmitResult>) => Promise<boolean>;
 }
 
@@ -46,17 +46,20 @@ export function createRefundScreen(options: RefundScreenOptions) {
     ...(options.isOfflinePin ? { isOfflinePin: options.isOfflinePin } : {}),
     ...(options.onUnauthorized ? { onUnauthorized: options.onUnauthorized } : {}),
     ...(options.onLocked ? { onLocked: options.onLocked } : {}),
+    ...(options.onTillHeaders ? { onTillHeaders: options.onTillHeaders } : {}),
     ...(options.onNeedsReauth ? { onNeedsReauth: options.onNeedsReauth } : {}),
-    ...(options.markTurn ? { markTurn: options.markTurn } : {}),
   });
+
+  const sameTurn = (startedStaff: string | null | undefined) =>
+    !options.isLocked?.() && options.staffId?.() === startedStaff;
 
   async function recordWithApproval(): Promise<void> {
     if (desk.needsApproval && options.requestApproval) {
       await options.requestApproval(async (pin) => {
-        const submitMark = options.markTurn?.();
+        const startedStaff = options.staffId?.();
         const said = await desk.record(pin);
         options.onSaved();
-        const current = !submitMark || (await submitMark.isCurrent());
+        const current = sameTurn(startedStaff);
         if (current) draw();
         // A late refund answer is already saved in the desk and cleared from storage; do not touch the pad or screen.
         if (!current) return { ok: false, close: true };
@@ -70,9 +73,9 @@ export function createRefundScreen(options: RefundScreenOptions) {
       });
       return;
     }
-    const mark = options.markTurn?.();
+    const startedStaff = options.staffId?.();
     await run(desk.record());
-    if (desk.approvalNeededNow && options.requestApproval && (!mark || (await mark.isCurrent()))) {
+    if (desk.approvalNeededNow && options.requestApproval && sameTurn(startedStaff)) {
       await recordWithApproval();
     }
   }
@@ -92,12 +95,12 @@ export function createRefundScreen(options: RefundScreenOptions) {
 
   /** Runs a step, then shows where it led and anything the cashier should know. */
   async function run(work: Promise<string | null>, done?: () => void): Promise<void> {
-    const mark = options.markTurn?.();
+    const startedStaff = options.staffId?.();
     const box = byId("panel");
     box.setAttribute("aria-busy", "true");
     const said = await work;
     box.removeAttribute("aria-busy");
-    const current = !mark || (await mark.isCurrent());
+    const current = sameTurn(startedStaff);
     if (current) alertUser(said ?? "");
     options.onSaved();
     if (current && said === null) done?.();

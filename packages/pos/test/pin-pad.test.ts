@@ -9,6 +9,7 @@ import {
   matchOfflinePin,
   nextOfflineTries,
   parseTillError,
+  parseTillHeaders,
   parseTillState,
   remainingWaitSeconds,
   sameHex,
@@ -32,6 +33,8 @@ const makeTillState = async (overrides: Partial<TillState> = {}): Promise<TillSt
   const hashA = await derivePinHash("246810", "salt-alpha", iterations);
   const hashB = await derivePinHash("135790", "salt-bravo", iterations);
   return {
+    till_id: "t_1",
+    seq: 1,
     till: "Front counter",
     pins: true,
     pin_length: 6,
@@ -51,9 +54,28 @@ describe("till state and error parsing", () => {
     const valid = await makeTillState();
     expect(parseTillState(valid)).toEqual(valid);
     expect(parseTillState(null)).toBeNull();
+    expect(parseTillState({ ...valid, till_id: undefined })).toBeNull();
+    expect(parseTillState({ ...valid, till_id: "" })).toBeNull();
+    expect(parseTillState({ ...valid, seq: undefined })).toBeNull();
+    expect(parseTillState({ ...valid, seq: -1 })).toBeNull();
+    expect(parseTillState({ ...valid, seq: 1.5 })).toBeNull();
     expect(parseTillState({ till: "Counter", pins: true, pin_length: 5 })).toBeNull();
     expect(parseTillState({ ...valid, lock_minutes: 0 })).toBeNull();
     expect(parseTillState({ ...valid, signed_in: { id: "s_1" } })).toBeNull();
+  });
+
+  it("parses x-till-id and x-till-seq response headers", () => {
+    expect(parseTillHeaders(new Headers({ "x-till-id": "t_1", "x-till-seq": "42" }))).toEqual({
+      till_id: "t_1",
+      seq: 42,
+    });
+    expect(parseTillHeaders(new Headers({ "X-Till-Id": " t_2 ", "X-Till-Seq": "0" }))).toEqual({
+      till_id: "t_2",
+      seq: 0,
+    });
+    expect(parseTillHeaders(new Headers({ "x-till-seq": "-1" }))).toEqual({ till_id: null, seq: null });
+    expect(parseTillHeaders(new Headers({ "x-till-seq": "abc" }))).toEqual({ till_id: null, seq: null });
+    expect(parseTillHeaders(new Headers())).toEqual({ till_id: null, seq: null });
   });
 
   it("parses both /api/till/* and /api/pos/* error shapes including pin_wait seconds", () => {
@@ -275,22 +297,31 @@ describe("outbox staff_id, headers, and zero-PIN storage guarantees", () => {
     expect(seenHeaders[0]?.["X-Till-Staff"]).toBe("s_42");
   });
 
-  it("persists till state, offline tries, and last activity, and deletes them on clearTillState", async () => {
+  it("persists till state, locked_here, offline tries, and last activity, and deletes them on clearTillState", async () => {
     const idb = new IDBFactory();
     const store = await openStore({ factory: idb });
     const state = await makeTillState();
     const tries: OfflinePinTries = { fails: 3, wait_until: null, recent: ["2027-01-01T12:00:00Z"] };
 
+    expect(await store.loadLockedHere()).toBe(false);
     await store.saveTillState(state);
+    await store.setLockedHere(true);
     await store.saveOfflinePinTries(tries);
     await store.saveLastActivity(1_700_000_000_000);
 
     expect(await store.loadTillState()).toEqual(state);
+    expect(await store.loadLockedHere()).toBe(true);
     expect(await store.loadOfflinePinTries()).toEqual(tries);
     expect(await store.loadLastActivity()).toBe(1_700_000_000_000);
 
+    await store.saveTillStateAndLocked({ ...state, seq: 2 }, false);
+    expect(await store.loadLockedHere()).toBe(false);
+    expect((await store.loadTillState())?.seq).toBe(2);
+
+    await store.setLockedHere(true);
     await store.clearTillState();
     expect(await store.loadTillState()).toBeUndefined();
+    expect(await store.loadLockedHere()).toBe(false);
     expect(await store.loadOfflinePinTries()).toBeUndefined();
     expect(await store.loadLastActivity()).toBeUndefined();
   });

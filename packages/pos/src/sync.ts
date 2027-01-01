@@ -1,3 +1,4 @@
+import { parseTillHeaders, type TillHeaders } from "./pin-pad.ts";
 import type { OutboxEntry, PosStore } from "./store.ts";
 
 export type SendOutcome =
@@ -33,6 +34,8 @@ export interface HttpTransportOptions {
   now?: () => number;
   /** Called on 401 so a trusted till confirms with `/api/till/state` before clearing saved state. */
   onUnauthorized?: () => void;
+  /** Called with `x-till-id` and `x-till-seq` on every response. */
+  onTillHeaders?: (headers: TillHeaders) => void;
 }
 
 export function httpTransport(options: HttpTransportOptions = {}): SaleTransport {
@@ -61,6 +64,7 @@ export function httpTransport(options: HttpTransportOptions = {}): SaleTransport
         return { kind: "retry", message: "The server could not be reached.", server_wide: true };
       }
       const { status } = response;
+      options.onTillHeaders?.(parseTillHeaders(response.headers));
       // An expired session is often a redirect to a sign-in page, which browsers report as status 0.
       if (response.type === "opaqueredirect" || (status >= 300 && status < 400)) return { kind: "sign_in" };
       const said = typeof reply.message === "string" ? reply.message : `The server answered ${status}.`;

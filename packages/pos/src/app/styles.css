@@ -300,7 +300,8 @@ main {
 #staff-name { font-weight: 650; }
 
 /* Shared number pad for unlocking, changing a PIN, and approver PINs. */
-.pin-screen {
+.pin-screen,
+.window-lock {
   display: grid;
   place-items: safe center;
   min-block-size: 100dvh;
@@ -308,6 +309,12 @@ main {
   padding-block-start: max(0.75rem, env(safe-area-inset-top, 0px));
   padding-block-end: max(0.75rem, env(safe-area-inset-bottom, 0px));
   background: var(--bg);
+}
+
+.window-lock {
+  font-size: 1.25rem;
+  font-weight: 650;
+  text-align: center;
 }
 
 .pin-card {
@@ -384,7 +391,7 @@ main {
   @page { size: 80mm auto; margin: 0; }
   :root { color-scheme: light; }
   body { background: none; color: black; }
-  #app, #pin-screen { display: none; }
+  #app, #pin-screen, #window-lock { display: none; }
   #print { display: block; }
   .receipt { inline-size: 72mm; max-inline-size: none; padding-block: 3mm; font: 11px/1.35 ui-monospace, monospace; }
   .receipt .r-total { font-size: 15px; font-weight: 700; }
