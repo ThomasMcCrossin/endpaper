@@ -294,30 +294,47 @@ export async function planImport({ files, existing: given = emptySnapshot(), opt
   };
   const adoptAll = <T extends ItemRef>(entity: ImportKind, rows: readonly ParsedRow<T>[]) => rows.flatMap((row) => adopt(entity, row) ?? []);
 
-  if (parsed.catalogue) {
-    const adopted = adoptAll("catalogue", parsed.catalogue.rows);
+  const blockedCatalogueKeys = new Set<string>();
+  const separateConflictingIsbns = <T extends ItemRef>(entity: ImportKind, adopted: readonly ParsedRow<T>[]): ParsedRow<T>[] => {
     // A row matched by its SKU alone drops its labelled ISBN, so different ISBNs on one stored SKU would fold into one item.
-    const isbnsByKey = new Map<string, Map<string, ParsedRow<CatalogueRecord>[]>>();
+    const isbnsByKey = new Map<string, Set<string>>();
     for (const row of adopted) {
       if (row.record.isbn13 !== null || !row.isbn_cell) continue;
       const read = parseIdentifier(row.isbn_cell);
       if (!read.ok || read.value.isbn13 === null) continue;
       const key = catalogueKey(row.record);
-      const byIsbn = isbnsByKey.get(key) ?? new Map();
-      isbnsByKey.set(key, byIsbn);
-      byIsbn.set(read.value.isbn13, [...(byIsbn.get(read.value.isbn13) ?? []), row]);
+      const set = isbnsByKey.get(key) ?? new Set<string>();
+      isbnsByKey.set(key, set);
+      set.add(read.value.isbn13);
     }
-    const kept: ParsedRow<CatalogueRecord>[] = [];
+    const conflicted = new Set([...isbnsByKey].filter(([, set]) => set.size > 1).map(([key]) => key));
+    if (conflicted.size === 0) return [...adopted];
+    const kept: ParsedRow<T>[] = [];
+    const blockedByKey = new Map<string, ParsedRow<T>[]>();
     for (const row of adopted) {
-      const byIsbn = isbnsByKey.get(catalogueKey(row.record));
-      if (byIsbn && byIsbn.size > 1) continue;
-      kept.push(row);
+      const key = catalogueKey(row.record);
+      if (!conflicted.has(key)) { kept.push(row); continue; }
+      blockedByKey.set(key, [...(blockedByKey.get(key) ?? []), row]);
     }
-    for (const [key, byIsbn] of isbnsByKey) {
-      if (byIsbn.size <= 1) continue;
-      const group = [...byIsbn.values()].flat();
-      block("catalogue", key, group, "identifier_conflict", "These rows give the same stored SKU different ISBNs.", "Keep one row, or correct the ISBNs.");
+    const blockedLines = new Set<number>();
+    for (const [key, group] of blockedByKey) {
+      for (const row of group) blockedLines.add(row.line);
+      if (entity === "catalogue") blockedCatalogueKeys.add(key);
+      block(entity, key, group, "identifier_conflict", "These rows give the same stored SKU different ISBNs.", "Keep one row, or correct the ISBNs.");
     }
+    // Remove misleading sku-match warnings emitted for rows that are now blocked as conflicts.
+    for (let i = findings.length - 1; i >= 0; i--) {
+      const f = findings[i]!;
+      if (f.file === entity && f.code === "isbn_not_added" && f.line !== undefined && blockedLines.has(f.line)) {
+        findings.splice(i, 1);
+      }
+    }
+    return kept;
+  };
+
+  if (parsed.catalogue) {
+    const adopted = adoptAll("catalogue", parsed.catalogue.rows);
+    const kept = separateConflictingIsbns("catalogue", adopted);
     const rows = dedupe<CatalogueRecord>("catalogue", kept, catalogueKey);
     const skuUses = new Map<string, Set<string>>();
     for (const { record } of rows) {
@@ -427,18 +444,18 @@ export async function planImport({ files, existing: given = emptySnapshot(), opt
 
   if (parsed.inventory) {
     const resolved: ParsedRow<InventoryEntry>[] = [];
-    for (const row of adoptAll("inventory", parsed.inventory.rows)) {
+    for (const row of separateConflictingIsbns("inventory", adoptAll("inventory", parsed.inventory.rows))) {
       const record: InventoryRecord = row.record;
       const item = resolveItem(record);
-      if (item === null || item === false) {
+      if (item === null || item === false || blockedCatalogueKeys.has(item)) {
         block(
           "inventory",
           catalogueKey(record),
           [row],
-          item === null ? "unknown_title" : "identifier_conflict",
-          item === null
-            ? "No title with this identifier is in the catalogue file or the existing data, or its catalogue row has errors."
-            : "This ISBN and SKU are tied to different items.",
+          item === false ? "identifier_conflict" : "unknown_title",
+          item === false
+            ? "This ISBN and SKU are tied to different items."
+            : "No title with this identifier is in the catalogue file or the existing data, or its catalogue row has errors.",
           "Fix the catalogue first.",
         );
         continue;
