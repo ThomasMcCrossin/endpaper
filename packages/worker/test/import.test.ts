@@ -170,4 +170,31 @@ describe("import size limits", () => {
     const half = rows(MAX_IMPORT_ROWS / 2 + 1);
     await expect(previewImport(testTenant(), form({ catalogue: half, inventory: half }))).rejects.toMatchObject(tooLarge);
   }, 60_000);
+
+  it("uses indexed lookups for inventory, customers, and store credit instead of scanning unrelated rows", async () => {
+    const ctx = testTenant();
+    // Seed an existing customer, store credit, and unrelated item inventory.
+    ctx.sql.run(
+      "INSERT INTO catalogue_items (id, key, isbn13, sku, title, price_cents, tax_class, on_hand, held) VALUES (1, '9780000000019', '9780000000019', 'SKU-1', 'Existing', 1500, 'book', 4, 0)",
+    );
+    ctx.sql.run("INSERT INTO inventory (item, location, on_hand, unit_cost_cents) VALUES ('9780000000019', 'floor', 4, 900)");
+    ctx.sql.run("INSERT INTO customers (source_id, name, email) VALUES ('cust-1', 'Claire Roy', 'claire@example.test')");
+    ctx.sql.run(
+      "INSERT INTO stored_value_accounts (id, account_number, kind, status, customer_id, balance_cents, created_at, updated_at) VALUES ('sv-1', 'SC-1', 'store_credit', 'active', 'cust-1', 2500, '2026-12-01T00:00:00.000Z', '2026-12-01T00:00:00.000Z')",
+    );
+
+    const queries: string[] = [];
+    const origAll = ctx.sql.all.bind(ctx.sql);
+    ctx.sql.all = ((query: string, ...bindings: unknown[]) => {
+      queries.push(query);
+      return origAll(query, ...(bindings as never[]));
+    }) as typeof ctx.sql.all;
+
+    // Catalogue-only import touching a single new SKU.
+    const report = await previewImport(ctx, form({ catalogue: "sku,title,price\nNEW-1,Brand New,19.95\n" }));
+    expect(report.counts.catalogue.create).toBe(1);
+    expect(queries.some((q) => q.includes("FROM inventory"))).toBe(false);
+    expect(queries.some((q) => q.includes("FROM customers"))).toBe(false);
+    expect(queries.some((q) => q.includes("FROM stored_value_accounts"))).toBe(false);
+  });
 });

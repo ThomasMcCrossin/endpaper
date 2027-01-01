@@ -443,6 +443,40 @@ function unsentDrafts(ctx: TenantContext, isbn13: string): { po_number: string; 
   );
 }
 
+/** All unsent draft/frozen order quantities by ISBN, loaded once via `orders_status` in bounded pages. */
+function allUnsentDrafts(ctx: TenantContext): Map<string, { po_number: string; qty: number }[]> {
+  const byIsbn = new Map<string, { po_number: string; qty: number }[]>();
+  const collected: { id: string; po_number: string }[] = [];
+  for (const status of ["draft", "frozen"] as const) {
+    for (let cursor = cursorId({}); ;) {
+      const page = ctx.sql.all<{ id: string; po_number: string }>(
+        `SELECT id, po_number FROM orders INDEXED BY orders_status
+         WHERE status = ? AND id < ? ORDER BY id DESC LIMIT 500`,
+        status, cursor,
+      );
+      collected.push(...page);
+      if (page.length < 500) break;
+      cursor = page[page.length - 1]!.id;
+    }
+  }
+  collected.sort((a, b) => (a.id > b.id ? -1 : a.id < b.id ? 1 : 0));
+  for (const ord of collected) {
+    const sums = new Map<string, number>();
+    for (const line of ctx.sql.all<{ isbn13: string; qty: number }>(
+      "SELECT isbn13, qty FROM order_lines WHERE order_id = ?",
+      ord.id,
+    )) {
+      sums.set(line.isbn13, (sums.get(line.isbn13) ?? 0) + line.qty);
+    }
+    for (const [isbn13, qty] of sums) {
+      const list = byIsbn.get(isbn13) ?? [];
+      list.push({ po_number: ord.po_number, qty });
+      byIsbn.set(isbn13, list);
+    }
+  }
+  return byIsbn;
+}
+
 const draftFlag = (drafts: readonly { po_number: string; qty: number }[]): ReorderFlag => ({
   kind: "in_draft_order",
   message: `Already on unsent order ${drafts.map((d) => `${d.po_number} (${d.qty})`).join(", ")}`,
@@ -466,7 +500,11 @@ function orderedSince(ctx: TenantContext, run: RunRow, isbn13: string): boolean 
   ) !== null;
 }
 
-function orderHistoryForIsbn(ctx: TenantContext, isbn13: string): OrderHistoryInfo {
+function orderHistoryForIsbn(
+  ctx: TenantContext,
+  isbn13: string,
+  preloadedUnsent?: readonly { po_number: string; qty: number }[],
+): OrderHistoryInfo {
   const rows = ctx.sql.all<{
     order_id: string;
     partner_id: string;
@@ -488,7 +526,7 @@ function orderHistoryForIsbn(ctx: TenantContext, isbn13: string): OrderHistoryIn
     isbn13,
   );
 
-  const unsent_drafts = unsentDrafts(ctx, isbn13);
+  const unsent_drafts = preloadedUnsent ? [...preloadedUnsent] : unsentDrafts(ctx, isbn13);
 
   let last_live_partner_id: string | null = null;
   const net_cost_for_partner = new Map<string, number>();
@@ -566,7 +604,7 @@ function itemCreatedAt(ctx: TenantContext, key: string): string | null {
 }
 
 /** Cached open-order progress for computing `on_order` across hundreds of ISBNs without duplicate reads. */
-function makeOnOrderReader(ctx: TenantContext): (isbn13: string) => number {
+function makeOnOrderReader(ctx: TenantContext, preloadAll = false): (isbn13: string) => number {
   const cache = new Map<string, { progress: Map<string, LineProgress>; received: Map<string, number>; closed: Map<string, number> }>();
   const getOrderState = (orderId: string) => {
     let state = cache.get(orderId);
@@ -576,16 +614,48 @@ function makeOnOrderReader(ctx: TenantContext): (isbn13: string) => number {
     }
     return state;
   };
+  let preloaded: Map<string, { id: string; ordered: number }[]> | null = null;
+  if (preloadAll) {
+    preloaded = new Map();
+    const livePartners = new Set(listPartners(ctx).filter((p) => p.environment !== "sandbox").map((p) => p.id));
+    for (let cursor = cursorId({}); ;) {
+      const page = ctx.sql.all<{ id: string; partner_id: string }>(
+        `SELECT id, partner_id FROM orders INDEXED BY orders_receivable
+         WHERE counted = 0 AND status IN ('sent', 'acknowledged', 'shipping', 'invoiced') AND id < ?
+         ORDER BY id DESC LIMIT 500`,
+        cursor,
+      );
+      for (const ord of page) {
+        if (!livePartners.has(ord.partner_id)) continue;
+        const sums = new Map<string, number>();
+        for (const line of ctx.sql.all<{ isbn13: string; qty: number }>(
+          "SELECT isbn13, qty FROM order_lines WHERE order_id = ?",
+          ord.id,
+        )) {
+          sums.set(line.isbn13, (sums.get(line.isbn13) ?? 0) + line.qty);
+        }
+        for (const [isbn13, ordered] of sums) {
+          const list = preloaded.get(isbn13) ?? [];
+          list.push({ id: ord.id, ordered });
+          preloaded.set(isbn13, list);
+        }
+      }
+      if (page.length < 500) break;
+      cursor = page[page.length - 1]!.id;
+    }
+  }
   return (isbn13: string): number => {
-    const rows = ctx.sql.all<{ id: string; ordered: number }>(
-      `SELECT o.id, sum(l.qty) AS ordered
-       FROM order_lines l INDEXED BY order_lines_isbn
-       JOIN orders o ON o.id = l.order_id
-       JOIN partners p ON p.id = o.partner_id
-       WHERE l.isbn13 = ? AND o.counted = 0 AND o.status IN ('sent', 'acknowledged', 'shipping', 'invoiced') AND p.environment <> 'sandbox'
-       GROUP BY o.id`,
-      isbn13,
-    );
+    const rows = preloaded !== null
+      ? (preloaded.get(isbn13) ?? [])
+      : ctx.sql.all<{ id: string; ordered: number }>(
+          `SELECT o.id, sum(l.qty) AS ordered
+           FROM order_lines l INDEXED BY order_lines_isbn
+           JOIN orders o ON o.id = l.order_id
+           JOIN partners p ON p.id = o.partner_id
+           WHERE l.isbn13 = ? AND o.counted = 0 AND o.status IN ('sent', 'acknowledged', 'shipping', 'invoiced') AND p.environment <> 'sandbox'
+           GROUP BY o.id`,
+          isbn13,
+        );
     let total = 0;
     for (const row of rows) {
       const { progress, received, closed } = getOrderState(row.id);
@@ -645,11 +715,47 @@ function computeRunData(
     return entry;
   };
 
+  const itemsByKey = new Map<string, CatalogueItem>();
+  const createdByKey = new Map<string, string | null>();
+  const loadItemWithCreated = (key: string): CatalogueItem | null => {
+    if (itemsByKey.has(key)) return itemsByKey.get(key)!;
+    const row = ctx.sql.get<
+      Omit<CatalogueItem, "contributors" | "free"> & { contributors: string | null; created_at: string | null }
+    >(
+      `SELECT id, key, isbn13, sku, title, contributors, publisher, format, product_type, price_cents, tax_class, publication_date, on_hand, held, created_at
+       FROM catalogue_items WHERE key = ?`,
+      key,
+    );
+    if (!row) return null;
+    const { created_at, contributors, ...rest } = row;
+    const item: CatalogueItem = {
+      ...rest,
+      contributors: contributors === null ? null : JSON.parse(contributors) as string[],
+      free: rest.on_hand === null ? null : Math.max(0, rest.on_hand - rest.held),
+    };
+    itemsByKey.set(key, item);
+    createdByKey.set(key, created_at);
+    return item;
+  };
+  const lineIsbnCache = new Map<string, string | null>();
+  const resolveCached = (line: { sku: string | null; isbn: string | null; barcode: string | null }): string | null => {
+    const cacheKey = `${line.sku ?? ""}\0${line.isbn ?? ""}\0${line.barcode ?? ""}`;
+    if (lineIsbnCache.has(cacheKey)) return lineIsbnCache.get(cacheKey)!;
+    let resolved: string | null = null;
+    if (line.isbn !== null && (line.sku === null || !/^ITEM\.\d+$/i.test(line.sku))) {
+      const cached = itemsByKey.get(line.isbn) ?? loadItemWithCreated(line.isbn);
+      if (cached) resolved = normalizeIsbn(cached.key);
+    }
+    if (resolved === null) resolved = resolveLineIsbn(ctx, line);
+    lineIsbnCache.set(cacheKey, resolved);
+    return resolved;
+  };
+
   for (const row of salesRows) {
     const sale = JSON.parse(row.body) as SaleDocument;
     for (const line of sale.lines) {
       if (line.stored_value) continue;
-      const isbn13 = resolveLineIsbn(ctx, line);
+      const isbn13 = resolveCached(line);
       if (!isbn13) {
         nonIsbnKeys.add(line.sku ?? line.barcode ?? line.title);
         continue;
@@ -673,7 +779,7 @@ function computeRunData(
     if (saleDate !== null && (saleDate < windowStartDate || saleDate > today)) continue;
     for (const line of refund.lines) {
       if (line.stored_value) continue;
-      const isbn13 = resolveLineIsbn(ctx, line);
+      const isbn13 = resolveCached(line);
       if (!isbn13) continue;
       const entry = aggFor(isbn13);
       entry.returned += line.quantity;
@@ -720,15 +826,19 @@ function computeRunData(
   const candidateIsbns = onlyIsbn ? [onlyIsbn] : [...byIsbn.keys()].sort();
   if (onlyIsbn) aggFor(onlyIsbn);
   const partners = new Map(listPartners(ctx).map((p) => [p.id, p]));
-  const readOnOrder = makeOnOrderReader(ctx);
+  const readOnOrder = makeOnOrderReader(ctx, !onlyIsbn);
+  // One title is cheaper to look up by itself than to pick out of every unsent order.
+  const unsentByIsbn = onlyIsbn ? null : allUnsentDrafts(ctx);
+  const minRulesByIsbn = new Map<string, RuleRow>();
+  for (const r of minRules) minRulesByIsbn.set(r.isbn13, r);
   const lines: ReorderLine[] = [];
 
   for (const isbn13 of candidateIsbns) {
-    const rule = getRuleRow(ctx, isbn13);
+    const rule = minRulesByIsbn.get(isbn13) ?? getRuleRow(ctx, isbn13);
     if (rule?.never_suggest === 1) continue;
 
     const sales = byIsbn.get(isbn13)!;
-    const item = findCatalogueItemByIsbn(ctx, isbn13);
+    const item = itemsByKey.get(isbn13) ?? loadItemWithCreated(isbn13) ?? findCatalogueItemByIsbn(ctx, isbn13);
     const on_hand = item?.on_hand ?? null;
     const held = item?.held ?? 0;
     const on_order = readOnOrder(isbn13);
@@ -749,7 +859,7 @@ function computeRunData(
     });
     if (calc.suggested_qty <= 0) continue;
 
-    const history = orderHistoryForIsbn(ctx, isbn13);
+    const history = orderHistoryForIsbn(ctx, isbn13, unsentByIsbn ? unsentByIsbn.get(isbn13) ?? [] : undefined);
     let partner_id: string | null = null;
     let partner_source: ReorderLine["partner_source"] = "none";
     if (rule?.partner_id && partners.has(rule.partner_id)) {
@@ -793,7 +903,7 @@ function computeRunData(
     if (pubDate && pubDate > windowStartDate) {
       flags.push({ kind: "added_recently", message: `Published ${pubDate} (part of this period)` });
     } else {
-      const createdAt = item ? itemCreatedAt(ctx, item.key) : null;
+      const createdAt = item ? (createdByKey.has(item.key) ? createdByKey.get(item.key)! : itemCreatedAt(ctx, item.key)) : null;
       const createdDate = createdAt ? localDate(new Date(createdAt), tz) : null;
       const addedDate = createdDate && sig?.first_added_date
         ? (createdDate < sig.first_added_date ? createdDate : sig.first_added_date)
@@ -1096,11 +1206,12 @@ function readRunRow(ctx: TenantContext, id: string): RunRow {
 
 export function getReorderRun(ctx: TenantContext, id: string): ReorderRun {
   const row = readRunRow(ctx, id);
+  const unsentByIsbn = allUnsentDrafts(ctx);
   const lines = ctx.sql.all<RunLineRow>("SELECT * FROM reorder_run_lines WHERE run_id = ?", id)
     .map((line) => {
       const read = rowToLine(line, row.lookback_weeks);
       // Read live, so the page offers the "order again" tick whenever drafting would ask for it.
-      const unsent = unsentDrafts(ctx, read.isbn13);
+      const unsent = unsentByIsbn.get(read.isbn13) ?? [];
       read.flags = read.flags.filter((f) => f.kind !== "in_draft_order");
       if (unsent.length > 0) read.flags.push(draftFlag(unsent));
       return read;

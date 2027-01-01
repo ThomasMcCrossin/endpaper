@@ -75,8 +75,43 @@ function encodeValue(value: SqlValue): unknown {
   return { b64: btoa(text) };
 }
 
+/**
+ * FTS5 shadow content table when it matches the virtual table's columns (`id, c0, c1, ...`).
+ * Paginating the virtual table directly scans from rowid 1 on every page (O(N²)); reading its
+ * content shadow table seeks by INTEGER PRIMARY KEY (O(N)) and emits identical rows.
+ */
+function ftsContentSource(sql: Sql, table: Table, columns: Column[]): { name: string; selectCols: string } | null {
+  if (!isVirtual(table)) return null;
+  const contentName = `${table.name}_content`;
+  const exists = sql.get<{ name: string }>(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ? /* every row */",
+    contentName,
+  );
+  if (!exists) return null;
+  const contentCols = columnsOf(sql, contentName).map((c) => c.name);
+  const expected = ["id", ...columns.map((_, i) => `c${i}`)];
+  if (contentCols.length !== expected.length || contentCols.some((c, i) => c !== expected[i])) return null;
+  const mapped = columns.map((col, i) => `"c${i}" AS "${col.name}"`);
+  return {
+    name: contentName,
+    selectCols: [table.name === SEARCH ? `"id" AS "rowid"` : null, ...mapped].filter(Boolean).join(", "),
+  };
+}
+
 /** A table's rows a page at a time, keyed rather than by OFFSET. */
 function* pages(sql: Sql, table: Table, columns: Column[]): Generator<SqlRow[]> {
+  const fts = ftsContentSource(sql, table, columns);
+  if (fts) {
+    const select = `SELECT "id" AS "#", ${fts.selectCols} FROM "${fts.name}"`;
+    const order = `ORDER BY "id" LIMIT ? /* every row */`;
+    let lastId: SqlValue | null = null;
+    for (;;) {
+      const rows: SqlRow[] = lastId !== null ? sql.all(`${select} WHERE "id" > ? ${order}`, lastId, PAGE) : sql.all(`${select} ${order}`, PAGE);
+      yield rows;
+      if (rows.length < PAGE) return;
+      lastId = rows[rows.length - 1]!["#"]!;
+    }
+  }
   const size = columns.some((column) => column.type.toUpperCase() === "BLOB") ? BLOB_PAGE : PAGE;
   const rowid = !/WITHOUT\s+ROWID/i.test(table.sql);
   const key = rowid ? ["rowid"] : columns.filter((column) => column.pk).sort((a, b) => a.pk - b.pk).map((column) => column.name);
