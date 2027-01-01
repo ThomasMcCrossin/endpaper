@@ -454,7 +454,7 @@ export async function openStore(options: StoreOptions = {}) {
     },
 
     /**
-     * For a replaced or lock-waiting desk that learns its refund was recorded: in one transaction,
+     * For a replaced desk that learns its refund was recorded: in one transaction,
      * deletes the kept refund if still there and appends the notice unless a later desk already showed it.
      */
     recordUnseenRefund(notice: RefundNotice, sale_id?: string): Promise<boolean> {

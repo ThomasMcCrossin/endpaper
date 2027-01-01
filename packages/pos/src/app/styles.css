@@ -131,12 +131,6 @@ button:active:not(:disabled) { transform: scale(0.97); }
 /* Kept in the accessibility tree while empty so screen readers announce new alerts. */
 #alert:empty, #clock:empty { padding: 0; border: 0; }
 
-#lock-waiting {
-  padding: 0.75rem;
-  border-block-end: 3px solid var(--danger);
-  font-weight: 650;
-}
-
 .refund-notices {
   display: flex;
   flex-direction: column;

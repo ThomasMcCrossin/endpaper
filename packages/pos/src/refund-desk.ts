@@ -230,7 +230,9 @@ export interface RefundDeskOptions {
   onTillHeaders?: (headers: TillHeaders) => void;
   /** Called when an offline-unlocked till comes online and tries a refund or approval. */
   onNeedsReauth?: () => void;
-  /** Called when a replaced or lock-waiting desk saves an unseen refund notice. */
+  /** True once the page is dead; no later response or save may touch the device. */
+  isDead?: () => boolean;
+  /** Called when a replaced desk saves an unseen refund notice. */
   onNoticeRecorded?: (notice: RefundNotice) => void;
 }
 
@@ -254,6 +256,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
   const timeoutMs = options.timeoutMs ?? 20_000;
   // Bound once at creation so this desk never reads the live signed-in person.
   const boundStaffId = typeof options.staffId === "function" ? options.staffId() : (options.staffId ?? null);
+  const stopped = () => replaced || options.isDead?.() === true;
 
   let step: RefundStep = "find";
   let open: OpenRefund | null = null;
@@ -274,15 +277,15 @@ export function createRefundDesk(options: RefundDeskOptions) {
     timeoutMs,
     fetch: send,
     staffId: () => boundStaffId,
-    ...(options.onUnauthorized ? { onUnauthorized: () => { if (!replaced) options.onUnauthorized!(); } } : {}),
-    ...(options.onLocked ? { onLocked: (msg, info) => { if (!replaced) options.onLocked!(msg, info); } } : {}),
-    ...(options.onTillHeaders ? { onTillHeaders: (headers) => { if (!replaced) options.onTillHeaders!(headers); } } : {}),
+    ...(options.onUnauthorized ? { onUnauthorized: () => { if (!stopped()) options.onUnauthorized!(); } } : {}),
+    ...(options.onLocked ? { onLocked: (msg, info) => { if (!stopped()) options.onLocked!(msg, info); } } : {}),
+    ...(options.onTillHeaders ? { onTillHeaders: (headers) => { if (!stopped()) options.onTillHeaders!(headers); } } : {}),
   });
 
   /** Refunds and approvals cannot use an offline PIN; prompt to re-enter once online. */
   function offlinePinGate(): string | null {
     if (!options.isOfflinePin?.()) return null;
-    if (!replaced && online()) options.onNeedsReauth?.();
+    if (!stopped() && online()) options.onNeedsReauth?.();
     return OFFLINE_REAUTH_MESSAGE;
   }
 
@@ -298,6 +301,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
         cache: "no-store",
         signal: AbortSignal.timeout(timeoutMs),
       });
+      if (stopped()) return { status: 0, body: null, headers: { till_id: null, seq: null }, requestStaffId: staff };
       const headers = parseTillHeaders(response.headers);
       return { status: response.status, body: await response.json().catch(() => null), headers, requestStaffId: staff };
     } catch {
@@ -307,7 +311,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
 
   async function readRefund(id: string): Promise<{ status: number; refund: RefundDocument | null; lockedMessage?: string }> {
     const { status, body, headers, requestStaffId } = await read(`/api/pos/refunds/${encodeURIComponent(id)}`, true);
-    if (replaced) return { status, refund: null };
+    if (stopped()) return { status, refund: null };
     if (status === 409) {
       const err = parseTillError(status, body);
       if (err.code === "locked") {
@@ -322,7 +326,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
 
   function unread(status: number, lockedMessage?: string): string {
     if (lockedMessage) return lockedMessage;
-    if (status === 401 && !replaced) options.onUnauthorized?.();
+    if (status === 401 && !stopped()) options.onUnauthorized?.();
     signedOut = status === 401 || status === 403;
     return signedOut ? SIGN_IN : NO_SERVER;
   }
@@ -334,9 +338,9 @@ export function createRefundDesk(options: RefundDeskOptions) {
   /** The sale with each earlier refund in full, which the exact amounts of the next one depend on. */
   async function load(receipt: string, sale_id?: string): Promise<LoadedSale | string> {
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      if (replaced) return "";
+      if (stopped()) return "";
       const outcome = await client.lookup(receipt, sale_id);
-      if (replaced) return "";
+      if (stopped()) return "";
       if (outcome.kind === "ambiguous") {
         candidates = outcome.sales;
         return outcome.message;
@@ -345,7 +349,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
       if (outcome.kind !== "found") return outcome.message;
       const { lookup } = outcome;
       const prior = await Promise.all(lookup.refunds.map(({ id }) => readRefund(id)));
-      if (replaced) return "";
+      if (stopped()) return "";
       const refused = prior.find((p) => p.refund === null);
       if (refused) return unread(refused.status, refused.lockedMessage);
       const loaded = { lookup, prior: prior.map((p) => p.refund!) };
@@ -355,7 +359,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
   }
 
   async function save(next: OpenRefund): Promise<void> {
-    if (replaced) return;
+    if (stopped()) return;
     open = await store.saveRefund(next);
   }
 
@@ -365,22 +369,22 @@ export function createRefundDesk(options: RefundDeskOptions) {
 
   /** Runs one action at a time and turns a failed save into words. */
   async function act(work: () => Promise<string | null>): Promise<string | null> {
-    if (replaced || busy) return null;
+    if (stopped() || busy) return null;
     busy = true;
     const before = drawn();
     try {
       return await work();
     } catch (error) {
-      if (replaced) return null;
+      if (stopped()) return null;
       // Another window may have moved this refund on. Show what is really saved.
       const saved = await store.loadRefund().catch(() => undefined);
-      if (replaced) return null;
+      if (stopped()) return null;
       if (moved(saved)) adopt(saved);
       return error instanceof DOMException ? "Not saved on this device. Keep this screen open and try again." : (error as Error).message;
     } finally {
       busy = false;
       // A refused step leaves the screen alone, so what the cashier typed stays.
-      if (!replaced && drawn().some((part, i) => part !== before[i])) version += 1;
+      if (!stopped() && drawn().some((part, i) => part !== before[i])) version += 1;
     }
   }
 
@@ -414,7 +418,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
   async function allowed(): Promise<string | null> {
     // Permissions is excluded from X-Till-Staff (allowed while locked).
     const { status, body, headers } = await read("/api/pos/permissions", false);
-    if (replaced) return null;
+    if (stopped()) return null;
     if (status !== 0) options.onTillHeaders?.(headers);
     const may = body as PosPermissions | null;
     if (status !== 200 || typeof may?.may_refund !== "boolean") return unread(status);
@@ -451,28 +455,29 @@ export function createRefundDesk(options: RefundDeskOptions) {
   }
 
   async function toPay(): Promise<string | null> {
-    if (replaced) return null;
+    if (stopped()) return null;
     const receipt = open!.draft.receipt_number;
     const loaded = await load(receipt, open!.draft.sale_id);
-    if (replaced) return null;
+    if (stopped()) return null;
     if (typeof loaded === "string") return loaded;
     sale = loaded;
     const lines = stillRefundable(open!.draft.lines, loaded.lookup.refundable);
     if (JSON.stringify(lines) !== JSON.stringify(open!.draft.lines)) {
       await editDraft((draft) => ({ ...draft, lines }));
-      if (replaced) return null;
+      if (stopped()) return null;
       step = "pick";
       return "Another refund was recorded on this sale. Check what is coming back.";
     }
     // Last, so the card step only follows an answer just given.
     const refused = await allowed();
-    if (replaced) return null;
+    if (stopped()) return null;
     if (refused) return refused;
     step = "pay";
     return null;
   }
 
   async function answer(outcome: RefundSubmitOutcome, unsure: boolean): Promise<string | null> {
+    if (options.isDead?.()) return null;
     if (replaced) {
       // A replaced desk saves an unseen notice when recorded, and writes nothing otherwise.
       if (outcome.kind === "accepted" || outcome.kind === "already_accepted") {
@@ -496,7 +501,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
     if (outcome.kind === "pin_error") {
       // Server rejected X-Approver-PIN before inserting the refund.
       await save({ ...open!, sent: null });
-      if (replaced) return null;
+      if (stopped()) return null;
       step = sale ? "pay" : "resume";
       lastPinError = {
         code: outcome.code,
@@ -511,7 +516,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
       if (unsure) step = "unanswered";
       else {
         await save({ ...open!, sent: null });
-        if (replaced) return null;
+        if (stopped()) return null;
         step = "pay";
       }
       return outcome.message;
@@ -519,7 +524,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
     // The server looks for an earlier copy before anything else, so a refusal means it holds none so far.
     if (outcome.kind === "conflict" && outcome.code === "idempotency_conflict") {
       const { refund } = await readRefund(open!.refund_id);
-      if (replaced) return null;
+      if (stopped()) return null;
       if (!refund) {
         step = "unanswered";
         return outcome.message;
@@ -530,7 +535,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
       return "This refund was already recorded. Check the details shown.";
     }
     await save({ ...open!, sent: null });
-    if (replaced) return null;
+    if (stopped()) return null;
     if (outcome.kind === "conflict" && outcome.code === "locked") {
       step = sale ? "pay" : "resume";
       return outcome.message;
@@ -552,14 +557,14 @@ export function createRefundDesk(options: RefundDeskOptions) {
     step = "pay";
     if (outcome.kind === "conflict" && SALE_CHANGED.has(outcome.code)) {
       const again = await toPay();
-      if (replaced) return null;
+      if (stopped()) return null;
       if (sale === null) step = "resume";
       return `${outcome.message}${given}${again && (step as RefundStep) !== "pick" ? ` ${again}` : ""}`;
     }
     // Reloaded since it was sent: the amounts are not at hand to show.
     if (sale === null) {
       const again = await toPay();
-      if (replaced) return null;
+      if (stopped()) return null;
       if (sale === null) step = "resume";
       if (again) return `${outcome.message}${given} ${again}`;
     }
@@ -633,7 +638,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
         approvalNeededNow = false;
         if (!open) {
           const saved = await store.loadRefund();
-          if (replaced) return null;
+          if (stopped()) return null;
           adopt(saved);
         }
         const gated = offlinePinGate();
@@ -642,20 +647,20 @@ export function createRefundDesk(options: RefundDeskOptions) {
         // Another till may have refunded this sale while the panel was closed.
         if (step === "pay") {
           const said = await toPay();
-          if (replaced) return null;
+          if (stopped()) return null;
           return said === refusal ? null : said;
         }
         // A refusal is on the screen itself; only a failure to ask is worth saying.
         const said = await allowed();
-        if (replaced) return null;
+        if (stopped()) return null;
         return said === refusal ? null : said;
       }),
 
     /** Another window saved something. */
     async changedElsewhere(): Promise<void> {
-      if (replaced || busy || step === "done") return;
+      if (stopped() || busy || step === "done") return;
       const saved = await store.loadRefund();
-      if (replaced || busy || !moved(saved)) return;
+      if (stopped() || busy || !moved(saved)) return;
       adopt(saved);
       version += 1;
     },
@@ -669,28 +674,28 @@ export function createRefundDesk(options: RefundDeskOptions) {
         if (gated) return gated;
         if (!online()) return OFFLINE_REFUND_MESSAGE;
         const refused = await allowed();
-        if (replaced) return null;
+        if (stopped()) return null;
         if (refused) return refused;
         const upper = typed.toUpperCase();
         let loaded = await load(typed, sale_id);
-        if (replaced) return null;
+        if (stopped()) return null;
         if (typeof loaded === "string" && candidates.length === 0 && upper !== typed) {
           loaded = await load(upper, sale_id);
-          if (replaced) return null;
+          if (stopped()) return null;
         }
         if (typeof loaded === "string") {
           const unsent = [...(await store.outbox("pending")), ...(await store.outbox("parked"))];
-          if (replaced) return null;
+          if (stopped()) return null;
           return unsent.some((entry) => entry.receipt_number === upper)
             ? "That sale has not reached the server yet. Press Sales, then Send now, and look it up again."
             : loaded;
         }
         const saleId = loaded.lookup.sale.sale_id;
         let reusedId = await store.cancelledRefundId(saleId);
-        if (replaced) return null;
+        if (stopped()) return null;
         if (reusedId && loaded.lookup.refunds.some((r) => r.id === reusedId)) {
           await store.forgetCancelledRefundId(saleId, reusedId).catch(() => {});
-          if (replaced) return null;
+          if (stopped()) return null;
           reusedId = undefined;
         }
         sale = loaded;
@@ -714,14 +719,14 @@ export function createRefundDesk(options: RefundDeskOptions) {
         if (!online()) return OFFLINE_REFUND_MESSAGE;
         if (open.draft.tenders.length > 0) return toPay();
         const refused = await allowed();
-        if (replaced) return null;
+        if (stopped()) return null;
         if (refused) return refused;
         const loaded = await load(open.draft.receipt_number, open.draft.sale_id);
-        if (replaced) return null;
+        if (stopped()) return null;
         if (typeof loaded === "string") return loaded;
         sale = loaded;
         await editDraft((draft) => ({ ...draft, lines: stillRefundable(draft.lines, loaded.lookup.refundable) }));
-        if (replaced) return null;
+        if (stopped()) return null;
         step = "pick";
         return null;
       }),
@@ -839,12 +844,12 @@ export function createRefundDesk(options: RefundDeskOptions) {
         const cash = plan()?.cash;
         const tenders: RefundTender[] = cash ? [...draft.tenders, { kind: "cash", amount_cents: cash.due_cents }] : draft.tenders;
         const registerId = await store.registerId();
-        if (replaced) return null;
+        if (stopped()) return null;
         const built = buildRefundRequest({ ...draft, tenders }, sale!.lookup.sale, sale!.prior, refund_id, registerId);
         if (!built.ok) return refundProblem(built.error, money);
         // Never persist approverPin inside `open.sent`.
         await save({ ...open!, sent: built.request, was_sent: true });
-        if (replaced) return null;
+        if (stopped()) return null;
         const outcome = await client.submit(built.request, approverPin ? { approverPin } : undefined);
         return await answer(outcome, false);
       }),
@@ -858,7 +863,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
         if (!online()) return OFFLINE_REFUND_MESSAGE;
         const currentOpen = open!;
         const { status, refund, lockedMessage } = await readRefund(currentOpen.refund_id);
-        if (replaced) return null;
+        if (stopped()) return null;
         if (status === 200 && refund) {
           finish(refund);
           await store.recordShownRefund(currentOpen.refund_id, currentOpen.draft.sale_id).catch(() => {});
@@ -866,10 +871,10 @@ export function createRefundDesk(options: RefundDeskOptions) {
         }
         if (status === 404) {
           await save({ ...currentOpen, sent: null, was_sent: true });
-          if (replaced) return null;
+          if (stopped()) return null;
           step = sale ? "pay" : "resume";
           const said = await toPay();
-          if (replaced) return null;
+          if (stopped()) return null;
           if (said && said !== refusal && sale === null) step = "resume";
           return said;
         }
@@ -887,7 +892,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
           if (!online()) return OFFLINE_REFUND_MESSAGE;
           const currentOpen = open!;
           const { status, refund, lockedMessage } = await readRefund(currentOpen.refund_id);
-          if (replaced) return null;
+          if (stopped()) return null;
           if (refund) {
             finish(refund);
             await store.recordShownRefund(currentOpen.refund_id, currentOpen.draft.sale_id).catch(() => {});
@@ -897,7 +902,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
         }
         if (open) {
           await store.clearRefund(open.refund_id, wasSent ? open.draft.sale_id : undefined);
-          if (replaced) return null;
+          if (stopped()) return null;
         }
         adopt(undefined);
         return null;
@@ -905,7 +910,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
 
     /** The panel was closed. What is saved stays. */
     leave(): void {
-      if (replaced) return;
+      if (stopped()) return;
       if (step === "done" || (step === "pick" && open?.rev === 0)) {
         recorded = null;
         adopt(undefined);

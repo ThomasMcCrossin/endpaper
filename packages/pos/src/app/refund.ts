@@ -50,6 +50,7 @@ export function createRefundScreen(options: RefundScreenOptions) {
       ...(options.onLocked ? { onLocked: options.onLocked } : {}),
       ...(options.onTillHeaders ? { onTillHeaders: options.onTillHeaders } : {}),
       ...(options.onNeedsReauth ? { onNeedsReauth: options.onNeedsReauth } : {}),
+      ...(options.isLocked ? { isDead: options.isLocked } : {}),
     });
   }
 

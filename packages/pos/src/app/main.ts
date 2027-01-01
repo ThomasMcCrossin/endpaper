@@ -174,12 +174,14 @@ export async function start(options: AppOptions = {}): Promise<void> {
 
   /** Saves a cart change, then shows what was saved. */
   async function change(fn: (cart: sale.Cart) => sale.Cart): Promise<{ cart: sale.Cart }> {
+    if (pins.dead || !pins.ready) return open;
     try {
       open = await store.updateCart(fn);
     } catch (error) {
-      alertUser(till.changeFailed(error));
+      if (!pins.dead) alertUser(till.changeFailed(error));
       throw error;
     }
+    if (pins.dead) return open;
     resetEditing("this_tab");
     alertUser("");
     channel?.postMessage("changed");
@@ -218,12 +220,13 @@ export async function start(options: AppOptions = {}): Promise<void> {
       }),
     );
     void saved.then(() => {
+      if (pins.dead) return;
       byId("results").replaceChildren();
       byId("manual").replaceChildren();
       scanInput.value = "";
       announce(`Added ${item.title}, ${money(item.price_cents)}.`);
       focusScan();
-    }, () => announce("Not added."));
+    }, () => { if (!pins.dead) announce("Not added."); });
   }
 
   function resultList(items: CatalogueItem[]): void {
@@ -291,10 +294,11 @@ export async function start(options: AppOptions = {}): Promise<void> {
         }),
       );
       void saved.then(() => {
+        if (pins.dead) return;
         byId("manual").replaceChildren();
         announce(`Added ${title.value.trim()}.`);
         scanInput.focus();
-      }, () => announce("Not added."));
+      }, () => { if (!pins.dead) announce("Not added."); });
     };
     byId("manual").replaceChildren(form);
   }
@@ -309,8 +313,10 @@ export async function start(options: AppOptions = {}): Promise<void> {
     // Typed text with a digit may be a SKU; anything else typed is a title search.
     const looksLikeCode = scanned || /^[\d\s-]{6,}[\dXx]$/.test(raw.trim()) || /^\S*\d\S*$/.test(raw.trim());
     const found = looksLikeCode ? await store.findByCode(scan) : [];
+    if (pins.dead) return;
     if (found.length === 1) return addCatalogueItem(found[0]!);
     const held = found.length === 0 ? await store.findHeld(scan) : undefined;
+    if (pins.dead) return;
     if (held) {
       scanInput.value = "";
       return void announce(till.heldMessage(held));
@@ -332,6 +338,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
       return;
     }
     const matches = await store.search(raw);
+    if (pins.dead) return;
     resultList(matches);
     announce(
       matches.length === 0
@@ -503,8 +510,10 @@ export async function start(options: AppOptions = {}): Promise<void> {
       staff_id: pins.staffId(),
     });
     saving = false;
+    if (pins.dead) return;
     // After an upgrade by a newer till the reload also fails; the message below must still show.
     open = await store.loadCart().catch(() => open);
+    if (pins.dead) return;
     if (result.ok) {
       resetEditing("completed");
       alertUser("");
@@ -529,7 +538,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
     tendering = true;
     try {
       await change(fn);
-      if (!clockOk()) return;
+      if (pins.dead || !clockOk()) return;
       const total = totals()!.total_cents;
       const paid = sale.settle(total, open.cart.tenders);
       if (paid.remaining_cents === 0 && open.cart.card === null) await complete();
@@ -804,6 +813,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   let kept = "";
   function renderPanel(): void {
     if (pins.dead) return;
+    pins.onSaleStateChanged();
     const box = byId("panel");
     byId("side").setAttribute("aria-label", PANEL_LABEL[panel.kind]);
     byId("find").hidden = byId("more").hidden = panel.kind !== "find";
@@ -849,6 +859,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   }
 
   async function renderStatus(): Promise<void> {
+    if (pins.dead) return;
     const [pending, parked, state] = await Promise.all([store.outbox("pending"), store.outbox("parked"), store.syncState()]);
     if (pins.dead) return;
     const showSignIn = pins.mode === "legacy" && (signedOut || state.blocked === "sign_in");
@@ -867,15 +878,18 @@ export async function start(options: AppOptions = {}): Promise<void> {
     triedAt = Date.now();
     try {
       const response = await fetch("/api/pos/catalogue", { cache: "no-store" });
+      if (pins.dead) return;
       pins.observeHeaders(parseTillHeaders(response.headers));
       if (response.status === 401) {
         await pins.confirmUnauthorized();
+        if (pins.dead) return;
         signedOut = catalogueRefused = true;
         void renderStatus().catch(() => {});
         if (loud() && pins.mode === "legacy") alertUser("Sign in to download the catalogue.");
         return;
       }
       if (response.status === 403) {
+        if (pins.dead) return;
         signedOut = catalogueRefused = true;
         void renderStatus().catch(() => {});
         if (loud()) alertUser("Sign in to download the catalogue.");
@@ -883,6 +897,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
       }
       if (response.status === 409) {
         const reply = (await response.json().catch(() => null)) as { message?: unknown } | null;
+        if (pins.dead) return;
         if (typeof reply?.message === "string") {
           signedOut = false;
           catalogueRefused = true;
@@ -893,14 +908,17 @@ export async function start(options: AppOptions = {}): Promise<void> {
       }
       if (!response.ok) throw new Error();
       const snapshot = parseCatalogue(await response.json());
+      if (pins.dead) return;
       // New prices must not move an open payment; a later try brings them.
       if (!asked() && panel.kind === "pay") {
         triedAt = 0;
         return;
       }
       await store.replaceCatalogue(snapshot);
+      if (pins.dead) return;
       profile = await store.profile();
       catalogueAt = await store.catalogueAt();
+      if (pins.dead) return;
       ahead = till.clockAhead(new Date(), snapshot.generated_at);
       if (catalogueRefused) alertUser("");
       signedOut = catalogueRefused = false;
@@ -910,6 +928,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
       // The panel is left alone, so focus stays where it is.
       renderAllButPanel();
     } catch {
+      if (pins.dead) return;
       if (loud()) alertUser("Catalogue not downloaded. The previous one is still in use. Try again when online.");
     }
   });
@@ -933,7 +952,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
 
   function offerUpdate(): void {
     if (pins.dead) return;
-    byId("update").hidden = !(waiting && sale.isEmptyCart(open.cart) && !refundOpen && pins.staffId() === null);
+    byId("update").hidden = !(waiting && pins.staffId() === null);
   }
 
   async function registerWorker(): Promise<void> {
@@ -960,7 +979,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
     // Another tab may have started a sale since the button appeared.
     open = await store.loadCart();
     if (pins.dead) return;
-    if (!waiting || pins.staffId() !== null || !sale.isEmptyCart(open.cart) || refundOpen) return render();
+    if (!waiting || pins.staffId() !== null || pins.dead) return;
     navigator.serviceWorker.addEventListener("controllerchange", () => location.reload(), { once: true });
     waiting.postMessage("activate");
   };
@@ -1076,8 +1095,10 @@ export async function start(options: AppOptions = {}): Promise<void> {
       if (pins.dead) return;
       profile = await store.profile();
       catalogueAt = await store.catalogueAt();
+      if (pins.dead) return;
       resetEditing("other_tab");
       await refunds.desk.changedElsewhere();
+      if (pins.dead) return;
       void renderRefundButton().catch(() => {});
       render();
     };
@@ -1089,6 +1110,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   booted = true;
   if (!pins.padOpen) focusScan();
   void store.loadRefund().then((saved) => {
+    if (pins.dead) return;
     if (saved?.sent) alertUser("A refund was sent from this till but never confirmed. Press Finish refund to check it.");
   }).catch(() => {});
   void registerWorker().catch(() => {
