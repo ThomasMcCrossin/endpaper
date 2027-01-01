@@ -482,4 +482,31 @@ describe("live and practice partners", () => {
     expect(() => applyHeld(ctx, tx.id)).toThrow(/more than 2,000 lines/);
     expect(getOrder(ctx, id).status).toBe("frozen");
   });
+
+  it("refuses to apply an oversized 810 even when 200+ earlier findings overflow", async () => {
+    const { ctx, p, bytes, id } = await ordered();
+    const base810 = (await answers(bytes))["810"];
+    const makeBig = (badLines: number) => edit(base810, (t) => {
+      const term = t[105]!;
+      const line = (n: number) => n <= badLines
+        ? `IT1*${n}*1*UN*0.00*ZZ*EN*${A}${term}`
+        : `IT1*${n}*1*UN*10.00*NT*EN*${A}${term}`;
+      const pattern = new RegExp(`IT1\\*[\\s\\S]*?CTT\\*\\d+\\*\\d+\\${term}`);
+      const replaced = t.replace(pattern, `${Array.from({ length: 2001 }, (_, i) => line(i + 1)).join("")}CTT*2001*2001${term}`);
+      const segs = replaced.split(term).map((s) => s.trim()).filter(Boolean);
+      const stIdx = segs.findIndex((s) => s.startsWith("ST*"));
+      const seIdx = segs.findIndex((s) => s.startsWith("SE*"));
+      return replaced.replace(/SE\*\d+\*/, `SE*${seIdx - stIdx + 1}*`);
+    });
+
+    for (const [badLines, tag] of [[0, "clean"], [250, "flooded"]] as const) {
+      const stored = await ingestFile(ctx, { bytes: makeBig(badLines), filename: `big-${tag}.edi`, source: "transport", transport_object_id: `big-${tag}.edi`, partner_id: p.id });
+      const tx = getFile(ctx, stored.file_id).transactions[0]!;
+      expect(tx.status).toBe("held");
+      expect(tx.hold_reason).toContain("Ask the supplier to split it into smaller documents");
+      expect(tx.findings.some((f) => f.code === "TOO_MANY_LINES")).toBe(true);
+      expect(() => applyHeld(ctx, tx.id)).toThrow(/more than 2,000 lines/);
+      expect(getOrder(ctx, id).status).toBe("frozen");
+    }
+  });
 });

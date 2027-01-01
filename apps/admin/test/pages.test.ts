@@ -503,6 +503,24 @@ describe("supplier files", () => {
     for (const sscc of ["ROOT", "LOOP-A", "LOOP-B"]) expect(page.split(sscc), sscc).toHaveLength(2);
   });
 
+  it("hides Apply this document on held documents truncated at 2,000 lines", () => {
+    const file = {
+      id: "f-big", direction: "inbound" as const, partner_id: "p1", partner_name: "Maple", filename: "big.edi",
+      byte_length: 1000, sha256: "abc", source: "upload" as const, status: "held" as const, hold_reason: null,
+      sender_id: "S2", receiver_id: "S1", isa13: "000000001", received_at: "2026-12-21T15:00:00.000Z",
+      findings: [], obligations: [],
+      transactions: [{
+        id: "tx-big", file_id: "f-big", st01: "810", st02: "0001", gs06: "1", status: "held" as const,
+        hold_reason: "This document cannot be filed because it was cut off.",
+        reference: "INV-1", po_numbers: ["PO-1"], received_at: "2026-12-21T15:00:00.000Z",
+        findings: [{ severity: "error" as const, code: "TOO_MANY_LINES", message: "More than 2,000 invoice lines.", offset: 100 }],
+      }],
+    };
+    const page = filePage(shell, file, null);
+    expect(page).not.toContain("Apply this document");
+    expect(page).toContain("Dismiss this document");
+  });
+
   it("the browser script parses", () => {
     expect(() => new Function(ADMIN_JS)).not.toThrow();
   });

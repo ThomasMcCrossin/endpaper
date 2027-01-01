@@ -37,10 +37,16 @@ function agreesWithProduct(net: Exact810, netRaw: string, product: Exact810): bo
 }
 
 const MAX_FINDINGS = 200;
-/** Keeps the list bounded. The closing entry is itself an error, so the invoice stays held. */
+/** Keeps the list bounded while always preserving TOO_MANY_LINES so callers know the invoice was truncated. */
 function report(findings: X12Finding[], finding: X12Finding): void {
   if (findings.length < MAX_FINDINGS - 1) findings.push(finding);
-  else if (findings.length < MAX_FINDINGS) findings.push({ severity: "error", code: "TOO_MANY_ISSUES", message: "There are more problems than are listed here. The invoice is held; check the original file.", offset: finding.offset });
+  else if (findings.length === MAX_FINDINGS - 1) {
+    findings.push(finding.code === "TOO_MANY_LINES"
+      ? finding
+      : { severity: "error", code: "TOO_MANY_ISSUES", message: "There are more problems than are listed here. The invoice is held; check the original file.", offset: finding.offset });
+  } else if (finding.code === "TOO_MANY_LINES") {
+    findings[MAX_FINDINGS - 2] = finding;
+  }
 }
 
 export interface Edi810Line {
