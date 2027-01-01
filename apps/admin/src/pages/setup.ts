@@ -214,7 +214,7 @@ ${form.errors.partners ? html`<p class="field-error" id="f-partners-error">${for
     case "pins":
       return [
         html`<p>On a trusted till, each person types their PIN and the till knows who they are. 6 digits is much harder to work out than 4.</p>`,
-        html`${tillSettingFields(form, state.pins, state.pins.owner_has_pin)}`,
+        html`${tillSettingFields(form, state.pins, state.pins.any_pin)}`,
         textField(form, "pin", "Your own PIN", {
           type: "password", inputmode: "numeric",
           hint: state.pins.owner_has_pin ? "Leave blank to keep the one you have." : "As many digits as the length above.",

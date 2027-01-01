@@ -60,6 +60,8 @@ export interface ApprovalsView { settings: ApprovalSettings; changes: ApprovalCh
 export interface TillSettings { pins: boolean; pin_length: 4 | 6; lock_minutes: number }
 /** Trusted tills and who has a PIN. Ids are staff ids, or `owner`. */
 export interface TillsView extends TillSettings {
+  /** Whether any PIN is stored, which a new length would remove. */
+  any_pin: boolean;
   tills: { id: string; name: string; created_at: string; created_by: string }[];
   has_pin: string[];
 }
@@ -946,7 +948,7 @@ export interface SetupState {
   providers: ProviderSettings | null;
   accounting: AccountingSettings | null;
   /** How the tills ask who is there, and whether the owner has a PIN. */
-  pins: TillSettings & { owner_has_pin: boolean };
+  pins: TillSettings & { owner_has_pin: boolean; any_pin: boolean };
   directory: DirectoryEntry[];
   partners: Partner[];
   /** What each provider kind needs, from the contracts package. */

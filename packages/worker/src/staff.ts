@@ -126,6 +126,7 @@ export async function setStaffActive(ctx: TenantContext, id: string, active: boo
       assertNotSelf(ctx, id);
       ctx.sql.run("UPDATE staff SET key_hash = NULL WHERE id = ?", id);
       ctx.sql.run("DELETE FROM sessions WHERE staff_id = ?", id);
+      ctx.sql.run("UPDATE till_devices SET staff_id = NULL WHERE staff_id = ?", id);
     }
     // Reactivating restores no key: the owner issues a new one.
     else dropTakenPin(ctx, id);

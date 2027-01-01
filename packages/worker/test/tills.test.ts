@@ -3,12 +3,13 @@
 import { cashRound } from "@endpaper/domain";
 import type { SaleDocument } from "@endpaper/pos/sale";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { hashKey, setOwnerKeyHash } from "../src/auth.ts";
 import { exportBackup, restoreBackup } from "../src/backup.ts";
 import { MIGRATIONS, migrate } from "../src/db/migrations.ts";
 import { Sql } from "../src/db/sql.ts";
 import { createStaff } from "../src/staff.ts";
 import { setStaffActive } from "../src/staff.ts";
-import { makePin, setPinByOwner, setTillSettings, tillSettings, trustTill } from "../src/till.ts";
+import { lock, makePin, savePinStep, setPinByOwner, setTillSettings, tillSession, tillSettings, trustTill, unlock as unlockTill } from "../src/till.ts";
 import { type Deployment, deploy, ok, type Reply, ringUp, PROFILE, type Store } from "./support/deployment.ts";
 import { NodeSqlDriver, testTenant } from "./support/tenant.ts";
 
@@ -261,10 +262,69 @@ describe("PINs", () => {
   });
 });
 
+describe("changing a PIN at the till", () => {
+  it("cannot be used to look for other people's PINs without waiting", async () => {
+    const other = await newTill("Fifth counter");
+    let mine = CASHIER_PIN, refused: [number, string] | null = null, changes = 0;
+    while (!refused && changes < 12) {
+      const next = `66000${changes}`.slice(0, 6);
+      const reply = await other.post("/api/till/pin", { old_pin: mine, pin: next });
+      if (reply.status === 200) { mine = next; changes += 1; } else refused = codeOf(reply);
+    }
+    expect([changes, refused]).toEqual([5, [429, "pin_wait"]]);
+    await setPin(cashier.id, CASHIER_PIN);
+  });
+});
+
+describe("who a request counts as", () => {
+  it("shows a locked till no customers or receipts", async () => {
+    const locked = await newTill("Sixth counter");
+    for (const path of ["/api/pos/customers", "/api/pos/sales/lookup?receipt_number=R1-1", "/api/pos/drawers/current?register_id=R1"]) {
+      expect(codeOf(await locked.get(path))).toEqual([409, "locked"]);
+    }
+    expect((await locked.get("/api/pos/catalogue")).status).toBe(200);
+    ok(await unlock(locked, CASHIER_PIN));
+    ok(await locked.get("/api/pos/customers"));
+  });
+
+  it("leaves nobody signed in once they are deactivated, even if they come back", async () => {
+    const add = ok(await store.post("/staff", { name: "Rae", email: "rae@example.com", role: "associate" }));
+    await setPin(add.staff.id, "730218");
+    const on = await newTill("Seventh counter");
+    ok(await unlock(on, "730218"));
+    ok(await store.post(`/staff/${add.staff.id}/deactivate`, {}));
+    ok(await store.post(`/staff/${add.staff.id}/activate`, {}));
+    expect(await signedIn(on)).toBeNull();
+  });
+});
+
 describe("the store's choices", () => {
+  it("refuses a request whose person locked the till while it was arriving, or whose owner key was replaced", async () => {
+    const ctx = testTenant();
+    await setPinByOwner(ctx, "owner", { pin: PIN });
+    const made = await trustTill(ctx, { name: "Front counter" });
+    const hash = await hashKey(made.token);
+    const at = () => ({ ...ctx, device: made, actor: tillSession(ctx, hash)!.actor });
+    await unlockTill(at(), { pin: PIN });
+    const slow = tillSession(ctx, hash)!;
+    expect(slow.current()?.id).toBe("owner");
+    lock(at());
+    expect(slow.current()).toBeNull();
+    await unlockTill(at(), { pin: PIN });
+    setOwnerKeyHash(ctx, "another");
+    expect(tillSession(ctx, hash)!.actor.locked).toBe(true);
+  });
+
+  it("removes no PIN when the setup step is refused", async () => {
+    const ctx = testTenant();
+    await setPinByOwner(ctx, "owner", { pin: PIN });
+    await expect(savePinStep(ctx, { pin_length: 4, confirm_new_pins: true, pin: PIN })).rejects.toThrow("Use 4 digits.");
+    expect(ctx.sql.all("SELECT staff_id FROM staff_pins /* every row */")).toEqual([{ staff_id: "owner" }]);
+  });
+
   it("turn PINs on in a new store and leave one that already exists as it was", async () => {
     const fresh = await app.store("Southern Leaf Books", "southern-leaf.test");
-    expect(ok(await fresh.get("/setup")).pins).toEqual({ pins: true, pin_length: 6, lock_minutes: 30, owner_has_pin: false });
+    expect(ok(await fresh.get("/setup")).pins).toEqual({ pins: true, pin_length: 6, lock_minutes: 30, owner_has_pin: false, any_pin: false });
     const sql = new Sql(new NodeSqlDriver());
     for (const statement of MIGRATIONS.slice(0, 15).flat()) sql.run(statement);
     sql.run("CREATE TABLE schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");

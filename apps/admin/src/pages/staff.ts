@@ -92,7 +92,7 @@ const tillSection = (tills: TillsView) => section("Tills", [
     html`<button class="primary">Use this computer as a till</button>`,
   ]),
   formBlock(blank, "/admin/till-settings", [
-    ...tillSettingFields(blank, tills, tills.has_pin.length > 0),
+    ...tillSettingFields(blank, tills, tills.any_pin),
     html`<button class="primary">Save till settings</button>`,
   ]),
 ]);

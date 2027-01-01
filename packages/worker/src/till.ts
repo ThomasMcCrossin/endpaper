@@ -222,7 +222,8 @@ export function removeTill(ctx: TenantContext, id: string): { ok: true } {
 /** What the office pages show about tills and PINs. */
 export function tillsView(ctx: TenantContext): TillsView {
   requireRole(ctx, "owner");
-  return { ...tillSettings(ctx), tills: listTills(ctx).items, has_pin: pinRows(ctx).map((row) => row.staff_id) };
+  const has_pin = pinRows(ctx).flatMap((row) => (person(ctx, row.staff_id) ? [row.staff_id] : []));
+  return { ...tillSettings(ctx), any_pin: anyPin(ctx), tills: listTills(ctx).items, has_pin };
 }
 
 interface DeviceRow { id: string; name: string; staff_id: string | null }
@@ -231,17 +232,19 @@ const device = (ctx: TenantContext, hash: string): DeviceRow | null =>
 
 /**
  * Who a trusted till is acting as: the person signed in, or the till itself while it is locked or PINs are
- * off. That is decided when the request arrives; `current` still notices a removed till or a removed person.
+ * off. A request keeps the person it arrived with: once the till locks, someone else signs in or that person
+ * is removed, `current` gives nobody and the request is refused.
  */
 export function tillSession(ctx: TenantContext, hash: string): { device: { id: string; name: string }; actor: Actor; current: () => Actor | null } | null {
   const found = device(ctx, hash);
   if (!found) return null;
   const { pins } = tillSettings(ctx);
-  const signedIn = pins && found.staff_id !== null ? found.staff_id : null;
+  const signedIn = pins && found.staff_id !== null && person(ctx, found.staff_id) ? found.staff_id : null;
   const current = (): Actor | null => {
-    if (!device(ctx, hash)) return null;
-    const who = signedIn === null ? null : person(ctx, signedIn);
-    return who ?? { id: found.id, name: found.name, role: "associate", ...(pins ? { locked: true } : {}) };
+    const now = device(ctx, hash);
+    if (!now) return null;
+    if (signedIn === null) return { id: found.id, name: found.name, role: "associate", ...(pins ? { locked: true } : {}) };
+    return tillSettings(ctx).pins && now.staff_id === signedIn ? person(ctx, signedIn) : null;
   };
   return { device: { id: found.id, name: found.name }, actor: current()!, current };
 }
@@ -250,6 +253,14 @@ export function tillSession(ctx: TenantContext, hash: string): { device: { id: s
 export function rungUnder(ctx: TenantContext, id: string): Actor | null {
   if (id === OWNER.id) return OWNER;
   return ctx.sql.get<{ id: string; name: string; role: Role }>("SELECT id, name, role FROM staff WHERE id = ?", id);
+}
+
+/** Whether this computer is still a till. For work that is not tied to who is signed in now. */
+export const stillTill = (ctx: TenantContext): boolean =>
+  !!ctx.device && ctx.sql.get("SELECT 1 AS x FROM till_devices WHERE id = ? AND removed_at IS NULL", ctx.device.id) !== null;
+
+function assertStillTill(ctx: TenantContext): void {
+  if (!stillTill(ctx)) throw new AppError(401, "unauthorized", "This computer is no longer a till.");
 }
 
 function onTill(ctx: TenantContext): { id: string; name: string } {
@@ -271,7 +282,7 @@ export function tillState(ctx: TenantContext): TillState {
 
 // --- The number pad --------------------------------------------------------------------------------
 
-interface Tries { fails: number; wait_until: string | null; recent: string }
+interface Tries { fails: number; wait_until: string | null; recent: string; seq: number }
 
 /**
  * Counts a try before anything is awaited, so guesses sent together cannot get past the wait. The returned
@@ -280,9 +291,9 @@ interface Tries { fails: number; wait_until: string | null; recent: string }
 function countTry(ctx: TenantContext): () => void {
   const till = onTill(ctx);
   const at = nowIso(ctx);
-  ctx.sql.tx(() => {
+  const seq = ctx.sql.tx(() => {
     const now = ctx.now().getTime();
-    const row = ctx.sql.get<Tries>("SELECT fails, wait_until, recent FROM pin_tries WHERE device_id = ?", till.id);
+    const row = ctx.sql.get<Tries>("SELECT fails, wait_until, recent, seq FROM pin_tries WHERE device_id = ?", till.id);
     if (row?.wait_until && row.wait_until > at) {
       const seconds = Math.ceil((Date.parse(row.wait_until) - now) / 1000);
       throw new AppError(429, "pin_wait", `Too many wrong PINs. Wait ${seconds} seconds.`, { seconds: String(seconds) });
@@ -291,17 +302,20 @@ function countTry(ctx: TenantContext): () => void {
     const recent = [...(JSON.parse(row?.recent ?? "[]") as string[]).filter((then) => Date.parse(then) > now - HOUR_MS), at];
     const wait = fails > IN_A_ROW || recent.length > IN_AN_HOUR ? WAIT_MS : fails === IN_A_ROW ? FIRST_WAIT_MS : 0;
     ctx.sql.run(
-      "INSERT INTO pin_tries (device_id, fails, wait_until, recent) VALUES (?, ?, ?, ?) ON CONFLICT (device_id) DO UPDATE SET fails = excluded.fails, wait_until = excluded.wait_until, recent = excluded.recent",
-      till.id, fails, wait ? new Date(now + wait).toISOString() : null, JSON.stringify(recent),
+      "INSERT INTO pin_tries (device_id, fails, wait_until, recent, seq) VALUES (?, ?, ?, ?, ?) ON CONFLICT (device_id) DO UPDATE SET fails = excluded.fails, wait_until = excluded.wait_until, recent = excluded.recent, seq = excluded.seq",
+      till.id, fails, wait ? new Date(now + wait).toISOString() : null, JSON.stringify(recent), (row?.seq ?? 0) + 1,
     );
+    return (row?.seq ?? 0) + 1;
   });
   return () => {
-    const row = ctx.sql.get<Tries>("SELECT fails, wait_until, recent FROM pin_tries WHERE device_id = ?", till.id);
+    const row = ctx.sql.get<Tries>("SELECT fails, wait_until, recent, seq FROM pin_tries WHERE device_id = ?", till.id);
     if (!row) return;
     const recent = JSON.parse(row.recent) as string[];
     const mine = recent.lastIndexOf(at);
     if (mine >= 0) recent.splice(mine, 1);
-    ctx.sql.run("UPDATE pin_tries SET fails = 0, wait_until = NULL, recent = ? WHERE device_id = ?", JSON.stringify(recent), till.id);
+    ctx.sql.run("UPDATE pin_tries SET recent = ? WHERE device_id = ?", JSON.stringify(recent), till.id);
+    // Only if nothing was tried since: a later try's count and wait stand.
+    ctx.sql.run("UPDATE pin_tries SET fails = 0, wait_until = NULL WHERE device_id = ? AND seq = ?", till.id, seq);
   };
 }
 
@@ -331,7 +345,7 @@ export async function unlock(ctx: TenantContext, input: unknown): Promise<TillSt
   const found = await whose(ctx, pin);
   ctx.sql.tx(() => {
     // The till, the person or the settings may have changed while the PIN was being checked.
-    requireRole(ctx, "associate");
+    assertStillTill(ctx);
     if (!tillSettings(ctx).pins) throw conflict("pins_off", "This store does not use PINs.");
     ctx.sql.run("UPDATE till_devices SET staff_id = ? WHERE id = ?", unchanged(ctx, found).id, till.id);
     right();
@@ -345,20 +359,22 @@ export function lock(ctx: TenantContext): TillState {
   return tillState(ctx);
 }
 
-/** At a till: a person changes their own PIN by giving the one they have now. */
+/**
+ * At a till: a person changes their own PIN by giving the one they have now. Every change counts as a try,
+ * refused or not: each one tells whether someone else has the new PIN.
+ */
 export async function changePin(ctx: TenantContext, input: unknown): Promise<{ ok: true }> {
   onTill(ctx);
   const { old_pin, pin } = parseInput(z.strictObject({ old_pin: typed, pin: typed }), input);
   checkLength(ctx, pin);
-  const right = countTry(ctx);
+  if (!tillSettings(ctx).pins) throw conflict("pins_off", "This store does not use PINs.");
+  countTry(ctx);
   const found = await whose(ctx, old_pin);
   const made = await preparePin(ctx, pin);
   return ctx.sql.tx(() => {
-    requireRole(ctx, "associate");
+    assertStillTill(ctx);
     checkLength(ctx, pin);
-    // A taken PIN throws here, so the try stays counted: it is a guess at someone else's.
     writePin(ctx, unchanged(ctx, found).id, made);
-    right();
     return { ok: true as const };
   });
 }
@@ -373,13 +389,23 @@ export async function approverFrom(ctx: TenantContext, pin: string): Promise<() 
   return () => unchanged(ctx, found);
 }
 
-export const pinState = (ctx: TenantContext): TillSettings & { owner_has_pin: boolean } =>
-  ({ ...tillSettings(ctx), owner_has_pin: hasPin(ctx, OWNER.id) });
+export const pinState = (ctx: TenantContext): TillSettings & { owner_has_pin: boolean; any_pin: boolean } =>
+  ({ ...tillSettings(ctx), owner_has_pin: hasPin(ctx, OWNER.id), any_pin: anyPin(ctx) });
 
 /** The setup step: how the till asks, and the owner's own PIN. A blank PIN leaves the one there is. */
 export async function savePinStep(ctx: TenantContext, input: unknown): Promise<void> {
   requireRole(ctx, "owner");
   const { pin, ...settings } = parseInput(settingsSchema.extend({ pin: z.string().max(20).optional() }), input);
+  const typedPin = pin === "" ? undefined : pin;
+  // A PIN that will be refused must be refused before a new length removes anyone's.
+  if (typedPin !== undefined) {
+    const before = tillSettings(ctx).pin_length;
+    const length = settings.pin_length ?? before;
+    const message = `Use ${length} digits.`;
+    if (typedPin.length !== length || !/^\d+$/.test(typedPin)) throw new AppError(422, "invalid", message, { pin: message });
+    const other = length === before ? holder(ctx, await lookupOf(ctx, typedPin)) : null;
+    if (other && other.who.id !== OWNER.id) throw taken();
+  }
   setTillSettings(ctx, settings);
-  if (pin !== undefined && pin !== "") await setPinByOwner(ctx, OWNER.id, { pin });
+  if (typedPin !== undefined) await setPinByOwner(ctx, OWNER.id, { pin: typedPin });
 }

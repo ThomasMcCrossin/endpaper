@@ -693,7 +693,8 @@ const V16 = [
     device_id TEXT PRIMARY KEY,
     fails INTEGER NOT NULL,
     wait_until TEXT,
-    recent TEXT NOT NULL
+    recent TEXT NOT NULL,
+    seq INTEGER NOT NULL
   ) WITHOUT ROWID`,
   // PINs are on in a new store. A store that already exists keeps working as it did: only it has its own
   // record when this runs.

@@ -7,7 +7,7 @@ import {
 } from "@endpaper/admin";
 import { approvalsView, posPermissions } from "../approvals.ts";
 import { assertSameOrigin, type Authenticated, authenticate, clearedCookie, renewedTillCookie, requireRole, sessionCookie, sessionToken, signIn, signOut, tillCookie } from "../auth.ts";
-import { approverFrom, changePin, listTills, lock, rungUnder, tillsView, tillState, trustTill, unlock } from "../till.ts";
+import { approverFrom, changePin, listTills, lock, rungUnder, stillTill, tillSettings, tillsView, tillState, trustTill, unlock } from "../till.ts";
 import { backupStatus, exportBackup, getStoredBackup, listStoredBackups, MAX_BACKUP_BYTES, restoreBackup, restoreStoredBackup } from "../backup.ts";
 import { MAX_X12_BYTES, normalizeIsbn } from "@endpaper/edi";
 import { journalDay, journalResponse, revisionsResponse } from "../books/filing.ts";
@@ -379,6 +379,7 @@ function checkMethod(request: Request, read: Match, write: Match, what: string):
 }
 const only = (request: Request, ...methods: string[]): void => { if (!methods.includes(request.method)) throw new MethodError(methods); };
 const API_UPLOADS = ["/edi/inbound", "/pos/sales", "/pos/refunds", "/admin/backup/restore", "/import/preview"];
+const LOCKED_READS = ["/pos/catalogue", "/pos/permissions"];
 /** Posts with a route of their own below. */
 const TILL_POSTS = ["/till/unlock", "/till/lock", "/till/pin"];
 
@@ -419,6 +420,8 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
   checkMethod(request, find(READS, path), API_UPLOADS.includes(path) || TILL_POSTS.includes(path) ? EXACT : restoreCopy ? { params: restoreCopy } : posWrite ?? find(ACTION_TABLE, path), "That address");
   if (reading(request)) {
     const found = find(READS, path)!;
+    // A locked till reads only what it needs to stay ready: no customers, receipts or drawer.
+    if (ctx.device && path.startsWith("/pos/") && !LOCKED_READS.includes(path)) requireUnlocked(ctx, request);
     requireRole(ctx, found.access);
     const result = await found.value(ctx, found.params, url);
     const response = result instanceof Response ? result : json(result);
@@ -437,9 +440,10 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
   if (path === "/pos/sales") {
     const bytes = await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES));
     // A till may send a sale later, after someone else unlocked it: it says who rang it.
-    const named = ctx.device ? request.headers.get("x-till-staff") : null;
+    const named = ctx.device && tillSettings(ctx).pins ? request.headers.get("x-till-staff") : null;
     const rung = named === null ? null : rungUnder(ctx, named);
-    const { status, body } = await recordSale(rung ? { ...ctx, actor: rung } : ctx, request.headers.get("idempotency-key"), bytes);
+    // Everything the sale writes goes under that one person, whoever is signed in by now.
+    const { status, body } = await recordSale(rung ? { ...ctx, actor: rung, current: () => (stillTill(ctx) ? rung : null) } : ctx, request.headers.get("idempotency-key"), bytes);
     return json(body, status);
   }
   if (path === "/pos/refunds") {
