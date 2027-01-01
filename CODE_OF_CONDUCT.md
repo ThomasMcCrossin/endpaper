@@ -1,6 +1,6 @@
 # Code of Conduct
 
-Endpaper is an open-source project for independent Canadian bookstores. We want issues, pull requests, discussions, and reviews to be welcoming, respectful, and productive for everyone — developers, booksellers, publishing and EDI specialists, and newcomers alike.
+Endpaper is an open-source project for independent Canadian bookstores. We want issues, pull requests, and reviews to be welcoming, respectful, and productive for everyone — developers, booksellers, publishing and EDI specialists, and newcomers alike.
 
 ## Expected behavior
 
@@ -18,10 +18,10 @@ Endpaper is an open-source project for independent Canadian bookstores. We want 
 
 ## Scope
 
-This Code of Conduct applies in all project spaces: issues, pull requests, discussions, commit messages, code reviews, and any other channel managed for Endpaper.
+This Code of Conduct applies in all project spaces: issues, pull requests, commit messages, code reviews, and any other channel managed for Endpaper.
 
 ## Reporting
 
-Please do not open a public issue for a conduct report. Report unacceptable behavior privately to the repository maintainer using GitHub's [private reporting form](https://github.com/ThomasMcCrossin/endpaper/security/advisories/new) (used here as the repository's private maintainer contact channel) or through the maintainer's GitHub profile contact options.
+Please do not open a public issue for a conduct report. Report unacceptable behavior privately to the repository maintainer using GitHub's [private reporting form](https://github.com/ThomasMcCrossin/endpaper/security/advisories/new) (used here as the repository's private maintainer contact channel).
 
 Maintainers will review reports in confidence, avoid disclosing the reporter's identity without consent, and respond proportionally — ranging from a private warning to removing content or revoking participation access to the repository.

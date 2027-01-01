@@ -27,7 +27,7 @@ Security-relevant areas include:
 
 ## EDI parser hardening
 
-X12 documents are untrusted input. Parsers enforce bounded input byte sizes, segment count and segment byte-length limits, hierarchy and line limits, and strict field validation before allocation or traversal. Monetary and quantity calculations use exact-rational arithmetic (for 810 invoices) and integer cents (in `@endpaper/domain`) so values cannot drift or be manipulated through IEEE-754 floating-point rounding.
+X12 documents are untrusted input. The X12 reader checks file size before parsing, and caps segment count and segment length as it reads. The 856 parser also limits hierarchy levels, depth and items, and the 810 and 855 parsers reject documents over 2,000 lines. Fields are validated during parsing, and documents with errors are held or rejected. Monetary and quantity calculations use exact-rational arithmetic (for 810 invoices) and integer cents (in `@endpaper/domain`) so values cannot drift or be manipulated through IEEE-754 floating-point rounding.
 
 ## Supported versions
 
