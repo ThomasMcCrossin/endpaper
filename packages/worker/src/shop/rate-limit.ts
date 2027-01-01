@@ -63,11 +63,14 @@ async function visitorKey(tenantId: string, kind: RateLimitKind, request: Reques
 export function rateLimitedResponse(request: Request, pathname: string): Response {
   const fr = isFrench(request, pathname);
   const lang = fr ? "fr-CA" : "en-CA";
+  // Only a language the address already names: a shop without French has no /fr page to go back to.
+  const prefix = /^\/(en|fr)(\/|$)/.exec(pathname)?.[1];
+  const home = prefix ? `/${prefix}` : "/";
   const title = fr ? "Trop de demandes" : "Too many requests";
   const body = fr
     ? "Vous avez envoyé trop de demandes en peu de temps. Veuillez patienter une minute avant de réessayer."
     : "You have sent too many requests in a short time. Please wait a minute and try again.";
-  const html = `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>body{font-family:system-ui,sans-serif;max-width:36rem;margin:4rem auto;padding:0 1.25rem;line-height:1.6;color:#1b1b1b}h1{font-size:1.5rem;margin:0 0 .75rem}</style></head><body><main><h1>${title}</h1><p>${body}</p></main></body></html>`;
+  const html = `<!doctype html><html lang="${lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark"><title>${title}</title><style>body{font-family:system-ui,sans-serif;max-width:36rem;margin:4rem auto;padding:0 1.25rem;line-height:1.6}h1{font-size:1.5rem;margin:0 0 .75rem}</style></head><body><main><h1>${title}</h1><p>${body}</p><p><a href="${home}">${fr ? "Retour à la boutique" : "Back to the shop"}</a></p></main></body></html>`;
   return new Response(request.method === "HEAD" ? null : html, {
     status: 429,
     headers: {

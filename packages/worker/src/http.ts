@@ -26,16 +26,30 @@ export const seeOther = (location: string): Response => new Response(null, { sta
 export const errorJson = (error: AppError): Response =>
   json({ error: { code: error.code, message: error.message, fields: error.fields } }, error.status);
 
-// A shopper may be the one reading this, so it names nothing of the admin's. Both languages, as the closed page has.
-const visitorPage = (status: number): string => `<!doctype html><html lang="en-CA"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Something went wrong · Une erreur s’est produite</title></head><body><main>
-<p>${status === 500 ? "Something went wrong. Please try again in a few minutes." : "Please use the https address of this page."}</p>
-<p lang="fr-CA">${status === 500 ? "Une erreur s’est produite. Veuillez réessayer dans quelques minutes." : "Veuillez utiliser l’adresse https de cette page."}</p></main></body></html>`;
+// A shopper may be the one reading this, so it names nothing of the admin's. Both languages, as the closed page has,
+// with the one the address asks for first. No colours of its own: the browser's are readable in light and dark.
+const visitorPage = (path: string, status: number): string => {
+  const prefix = /^\/(en|fr)(\/|$)/.exec(path)?.[1];
+  const words = [
+    { lang: "en-CA", heading: "Something went wrong", home: "Back to the shop",
+      text: status === 500 ? "Something went wrong. Please try again in a few minutes." : "Please use the https address of this page." },
+    { lang: "fr-CA", heading: "Une erreur s’est produite", home: "Retour à la boutique",
+      text: status === 500 ? "Une erreur s’est produite. Veuillez réessayer dans quelques minutes." : "Veuillez utiliser l’adresse https de cette page." },
+  ];
+  if (prefix === "fr") words.reverse();
+  const [first, second] = words as [(typeof words)[number], (typeof words)[number]];
+  return `<!doctype html><html lang="${first.lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light dark"><title>${first.heading} · ${second.heading}</title></head><body><main>
+<h1>${first.heading}</h1>
+<p>${first.text}</p>
+<p lang="${second.lang}">${second.text}</p>
+<p><a href="${prefix ? `/${prefix}` : "/"}">${first.home}</a> · <a lang="${second.lang}" href="${prefix ? `/${prefix}` : "/"}">${second.home}</a></p></main></body></html>`;
+};
 
 /** An error from outside a route's own handling, in the shape whoever asked for this path reads: the till, the API or a person. */
 export function errorResponse(path: string, error: AppError, storeName = "Endpaper"): Response {
   if (path.startsWith("/api/pos/")) return json({ error: error.code, message: error.message }, error.status);
   if (path.startsWith("/api/") || path.startsWith("/platform/")) return errorJson(error);
-  if (path !== "/admin" && !path.startsWith("/admin/")) return page(visitorPage(error.status), error.status);
+  if (path !== "/admin" && !path.startsWith("/admin/")) return page(visitorPage(path, error.status), error.status);
   return page(errorPage({ status: error.status, title: "That did not work", message: error.message, store_name: storeName }), error.status);
 }
 /** For a failure nobody expected. Its own text goes to the log only. */
