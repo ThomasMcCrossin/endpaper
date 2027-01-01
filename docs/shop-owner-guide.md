@@ -27,7 +27,7 @@ All examples in this guide use made-up store, supplier, and book details (such a
 Endpaper is still being built. The items below are **not built or not connected yet**:
 
 - **No refund, cash drawer, gift card, or store credit screens exist today.** Neither the till nor the admin has screens for processing refunds, opening/closing/counting a cash drawer, or selling, redeeming, or managing gift cards or store credit.
-  - **Staff permissions for refunds and other till actions are still open.** Who will be allowed to handle refunds, cash drawers, gift cards, or store credit is not settled yet; those rules are being changed.
+  - **Who may refund is set per person.** On the **Staff** page the owner gives or takes **may refund** and **may approve**. Everyone may refund to start with; owners and managers may approve.
 - **Online payments are not connected yet.** In **Store setup**, **Stripe** and **Stripe Connect** show as **Not connected yet**. Online orders hold books for pickup and are paid at the shop; no money is taken online.
 - **Card terminals are not connected to the till yet.** Take card payments on your standalone terminal and type the approval code into the till.
 - **Shipping is not connected yet.** In **Store setup**, **Canada Post**, **Freightcom**, and **ClickShip** show as **Not connected yet**. The online store is pickup in store only, with no shipping rates or labels.
@@ -175,7 +175,7 @@ On the back-office screens that exist today:
 - **Manager:** everything an associate does, plus prepares/releases/retries/cancels supplier files, deals with held files and receipts owed, cancels delivery counts, and settles tax classes.
 - **Owner:** everything a manager does, plus manages **Staff**, **Suppliers**, **Store setup**, imports, **Books**, and **Backups**, and releases the hold after a backup restore.
 
-> **Open rule:** Who will be allowed to handle refunds and other till actions (such as cash drawer counts, gift cards, and store credit) is still open. Those screens are not built yet, and the permission rules for them are being changed.
+> **Refunds and approval:** On a person's page the owner can give or take **may refund** and **may approve**. Every role may refund to start with; owners and managers may approve. The store settings that require approval (refunds; gift cards and store credit; cash drawer) are off and show as not available yet, so no one is asked for a manager.
 
 ---
 
@@ -328,7 +328,7 @@ Endpaper shows the count receipt (`Counted for order …`) listing **Added**, **
 - Click **Sales** in the top bar to open **Sales on this till**, where you can see whether each sale is **Sent**, **Waiting to send**, or **Needs attention**, click **Send now**, **Print** an earlier receipt, or click **Save a copy** / **Save all that need attention** if a sale is parked.
 - Keep your device's clock accurate (if it is more than an hour behind the catalogue time, **Pay** is blocked until the clock is fixed), and **do not clear browser site data** while sales are waiting to send.
 
-**Not on the till yet:** No screens exist today for refunds, cash drawer counts, gift cards, or store credit, and the permission rules for refunds and other till actions are still open while they are being changed.
+**Not on the till yet:** No screens exist today for refunds, cash drawer counts, gift cards, or store credit.
 
 ### Handling an online pickup order (`Online orders`)
 
