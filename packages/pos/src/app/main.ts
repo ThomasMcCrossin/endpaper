@@ -6,7 +6,7 @@ import * as sale from "../sale.ts";
 import { createScanCollector, parseScan, type UnreadableReason } from "../scan.ts";
 import { clockProblem } from "../clock.ts";
 import { OFFLINE_REAUTH_MESSAGE, parseTillHeaders } from "../pin-pad.ts";
-import { refundNoticeText } from "../refund-desk.ts";
+import { refundNoticeText, type RefundNotice } from "../refund-desk.ts";
 import { statusLine } from "../status.ts";
 import { openStore, requestPersistence, type OpenCart, type PosStore, type StoredSale } from "../store.ts";
 import { createSync, httpTransport } from "../sync.ts";
@@ -124,11 +124,13 @@ export async function start(options: AppOptions = {}): Promise<void> {
       unfinishedRefundOnScreen:
         panel.kind === "refund" && refunds.desk.step !== "find" && refunds.desk.step !== "done",
     }),
-    isRefundRequestInFlight: () => refunds.desk.submitting,
     onLockWaitingChange: (waiting) => {
       const box = byId("lock-waiting");
       box.textContent = waiting ? LOCK_WAITING_MESSAGE : "";
       box.hidden = !waiting;
+    },
+    onNoticesChange: (notices, locked) => {
+      drawRefundNotices(notices, locked);
     },
     announce,
     alertUser,
@@ -774,12 +776,15 @@ export async function start(options: AppOptions = {}): Promise<void> {
     onNeedsReauth: () => pins.onNeedsReauth(),
     isLocked: () => pins.locked,
     isLockWaiting: () => pins.isLockWaiting(),
-    onNoticeRecorded: () => {
+    isSubmitting: () => pins.isRefundInFlight(),
+    onNoticeRecorded: (notice) => {
+      pins.recordNotice(notice);
       void renderRefundButton();
       void renderRefundNotices();
     },
     onSubmittingChange: (submitting) => {
-      if (!submitting) pins.onRefundRequestSettled();
+      if (submitting) pins.onRefundSent();
+      else pins.onRefundRequestSettled();
     },
     requestApproval: (submit) => pins.requestApproval(submit),
     onSaved: () => {
@@ -804,15 +809,9 @@ export async function start(options: AppOptions = {}): Promise<void> {
     offerUpdate();
   }
 
-  async function renderRefundNotices(): Promise<void> {
+  function drawRefundNotices(notices: readonly RefundNotice[], locked: boolean): void {
     const box = byId("refund-notices");
-    if (pins.locked) {
-      box.replaceChildren();
-      box.hidden = true;
-      return;
-    }
-    const notices = await store.loadRefundNotices();
-    if (pins.locked || notices.length === 0) {
+    if (locked || notices.length === 0) {
       box.replaceChildren();
       box.hidden = true;
       return;
@@ -825,11 +824,20 @@ export async function start(options: AppOptions = {}): Promise<void> {
             type: "button",
             aria: { label: `Dismiss notice for refund ${notice.refund_number}` },
             onclick: () => {
-              void store.dismissRefundNotice(notice.refund_id).then(() => renderRefundNotices());
+              pins.dismissNotice(notice.refund_id);
             },
           }, "Dismiss"))),
     );
     box.hidden = false;
+  }
+
+  async function renderRefundNotices(): Promise<void> {
+    if (pins.locked) {
+      drawRefundNotices(pins.notices, true);
+      return;
+    }
+    const notices = await store.loadRefundNotices();
+    pins.setNotices(notices);
   }
 
   let drawn = 0;
@@ -1059,11 +1067,14 @@ export async function start(options: AppOptions = {}): Promise<void> {
   document.addEventListener("focusout", () => setTimeout(focusScan, 0));
   window.addEventListener("online", () => {
     void renderStatus();
-    void pins.refreshState();
+    pins.setOnline(true);
     void drain(true);
     refreshIfDue("online");
   });
-  window.addEventListener("offline", () => void renderStatus());
+  window.addEventListener("offline", () => {
+    pins.setOnline(false);
+    void renderStatus();
+  });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;
     checkClock();

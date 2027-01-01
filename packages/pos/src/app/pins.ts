@@ -1,31 +1,32 @@
-/** Trusted-till PIN screen: unlock, change my PIN, and approver PIN on one shared number pad. */
+/** Trusted-till PIN screen: thin shell over `step` in `../till-machine.ts`. */
 import {
-  canAutoLock,
   createPinKeyBuffer,
   digitKey,
-  EMPTY_OFFLINE_TRIES,
-  isAutoLockDue,
   matchOfflinePin,
-  nextOfflineTries,
-  OFFLINE_APPROVAL_MESSAGE,
-  OFFLINE_CHANGE_PIN_MESSAGE,
   parseTillError,
   parseTillHeaders,
   parseTillState,
-  remainingWaitSeconds,
   SALE_OPEN_PIN_MESSAGE,
-  sameHex,
   waitMessage,
-  type NumberedTillState,
-  type OfflinePinTries,
-  type PinSession,
   type TillApiError,
   type TillHeaders,
-  type TillMode,
 } from "../pin-pad.ts";
+import type { RefundNotice } from "../refund-desk.ts";
 import type { PosStore } from "../store.ts";
+import {
+  initialTillMachineState,
+  LOCK_WAITING_MESSAGE,
+  step,
+  type LockedResponseInfo,
+  type TillEffect,
+  type TillEvent,
+  type TillMachineState,
+} from "../till-machine.ts";
 import type { TillState } from "../till-state.ts";
 import { byId, h } from "./dom.ts";
+
+export { LOCK_WAITING_MESSAGE };
+export type { LockedResponseInfo };
 
 export interface ApprovalSubmitResult {
   ok: boolean;
@@ -34,20 +35,15 @@ export interface ApprovalSubmitResult {
   close?: boolean;
 }
 
-export interface LockedResponseInfo {
-  headers?: TillHeaders;
-  requestStaffId?: string | null;
-}
-
 export interface PinScreenOptions {
   store: PosStore;
   hasOpenSale: () => boolean;
   hasOpenRefund: () => boolean;
   canLockNow: () => { cardOpen: boolean; hasPartPayment: boolean; unfinishedRefundOnScreen: boolean };
-  /** True while a refund POST request is waiting for its answer. */
-  isRefundRequestInFlight?: () => boolean;
   /** Called whenever a Lock press or quiet-time lock starts or stops waiting for a refund answer. */
   onLockWaitingChange?: (waiting: boolean) => void;
+  /** Called whenever refund notices change or need rendering. */
+  onNoticesChange?: (notices: readonly RefundNotice[], locked: boolean) => void;
   announce: (message: string) => void;
   alertUser: (message: string) => void;
   /** Called whenever mode or signed-in person changes so the main app can update status/focus. */
@@ -58,119 +54,35 @@ export interface PinScreenOptions {
   onClosePad: () => void;
 }
 
-type PadKind =
-  | { kind: "unlock" }
-  | { kind: "change"; step: "old" | "new" | "confirm" }
-  | { kind: "approve"; submit: (pin: string) => Promise<ApprovalSubmitResult> };
-
-interface PadInstance {
-  mode: PadKind;
-  busy: boolean;
-  busyText: string;
-}
-
-const ACTIVITY_PERSIST_MS = 5_000;
 const PENDING_LOCK_MS = 1_000;
 const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "clear", "0", "back"] as const;
-export const LOCK_WAITING_MESSAGE = "The till will lock when the refund is answered.";
+
+interface EffectContext {
+  pin?: string;
+  oldPin?: string;
+  approvalSubmit?: (pin: string) => Promise<ApprovalSubmitResult>;
+}
 
 export function createPinScreen(options: PinScreenOptions) {
   const { store, announce, alertUser } = options;
 
-  let mode: TillMode = "legacy";
-  let tillState: TillState | null = null;
-  let seenTillId: string | null = null;
-  let seenSeq: number | null = null;
-  let lockedHere = false;
-  let onlineUnlockCount = 0;
-  let session: PinSession | null = null;
-  let pad: PadInstance | null = null;
-  let message = "";
-  let isError = false;
-  let waitLeft = 0;
+  let machine: TillMachineState = initialTillMachineState();
+
+  // Shell-only transient handles: never duplicate state owned by `till-machine.ts`.
   let waitTimer: unknown;
+  let pendingLockTimer: unknown;
   let pendingOldPin: string | null = null;
   let pendingNewPin: string | null = null;
-  let offlineHash: string | null = null;
-  let offlineTries: OfflinePinTries = EMPTY_OFFLINE_TRIES;
-  let lastActivityAt: number | undefined;
-  let lastSavedActivityAt = 0;
-  let confirmingAuth: Promise<void> | null = null;
-  let refreshingState: Promise<void> | null = null;
-  let unlockInFlight = 0;
-  let stateSkippedDuringUnlock = false;
-  let needRefreshAfterCurrent = false;
   let approvalResolve: ((ok: boolean) => void) | null = null;
-  let pendingLock = false;
-  let pendingLockTimer: unknown;
-  let lockWaiting = false;
-
-  function setLockWaiting(next: boolean): void {
-    if (lockWaiting === next) return;
-    lockWaiting = next;
-    options.onLockWaitingChange?.(next);
-    if (next) announce(LOCK_WAITING_MESSAGE);
-  }
-
-  function seedSeen(saved: TillState | undefined): void {
-    seenTillId = typeof saved?.till_id === "string" && saved.till_id !== "" ? saved.till_id : null;
-    seenSeq =
-      typeof saved?.seq === "number" && Number.isSafeInteger(saved.seq) && saved.seq >= 0
-        ? saved.seq
-        : null;
-  }
-
-  function isStateFresh(next: NumberedTillState): boolean {
-    if (seenTillId === null || next.till_id !== seenTillId) return true;
-    if (seenSeq === null) return true;
-    return next.seq >= seenSeq;
-  }
-
-  function recordStateSeq(next: NumberedTillState): void {
-    if (seenTillId === null || next.till_id !== seenTillId) {
-      seenTillId = next.till_id;
-      seenSeq = next.seq;
-      return;
-    }
-    if (seenSeq === null || next.seq > seenSeq) {
-      seenSeq = next.seq;
-    }
-  }
-
-  function setLockedHereState(next: boolean): void {
-    lockedHere = next;
-    void store.setLockedHere(next).catch(() => {});
-  }
-
-  /**
-   * Non-state responses never advance `seenSeq`; a different till id or newer seq only triggers a state fetch.
-   */
-  function observeHeaders(headers: TillHeaders): void {
-    if (headers.till_id !== null && seenTillId !== null && headers.till_id !== seenTillId) {
-      void refreshState();
-      return;
-    }
-    if (headers.seq !== null && (seenSeq === null || headers.seq > seenSeq)) {
-      void refreshState();
-    }
-  }
-
-  function setPadBusy(target: PadInstance, nextBusy: boolean, text = ""): void {
-    target.busy = nextBusy;
-    target.busyText = nextBusy ? text : "";
-    if (pad === target) renderPadState();
-  }
-
-  function scheduleRefreshAfterUnlock(): void {
-    if (!stateSkippedDuringUnlock) return;
-    stateSkippedDuringUnlock = false;
-    if (mode === "legacy") return;
-    if (refreshingState !== null) {
-      needRefreshAfterCurrent = true;
-      return;
-    }
-    void refreshState();
-  }
+  let approvalSubmitHandler: ((pin: string) => Promise<ApprovalSubmitResult>) | null = null;
+  let activeRefreshPromise: Promise<void> | null = null;
+  let resolveRefreshPromise: (() => void) | null = null;
+  let activeConfirmPromise: Promise<void> | null = null;
+  let resolveConfirmPromise: (() => void) | null = null;
+  let activeBootFetchPromise: Promise<void> | null = null;
+  let resolveBootFetchPromise: (() => void) | null = null;
+  let pendingLoadActivityPromise: Promise<void> | null = null;
+  let pendingPinSubmissionPromise: Promise<void> | null = null;
 
   const pinScreen = () => byId("pin-screen");
   const appRoot = () => byId("app");
@@ -193,34 +105,24 @@ export function createPinScreen(options: PinScreenOptions) {
     onDigits: (digits) => renderDots(digits.length),
     onSubmit: (pin) => void handlePinSubmit(pin),
     onBarcodeBlocked: () => {
-      setMessage("That looked like a barcode. Type your PIN on the pad.", true);
+      dispatch({ type: "message_set", message: "That looked like a barcode. Type your PIN on the pad.", isError: true });
       announce("Barcode ignored. Type your PIN on the pad.");
     },
   });
 
-  function clearPendingLock(): void {
-    pendingLock = false;
-    if (pendingLockTimer !== undefined) {
-      clearInterval(pendingLockTimer as ReturnType<typeof setInterval>);
-      pendingLockTimer = undefined;
-    }
+  function isLocked(): boolean {
+    return machine.mode === "trusted" && machine.session === null;
   }
 
-  function tryPendingLock(): void {
-    if (!pendingLock) return;
-    if (mode !== "trusted" || !session?.offline) {
-      clearPendingLock();
-      return;
-    }
-    if (!canAutoLock(options.canLockNow())) return;
-    clearPendingLock();
-    lockNow();
+  function dispatch(event: TillEvent, ctx?: EffectContext): TillEffect[] {
+    const result = step(machine, event);
+    machine = result.state;
+    runEffects(result.effects, ctx);
+    return result.effects;
   }
 
-  function startPendingLock(): void {
-    pendingLock = true;
-    if (pendingLockTimer !== undefined) return;
-    pendingLockTimer = setInterval(tryPendingLock, PENDING_LOCK_MS);
+  function ensurePadDom(): void {
+    if (!headingEl) buildPadDom();
   }
 
   function clearWaitTimer(): void {
@@ -230,42 +132,15 @@ export function createPinScreen(options: PinScreenOptions) {
     }
   }
 
-  function startWait(seconds: number): void {
-    clearWaitTimer();
-    waitLeft = Math.max(1, Math.ceil(seconds));
-    renderPadState();
-    announce(waitMessage(waitLeft));
-    waitTimer = setInterval(() => {
-      waitLeft -= 1;
-      if (waitLeft <= 0) {
-        waitLeft = 0;
-        clearWaitTimer();
-        message = "";
-        isError = false;
-        announce("You can try your PIN again.");
-      }
-      renderPadState();
-    }, 1000);
-  }
-
-  function setMessage(text: string, error: boolean): void {
-    message = text;
-    isError = error;
-    if (errorEl) {
-      const next = error ? text : "";
-      if (next !== "" && errorEl.textContent === next) {
-        errorEl.textContent = "";
-        void errorEl.offsetHeight;
-      }
-      errorEl.textContent = next;
-    }
-    if (statusEl) {
-      statusEl.textContent = pad?.busy ? pad.busyText : !error ? text : "";
+  function clearPendingLockTimer(): void {
+    if (pendingLockTimer !== undefined) {
+      clearInterval(pendingLockTimer as ReturnType<typeof setInterval>);
+      pendingLockTimer = undefined;
     }
   }
 
   function renderDots(count: number): void {
-    const length = tillState?.pin_length ?? 6;
+    const length = machine.tillState?.pin_length ?? 6;
     if (dotsEl) {
       dotsEl.replaceChildren(
         ...Array.from({ length }, (_, i) =>
@@ -279,18 +154,21 @@ export function createPinScreen(options: PinScreenOptions) {
   }
 
   function renderTopBar(): void {
-    const show = mode === "trusted" && session !== null;
+    const show = machine.mode === "trusted" && machine.session !== null;
     staffInfo().hidden = !show;
     lockButton().hidden = !show;
     changePinButton().hidden = !show;
     if (show) {
-      staffName().textContent = session!.offline ? `${session!.staff.name} (offline)` : session!.staff.name;
+      staffName().textContent = machine.session!.offline
+        ? `${machine.session!.staff.name} (offline)`
+        : machine.session!.staff.name;
     } else {
       staffName().textContent = "";
     }
   }
 
   function padHeadingAndNote(): { heading: string; note: string } {
+    const pad = machine.pad;
     if (!pad) return { heading: "", note: "" };
     if (pad.mode.kind === "approve") {
       return { heading: "Approver PIN", note: "Ask someone who may approve to enter their PIN." };
@@ -316,11 +194,13 @@ export function createPinScreen(options: PinScreenOptions) {
 
   function renderPadState(): void {
     const screen = pinScreen();
+    const pad = machine.pad;
     if (!pad) {
       screen.hidden = true;
       appRoot().hidden = false;
       return;
     }
+    ensurePadDom();
     appRoot().hidden = true;
     screen.hidden = false;
     screen.setAttribute("aria-busy", pad.busy ? "true" : "false");
@@ -331,16 +211,25 @@ export function createPinScreen(options: PinScreenOptions) {
       noteEl.hidden = note === "";
     }
     if (waitEl) {
-      waitEl.textContent = waitLeft > 0 ? waitMessage(waitLeft) : "";
-      waitEl.hidden = waitLeft <= 0;
+      waitEl.textContent = machine.waitLeft > 0 ? waitMessage(machine.waitLeft) : "";
+      waitEl.hidden = machine.waitLeft <= 0;
     }
-    if (errorEl) errorEl.textContent = isError ? message : "";
-    if (statusEl) statusEl.textContent = pad.busy ? pad.busyText : !isError ? message : "";
+    if (errorEl) {
+      const next = machine.isError ? machine.message : "";
+      if (next !== "" && errorEl.textContent === next) {
+        errorEl.textContent = "";
+        void errorEl.offsetHeight;
+      }
+      errorEl.textContent = next;
+    }
+    if (statusEl) {
+      statusEl.textContent = pad.busy ? pad.busyText : !machine.isError ? machine.message : "";
+    }
     if (cancelBtn) {
       cancelBtn.hidden = pad.mode.kind === "unlock";
       cancelBtn.disabled = pad.busy;
     }
-    const disabled = pad.busy || waitLeft > 0;
+    const disabled = pad.busy || machine.waitLeft > 0;
     for (const btn of keyButtons) btn.disabled = disabled;
     renderDots(buffer.value.length);
   }
@@ -360,10 +249,10 @@ export function createPinScreen(options: PinScreenOptions) {
           type: "button",
           className: "pin-key pin-key-action",
           onclick: () => {
-            if (!pad || pad.busy || waitLeft > 0) return;
+            if (!machine.pad || machine.pad.busy || machine.waitLeft > 0) return;
             recordActivity();
             buffer.reset();
-            setMessage("", false);
+            dispatch({ type: "message_set", message: "", isError: false });
           },
         }, "Clear");
       }
@@ -373,7 +262,7 @@ export function createPinScreen(options: PinScreenOptions) {
           className: "pin-key pin-key-action",
           aria: { label: "Backspace" },
           onclick: () => {
-            if (!pad || pad.busy || waitLeft > 0) return;
+            if (!machine.pad || machine.pad.busy || machine.waitLeft > 0) return;
             recordActivity();
             buffer.backspace();
           },
@@ -383,9 +272,9 @@ export function createPinScreen(options: PinScreenOptions) {
         type: "button",
         className: "pin-key",
         onclick: () => {
-          if (!pad || pad.busy || waitLeft > 0) return;
+          if (!machine.pad || machine.pad.busy || machine.waitLeft > 0) return;
           recordActivity();
-          if (isError) setMessage("", false);
+          if (machine.isError) dispatch({ type: "message_set", message: "", isError: false });
           buffer.tapDigit(key);
         },
       }, key);
@@ -393,7 +282,7 @@ export function createPinScreen(options: PinScreenOptions) {
     cancelBtn = h("button", {
       type: "button",
       className: "pin-cancel",
-      onclick: () => closeSubPad(false),
+      onclick: () => dispatch({ type: "close_sub_pad", ok: false }),
     }, "Cancel");
 
     const card = h(
@@ -412,224 +301,14 @@ export function createPinScreen(options: PinScreenOptions) {
     screen.replaceChildren(card);
   }
 
-  function openPad(next: PadKind): PadInstance {
-    if (!headingEl) buildPadDom();
-    const instance: PadInstance = { mode: next, busy: false, busyText: "" };
-    pad = instance;
-    pendingOldPin = null;
-    pendingNewPin = null;
-    message = "";
-    isError = false;
-    buffer.reset(tillState?.pin_length ?? 6);
-    const activeWait = remainingWaitSeconds(offlineTries, Date.now());
-    if (activeWait > 0 && next.kind === "unlock" && !navigator.onLine) {
-      startWait(activeWait);
-    } else {
-      clearWaitTimer();
-      waitLeft = 0;
-    }
-    renderPadState();
-    renderTopBar();
-    headingEl?.focus();
-    return instance;
-  }
-
-  function closeSubPad(ok: boolean, expectedPad?: PadInstance): void {
-    // An answer for a pad that has been replaced does not touch the current pad.
-    if (expectedPad && pad !== expectedPad) return;
-    if (!pad || pad.mode.kind === "unlock") return;
-    if (mode === "trusted" && session === null) return;
-    const resolve = approvalResolve;
-    approvalResolve = null;
-    pendingOldPin = null;
-    pendingNewPin = null;
-    buffer.reset(tillState?.pin_length ?? 6);
-    message = "";
-    isError = false;
-    pad = null;
-    clearWaitTimer();
-    waitLeft = 0;
-    renderPadState();
-    renderTopBar();
-    options.onClosePad();
-    resolve?.(ok);
-  }
-
-  function recordActivity(immediate = false): void {
-    if (mode !== "trusted" || session === null) return;
-    const nowMs = Date.now();
-    lastActivityAt = nowMs;
-    if (immediate || nowMs - lastSavedActivityAt >= ACTIVITY_PERSIST_MS) {
-      lastSavedActivityAt = nowMs;
-      void store.saveLastActivity(nowMs).catch(() => {});
+  function syncOnline(): void {
+    const isOnline = navigator.onLine;
+    if (machine.online !== isOnline) {
+      dispatch({ type: isOnline ? "online" : "offline" });
     }
   }
 
-  function setTillState(next: TillState): void {
-    const prevLength = buffer.length;
-    tillState = next;
-    if (next.pin_length !== prevLength) {
-      buffer.reset(next.pin_length);
-      if (pad?.mode.kind === "change") {
-        pendingOldPin = null;
-        pendingNewPin = null;
-        pad.mode = { kind: "change", step: "old" };
-      }
-      if (pad) renderPadState();
-    }
-  }
-
-  async function isStillAutoLockDue(lockMinutes: number): Promise<boolean> {
-    if (!isAutoLockDue(lastActivityAt, lockMinutes, Date.now())) return false;
-    const savedAt = await store.loadLastActivity().catch(() => undefined);
-    if (savedAt !== undefined && (lastActivityAt === undefined || savedAt > lastActivityAt)) {
-      lastActivityAt = savedAt;
-    }
-    return isAutoLockDue(lastActivityAt, lockMinutes, Date.now());
-  }
-
-  async function applyTillState(next: TillState, isOnlineFetch: boolean): Promise<boolean> {
-    if (isOnlineFetch) {
-      const numbered = next as NumberedTillState;
-      if (!isStateFresh(numbered)) return false;
-      recordStateSeq(numbered);
-      if (!next.pins) {
-        onlineUnlockCount += 1;
-        setLockedHereState(false);
-        void store.saveTillStateAndLocked(next, false).catch(() => {});
-      } else {
-        void store.saveTillState(next).catch(() => {});
-      }
-    }
-    setTillState(next);
-    if (!next.pins) {
-      clearPendingLock();
-      mode = "pins_off";
-      session = null;
-      offlineHash = null;
-      pad = null;
-      pendingOldPin = null;
-      pendingNewPin = null;
-      clearWaitTimer();
-      waitLeft = 0;
-      renderPadState();
-      renderTopBar();
-      options.onChange();
-      return true;
-    }
-    mode = "trusted";
-    if (!isOnlineFetch) {
-      // Reloading shows the lock pad until the server answers (or an offline PIN opens it).
-      clearPendingLock();
-      session = null;
-      offlineHash = null;
-      openPad({ kind: "unlock" });
-      options.onChange();
-      return true;
-    }
-    if (session?.offline) {
-      const stillValidOffline =
-        offlineHash !== null &&
-        next.offline.some(
-          (row) => row.staff_id === session!.staff.id && sameHex(row.hash.toLowerCase(), offlineHash!.toLowerCase()),
-        );
-      if (stillValidOffline) {
-        clearPendingLock();
-        // Keep posting lock if locked_here is still set and the server shows someone signed in.
-        if (lockedHere && next.signed_in !== null) void postLock((next as NumberedTillState).seq);
-        renderTopBar();
-        options.onChange();
-        return true;
-      }
-      if (!canAutoLock(options.canLockNow())) {
-        startPendingLock();
-        renderTopBar();
-        options.onChange();
-        return true;
-      }
-      clearPendingLock();
-      lockNow();
-      return true;
-    }
-    if (next.signed_in === null) {
-      clearPendingLock();
-      session = null;
-      offlineHash = null;
-      if (pad?.mode.kind !== "unlock") openPad({ kind: "unlock" });
-      else renderPadState();
-      renderTopBar();
-      options.onChange();
-      return true;
-    }
-    if (lockedHere) {
-      clearPendingLock();
-      session = null;
-      offlineHash = null;
-      if (pad?.mode.kind !== "unlock") openPad({ kind: "unlock" });
-      else renderPadState();
-      renderTopBar();
-      options.onChange();
-      void postLock((next as NumberedTillState).seq);
-      return true;
-    }
-    const numbered = next as NumberedTillState;
-    const sendingRefund = options.isRefundRequestInFlight?.() === true;
-    if ((sendingRefund || canAutoLock(options.canLockNow())) && (await isStillAutoLockDue(next.lock_minutes))) {
-      if (unlockInFlight > 0) {
-        stateSkippedDuringUnlock = true;
-        return false;
-      }
-      if (!isStateFresh(numbered) || lockedHere) return false;
-      if (options.isRefundRequestInFlight?.()) {
-        setLockWaiting(true);
-      } else if (canAutoLock(options.canLockNow())) {
-        lockNow();
-        return true;
-      }
-    }
-    if (unlockInFlight > 0) {
-      stateSkippedDuringUnlock = true;
-      return false;
-    }
-    if (!isStateFresh(numbered) || lockedHere) return false;
-    clearPendingLock();
-    offlineHash = null;
-    session = { staff: next.signed_in, offline: false };
-    if (lastActivityAt === undefined) recordActivity(true);
-    if (pad?.mode.kind === "unlock") {
-      pad = null;
-      renderPadState();
-    }
-    renderTopBar();
-    options.onChange();
-    return true;
-  }
-
-  async function removeTillLocally(): Promise<void> {
-    clearPendingLock();
-    setLockWaiting(false);
-    lockedHere = false;
-    seenTillId = null;
-    seenSeq = null;
-    await store.clearTillState().catch(() => {});
-    mode = "legacy";
-    tillState = null;
-    session = null;
-    offlineHash = null;
-    pad = null;
-    pendingOldPin = null;
-    pendingNewPin = null;
-    lastActivityAt = undefined;
-    offlineTries = EMPTY_OFFLINE_TRIES;
-    clearWaitTimer();
-    waitLeft = 0;
-    renderPadState();
-    renderTopBar();
-    options.onTillRemoved();
-    options.onChange();
-  }
-
-  async function fetchState(): Promise<"ok" | "not_a_till" | "removed" | "offline" | "dropped"> {
+  async function runFetchState(purpose: "refresh" | "confirm_auth" | "boot"): Promise<void> {
     try {
       const response = await fetch("/api/till/state", {
         cache: "no-store",
@@ -637,334 +316,137 @@ export function createPinScreen(options: PinScreenOptions) {
         signal: AbortSignal.timeout(10_000),
       });
       if (response.status === 401) {
-        await removeTillLocally();
-        return "removed";
+        dispatch({ type: "state_removed", purpose });
+        return;
       }
       if (response.status === 403) {
         const err = parseTillError(response.status, await response.json().catch(() => null));
         if (err.code === "not_a_till") {
-          if (tillState !== null || (await store.loadTillState().catch(() => undefined))) {
-            await removeTillLocally();
-            return "removed";
-          }
-          mode = "legacy";
-          session = null;
-          offlineHash = null;
-          pad = null;
-          renderPadState();
-          renderTopBar();
-          options.onChange();
-          return "not_a_till";
+          const hasSavedState = Boolean(await store.loadTillState().catch(() => undefined));
+          dispatch({ type: "state_not_a_till", purpose, hasSavedState });
+          return;
         }
-        return "offline";
+        dispatch({ type: "state_failed", purpose, nowMs: Date.now() });
+        return;
       }
-      if (!response.ok) return "offline";
+      if (!response.ok) {
+        dispatch({ type: "state_failed", purpose, nowMs: Date.now() });
+        return;
+      }
       const parsed = parseTillState(await response.json().catch(() => null));
-      if (!parsed) return "offline";
-      if (unlockInFlight > 0) {
-        stateSkippedDuringUnlock = true;
-        return "dropped";
+      if (!parsed) {
+        dispatch({ type: "state_failed", purpose, nowMs: Date.now() });
+        return;
       }
-      const applied = await applyTillState(parsed, true);
-      return applied ? "ok" : "dropped";
+      dispatch({ type: "state_answered", purpose, parsed, nowMs: Date.now() });
+      if (pendingLoadActivityPromise) await pendingLoadActivityPromise;
     } catch {
-      return "offline";
+      dispatch({ type: "state_failed", purpose, nowMs: Date.now() });
+    } finally {
+      if (purpose === "refresh" && !machine.refreshingState && resolveRefreshPromise) {
+        const done = resolveRefreshPromise;
+        resolveRefreshPromise = null;
+        activeRefreshPromise = null;
+        done();
+      }
+      if (purpose === "confirm_auth" && !machine.confirmingAuth && resolveConfirmPromise) {
+        const done = resolveConfirmPromise;
+        resolveConfirmPromise = null;
+        activeConfirmPromise = null;
+        done();
+      }
+      if (purpose === "boot" && resolveBootFetchPromise) {
+        const done = resolveBootFetchPromise;
+        resolveBootFetchPromise = null;
+        activeBootFetchPromise = null;
+        done();
+      }
     }
   }
 
-  function refreshState(): Promise<void> {
-    if (!navigator.onLine) return Promise.resolve();
-    if (refreshingState !== null) return refreshingState;
-    refreshingState = fetchState()
-      .then(() => {})
-      .finally(() => {
-        refreshingState = null;
-        if (needRefreshAfterCurrent) {
-          needRefreshAfterCurrent = false;
-          void refreshState();
-        }
-      });
-    return refreshingState;
-  }
-
-  /** Confirms any 401 from another request with `/api/till/state` before deleting saved state. */
-  function confirmUnauthorized(): Promise<void> {
-    if (mode !== "trusted" && mode !== "pins_off") return Promise.resolve();
-    confirmingAuth ??= fetchState().then(() => {}).finally(() => { confirmingAuth = null; });
-    return confirmingAuth;
-  }
-
-  async function postLock(seq?: number | null): Promise<void> {
-    const lockSeq = seq !== undefined ? seq : seenSeq;
+  async function runPostLock(seq: number | null): Promise<void> {
     try {
       const response = await fetch("/api/till/lock", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(lockSeq !== null ? { seq: lockSeq } : {}),
+        body: JSON.stringify(seq !== null ? { seq } : {}),
         redirect: "manual",
         signal: AbortSignal.timeout(10_000),
       });
       if (response.status === 401) {
-        await confirmUnauthorized();
+        dispatch({ type: "lock_unauthorized" });
         return;
       }
       if (response.status === 403) {
         const body: unknown = await response.json().catch(() => null);
-        if (parseTillError(response.status, body).code === "not_a_till") await confirmUnauthorized();
+        if (parseTillError(response.status, body).code === "not_a_till") {
+          dispatch({ type: "lock_unauthorized" });
+        }
         return;
       }
       if (response.ok) {
         const parsed = parseTillState(await response.json().catch(() => null));
-        if (!parsed) return;
-        if (unlockInFlight > 0) {
-          stateSkippedDuringUnlock = true;
-          return;
-        }
-        if (!isStateFresh(parsed)) return;
-        if (!parsed.pins) {
-          await applyTillState(parsed, true);
-          return;
-        }
-        recordStateSeq(parsed);
-        setTillState(parsed);
-        void store.saveTillState(parsed).catch(() => {});
+        dispatch({ type: "lock_answered", parsed, nowMs: Date.now() });
       }
     } catch {
-      // Already locked locally with locked_here set; next online state check will post the lock.
+      dispatch({ type: "lock_failed" });
     }
   }
 
-  async function unlockOffline(pin: string, thisPad: PadInstance): Promise<void> {
-    if (pad !== thisPad) return;
-    if (!tillState) {
-      setMessage("Cannot check PIN offline on this device.", true);
-      buffer.reset();
-      return;
-    }
-    const nowMs = Date.now();
-    const activeWait = remainingWaitSeconds(offlineTries, nowMs);
-    if (activeWait > 0) {
-      buffer.reset();
-      startWait(activeWait);
-      return;
-    }
-    setPadBusy(thisPad, true, "Checking PIN offline…");
-    try {
-      const matched = await matchOfflinePin(pin, tillState).catch(() => null);
-      if (pad !== thisPad) return;
-      const step = nextOfflineTries(offlineTries, Date.now(), matched !== null);
-      offlineTries = step.tries;
-      await store.saveOfflinePinTries(offlineTries).catch(() => {});
-      if (pad !== thisPad) return;
-      if (step.blocked) {
-        buffer.reset();
-        startWait(step.waitSeconds);
-        return;
-      }
-      if (matched) {
-        // Offline unlock never clears locked_here.
-        clearPendingLock();
-        offlineHash = matched.hash;
-        session = { staff: matched.person, offline: true };
-        pad = null;
-        message = "";
-        isError = false;
-        clearWaitTimer();
-        waitLeft = 0;
-        buffer.reset();
-        recordActivity(true);
-        renderPadState();
-        renderTopBar();
-        announce(`Signed in offline as ${matched.person.name}. Sales only.`);
-        options.onChange();
-        options.onClosePad();
-        return;
-      }
-      buffer.reset();
-      const waitAfter = remainingWaitSeconds(offlineTries, Date.now());
-      if (waitAfter > 0) {
-        startWait(waitAfter);
-        return;
-      }
-      setMessage("That PIN is not right.", true);
-      renderPadState();
-    } finally {
-      setPadBusy(thisPad, false);
-    }
+  async function runVerifyOfflinePin(
+    padId: number,
+    pin: string,
+    tillState: TillState,
+    fromOnlineFallback: boolean,
+  ): Promise<void> {
+    const matched = await matchOfflinePin(pin, tillState).catch(() => null);
+    dispatch({
+      type: "offline_pin_checked",
+      padId,
+      matched,
+      nowMs: Date.now(),
+      fromOnlineFallback,
+    });
   }
 
-  async function submitUnlock(pin: string, thisPad: PadInstance): Promise<void> {
-    if (!navigator.onLine) {
-      await unlockOffline(pin, thisPad);
+  async function runPostUnlock(padId: number, pin: string): Promise<void> {
+    let response: Response;
+    try {
+      response = await fetch("/api/till/unlock", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pin }),
+        redirect: "manual",
+        signal: AbortSignal.timeout(10_000),
+      });
+    } catch {
+      dispatch({ type: "unlock_timed_out", padId, nowMs: Date.now() }, { pin });
+      if (pendingPinSubmissionPromise) await pendingPinSubmissionPromise;
       return;
     }
-    setMessage("", false);
-    setPadBusy(thisPad, true, "Checking PIN…");
-    unlockInFlight += 1;
-    let decremented = false;
-    const endUnlock = () => {
-      if (!decremented) {
-        decremented = true;
-        unlockInFlight -= 1;
-        if (unlockInFlight === 0) scheduleRefreshAfterUnlock();
-      }
-    };
     try {
-      let response: Response;
-      try {
-        response = await fetch("/api/till/unlock", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ pin }),
-          redirect: "manual",
-          signal: AbortSignal.timeout(10_000),
-        });
-      } catch {
-        await unlockOffline(pin, thisPad);
-        return;
-      }
       const body: unknown = await response.json().catch(() => null);
       const err = parseTillError(response.status, body, response.headers.get("Retry-After"));
-      if (response.status === 401 || (response.status === 403 && err.code === "not_a_till")) {
-        endUnlock();
-        if (pad === thisPad) buffer.reset();
-        await confirmUnauthorized();
-        return;
+      const parsed = response.ok ? parseTillState(body) : null;
+      dispatch({
+        type: "unlock_answered",
+        padId,
+        ok: response.ok,
+        status: response.status,
+        parsed,
+        err: response.ok ? null : err,
+        nowMs: Date.now(),
+      });
+      if (activeConfirmPromise && (response.status === 401 || (response.status === 403 && err.code === "not_a_till"))) {
+        await activeConfirmPromise;
       }
-      if (response.ok) {
-        const parsed = parseTillState(body);
-        if (!parsed || (!parsed.signed_in && parsed.pins)) {
-          if (pad === thisPad) {
-            buffer.reset();
-            setMessage("Could not read the till reply. Try again.", true);
-            renderPadState();
-          }
-          return;
-        }
-        if (!isStateFresh(parsed)) {
-          if (pad === thisPad) {
-            buffer.reset();
-            setMessage("Could not sign in. Try again.", true);
-            renderPadState();
-          }
-          endUnlock();
-          void refreshState();
-          return;
-        }
-        if (pad !== thisPad) {
-          if (mode === "legacy") return;
-          if (!parsed.pins) {
-            await applyTillState(parsed, true);
-            return;
-          }
-          if (parsed.signed_in !== null) {
-            recordStateSeq(parsed);
-            void postLock(parsed.seq);
-          }
-          return;
-        }
-        if (!parsed.pins) {
-          onlineUnlockCount += 1;
-          recordStateSeq(parsed);
-          lockedHere = false;
-          void store.saveTillStateAndLocked(parsed, false).catch(() => {});
-          clearPendingLock();
-          setTillState(parsed);
-          mode = "pins_off";
-          session = null;
-          offlineHash = null;
-          pad = null;
-          renderPadState();
-          renderTopBar();
-          options.onChange();
-          options.onClosePad();
-          return;
-        }
-        onlineUnlockCount += 1;
-        recordStateSeq(parsed);
-        lockedHere = false;
-        void store.saveTillStateAndLocked(parsed, false).catch(() => {});
-        clearPendingLock();
-        setTillState(parsed);
-        offlineHash = null;
-        session = { staff: parsed.signed_in!, offline: false };
-        pad = null;
-        message = "";
-        isError = false;
-        clearWaitTimer();
-        waitLeft = 0;
-        buffer.reset();
-        recordActivity(true);
-        renderPadState();
-        renderTopBar();
-        announce(`Signed in as ${parsed.signed_in!.name}.`);
-        options.onChange();
-        options.onClosePad();
-        return;
-      }
-      if (pad !== thisPad) return;
-      buffer.reset();
-      if (err.code === "pins_off") {
-        endUnlock();
-        await refreshState();
-        return;
-      }
-      // The answer that starts a wait says so, so the countdown shows at once.
-      if (err.code === "pin_wait" || err.waitSeconds !== undefined) {
-        startWait(err.waitSeconds ?? 30);
-        return;
-      }
-      setMessage(err.message, true);
-      renderPadState();
     } catch {
-      if (pad === thisPad) await unlockOffline(pin, thisPad);
-    } finally {
-      endUnlock();
-      setPadBusy(thisPad, false);
+      dispatch({ type: "unlock_timed_out", padId, nowMs: Date.now() }, { pin });
+      if (pendingPinSubmissionPromise) await pendingPinSubmissionPromise;
     }
   }
 
-  async function submitChangePin(pin: string, thisPad: PadInstance): Promise<void> {
-    if (thisPad.mode.kind !== "change") return;
-    if (!navigator.onLine) {
-      pendingOldPin = null;
-      pendingNewPin = null;
-      thisPad.mode = { kind: "change", step: "old" };
-      buffer.reset();
-      setMessage(OFFLINE_CHANGE_PIN_MESSAGE, true);
-      renderPadState();
-      return;
-    }
-    if (thisPad.mode.step === "old") {
-      pendingOldPin = pin;
-      pendingNewPin = null;
-      thisPad.mode = { kind: "change", step: "new" };
-      setMessage("", false);
-      buffer.reset();
-      renderPadState();
-      announce("Enter your new PIN.");
-      return;
-    }
-    if (thisPad.mode.step === "new") {
-      pendingNewPin = pin;
-      thisPad.mode = { kind: "change", step: "confirm" };
-      setMessage("", false);
-      buffer.reset();
-      renderPadState();
-      announce("Enter your new PIN again.");
-      return;
-    }
-    if (pin !== pendingNewPin) {
-      pendingNewPin = null;
-      thisPad.mode = { kind: "change", step: "new" };
-      buffer.reset();
-      setMessage("Those were different. Choose your new PIN again.", true);
-      renderPadState();
-      return;
-    }
-    const old_pin = pendingOldPin ?? "";
-    setMessage("", false);
-    setPadBusy(thisPad, true, "Saving new PIN…");
+  async function runPostChangePin(padId: number, old_pin: string, pin: string): Promise<void> {
     try {
       const response = await fetch("/api/till/pin", {
         method: "POST",
@@ -973,219 +455,357 @@ export function createPinScreen(options: PinScreenOptions) {
         redirect: "manual",
         signal: AbortSignal.timeout(10_000),
       });
-      const tillHeaders = parseTillHeaders(response.headers);
+      const headers = parseTillHeaders(response.headers);
       const body: unknown = await response.json().catch(() => null);
       const err = parseTillError(response.status, body, response.headers.get("Retry-After"));
-      if (response.status === 401 || (response.status === 403 && err.code === "not_a_till")) {
-        if (pad === thisPad) {
-          pendingOldPin = null;
-          pendingNewPin = null;
-          buffer.reset();
-        }
-        await confirmUnauthorized();
-        return;
+      dispatch({
+        type: "change_pin_answered",
+        padId,
+        ok: response.ok,
+        status: response.status,
+        err: response.ok ? null : err,
+        headers,
+        nowMs: Date.now(),
+      });
+      if (activeConfirmPromise && (response.status === 401 || (response.status === 403 && err.code === "not_a_till"))) {
+        await activeConfirmPromise;
       }
-      if (pad !== thisPad) {
-        observeHeaders(tillHeaders);
-        return;
-      }
-      if (response.ok) {
-        pendingOldPin = null;
-        pendingNewPin = null;
-        closeSubPad(true, thisPad);
-        announce("Your PIN is changed.");
-        void refreshState();
-        return;
-      }
-      observeHeaders(tillHeaders);
-      buffer.reset();
-      if (response.status === 429 && err.code === "pin_wait") {
-        pendingOldPin = null;
-        pendingNewPin = null;
-        thisPad.mode = { kind: "change", step: "old" };
-        startWait(err.waitSeconds ?? 30);
-        return;
-      }
-      if (err.code === "pin_taken" || err.code === "invalid") {
-        // Keep old PIN in memory so the person can just choose a different new PIN.
-        pendingNewPin = null;
-        thisPad.mode = { kind: "change", step: "new" };
-        setMessage(err.message, true);
-        renderPadState();
-        if (err.waitSeconds !== undefined) startWait(err.waitSeconds);
-        return;
-      }
-      pendingOldPin = null;
-      pendingNewPin = null;
-      thisPad.mode = { kind: "change", step: "old" };
-      setMessage(err.message, true);
-      renderPadState();
-      if (err.waitSeconds !== undefined) startWait(err.waitSeconds);
     } catch {
-      if (pad !== thisPad) return;
-      pendingOldPin = null;
-      pendingNewPin = null;
-      thisPad.mode = { kind: "change", step: "old" };
-      buffer.reset();
-      setMessage(OFFLINE_CHANGE_PIN_MESSAGE, true);
-      renderPadState();
-    } finally {
-      setPadBusy(thisPad, false);
+      dispatch({ type: "change_pin_failed", padId, nowMs: Date.now() });
     }
   }
 
-  async function submitApproval(pin: string, thisPad: PadInstance): Promise<void> {
-    if (thisPad.mode.kind !== "approve") return;
-    if (!navigator.onLine) {
-      buffer.reset();
-      setMessage(OFFLINE_APPROVAL_MESSAGE, true);
-      renderPadState();
-      return;
-    }
-    const handler = thisPad.mode.submit;
-    setMessage("", false);
-    setPadBusy(thisPad, true, "Checking approval…");
+  async function runSubmitApproval(
+    padId: number,
+    pin: string,
+    handler: (pin: string) => Promise<ApprovalSubmitResult>,
+  ): Promise<void> {
     try {
       const result = await handler(pin);
-      if (pad !== thisPad) return;
-      if (result.ok) {
-        closeSubPad(true, thisPad);
-        return;
-      }
-      buffer.reset();
-      if (result.close) {
-        closeSubPad(false, thisPad);
-        return;
-      }
-      if (result.pinError) {
-        if (result.pinError.code === "pin_wait" || result.pinError.waitSeconds !== undefined) {
-          startWait(result.pinError.waitSeconds ?? 30);
-          return;
-        }
-        setMessage(result.pinError.message, true);
-        renderPadState();
-        return;
-      }
-      setMessage("That PIN did not work. Try again.", true);
-      renderPadState();
+      dispatch({
+        type: "approval_answered",
+        padId,
+        ok: result.ok,
+        ...(result.close !== undefined ? { close: result.close } : {}),
+        ...(result.pinError !== undefined ? { pinError: result.pinError } : {}),
+        nowMs: Date.now(),
+      });
     } catch {
-      if (pad !== thisPad) return;
-      buffer.reset();
-      setMessage("Could not check approval. Try again.", true);
-      renderPadState();
-    } finally {
-      setPadBusy(thisPad, false);
+      dispatch({ type: "approval_failed", padId, nowMs: Date.now() });
     }
+  }
+
+  function runEffects(effects: TillEffect[], ctx?: EffectContext): void {
+    for (const effect of effects) {
+      switch (effect.type) {
+        case "persist_till_state":
+          void store.saveTillState(effect.state).catch(() => {});
+          break;
+        case "persist_till_state_and_locked":
+          void store.saveTillStateAndLocked(effect.state, effect.locked).catch(() => {});
+          break;
+        case "persist_locked_here":
+          void store.setLockedHere(effect.locked).catch(() => {});
+          break;
+        case "clear_till_state":
+          void store.clearTillState().catch(() => {});
+          break;
+        case "persist_offline_tries":
+          void store.saveOfflinePinTries(effect.tries).catch(() => {});
+          break;
+        case "persist_last_activity":
+          void store.saveLastActivity(effect.atMs).catch(() => {});
+          break;
+        case "load_last_activity": {
+          const p = store
+            .loadLastActivity()
+            .catch(() => undefined)
+            .then((savedAt) => {
+              dispatch({
+                type: "persisted_activity_loaded",
+                purpose: effect.purpose,
+                savedAt,
+                nowMs: Date.now(),
+              });
+            })
+            .finally(() => {
+              if (pendingLoadActivityPromise === p) pendingLoadActivityPromise = null;
+            });
+          pendingLoadActivityPromise = p;
+          break;
+        }
+        case "persist_dismiss_notice":
+          void store.dismissRefundNotice(effect.refundId).catch(() => {});
+          break;
+        case "fetch_state": {
+          if (effect.purpose === "refresh") {
+            if (!activeRefreshPromise) {
+              activeRefreshPromise = new Promise<void>((resolve) => {
+                resolveRefreshPromise = resolve;
+              });
+            }
+          } else if (effect.purpose === "confirm_auth") {
+            if (!activeConfirmPromise) {
+              activeConfirmPromise = new Promise<void>((resolve) => {
+                resolveConfirmPromise = resolve;
+              });
+            }
+          } else if (effect.purpose === "boot") {
+            if (!activeBootFetchPromise) {
+              activeBootFetchPromise = new Promise<void>((resolve) => {
+                resolveBootFetchPromise = resolve;
+              });
+            }
+          }
+          void runFetchState(effect.purpose);
+          break;
+        }
+        case "post_lock":
+          void runPostLock(effect.seq);
+          break;
+        case "post_unlock":
+          if (ctx?.pin !== undefined) {
+            pendingPinSubmissionPromise = runPostUnlock(effect.padId, ctx.pin);
+          }
+          break;
+        case "verify_offline_pin":
+          if (ctx?.pin !== undefined) {
+            pendingPinSubmissionPromise = runVerifyOfflinePin(
+              effect.padId,
+              ctx.pin,
+              effect.tillState,
+              effect.fromOnlineFallback,
+            );
+          }
+          break;
+        case "post_change_pin":
+          if (ctx?.pin !== undefined && ctx.oldPin !== undefined) {
+            pendingPinSubmissionPromise = runPostChangePin(effect.padId, ctx.oldPin, ctx.pin);
+          }
+          break;
+        case "submit_approval":
+          if (ctx?.pin !== undefined && approvalSubmitHandler) {
+            pendingPinSubmissionPromise = runSubmitApproval(effect.padId, ctx.pin, approvalSubmitHandler);
+          }
+          break;
+        case "start_wait_timer":
+          clearWaitTimer();
+          waitTimer = setInterval(() => dispatch({ type: "wait_tick" }), 1000);
+          break;
+        case "stop_wait_timer":
+          clearWaitTimer();
+          break;
+        case "start_pending_lock_timer":
+          if (pendingLockTimer === undefined) {
+            pendingLockTimer = setInterval(
+              () => dispatch({ type: "pending_lock_tick", nowMs: Date.now() }),
+              PENDING_LOCK_MS,
+            );
+          }
+          break;
+        case "stop_pending_lock_timer":
+          clearPendingLockTimer();
+          break;
+        case "reset_buffer":
+          buffer.reset(effect.length);
+          break;
+        case "render_pad":
+          renderPadState();
+          break;
+        case "render_top_bar":
+          renderTopBar();
+          break;
+        case "render_notices":
+          options.onNoticesChange?.(machine.notices, isLocked());
+          break;
+        case "focus_pad_heading":
+          headingEl?.focus();
+          break;
+        case "announce":
+          announce(effect.message);
+          break;
+        case "alert":
+          alertUser(effect.message);
+          break;
+        case "notify_change":
+          options.onChange();
+          break;
+        case "notify_lock_waiting":
+          options.onLockWaitingChange?.(effect.waiting);
+          break;
+        case "notify_till_removed":
+          options.onTillRemoved();
+          break;
+        case "notify_close_pad":
+          options.onClosePad();
+          break;
+        case "resolve_approval": {
+          const resolve = approvalResolve;
+          approvalResolve = null;
+          approvalSubmitHandler = null;
+          resolve?.(effect.ok);
+          break;
+        }
+        case "clear_pending_pins":
+          pendingOldPin = null;
+          pendingNewPin = null;
+          break;
+      }
+    }
+  }
+
+  function recordActivity(immediate = false): void {
+    dispatch({ type: "activity", nowMs: Date.now(), immediate });
+  }
+
+  function refreshState(): Promise<void> {
+    if (!navigator.onLine) {
+      if (machine.online) dispatch({ type: "offline" });
+      return Promise.resolve();
+    }
+    if (!machine.online) dispatch({ type: "online" });
+    else dispatch({ type: "refresh_state" });
+    return activeRefreshPromise ?? Promise.resolve();
+  }
+
+  function confirmUnauthorized(): Promise<void> {
+    dispatch({ type: "confirm_unauthorized" });
+    return activeConfirmPromise ?? Promise.resolve();
+  }
+
+  function observeHeaders(headers: TillHeaders): void {
+    if (navigator.onLine && !machine.online) dispatch({ type: "online" });
+    else if (!navigator.onLine && machine.online) dispatch({ type: "offline" });
+    dispatch({ type: "headers_seen", headers });
   }
 
   async function handlePinSubmit(pin: string): Promise<void> {
-    const current = pad;
-    if (!current || current.busy || waitLeft > 0) return;
-    recordActivity();
-    if (current.mode.kind === "unlock") await submitUnlock(pin, current);
-    else if (current.mode.kind === "change") await submitChangePin(pin, current);
-    else await submitApproval(pin, current);
-  }
-
-  function lockNow(): void {
-    if (mode !== "trusted") return;
-    clearPendingLock();
-    setLockWaiting(false);
-    const resolve = approvalResolve;
-    approvalResolve = null;
-    pendingOldPin = null;
-    pendingNewPin = null;
-    session = null;
-    offlineHash = null;
-    setLockedHereState(true);
-    openPad({ kind: "unlock" });
-    announce("Till locked.");
-    options.onChange();
-    if (navigator.onLine) void postLock();
-    resolve?.(false);
+    const current = machine.pad;
+    if (!current || current.busy || machine.waitLeft > 0) return;
+    const nowMs = Date.now();
+    if (current.mode.kind === "unlock") {
+      if (navigator.onLine !== machine.online) {
+        dispatch({ type: navigator.onLine ? "online" : "offline" });
+      }
+      pendingPinSubmissionPromise = null;
+      dispatch({ type: "unlock_sent", nowMs }, { pin });
+      if (pendingPinSubmissionPromise) await pendingPinSubmissionPromise;
+      return;
+    }
+    if (current.mode.kind === "change") {
+      recordActivity();
+      if (!navigator.onLine) {
+        if (machine.online) dispatch({ type: "offline" });
+        dispatch({ type: "change_pin_sent", padId: current.id, nowMs });
+        return;
+      }
+      if (!machine.online) dispatch({ type: "online" });
+      if (current.mode.step === "old") {
+        pendingOldPin = pin;
+        pendingNewPin = null;
+        dispatch({ type: "change_pin_step", padId: current.id, step: "new", nowMs });
+        announce("Enter your new PIN.");
+        return;
+      }
+      if (current.mode.step === "new") {
+        pendingNewPin = pin;
+        dispatch({ type: "change_pin_step", padId: current.id, step: "confirm", nowMs });
+        announce("Enter your new PIN again.");
+        return;
+      }
+      if (pin !== pendingNewPin) {
+        pendingNewPin = null;
+        dispatch({
+          type: "change_pin_step",
+          padId: current.id,
+          step: "new",
+          message: "Those were different. Choose your new PIN again.",
+          isError: true,
+          nowMs,
+        });
+        return;
+      }
+      const oldPin = pendingOldPin ?? "";
+      pendingPinSubmissionPromise = null;
+      dispatch({ type: "change_pin_sent", padId: current.id, nowMs }, { oldPin, pin });
+      if (pendingPinSubmissionPromise) await pendingPinSubmissionPromise;
+      return;
+    }
+    if (navigator.onLine !== machine.online) {
+      dispatch({ type: navigator.onLine ? "online" : "offline" });
+    }
+    pendingPinSubmissionPromise = null;
+    dispatch({ type: "approval_sent", padId: current.id, nowMs }, { pin });
+    if (pendingPinSubmissionPromise) await pendingPinSubmissionPromise;
   }
 
   function lock(): void {
-    if (mode !== "trusted") return;
-    if (options.isRefundRequestInFlight?.()) {
-      setLockWaiting(true);
-      return;
-    }
-    lockNow();
+    syncOnline();
+    dispatch({ type: "lock", nowMs: Date.now() });
+  }
+
+  function onRefundSent(): void {
+    dispatch({ type: "refund_sent" });
   }
 
   function onRefundRequestSettled(): void {
-    if (!lockWaiting) return;
-    setLockWaiting(false);
-    if (mode === "trusted" && session !== null) {
-      lockNow();
-    }
+    dispatch({ type: "refund_settled", nowMs: Date.now() });
+  }
+
+  function onRefundRefused(): void {
+    dispatch({ type: "refund_refused", nowMs: Date.now() });
   }
 
   function openChangePin(): void {
-    if (mode !== "trusted" || !session) return;
-    if (session.offline) {
-      alertUser("You signed in offline. Lock and enter your PIN online before changing it.");
-      return;
-    }
-    if (!navigator.onLine) {
-      alertUser(OFFLINE_CHANGE_PIN_MESSAGE);
-      return;
-    }
-    openPad({ kind: "change", step: "old" });
-    announce("Enter your current PIN.");
+    syncOnline();
+    dispatch({ type: "change_pin_open", nowMs: Date.now() });
   }
 
   function requestApproval(submit: (pin: string) => Promise<ApprovalSubmitResult>): Promise<boolean> {
-    // With PINs off a trusted till has nobody signed in, and an approver still types theirs.
-    if (mode !== "pins_off" && (mode !== "trusted" || !session)) return Promise.resolve(false);
-    if (session?.offline) {
-      alertUser("You signed in offline. Reconnect and enter your PIN again before approvals.");
-      lockNow();
+    if (machine.mode !== "pins_off" && (machine.mode !== "trusted" || !machine.session)) {
       return Promise.resolve(false);
     }
-    if (!navigator.onLine) {
-      alertUser(OFFLINE_APPROVAL_MESSAGE);
+    syncOnline();
+    if (machine.session?.offline || !machine.online) {
+      dispatch({ type: "approval_open", nowMs: Date.now() });
       return Promise.resolve(false);
     }
     return new Promise<boolean>((resolve) => {
       approvalResolve = resolve;
-      openPad({ kind: "approve", submit });
-      announce("Ask someone who may approve to enter their PIN.");
+      approvalSubmitHandler = submit;
+      dispatch({ type: "approval_open", nowMs: Date.now() });
     });
   }
 
-  /** Intercepts keys while the pad is open so barcodes and digits never reach the sale. */
   function handleKeydown(event: KeyboardEvent): boolean {
-    if (!pad) {
+    if (!machine.pad) {
       recordActivity();
       return false;
     }
     if (event.ctrlKey || event.altKey || event.metaKey) return true;
     const key = event.key;
     if (key === "Escape") {
-      if (pad.mode.kind !== "unlock") {
+      if (machine.pad.mode.kind !== "unlock") {
         event.preventDefault();
-        closeSubPad(false);
+        dispatch({ type: "close_sub_pad", ok: false });
       }
       return true;
     }
     if (key === "Backspace") {
       event.preventDefault();
-      if (!pad.busy && waitLeft === 0) buffer.backspace();
+      if (!machine.pad.busy && machine.waitLeft === 0) buffer.backspace();
       return true;
     }
     const digit = digitKey(key);
     if (digit !== null) {
       event.preventDefault();
-      if (!pad.busy && waitLeft === 0) {
-        if (isError) setMessage("", false);
+      if (!machine.pad.busy && machine.waitLeft === 0) {
+        if (machine.isError) dispatch({ type: "message_set", message: "", isError: false });
         buffer.typeDigit(digit);
       }
       return true;
     }
     if (key === "Tab" || key === "Enter") {
-      // Allow Tab to navigate the pad buttons when not in a fast barcode burst.
       buffer.noteKey(key);
       if (key === "Enter") event.preventDefault();
       return true;
@@ -1199,18 +819,20 @@ export function createPinScreen(options: PinScreenOptions) {
   }
 
   return {
-    get mode() { return mode; },
-    get state() { return tillState; },
-    get session() { return session; },
-    get locked() { return mode === "trusted" && session === null; },
-    get padOpen() { return pad !== null; },
-    get lockedHere() { return lockedHere; },
-    get seenSeq() { return seenSeq; },
-    isLockWaiting: (): boolean => lockWaiting,
+    get mode() { return machine.mode; },
+    get state() { return machine.tillState; },
+    get session() { return machine.session; },
+    get locked() { return isLocked(); },
+    get padOpen() { return machine.pad !== null; },
+    get lockedHere() { return machine.lockedHere; },
+    get seenSeq() { return machine.seenSeq; },
+    get notices() { return machine.notices; },
+    isLockWaiting: (): boolean => machine.lockWaiting,
+    isRefundInFlight: (): boolean => machine.refundInFlight,
     /** The signed-in person's id when on a trusted till with PINs on, else null. */
-    staffId: (): string | null => (mode === "trusted" && session ? session.staff.id : null),
-    isTrustedTill: (): boolean => mode === "trusted" || mode === "pins_off",
-    isOfflinePin: (): boolean => mode === "trusted" && session?.offline === true,
+    staffId: (): string | null => (machine.mode === "trusted" && machine.session ? machine.session.staff.id : null),
+    isTrustedTill: (): boolean => machine.mode === "trusted" || machine.mode === "pins_off",
+    isOfflinePin: (): boolean => machine.mode === "trusted" && machine.session?.offline === true,
 
     async boot(): Promise<void> {
       const [saved, tries, activity, savedLockedHere] = await Promise.all([
@@ -1219,39 +841,24 @@ export function createPinScreen(options: PinScreenOptions) {
         store.loadLastActivity().catch(() => undefined),
         store.loadLockedHere().catch(() => false),
       ]);
-      seedSeen(saved);
-      lockedHere = savedLockedHere;
-      offlineTries = tries ?? EMPTY_OFFLINE_TRIES;
-      lastActivityAt = activity;
       lockButton().onclick = () => lock();
       changePinButton().onclick = () => openChangePin();
-      if (saved?.pins) {
-        await applyTillState(saved, false);
-        if (!navigator.onLine) {
-          setLockedHereState(true);
-        } else {
-          // A server that cannot be reached sets locked_here only if no online unlock succeeded meanwhile.
-          const unlocksBefore = onlineUnlockCount;
-          if ((await fetchState()) === "offline" && onlineUnlockCount === unlocksBefore) {
-            setLockedHereState(true);
-          }
-        }
-        return;
-      }
-      if (saved) {
-        setTillState(saved);
-        mode = "pins_off";
-      } else {
-        mode = "legacy";
-      }
-      renderPadState();
-      renderTopBar();
-      options.onChange();
-      if (navigator.onLine) void refreshState();
+      dispatch({
+        type: "boot",
+        saved,
+        tries,
+        activity,
+        savedLockedHere,
+        online: navigator.onLine,
+        nowMs: Date.now(),
+      });
+      if (activeBootFetchPromise) await activeBootFetchPromise;
     },
 
     lock,
+    onRefundSent,
     onRefundRequestSettled,
+    onRefundRefused,
     openChangePin,
     requestApproval,
     refreshState,
@@ -1259,51 +866,51 @@ export function createPinScreen(options: PinScreenOptions) {
     observeHeaders,
     recordActivity,
     handleKeydown,
+    setOnline(online: boolean): void {
+      dispatch({ type: online ? "online" : "offline" });
+    },
+    setNotices(notices: readonly RefundNotice[]): void {
+      dispatch({ type: "notices_loaded", notices });
+    },
+    recordNotice(notice: RefundNotice): void {
+      dispatch({ type: "notice_recorded", notice });
+    },
+    dismissNotice(refundId: string): void {
+      dispatch({ type: "notice_dismissed", refundId });
+    },
     async checkAutoLock(): Promise<void> {
-      if (mode !== "trusted" || !session || !tillState) return;
-      const sendingRefund = options.isRefundRequestInFlight?.() === true;
-      if (!sendingRefund && !canAutoLock(options.canLockNow())) return;
-      const startedStaffId = session.staff.id;
-      const startedSeq = seenSeq;
-      if (!(await isStillAutoLockDue(tillState.lock_minutes))) return;
-      if (mode !== "trusted" || !session || !tillState) return;
-      if (session.staff.id !== startedStaffId || seenSeq !== startedSeq) return;
-      if (options.isRefundRequestInFlight?.()) {
-        setLockWaiting(true);
-        return;
-      }
-      if (!canAutoLock(options.canLockNow())) return;
-      lockNow();
+      dispatch({
+        type: "lock_context_changed",
+        lockContext: options.canLockNow(),
+        hasOpenSale: options.hasOpenSale(),
+        hasOpenRefund: options.hasOpenRefund(),
+        nowMs: Date.now(),
+      });
+      pendingLoadActivityPromise = null;
+      dispatch({ type: "quiet_time", nowMs: Date.now() });
+      if (pendingLoadActivityPromise) await pendingLoadActivityPromise;
     },
     onServerLocked(msg?: string, info?: LockedResponseInfo): void {
-      if (mode !== "trusted") return;
-      const headers = info?.headers;
-      if (headers) {
-        if (headers.till_id !== null && seenTillId !== null && headers.till_id !== seenTillId) {
-          void refreshState();
-          return;
-        }
-        if (seenSeq !== null && (headers.seq === null || headers.seq < seenSeq)) {
-          return;
-        }
-      }
-      const currentStaffId = session ? session.staff.id : null;
-      if (info && info.requestStaffId !== undefined && info.requestStaffId !== currentStaffId) {
-        if (headers) observeHeaders(headers);
-        return;
-      }
-      lockNow();
-      if (msg) setMessage(msg, true);
-      if (headers) observeHeaders(headers);
+      syncOnline();
+      dispatch({
+        type: "server_locked",
+        ...(msg !== undefined ? { message: msg } : {}),
+        ...(info !== undefined ? { info } : {}),
+        nowMs: Date.now(),
+      });
     },
     onNeedsReauth(): void {
-      if (mode !== "trusted") return;
-      lockNow();
-      setMessage("Reconnect and enter your PIN again before refunds or approvals.", true);
+      syncOnline();
+      dispatch({ type: "needs_reauth", nowMs: Date.now() });
     },
     onSaleStateChanged(): void {
-      tryPendingLock();
-      if (pad?.mode.kind === "unlock") renderPadState();
+      dispatch({
+        type: "sale_state_changed",
+        lockContext: options.canLockNow(),
+        hasOpenSale: options.hasOpenSale(),
+        hasOpenRefund: options.hasOpenRefund(),
+        nowMs: Date.now(),
+      });
     },
   };
 }

@@ -31,6 +31,7 @@ export interface RefundScreenOptions {
   isLockWaiting?: () => boolean;
   onNoticeRecorded?: (notice: RefundNotice) => void;
   onSubmittingChange?: (submitting: boolean) => void;
+  isSubmitting?: () => boolean;
   requestApproval?: (submit: (pin: string) => Promise<ApprovalSubmitResult>) => Promise<boolean>;
 }
 
@@ -56,6 +57,7 @@ export function createRefundScreen(options: RefundScreenOptions) {
       ...(options.onNeedsReauth ? { onNeedsReauth: options.onNeedsReauth } : {}),
       ...(options.onNoticeRecorded ? { onNoticeRecorded: options.onNoticeRecorded } : {}),
       ...(options.onSubmittingChange ? { onSubmittingChange: options.onSubmittingChange } : {}),
+      ...(options.isSubmitting ? { isSubmitting: options.isSubmitting } : {}),
     });
   }
 

@@ -236,6 +236,8 @@ export interface RefundDeskOptions {
   onNoticeRecorded?: (notice: RefundNotice) => void;
   /** Called when an in-flight refund POST begins or finishes settling. */
   onSubmittingChange?: (submitting: boolean) => void;
+  /** Reads whether a refund POST is currently in flight (owned by `till-machine.ts` when mounted). */
+  isSubmitting?: () => boolean;
 }
 
 const NO_SERVER = "The server could not be reached. Refunds need a connection to the server.";
@@ -269,7 +271,6 @@ export function createRefundDesk(options: RefundDeskOptions) {
   let approvalNeededNow = false;
   let recorded: RefundDocument | null = null;
   let busy = false;
-  let submitting = false;
   let replaced = false;
   let signedOut = false;
   let version = 0;
@@ -589,7 +590,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
       return busy;
     },
     get submitting() {
-      return submitting;
+      return options.isSubmitting?.() ?? false;
     },
     get replaced() {
       return replaced;
@@ -859,13 +860,11 @@ export function createRefundDesk(options: RefundDeskOptions) {
         // Never persist approverPin inside `open.sent`.
         await save({ ...open!, sent: built.request, was_sent: true });
         if (replaced) return null;
-        submitting = true;
         options.onSubmittingChange?.(true);
         try {
           const outcome = await client.submit(built.request, approverPin ? { approverPin } : undefined);
           return await answer(outcome, false);
         } finally {
-          submitting = false;
           options.onSubmittingChange?.(false);
         }
       }),
