@@ -222,8 +222,6 @@ export interface RefundDeskOptions {
   isTrustedTill?: () => boolean;
   /** True when the current person unlocked using an offline PIN. */
   isOfflinePin?: () => boolean;
-  /** True when Lock or quiet-time lock is waiting for an in-flight refund request to be answered. */
-  isLockWaiting?: () => boolean;
   /** Called on 401 so a trusted till confirms with `/api/till/state` before clearing saved state. */
   onUnauthorized?: () => void;
   /** Called on `409 locked` with response headers and the request's `X-Till-Staff`. */
@@ -234,10 +232,6 @@ export interface RefundDeskOptions {
   onNeedsReauth?: () => void;
   /** Called when a replaced or lock-waiting desk saves an unseen refund notice. */
   onNoticeRecorded?: (notice: RefundNotice) => void;
-  /** Called when an in-flight refund POST begins or finishes settling. */
-  onSubmittingChange?: (submitting: boolean) => void;
-  /** Reads whether a refund POST is currently in flight (owned by `till-machine.ts` when mounted). */
-  isSubmitting?: () => boolean;
 }
 
 const NO_SERVER = "The server could not be reached. Refunds need a connection to the server.";
@@ -479,9 +473,8 @@ export function createRefundDesk(options: RefundDeskOptions) {
   }
 
   async function answer(outcome: RefundSubmitOutcome, unsure: boolean): Promise<string | null> {
-    const stale = replaced || options.isLockWaiting?.() === true;
-    if (stale) {
-      // A replaced or lock-waiting desk saves an unseen notice when recorded, and writes nothing otherwise.
+    if (replaced) {
+      // A replaced desk saves an unseen notice when recorded, and writes nothing otherwise.
       if (outcome.kind === "accepted" || outcome.kind === "already_accepted") {
         if (open) await recordUnseen(outcome.refund, open);
       }
@@ -528,13 +521,8 @@ export function createRefundDesk(options: RefundDeskOptions) {
       const { refund } = await readRefund(open!.refund_id);
       if (replaced) return null;
       if (!refund) {
-        if (options.isLockWaiting?.()) return null;
         step = "unanswered";
         return outcome.message;
-      }
-      if (options.isLockWaiting?.()) {
-        await recordUnseen(refund, open!);
-        return null;
       }
       const { refund_id, draft } = open!;
       finish(refund);
@@ -588,9 +576,6 @@ export function createRefundDesk(options: RefundDeskOptions) {
     },
     get busy() {
       return busy;
-    },
-    get submitting() {
-      return options.isSubmitting?.() ?? false;
     },
     get replaced() {
       return replaced;
@@ -860,13 +845,8 @@ export function createRefundDesk(options: RefundDeskOptions) {
         // Never persist approverPin inside `open.sent`.
         await save({ ...open!, sent: built.request, was_sent: true });
         if (replaced) return null;
-        options.onSubmittingChange?.(true);
-        try {
-          const outcome = await client.submit(built.request, approverPin ? { approverPin } : undefined);
-          return await answer(outcome, false);
-        } finally {
-          options.onSubmittingChange?.(false);
-        }
+        const outcome = await client.submit(built.request, approverPin ? { approverPin } : undefined);
+        return await answer(outcome, false);
       }),
 
     /** Checks the server with GET only (never POST): 200 shows the refund, 404 returns to review with the same id. */
@@ -880,10 +860,6 @@ export function createRefundDesk(options: RefundDeskOptions) {
         const { status, refund, lockedMessage } = await readRefund(currentOpen.refund_id);
         if (replaced) return null;
         if (status === 200 && refund) {
-          if (options.isLockWaiting?.()) {
-            await recordUnseen(refund, currentOpen);
-            return null;
-          }
           finish(refund);
           await store.recordShownRefund(currentOpen.refund_id, currentOpen.draft.sale_id).catch(() => {});
           return null;
@@ -913,10 +889,6 @@ export function createRefundDesk(options: RefundDeskOptions) {
           const { status, refund, lockedMessage } = await readRefund(currentOpen.refund_id);
           if (replaced) return null;
           if (refund) {
-            if (options.isLockWaiting?.()) {
-              await recordUnseen(refund, currentOpen);
-              return null;
-            }
             finish(refund);
             await store.recordShownRefund(currentOpen.refund_id, currentOpen.draft.sale_id).catch(() => {});
             return "This refund was already recorded, so it cannot be cancelled.";

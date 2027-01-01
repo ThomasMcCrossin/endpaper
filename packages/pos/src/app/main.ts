@@ -6,13 +6,12 @@ import * as sale from "../sale.ts";
 import { createScanCollector, parseScan, type UnreadableReason } from "../scan.ts";
 import { clockProblem } from "../clock.ts";
 import { OFFLINE_REAUTH_MESSAGE, parseTillHeaders } from "../pin-pad.ts";
-import { refundNoticeText, type RefundNotice } from "../refund-desk.ts";
 import { statusLine } from "../status.ts";
 import { openStore, requestPersistence, type OpenCart, type PosStore, type StoredSale } from "../store.ts";
 import { createSync, httpTransport } from "../sync.ts";
 import * as till from "../till.ts";
 import { byId, h } from "./dom.ts";
-import { createPinScreen, LOCK_WAITING_MESSAGE } from "./pins.ts";
+import { createPinScreen } from "./pins.ts";
 import { createRefundScreen } from "./refund.ts";
 
 /** No terminal adapter ships yet. A host that has one passes it to `start`. */
@@ -124,18 +123,11 @@ export async function start(options: AppOptions = {}): Promise<void> {
       unfinishedRefundOnScreen:
         panel.kind === "refund" && refunds.desk.step !== "find" && refunds.desk.step !== "done",
     }),
-    onLockWaitingChange: (waiting) => {
-      const box = byId("lock-waiting");
-      box.textContent = waiting ? LOCK_WAITING_MESSAGE : "";
-      box.hidden = !waiting;
-    },
-    onNoticesChange: (notices, locked) => {
-      drawRefundNotices(notices, locked);
-    },
     announce,
     alertUser,
     onChange: () => {
-      const nextStaffId = pins.staffId();
+      if (pins.dead) return;
+      const nextStaffId = pins.requestStaffId();
       const nextTurn = pins.locked ? "locked" : (nextStaffId ?? `open:${pins.mode}`);
       if (pins.locked) {
         const printEl = byId("print");
@@ -147,17 +139,19 @@ export async function start(options: AppOptions = {}): Promise<void> {
         if (panel.kind === "refund") show({ kind: "find" });
       }
       lastTurn = nextTurn;
-      void renderRefundNotices().catch(() => {});
       void renderStatus().catch(() => {});
+      offerUpdate();
     },
     onTillRemoved: () => {
       signedOut = true;
       void renderStatus().catch(() => {});
     },
     onClosePad: () => {
+      if (pins.dead) return;
       if (panel.kind === "find") scanInput.focus({ preventScroll: true });
       else byId("panel").querySelector<HTMLElement>("h2")?.focus();
     },
+    onReload: () => { waiting?.postMessage("activate"); },
   });
 
   const sync = createSync({
@@ -306,6 +300,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   }
 
   async function lookUp(raw: string, scanned: boolean): Promise<void> {
+    if (pins.dead || !pins.ready) return;
     if (!profile) return alertUser("No catalogue yet. Connect and press Refresh catalogue.");
     if (panel.kind !== "find") show({ kind: "find" });
     byId("results").replaceChildren();
@@ -499,7 +494,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   }
 
   async function complete(): Promise<void> {
-    if (saving || pins.locked) return;
+    if (saving || pins.locked || pins.dead || !pins.ready) return;
     saving = true;
     const result = await store.completeSale({
       rev: open.rev,
@@ -773,30 +768,18 @@ export async function start(options: AppOptions = {}): Promise<void> {
     announce,
     printControls,
     locale: () => till.receiptLocale(profile, pickedLocale),
-    staffId: () => pins.staffId(),
+    staffId: () => pins.requestStaffId(),
     isTrustedTill: () => pins.isTrustedTill(),
     isOfflinePin: () => pins.isOfflinePin(),
     onUnauthorized: () => void pins.confirmUnauthorized(),
-    onLocked: (msg, info) => pins.onServerLocked(msg, info),
+    onLocked: (_msg, info) => pins.onServerLocked(info),
     onTillHeaders: (headers) => pins.observeHeaders(headers),
     onNeedsReauth: () => pins.onNeedsReauth(),
     isLocked: () => pins.locked,
-    isLockWaiting: () => pins.isLockWaiting(),
-    isSubmitting: () => pins.isRefundInFlight(),
-    onNoticeRecorded: (notice) => {
-      pins.recordNotice(notice);
-      void renderRefundButton().catch(() => {});
-      void renderRefundNotices().catch(() => {});
-    },
-    onSubmittingChange: (submitting) => {
-      if (submitting) pins.onRefundSent();
-      else pins.onRefundRequestSettled();
-    },
     requestApproval: (submit) => pins.requestApproval(submit),
     onSaved: () => {
       channel?.postMessage("changed");
       void renderRefundButton().catch(() => {});
-      void renderRefundNotices().catch(() => {});
       if (!refunds.desk.signedOut) return;
       signedOut = true;
       void renderStatus().catch(() => {});
@@ -808,47 +791,19 @@ export async function start(options: AppOptions = {}): Promise<void> {
   });
 
   async function renderRefundButton(): Promise<void> {
+    if (pins.dead) return;
     refundOpen = (await store.loadRefund()) !== undefined;
+    if (pins.dead) return;
     const button = byId("refund-button");
     button.textContent = refundOpen ? "Finish refund" : "Refund";
     button.classList.toggle("primary", refundOpen);
     offerUpdate();
   }
 
-  function drawRefundNotices(notices: readonly RefundNotice[], locked: boolean): void {
-    const box = byId("refund-notices");
-    if (locked || notices.length === 0) {
-      box.replaceChildren();
-      box.hidden = true;
-      return;
-    }
-    box.replaceChildren(
-      ...notices.map((notice) =>
-        h("div", { className: "refund-notice", role: "alert" },
-          h("p", {}, refundNoticeText(notice, money)),
-          h("button", {
-            type: "button",
-            aria: { label: `Dismiss notice for refund ${notice.refund_number}` },
-            onclick: () => {
-              pins.dismissNotice(notice.refund_id);
-            },
-          }, "Dismiss"))),
-    );
-    box.hidden = false;
-  }
-
-  async function renderRefundNotices(): Promise<void> {
-    if (pins.locked) {
-      drawRefundNotices(pins.notices, true);
-      return;
-    }
-    const notices = await store.loadRefundNotices();
-    pins.setNotices(notices);
-  }
-
   let drawn = 0;
   let kept = "";
   function renderPanel(): void {
+    if (pins.dead) return;
     const box = byId("panel");
     byId("side").setAttribute("aria-label", PANEL_LABEL[panel.kind]);
     byId("find").hidden = byId("more").hidden = panel.kind !== "find";
@@ -877,6 +832,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   }
 
   function renderAllButPanel(): void {
+    if (pins.dead) return;
     showClock();
     byId("store-name").textContent = profile?.name ?? "Endpaper till";
     byId("prices").textContent = till.pricesFrom(catalogueAt, profile?.time_zone);
@@ -886,6 +842,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   }
 
   function render(): void {
+    if (pins.dead) return;
     if (panel.kind === "pay" && sale.isEmptyCart(open.cart)) panel = { kind: "find" };
     renderAllButPanel();
     renderPanel();
@@ -893,6 +850,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
 
   async function renderStatus(): Promise<void> {
     const [pending, parked, state] = await Promise.all([store.outbox("pending"), store.outbox("parked"), store.syncState()]);
+    if (pins.dead) return;
     const showSignIn = pins.mode === "legacy" && (signedOut || state.blocked === "sign_in");
     byId("sign-in").hidden = !showSignIn;
     byId("status").textContent = statusLine({
@@ -974,7 +932,8 @@ export async function start(options: AppOptions = {}): Promise<void> {
   }
 
   function offerUpdate(): void {
-    byId("update").hidden = !(waiting && sale.isEmptyCart(open.cart) && !refundOpen);
+    if (pins.dead) return;
+    byId("update").hidden = !(waiting && sale.isEmptyCart(open.cart) && !refundOpen && pins.staffId() === null);
   }
 
   async function registerWorker(): Promise<void> {
@@ -997,14 +956,17 @@ export async function start(options: AppOptions = {}): Promise<void> {
   }
 
   byId("update").onclick = async () => {
+    if (pins.dead) return;
     // Another tab may have started a sale since the button appeared.
     open = await store.loadCart();
-    if (!waiting || !sale.isEmptyCart(open.cart)) return render();
+    if (pins.dead) return;
+    if (!waiting || pins.staffId() !== null || !sale.isEmptyCart(open.cart) || refundOpen) return render();
     navigator.serviceWorker.addEventListener("controllerchange", () => location.reload(), { once: true });
     waiting.postMessage("activate");
   };
   byId<HTMLAnchorElement>("sign-in").href = "/admin/login?next=till";
   byId("pay").onclick = () => {
+    if (pins.dead || !pins.ready) return;
     if (clockOk()) show({ kind: "pay" });
   };
   byId("clear").onclick = () => {
@@ -1038,6 +1000,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   byId("refresh").onclick = () => void refreshCatalogue(true).catch(() => {});
   byId<HTMLFormElement>("scan-form").onsubmit = (event) => {
     event.preventDefault();
+    if (pins.dead || !pins.ready) return;
     if (scanInput.value.trim() !== "") void lookUp(scanInput.value, false);
   };
 
@@ -1047,7 +1010,11 @@ export async function start(options: AppOptions = {}): Promise<void> {
   document.addEventListener("pointerdown", () => pins.recordActivity(), true);
   document.addEventListener("touchstart", () => pins.recordActivity(), true);
   document.addEventListener("keydown", (event) => {
-    if (!booted) {
+    if (pins.dead) {
+      event.preventDefault();
+      return;
+    }
+    if (!booted || !pins.ready) {
       event.preventDefault();
       return;
     }
@@ -1077,17 +1044,19 @@ export async function start(options: AppOptions = {}): Promise<void> {
 
   document.addEventListener("focusout", () => setTimeout(focusScan, 0));
   window.addEventListener("online", () => {
+    if (pins.dead) return;
     void renderStatus().catch(() => {});
     pins.setOnline(true);
     void drain(true);
     refreshIfDue("online");
   });
   window.addEventListener("offline", () => {
+    if (pins.dead) return;
     pins.setOnline(false);
     void renderStatus().catch(() => {});
   });
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState !== "visible") return;
+    if (pins.dead || document.visibilityState !== "visible") return;
     checkClock();
     void pins.checkAutoLock();
     void pins.refreshState();
@@ -1095,14 +1064,16 @@ export async function start(options: AppOptions = {}): Promise<void> {
     refreshIfDue("visible");
   });
   setInterval(() => {
+    if (pins.dead) return;
     checkClock();
     void pins.checkAutoLock();
     refreshIfDue("tick");
   }, 15_000);
   if (channel) {
     channel.onmessage = async (event: MessageEvent) => {
-      if (event.data !== "changed") return;
+      if (event.data !== "changed" || pins.dead) return;
       open = await store.loadCart();
+      if (pins.dead) return;
       profile = await store.profile();
       catalogueAt = await store.catalogueAt();
       resetEditing("other_tab");
@@ -1116,7 +1087,6 @@ export async function start(options: AppOptions = {}): Promise<void> {
   void renderRefundButton().catch(() => {});
   await pins.boot();
   booted = true;
-  void renderRefundNotices().catch(() => {});
   if (!pins.padOpen) focusScan();
   void store.loadRefund().then((saved) => {
     if (saved?.sent) alertUser("A refund was sent from this till but never confirmed. Press Finish refund to check it.");

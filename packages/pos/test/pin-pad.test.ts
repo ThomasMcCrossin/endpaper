@@ -336,31 +336,21 @@ describe("outbox staff_id, headers, and zero-PIN storage guarantees", () => {
     expect(seenHeaders[0]?.["X-Till-Staff"]).toBe("s_42");
   });
 
-  it("persists till state, locked_here, offline tries, and last activity, and deletes them on clearTillState", async () => {
+  it("persists till state, offline tries, and last activity, and deletes them on clearTillState", async () => {
     const idb = new IDBFactory();
     const store = await openStore({ factory: idb });
     const state = await makeTillState();
     const tries: OfflinePinTries = { fails: 3, wait_until: null, recent: ["2027-01-01T12:00:00Z"] };
-
-    expect(await store.loadLockedHere()).toBe(false);
     await store.saveTillState(state);
-    await store.setLockedHere(true);
     await store.saveOfflinePinTries(tries);
     await store.saveLastActivity(1_700_000_000_000);
-
     expect(await store.loadTillState()).toEqual(state);
-    expect(await store.loadLockedHere()).toBe(true);
     expect(await store.loadOfflinePinTries()).toEqual(tries);
     expect(await store.loadLastActivity()).toBe(1_700_000_000_000);
-
-    await store.saveTillStateAndLocked({ ...state, seq: 2 }, false);
-    expect(await store.loadLockedHere()).toBe(false);
+    await store.saveTillState({ ...state, seq: 2 });
     expect((await store.loadTillState())?.seq).toBe(2);
-
-    await store.setLockedHere(true);
     await store.clearTillState();
     expect(await store.loadTillState()).toBeUndefined();
-    expect(await store.loadLockedHere()).toBe(false);
     expect(await store.loadOfflinePinTries()).toBeUndefined();
     expect(await store.loadLastActivity()).toBeUndefined();
   });

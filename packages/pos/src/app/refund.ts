@@ -1,6 +1,6 @@
 import type { MoneyLocale } from "@endpaper/domain";
 import type { TillHeaders } from "../pin-pad.ts";
-import { cashToGive, createRefundDesk, type RefundDesk, type RefundNotice, type RefundPlan } from "../refund-desk.ts";
+import { cashToGive, createRefundDesk, type RefundDesk, type RefundPlan } from "../refund-desk.ts";
 import { MAX_REFUND_REASON, refundReceiptHtml, refundReceiptModel, type RefundDocument } from "../refund.ts";
 import { parseCents, type SaleDocument, type SaleTender } from "../sale.ts";
 import type { PosStore } from "../store.ts";
@@ -28,10 +28,6 @@ export interface RefundScreenOptions {
   onTillHeaders?: (headers: TillHeaders) => void;
   onNeedsReauth?: () => void;
   isLocked?: () => boolean;
-  isLockWaiting?: () => boolean;
-  onNoticeRecorded?: (notice: RefundNotice) => void;
-  onSubmittingChange?: (submitting: boolean) => void;
-  isSubmitting?: () => boolean;
   requestApproval?: (submit: (pin: string) => Promise<ApprovalSubmitResult>) => Promise<boolean>;
 }
 
@@ -50,14 +46,10 @@ export function createRefundScreen(options: RefundScreenOptions) {
       staffId: boundStaffId,
       ...(options.isTrustedTill ? { isTrustedTill: options.isTrustedTill } : {}),
       ...(options.isOfflinePin ? { isOfflinePin: options.isOfflinePin } : {}),
-      ...(options.isLockWaiting ? { isLockWaiting: options.isLockWaiting } : {}),
       ...(options.onUnauthorized ? { onUnauthorized: options.onUnauthorized } : {}),
       ...(options.onLocked ? { onLocked: options.onLocked } : {}),
       ...(options.onTillHeaders ? { onTillHeaders: options.onTillHeaders } : {}),
       ...(options.onNeedsReauth ? { onNeedsReauth: options.onNeedsReauth } : {}),
-      ...(options.onNoticeRecorded ? { onNoticeRecorded: options.onNoticeRecorded } : {}),
-      ...(options.onSubmittingChange ? { onSubmittingChange: options.onSubmittingChange } : {}),
-      ...(options.isSubmitting ? { isSubmitting: options.isSubmitting } : {}),
     });
   }
 

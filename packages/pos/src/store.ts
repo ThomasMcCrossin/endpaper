@@ -17,7 +17,6 @@ import {
 import type { OpenRefund, RefundNotice } from "./refund-desk.ts";
 import {
   LAST_ACTIVITY_KEY,
-  LOCKED_HERE_KEY,
   OFFLINE_TRIES_KEY,
   TILL_STATE_KEY,
   type OfflinePinTries,
@@ -505,31 +504,12 @@ export async function openStore(options: StoreOptions = {}) {
         tx.objectStore("meta").put(state, TILL_STATE_KEY);
       }),
 
-    saveTillStateAndLocked: (state: TillState, locked: boolean): Promise<void> =>
-      transact(["meta"], "readwrite", async (tx) => {
-        const meta = tx.objectStore("meta");
-        meta.put(state, TILL_STATE_KEY);
-        if (locked) meta.put(true, LOCKED_HERE_KEY);
-        else meta.delete(LOCKED_HERE_KEY);
-      }),
-
     clearTillState: (): Promise<void> =>
       transact(["meta"], "readwrite", async (tx) => {
         const meta = tx.objectStore("meta");
         meta.delete(TILL_STATE_KEY);
         meta.delete(OFFLINE_TRIES_KEY);
         meta.delete(LAST_ACTIVITY_KEY);
-        meta.delete(LOCKED_HERE_KEY);
-      }),
-
-    loadLockedHere: async (): Promise<boolean> =>
-      (await transact(["meta"], "readonly", (tx) => getMeta<boolean>(tx, LOCKED_HERE_KEY))) === true,
-
-    setLockedHere: (locked: boolean): Promise<void> =>
-      transact(["meta"], "readwrite", async (tx) => {
-        const meta = tx.objectStore("meta");
-        if (locked) meta.put(true, LOCKED_HERE_KEY);
-        else meta.delete(LOCKED_HERE_KEY);
       }),
 
     loadOfflinePinTries: () =>
