@@ -4,6 +4,7 @@ export * from "./catalogue.ts";
 export * from "./drawer.ts";
 export * from "./receipt.ts";
 export * from "./refund.ts";
+export * from "./refund-desk.ts";
 export * from "./sale.ts";
 export * from "./scan.ts";
 export * from "./status.ts";

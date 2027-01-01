@@ -10,13 +10,14 @@ import { openStore, requestPersistence, type OpenCart, type PosStore, type Store
 import { createSync, httpTransport } from "../sync.ts";
 import * as till from "../till.ts";
 import { byId, h } from "./dom.ts";
+import { createRefundScreen } from "./refund.ts";
 
 /** No terminal adapter ships yet. A host that has one passes it to `start`. */
 export interface AppOptions {
   terminal?: CardTerminal;
 }
 
-type Panel = { kind: "find" } | { kind: "pay" } | { kind: "done"; sale_id: string } | { kind: "sales" };
+type Panel = { kind: "find" } | { kind: "pay" } | { kind: "done"; sale_id: string } | { kind: "sales" } | { kind: "refund" };
 
 const UNREADABLE: Record<UnreadableReason, string> = {
   empty: "Nothing was read.",
@@ -54,6 +55,8 @@ export async function start(options: AppOptions = {}): Promise<void> {
   // What the last catalogue request said: the server wants a sign-in, or explained why it has none to give.
   let signedOut = false;
   let catalogueRefused = false;
+  // A refund was started on this device and is neither recorded nor cancelled.
+  let refundOpen = false;
 
   const money = (cents: number) => fmtCad(cents);
   // Null while the clock is behind; callers that need a figure check `clockOk` first.
@@ -123,6 +126,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   }
 
   function show(next: Panel): void {
+    if (panel.kind === "refund" && next.kind !== "refund") refunds.leave();
     panel = next;
     render();
     // Stacked on a phone, the panel is above the sale.
@@ -540,14 +544,17 @@ export async function start(options: AppOptions = {}): Promise<void> {
     window.print();
   }
 
-  const printControls = (sale_id: string) => {
+  const printControls = (print: () => void, onLanguage?: () => void) => {
     const language = h("select", { aria: { label: "Receipt language" } },
       h("option", { value: "en-CA" }, "English"),
       h("option", { value: "fr-CA" }, "Français"));
     language.value = till.receiptLocale(profile, pickedLocale);
-    language.onchange = () => (pickedLocale = language.value as MoneyLocale);
+    language.onchange = () => {
+      pickedLocale = language.value as MoneyLocale;
+      onLanguage?.();
+    };
     return h("div", { className: "actions" },
-      h("button", { type: "button", onclick: () => void printReceipt(sale_id) }, "Print receipt"),
+      h("button", { type: "button", onclick: print }, "Print receipt"),
       h("div", {}, language));
   };
 
@@ -559,7 +566,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
       heading("Sale saved"),
       h("p", {}, `Receipt ${doc.receipt_number}`),
       h("p", { className: "due" }, `Change ${money(doc.change_cents)}`),
-      printControls(sale_id),
+      printControls(() => void printReceipt(sale_id)),
       h("button", { type: "button", className: "primary", onclick: () => show({ kind: "find" }) }, "Next sale"),
     ];
   }
@@ -611,18 +618,49 @@ export async function start(options: AppOptions = {}): Promise<void> {
     ];
   }
 
+  const refunds = createRefundScreen({
+    store,
+    money,
+    alertUser,
+    announce,
+    printControls,
+    locale: () => till.receiptLocale(profile, pickedLocale),
+    onSaved: () => {
+      channel?.postMessage("changed");
+      void renderRefundButton();
+      if (!refunds.desk.signedOut) return;
+      signedOut = true;
+      void renderStatus();
+    },
+    draw: () => {
+      if (panel.kind === "refund") renderPanel();
+    },
+    close: () => show({ kind: "find" }),
+  });
+
+  async function renderRefundButton(): Promise<void> {
+    refundOpen = (await store.loadRefund()) !== undefined;
+    const button = byId("refund-button");
+    button.textContent = refundOpen ? "Finish refund" : "Refund";
+    button.classList.toggle("primary", refundOpen);
+    offerUpdate();
+  }
+
   let drawn = 0;
-  let payDrawn = "";
+  let kept = "";
   function renderPanel(): void {
     const box = byId("panel");
     byId("find").hidden = byId("more").hidden = panel.kind !== "find";
     box.hidden = panel.kind === "find";
+    box.dataset.kind = panel.kind;
+    // A background refresh must not wipe an amount, approval code or reason being typed.
+    const key =
+      panel.kind === "pay" ? `pay/${open.rev}/${totals()!.total_cents}` : panel.kind === "refund" ? `refund/${refunds.desk.version}` : "";
+    if (key !== "" && key === kept) return;
+    kept = key;
     const turn = ++drawn;
-    // A background refresh must not wipe an amount or approval code being typed.
-    const payKey = panel.kind === "pay" ? `${open.rev}/${totals()!.total_cents}` : "";
-    if (payKey !== "" && payKey === payDrawn) return;
-    payDrawn = payKey;
     if (panel.kind === "find") return box.replaceChildren();
+    if (panel.kind === "refund") return void refunds.render(box, () => turn === drawn);
     if (panel.kind === "pay") return box.replaceChildren(...payPanel());
     const work = panel.kind === "done" ? donePanel(panel.sale_id) : salesPanel();
     void work.then((nodes) => {
@@ -720,7 +758,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   }
 
   function offerUpdate(): void {
-    byId("update").hidden = !(waiting && sale.isEmptyCart(open.cart));
+    byId("update").hidden = !(waiting && sale.isEmptyCart(open.cart) && !refundOpen);
   }
 
   async function registerWorker(): Promise<void> {
@@ -765,6 +803,12 @@ export async function start(options: AppOptions = {}): Promise<void> {
     show({ kind: "find" });
   };
   byId("sales-button").onclick = () => show({ kind: "sales" });
+  byId("refund-button").onclick = () => {
+    if (panel.kind === "refund") return;
+    alertUser("");
+    show({ kind: "refund" });
+    refunds.open();
+  };
   byId("manual-button").onclick = () => {
     manualForm({ isbn: null, barcode: null });
     byId("manual").querySelector("input")?.focus();
@@ -792,7 +836,12 @@ export async function start(options: AppOptions = {}): Promise<void> {
     if (!outcome.scan) return;
     const { code, typedIntoField } = outcome.scan;
     // The scanner typed into whatever had focus; take its text back out.
-    if (typedIntoField && before?.field === target) before.field.value = before.value;
+    if (typedIntoField && before?.field === target) {
+      before.field.value = before.value;
+      // What the screen remembers of the field goes back too, or a redraw would bring the scan back.
+      before.field.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    if (panel.kind === "refund" && refunds.scanned(code)) return;
     void lookUp(code, true);
   }, true);
 
@@ -819,12 +868,18 @@ export async function start(options: AppOptions = {}): Promise<void> {
       profile = await store.profile();
       catalogueAt = await store.catalogueAt();
       resetEditing("other_tab");
+      await refunds.desk.changedElsewhere();
+      void renderRefundButton();
       render();
     };
   }
 
   render();
   focusScan();
+  void renderRefundButton();
+  void store.loadRefund().then((saved) => {
+    if (saved?.sent) alertUser("A refund was sent from this till but never confirmed. Press Finish refund to check it.");
+  });
   void registerWorker().catch(() => alertUser("Offline use is not available in this browser window."));
   void requestPersistence(navigator.storage);
   void drain();
