@@ -26,16 +26,21 @@ export const ADMIN_JS = `"use strict";
     add.addEventListener("click", () => {
       const n = lines.children.length;
       const row = lines.lastElementChild.cloneNode(true);
+      for (const error of row.querySelectorAll(".field-error")) error.remove();
       for (const el of row.querySelectorAll("[name], [id], [for], [aria-describedby]")) {
         for (const attr of ["name", "id", "for", "aria-describedby"]) {
           const value = el.getAttribute(attr);
-          if (value) el.setAttribute(attr, value.replace(/lines([.-])\\d+/g, "lines$1" + n));
+          if (!value) continue;
+          const next = attr === "aria-describedby"
+            ? value.split(/\\s+/).filter((id) => !id.endsWith("-error")).map((id) => id.replace(/lines([.-])\\d+/g, "lines$1" + n)).join(" ")
+            : value.replace(/lines([.-])\\d+/g, "lines$1" + n);
+          if (next) el.setAttribute(attr, next);
+          else el.removeAttribute(attr);
         }
         if (el.tagName === "LABEL") el.textContent = el.textContent.replace(/line \\d+$/, "line " + (n + 1));
         if (el.tagName === "INPUT") el.value = "";
         el.removeAttribute("aria-invalid");
       }
-      for (const error of row.querySelectorAll(".field-error")) error.remove();
       lines.append(row);
       row.querySelector("input").focus();
     });

@@ -122,7 +122,7 @@ export function orderFormPage(shell: Shell, data: { order: OrderDetail | null; p
       html`</div>`,
       textArea(form, "paste", "Paste a list", { hint: "One title per line: the ISBN, then the copies if more than one, such as 9780000000019, 3. A tab, a semicolon, a space or x3 works too." }),
       html`<p class="actions"><button name="step" value="check">Check titles</button></p>`,
-      html`<fieldset id="f-lines" tabindex="-1" class="lines"><legend>Titles</legend>${form.errors.lines ? html`<p class="field-error">${form.errors.lines}</p>` : ""}
+      html`<fieldset id="f-lines" tabindex="-1" class="lines"${form.errors.lines ? raw(' aria-invalid="true" aria-describedby="f-lines-error"') : ""}><legend>Titles</legend>${form.errors.lines ? html`<p class="field-error" id="f-lines-error">${form.errors.lines}</p>` : ""}
 <div class="line line-head" aria-hidden="true"><span>ISBN-13</span><span>Title</span><span>Copies</span><span>Price type</span><span>Price each</span></div>
 <div data-lines>${Array.from({ length: count }, (_, n) => line(n))}</div></fieldset>`,
       html`<p class="actions"><button class="primary">Save draft</button> <a href="${order ? url`/admin/edi/orders/${order.id}` : "/admin/edi/orders"}">Cancel</a></p>`,
@@ -290,8 +290,8 @@ ${manages ? html`<p>Ask about ${poLabel(order.po_number)}. If they have it, dele
                 )}</select></div>
 </div>
 <div class="row">
-<div class="field"><label for="f-close-note">Note</label><input id="f-close-note" name="note" type="text" maxlength="500" autocomplete="off"><p class="hint">Required when choosing Other. Optional for other reasons.</p></div>
-<div class="field short"><label for="f-close-qty">Copies (optional)</label><input id="f-close-qty" name="quantity" type="text" inputmode="numeric" autocomplete="off"><p class="hint">Single line only. Leave blank for all open.</p></div>
+<div class="field"><label for="f-close-note">Note</label><input id="f-close-note" name="note" type="text" maxlength="500" autocomplete="off" aria-describedby="f-close-note-hint"><p class="hint" id="f-close-note-hint">Required when choosing Other. Optional for other reasons.</p></div>
+<div class="field short"><label for="f-close-qty">Copies (optional)</label><input id="f-close-qty" name="quantity" type="text" inputmode="numeric" autocomplete="off" aria-describedby="f-close-qty-hint"><p class="hint" id="f-close-qty-hint">Single line only. Leave blank for all open.</p></div>
 </div>
 <p class="actions"><button class="danger">Close copies short</button></p>
 </form>`
