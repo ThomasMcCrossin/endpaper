@@ -123,30 +123,32 @@ Apart from their role, each person may or may not refund and approve. Unless the
 
 `GET /api/pos/permissions` tells any signed-in person `may_refund`, `may_approve` and, for each area, `areas.<area>.needs_approval`. The type is `PosPermissions` in `@endpaper/pos`.
 
-## Trusted tills, names and PINs
+## Trusted tills and PINs
 
 A trusted till is a browser the owner made one. It holds an `HttpOnly` device cookie that works only on `/api/pos/*` and `/api/till/*`, never admin, until the owner removes the till. Requests made with it must come from the store's own address.
 
-On the till, staff pick their name, which stays until another is picked. The server holds the pick. Sales can be sent with no name picked; anything else that moves money or stock answers `409 pick_name`. A sale sent later carries the id of the name it was rung under in `X-Till-Staff`.
+Staff type a PIN on the till and nothing else; each PIN belongs to one active person, the owner included. The server holds who is signed in until the till is locked. A locked till can still send sales; anything else that moves money or stock answers `409 locked`. A sale sent later carries the id of the person it was rung under in `X-Till-Staff`.
 
-PINs are 4 digits or more and are off by default. With `till.pin_to_pick` on, picking a name asks for its PIN. While any approval setting is on, picking someone who may approve asks too. Someone who may approve and has no PIN yet can still be picked, and is treated as someone who may not approve.
+PINs are on in a new store and off in one that existed before them. The store picks 6 digits or 4 for everyone; changing the length removes every PIN. With PINs off a till sells with nobody signed in, under the till's own name. The till locks itself after `lock_minutes` quiet minutes; the till screen keeps that time.
 
-Someone who only works the till may choose their first PIN there. For anyone who may approve, the owner sets it, or that person does while signed in; one chosen at a till stops counting if they are later allowed to approve.
+A refund, stored value or drawer request that needs approval carries an approver's PIN in `X-Approver-PIN`. It counts only from a trusted till.
 
-A refund, stored value or drawer request that needs approval carries the approver's id and PIN in `X-Approver` and `X-Approver-PIN`. They count only from a trusted till, and the PIN is not stored or logged. PINs are kept as salted PBKDF2-SHA256 hashes. Five wrong tries make that name wait one minute on that till (`429 pin_wait`).
+PINs are found by an HMAC under a key of the store's own, then checked against a salted PBKDF2-SHA256 hash. Neither the key nor any PIN row is in a backup; restoring one keeps the tills and PINs in place. No PIN is stored readably or logged.
 
-Backups hold no device tokens or PINs. Restoring one keeps the tills and PINs in place.
+Wrong PINs are counted per till before they are checked. After five in a row the pad waits 30 seconds, and one minute after each further one; a right PIN starts that count again. After 20 in an hour, which a right PIN does not clear, each further wrong one waits a minute. Every wrong PIN gets `409 pin_wrong`; waiting gets `429 pin_wait`. Whoever is signed in carries on.
+
+So that a till can open while offline, `GET /api/till/state` gives it the salt and slow hash of each active PIN. Anyone who can read that browser's storage can work the PINs out by trying them all.
 
 | Route | What it does |
 |---|---|
 | `POST /api/tills` `{name}` | Owner, signed in on that computer: make it a till and sign out there |
 | `GET /api/tills`, `POST /api/tills/:id/remove` | Owner: list and remove tills |
-| `GET /api/till/names` | Till: the names, and who is picked |
-| `POST /api/till/pick` `{staff_id, pin?}` | Till: pick a name |
-| `POST /api/till/pin` `{staff_id, pin, old_pin?}` | Till: change a PIN, or choose a first one |
-| `POST /api/till-settings` `{pin_to_pick}` | Owner: ask for a PIN when a name is picked |
-| `POST /api/staff/:id/pin` `{pin}`, `POST /api/staff/:id/pin/reset` | Owner: set or remove a PIN (`:id` is `owner` for the owner) |
-| `POST /api/my-pin` `{pin}` | Anyone signed in: set their own PIN |
+| `GET /api/till/state` | Till: its settings, who is signed in, and the offline hashes |
+| `POST /api/till/unlock` `{pin}` | Till: sign in |
+| `POST /api/till/lock` | Till: lock |
+| `POST /api/till/pin` `{old_pin, pin}` | Till: change your own PIN |
+| `POST /api/till-settings` `{pins?, pin_length?, lock_minutes?, confirm_new_pins?}` | Owner |
+| `POST /api/staff/:id/pin` `{pin}`, `.../pin/make`, `.../pin/reset` | Owner: set, make (returned once) or remove a PIN (`:id` is `owner` for the owner) |
 
 ## Backups
 

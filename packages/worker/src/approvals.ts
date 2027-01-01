@@ -33,7 +33,7 @@ export function permissionsOf(ctx: TenantContext, person: { id: string; role: Ro
 const isOn = (ctx: TenantContext, area: ApprovalArea): boolean => readSetting<boolean>(ctx.sql, `approvals.${area}`) === true;
 
 const needsApproval = (ctx: TenantContext, area: ApprovalArea, actor: Actor): boolean =>
-  isOn(ctx, area) && (actor.unproven === true || !permissionsOf(ctx, actor).may_approve);
+  isOn(ctx, area) && !permissionsOf(ctx, actor).may_approve;
 
 /**
  * Who approved an action in `area`, to record as approved_by: null while the area's setting is off, the
@@ -51,11 +51,8 @@ export function approvalFor(ctx: TenantContext, area: ApprovalArea): Actor | nul
 
 /** For refunds only, whatever the setting. Call inside the transaction that writes. */
 export function assertMayRefund(ctx: TenantContext): void {
-  const actor = requireRole(ctx, "associate");
-  const { may_refund, may_approve } = permissionsOf(ctx, actor);
-  // An approver picked without their PIN does not count as one where approval is asked for.
-  const approver = may_approve && !(actor.unproven && isOn(ctx, "refunds"));
-  if (!may_refund && !approver) throw conflict("refund_not_allowed", "You may not make refunds. Ask someone who may.");
+  const { may_refund, may_approve } = permissionsOf(ctx, requireRole(ctx, "associate"));
+  if (!may_refund && !may_approve) throw conflict("refund_not_allowed", "You may not make refunds. Ask someone who may.");
 }
 
 export function posPermissions(ctx: TenantContext): PosPermissions {
@@ -101,7 +98,7 @@ export function setApprovalSettings(ctx: TenantContext, input: unknown): Approva
   const changes = parseInput(settingsSchema, input);
   return ctx.sql.tx(() => {
     requireRole(ctx, "owner");
-    // Approval is a name and that person's PIN, so one approver needs a PIN first.
+    // Approval is an approver's PIN, so one of them needs a PIN first.
     if (Object.values(changes).includes(true) && !anyApproverHasPin(ctx)) {
       throw conflict("pin_needed", "Set a PIN for someone who may approve first.");
     }

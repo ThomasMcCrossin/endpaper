@@ -313,18 +313,18 @@ describe("admin accessibility rules", () => {
       id: "st1", name: "Robin Example", email: "robin@example.com", role: "associate", active: true,
       created_at: AT, updated_at: AT, last_sign_in_at: null, may_refund: true, may_approve: false,
     };
-    const page = staffPage(shell, [person], { settings: { refunds: false, stored_value: false, drawer: false }, changes: [], without_pin: [] }, { tills: [], pin_to_pick: false, has_pin: [] }, noForm);
+    const page = staffPage(shell, [person], { settings: { refunds: false, stored_value: false, drawer: false }, changes: [], without_pin: [] }, { tills: [], pins: true, pin_length: 6, lock_minutes: 30, has_pin: [] }, noForm);
     expect(page).toContain('<a class="staff-manage" href="/admin/staff/st1">Manage<span class="sr"> Robin Example</span></a>');
     expect(ADMIN_CSS).toMatch(/\.staff-manage\s*\{[^}]*padding-block:/);
     expect(ADMIN_CSS).toMatch(/\.staff-manage[^{]*\{[^}]*min-block-size:\s*44px/);
   });
 
   it("staff approvals section provides a visible heading for recent approval changes", () => {
-    const empty = staffPage(shell, [], { settings: { refunds: false, stored_value: false, drawer: false }, changes: [], without_pin: [] }, { tills: [], pin_to_pick: false, has_pin: [] }, noForm);
+    const empty = staffPage(shell, [], { settings: { refunds: false, stored_value: false, drawer: false }, changes: [], without_pin: [] }, { tills: [], pins: true, pin_length: 6, lock_minutes: 30, has_pin: [] }, noForm);
     const populated = staffPage(shell, [], { settings: { refunds: false, stored_value: false, drawer: false }, without_pin: [], changes: [{
       at: AT, actor_id: "st1", actor_name: "Alex Owner", subject_id: "st2", subject_name: "Robin Example",
       what: "may_approve", old_value: false, new_value: true,
-    }] }, { tills: [], pin_to_pick: false, has_pin: [] }, noForm);
+    }] }, { tills: [], pins: true, pin_length: 6, lock_minutes: 30, has_pin: [] }, noForm);
     expect(empty).toContain("<h3>Recent approval changes</h3><p>No changes yet.</p>");
     expect(populated).toContain('<h3>Recent approval changes</h3><div class="table-box"');
   });
@@ -334,7 +334,7 @@ describe("admin accessibility rules", () => {
       id: "st1", name: "Robin Example", email: "robin@example.com", role: "associate", active: true,
       created_at: AT, updated_at: AT, last_sign_in_at: null, may_refund: true, may_approve: false,
     };
-    const page = staffMemberPage(shell, person, { tills: [], pin_to_pick: false, has_pin: [] }, noForm);
+    const page = staffMemberPage(shell, person, { tills: [], pins: true, pin_length: 6, lock_minutes: 30, has_pin: [] }, noForm);
     expect(page).toContain('<fieldset><legend>Permissions</legend>');
     expect(page).toContain('name="may_refund" value="true" checked id="f-may_refund"');
     expect(page).toContain('name="may_approve" value="true" id="f-may_approve"');
@@ -346,8 +346,8 @@ describe("admin accessibility rules", () => {
       created_at: AT, updated_at: AT, last_sign_in_at: null, may_refund: true, may_approve: false,
     };
     const inactive: StaffMember = { ...active, active: false };
-    const activePage = staffMemberPage(shell, active, { tills: [], pin_to_pick: false, has_pin: [] }, noForm);
-    const inactivePage = staffMemberPage(shell, inactive, { tills: [], pin_to_pick: false, has_pin: [] }, noForm);
+    const activePage = staffMemberPage(shell, active, { tills: [], pins: true, pin_length: 6, lock_minutes: 30, has_pin: [] }, noForm);
+    const inactivePage = staffMemberPage(shell, inactive, { tills: [], pins: true, pin_length: 6, lock_minutes: 30, has_pin: [] }, noForm);
     expect(activePage).toContain('<div class="actions"><form method="post" action="/admin/staff/st1/reset-key"');
     expect(activePage).toContain('<div class="actions"><form method="post" action="/admin/staff/st1/deactivate"');
     expect(inactivePage).toContain('<div class="actions"><form method="post" action="/admin/staff/st1/activate"');

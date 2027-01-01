@@ -1,3 +1,4 @@
+import { tillSettingFields } from "./staff.ts";
 import { html, raw, url, type SafeHtml } from "../html.ts";
 import { money } from "../format.ts";
 import { SETUP_STEPS, type ProviderChoice, type ProviderField, type ProviderOption, type SetupState, type SetupStep, type TaxPreview } from "../models.ts";
@@ -212,13 +213,13 @@ ${form.errors.partners ? html`<p class="field-error" id="f-partners-error">${for
     }
     case "pins":
       return [
-        html`<p>On a trusted till, each person taps their name. With PINs on, the till asks for that person's PIN when the person changes, not on every sale.</p>`,
+        html`<p>On a trusted till, each person types their PIN and the till knows who they are. 6 digits is much harder to work out than 4.</p>`,
+        html`${tillSettingFields(form, state.pins, state.pins.owner_has_pin)}`,
         textField(form, "pin", "Your own PIN", {
           type: "password", inputmode: "numeric",
-          hint: `6 digits recommended; 4 to 8 are accepted.${state.pins.owner_has_pin ? " Leave blank to keep the one you have." : ""}`,
+          hint: state.pins.owner_has_pin ? "Leave blank to keep the one you have." : "As many digits as the length above.",
         }),
-        html`<p>Staff who only use the till choose their own PIN the first time they tap their name.</p>`,
-        checkbox("pin_to_pick", "Ask for a PIN when the person at the till changes", state.pins.pin_to_pick),
+        html`<p>Give each other person their PIN on the Staff page.</p>`,
       ];
     case "publish":
       return html``;

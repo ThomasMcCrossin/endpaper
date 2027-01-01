@@ -85,7 +85,7 @@ export const setup = (over: Partial<SetupState> = {}): SetupState => ({
   steps: SETUP_STEPS.map((step) => ({ step, title: step, required: ["profile", "tax", "publish"].includes(step), complete: false })),
   current: "profile", published_at: null, profile: null, tax: null, tax_preview: null, brand: null, catalogue: null, providers: null, accounting: null,
   directory: [{ id: "maple", name: "Maple Book Distribution", san: "2000024", documents: ["850"], san_source: "Public list", partner_id: null }],
-  partners: [], pins: { pin_to_pick: true, owner_has_pin: false }, credentials_available: false,
+  partners: [], pins: { pins: true, pin_length: 6, lock_minutes: 30, owner_has_pin: false }, credentials_available: false,
   provider_options: {
     payments: [
       { kind: "mock", label: "Practice payments", fields: [] },

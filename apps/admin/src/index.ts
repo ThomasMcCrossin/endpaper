@@ -16,6 +16,6 @@ export { shopOrdersPage, shopOrderDetailPage } from "./pages/shop-orders.ts";
 export { booksPage } from "./pages/books.ts";
 export { CONNECTED_PROVIDERS, setupPage } from "./pages/setup.ts";
 export { taxReviewPage } from "./pages/tax-review.ts";
-export { staffPage, staffMemberPage, staffKeyPage, myPinPage } from "./pages/staff.ts";
+export { staffPage, staffMemberPage, staffKeyPage, staffPinPage } from "./pages/staff.ts";
 export { backupsPage } from "./pages/backups.ts";
 export { loginPage, errorPage, closedStorePage, shopClosedPage } from "./pages/public.ts";

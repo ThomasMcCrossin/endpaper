@@ -3,11 +3,11 @@
 import {
   ADMIN_CSS, ADMIN_JS, backupsPage, booksPage, type BooksView, brandCss, closedStorePage, countPage, errorPage, filePage, type FormState, inboundPage, invoicesPage, loginPage,
   openOrdersPage, orderFormPage, orderPage, ordersPage, outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, receiptPage, receiptsPage, reorderPage,
-  type OrderStatus, type Role, SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrderDetailPage, shopOrdersPage, myPinPage, staffMemberPage, staffPage, taxReviewPage,
+  type OrderStatus, type Role, SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrderDetailPage, shopOrdersPage, staffMemberPage, staffPage, taxReviewPage,
 } from "@endpaper/admin";
 import { approvalsView, posPermissions } from "../approvals.ts";
 import { assertSameOrigin, type Authenticated, authenticate, clearedCookie, renewedTillCookie, requireRole, sessionCookie, sessionToken, signIn, signOut, tillCookie } from "../auth.ts";
-import { approverFrom, listTills, pick, rungUnder, setPinAtTill, tillNames, trustTill, tillsView } from "../till.ts";
+import { approverFrom, changePin, listTills, lock, rungUnder, tillsView, tillState, trustTill, unlock } from "../till.ts";
 import { backupStatus, exportBackup, getStoredBackup, listStoredBackups, MAX_BACKUP_BYTES, restoreBackup, restoreStoredBackup } from "../backup.ts";
 import { MAX_X12_BYTES, normalizeIsbn } from "@endpaper/edi";
 import { journalDay, journalResponse, revisionsResponse } from "../books/filing.ts";
@@ -156,7 +156,7 @@ const READS: readonly Row<Reader>[] = [
   ["/receiving/open/:id", (ctx, { id }) => getOpenOrder(ctx, id!), "associate"],
   ["/receiving/receipts", (ctx, _params, url) => listReceipts(ctx, receiptFilter(url)), "associate"],
   ["/receiving/receipts/:id", (ctx, { id }) => getReceipt(ctx, id!), "associate"],
-  ["/till/names", (ctx) => tillNames(ctx), "associate"],
+  ["/till/state", (ctx) => tillState(ctx), "associate"],
   ["/tills", (ctx) => listTills(ctx)],
   ["/pos/permissions", (ctx) => posPermissions(ctx), "associate"],
   ["/pos/catalogue", (ctx) => posCatalogue(ctx), "associate"],
@@ -280,7 +280,6 @@ const SCREENS: readonly Row<Screen>[] = [
   ["/shop/orders", (ctx, shell, _params, url) => shopOrdersPage(shell, listShopOrders(ctx, shopFilter(url)), { all: url.searchParams.has("all"), emailConfigured: emailConfigured(ctx) }), "associate"],
   ["/shop/orders/:id", (ctx, shell, { id }) => shopOrderDetailPage(shell, getShopOrder(ctx, id!), { emailConfigured: emailConfigured(ctx) }), "associate"],
   ["/staff", (ctx, shell, _params, _url, form) => staffPage(shell, listStaff(ctx), approvalsView(ctx), tillsView(ctx), form)],
-  ["/my-pin", (_ctx, shell) => myPinPage(shell), "associate"],
   ["/staff/:id", (ctx, shell, { id }, _url, form) => staffMemberPage(shell, getStaff(ctx, id!), tillsView(ctx), form)],
   ["/backups", (ctx, shell, _params, _url, form) => backups(ctx, shell, form)],
   ["/catalogue/tax-review", taxReview, "manager"],
@@ -381,16 +380,16 @@ function checkMethod(request: Request, read: Match, write: Match, what: string):
 const only = (request: Request, ...methods: string[]): void => { if (!methods.includes(request.method)) throw new MethodError(methods); };
 const API_UPLOADS = ["/edi/inbound", "/pos/sales", "/pos/refunds", "/admin/backup/restore", "/import/preview"];
 /** Posts with a route of their own below. */
-const TILL_POSTS = ["/till/pick", "/till/pin"];
+const TILL_POSTS = ["/till/unlock", "/till/lock", "/till/pin"];
 
 /**
- * Money and stock need a person, not just a till. A till also says whose name it shows: after a switch made
+ * Money and stock need the till unlocked. A till also says who it shows as signed in: after a PIN entered
  * offline the server still holds the person before, and nothing may be recorded under them.
  */
-function requirePicked(ctx: TenantContext, request: Request): void {
+function requireUnlocked(ctx: TenantContext, request: Request): void {
   const actor = requireRole(ctx, "associate");
   const shown = ctx.device ? request.headers.get("x-till-staff") : null;
-  if (actor.unpicked || (shown !== null && shown !== actor.id)) throw conflict("pick_name", "Tap your name on the till first.");
+  if (actor.locked || (shown !== null && shown !== actor.id)) throw conflict("locked", "Enter your PIN on the till first.");
 }
 
 /**
@@ -405,12 +404,12 @@ async function makeTill(ctx: TenantContext, request: Request, who: Authenticated
   return { made, cookies: [tillCookie(made.token), clearedCookie()] };
 }
 
-/** Adds the approver a till named, once their PIN is right. Nobody else can name one. */
+/** Adds the approver whose PIN a till sent. Nobody else can send one. */
 async function withApprover(ctx: TenantContext, request: Request): Promise<TenantContext> {
-  const id = request.headers.get("x-approver"), pin = request.headers.get("x-approver-pin");
-  if (!ctx.device || id === null || pin === null) return ctx;
-  requirePicked(ctx, request);
-  return { ...ctx, approver: await approverFrom(ctx, id, pin) };
+  const pin = request.headers.get("x-approver-pin");
+  if (!ctx.device || pin === null) return ctx;
+  requireUnlocked(ctx, request);
+  return { ...ctx, approver: await approverFrom(ctx, pin) };
 }
 
 async function api(ctx: TenantContext, request: Request, url: URL): Promise<Response> {
@@ -423,13 +422,13 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
     requireRole(ctx, found.access);
     const result = await found.value(ctx, found.params, url);
     const response = result instanceof Response ? result : json(result);
-    const renewed = path === "/till/names" ? renewedTillCookie(request) : null;
+    const renewed = path === "/till/state" ? renewedTillCookie(request) : null;
     if (renewed) response.headers.append("set-cookie", renewed);
     return response;
   }
   if (TILL_POSTS.includes(path)) {
     const input = await allowed(ctx, "associate", () => readJson(request));
-    return json(await (path === "/till/pick" ? pick(ctx, input) : setPinAtTill(ctx, input)));
+    return json(await (path === "/till/unlock" ? unlock(ctx, input) : path === "/till/pin" ? changePin(ctx, input) : lock(ctx)));
   }
   if (path === "/edi/inbound") {
     const result = await receive(ctx, await allowed(ctx, "manager", () => readBody(request, MAX_X12_BYTES)), url.searchParams.get("filename"));
@@ -437,22 +436,22 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
   }
   if (path === "/pos/sales") {
     const bytes = await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES));
-    // A till may send a sale later, under another name: it says who rang it.
+    // A till may send a sale later, after someone else unlocked it: it says who rang it.
     const named = ctx.device ? request.headers.get("x-till-staff") : null;
     const rung = named === null ? null : rungUnder(ctx, named);
-    const { status, body } = await recordSale(rung ? { ...ctx, actor: rung, withoutPin: request.headers.get("x-till-without-pin") === "1" } : ctx, request.headers.get("idempotency-key"), bytes);
+    const { status, body } = await recordSale(rung ? { ...ctx, actor: rung } : ctx, request.headers.get("idempotency-key"), bytes);
     return json(body, status);
   }
   if (path === "/pos/refunds") {
     const bytes = await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES));
-    requirePicked(ctx, request);
+    requireUnlocked(ctx, request);
     const acting = await withApprover(ctx, request);
     const { status, body } = await recordRefund(acting, request.headers.get("idempotency-key"), bytes);
     return json(body, status);
   }
   if (posWrite) {
     const input = await allowed(ctx, posWrite.access, () => readJson(request));
-    requirePicked(ctx, request);
+    requireUnlocked(ctx, request);
     const { status, body } = posWrite.value(await withApprover(ctx, request), posWrite.params.id ?? "", input);
     return json(body, status);
   }
@@ -554,7 +553,7 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
     if (!(error instanceof AppError)) throw error;
     if (error.status === 409 && found.value.onConflict) return redirect(found.value.onConflict, "error", error.message);
     // Actions without a form of their own are buttons.
-    if (!screen || found.params.id === "owner" || path === "/my-pin" || (error.status === 404 && path !== "/catalogue/tax-class")) return redirect(path.startsWith("/setup") ? "/admin/setup/publish" : backTo(path), "error", error.message);
+    if (!screen || found.params.id === "owner" || (error.status === 404 && path !== "/catalogue/tax-class")) return redirect(path.startsWith("/setup") ? "/admin/setup/publish" : backTo(path), "error", error.message);
     const errors = found.value.formErrors?.(tree, error.fields, found.params) ?? error.fields;
     return show({ values, errors: { ...errors, ...prepared?.errors }, message: error.message, ...(prepared ? { notes: prepared.notes } : {}) }, error.status);
   }
@@ -564,7 +563,6 @@ function backTo(path: string): string {
   const reorderRun = matchPath("/edi/reorder/runs/:id/lines", path) ?? matchPath("/edi/reorder/runs/:id/drafts", path);
   if (reorderRun) return `/admin/edi/reorder?run=${reorderRun.id}`;
   if (path.startsWith("/edi/reorder")) return "/admin/edi/reorder";
-  if (path === "/my-pin") return "/admin/my-pin";
   if (path === "/approvals" || path === "/till-settings" || path.startsWith("/tills") || path.startsWith("/staff/owner/")) return "/admin/staff";
   const parent = path.split("/").slice(0, -1).join("/");
   return find(SCREENS, parent) ? `/admin${parent}` : parent.startsWith("/shop/orders") ? "/admin/shop/orders" : parent.startsWith("/books") ? "/admin/books" : parent.startsWith("/edi/orders") ? "/admin/edi/orders" : parent.startsWith("/edi/transactions") ? "/admin/edi/inbound" : "/admin/edi";

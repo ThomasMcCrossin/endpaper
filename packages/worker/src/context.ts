@@ -23,10 +23,8 @@ export interface Actor {
   readonly id: string;
   readonly name: string;
   readonly role: Role;
-  /** A trusted till with nobody picked: it may read and send sales, and nothing that needs a person. */
-  readonly unpicked?: boolean;
-  /** Picked on a till without a PIN, so not trusted to approve. */
-  readonly unproven?: boolean;
+  /** A trusted till nobody has unlocked: it may read and send sales, and nothing that needs a person. */
+  readonly locked?: boolean;
 }
 export const OWNER: Actor = { id: "owner", name: "Owner", role: "owner" };
 
@@ -38,8 +36,6 @@ export interface TenantContext {
   readonly current?: () => Actor | null;
   /** Someone approving this request with their PIN on a trusted till, looked up when called. */
   readonly approver?: () => Actor;
-  /** A sale rung under a name picked while the till could not check its PIN. */
-  readonly withoutPin?: boolean;
   /** Set when the request came from a trusted till. */
   readonly device?: { readonly id: string; readonly name: string };
   readonly sql: Sql;

@@ -298,8 +298,8 @@ export function recordSale(
     if (Date.parse(sale.sold_at) - ctx.now().getTime() > HOUR_MS) flag = "future_dated";
     const issuedCards = applySaleStoredValue(ctx, sale);
     ctx.sql.run(
-      "INSERT INTO sales (command_id, register_id, receipt_number, sold_at, business_date, tax_cents, total_cents, body, received_at, actor_id, actor_name, flag, without_pin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-      sale.sale_id, sale.register_id, sale.receipt_number, sale.sold_at, sale.business_date, sale.totals.tax_cents, sale.totals.total_cents, body, nowIso(ctx), ctx.actor?.id ?? null, ctx.actor?.name ?? null, flag, Number(ctx.withoutPin === true),
+      "INSERT INTO sales (command_id, register_id, receipt_number, sold_at, business_date, tax_cents, total_cents, body, received_at, actor_id, actor_name, flag) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      sale.sale_id, sale.register_id, sale.receipt_number, sale.sold_at, sale.business_date, sale.totals.tax_cents, sale.totals.total_cents, body, nowIso(ctx), ctx.actor?.id ?? null, ctx.actor?.name ?? null, flag,
     );
     // A sale of nothing leaves the day's journal as it was.
     if (sale.totals.total_cents !== 0) noteLateSale(ctx, sale.business_date);
@@ -328,8 +328,6 @@ export interface SaleSummary extends Stamp {
    * `future_dated`: it says it was sold more than an hour after it arrived, so the till's clock is ahead.
    */
   flag: "own_rates" | "store_settings" | "future_dated" | null;
-  /** The till was offline when this name was picked, so no PIN was checked. */
-  without_pin: boolean;
 }
 
 /** Newest received first. The cursor is the last rowid of the page before. */
@@ -337,10 +335,10 @@ export function listSales(ctx: TenantContext, page: PageRequest = {}): Page<Sale
   const limit = pageLimit(page);
   if (page.cursor && !/^\d{1,15}$/.test(page.cursor)) throw new AppError(400, "bad_cursor", "This page of sales could not be found. Start again from the first page.");
   const rows = ctx.sql.all<SaleSummary & { seq: number }>(
-    `SELECT rowid AS seq, command_id AS id, register_id, receipt_number, sold_at, total_cents, received_at, actor_id, actor_name, flag, without_pin
+    `SELECT rowid AS seq, command_id AS id, register_id, receipt_number, sold_at, total_cents, received_at, actor_id, actor_name, flag
      FROM sales WHERE rowid < ? ORDER BY rowid DESC LIMIT ?`,
     page.cursor ? Number(page.cursor) : Number.MAX_SAFE_INTEGER, limit + 1,
   );
   const items = rows.slice(0, limit);
-  return { items: items.map(({ seq: _seq, without_pin, ...sale }) => ({ ...sale, without_pin: Number(without_pin) === 1 })), next_cursor: rows.length > limit ? String(items[items.length - 1]!.seq) : null };
+  return { items: items.map(({ seq: _seq, ...sale }) => sale), next_cursor: rows.length > limit ? String(items[items.length - 1]!.seq) : null };
 }

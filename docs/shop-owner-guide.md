@@ -89,7 +89,7 @@ Have these handy before opening **Store setup**:
 
 Open `/admin/login` at your store's web address (for example, `https://books.example.com/admin/login`). Paste your owner key into **Sign-in key** and click **Sign in**.
 
-On a new store, Endpaper opens **Store setup** at Step 1 of 8. Follow the steps in order. You can return to any step later by clicking **Store setup** in the left menu.
+On a new store, Endpaper opens **Store setup** at Step 1 of 9. Follow the steps in order. You can return to any step later by clicking **Store setup** in the left menu.
 
 ### 1. Store profile (`/admin/setup/profile`) — required
 
@@ -152,7 +152,16 @@ Choose **No export** or **BorealBooks** (entering **Store identifier in BorealBo
 
 When **BorealBooks** is turned on, the **Books** page in the left menu builds one balanced daily journal entry for each day's till sales.
 
-### 8. Publish (`/admin/setup/publish`)
+### 8. Till PINs (`/admin/setup/pins`) — optional
+
+Choose how a [trusted till](#trusted-tills-and-pins) knows who is using it, and pick your own PIN.
+
+- **Staff type a PIN to use the till** is on for a new store.
+- **PIN length:** **6 digits (recommended)** or **4 digits**. Everyone uses the same length.
+- **Lock the till after this many quiet minutes:** 1 to 60.
+- **Your own PIN:** type it here. Give other people theirs later on the **Staff** page.
+
+### 9. Publish (`/admin/setup/publish`)
 
 Check the setup checklist: every required step should show **Done**. Click **Publish my store**.
 
@@ -175,7 +184,18 @@ On the back-office screens that exist today:
 - **Manager:** everything an associate does, plus prepares/releases/retries/cancels supplier files, deals with held files and receipts owed, cancels delivery counts, and settles tax classes.
 - **Owner:** everything a manager does, plus manages **Staff**, **Suppliers**, **Store setup**, imports, **Books**, and **Backups**, and releases the hold after a backup restore.
 
-> **Refunds and approval:** On a person's page the owner can give or take **may refund** and **may approve**. Every role may refund to start with; owners and managers may approve. The store settings that require approval (refunds; gift cards and store credit; cash drawer) are off and show as not available yet, so no one is asked for a manager.
+> **Refunds and approval:** On a person's page the owner can give or take **may refund** and **may approve**. Every role may refund to start with; owners and managers may approve. Asking for approval (refunds; gift cards and store credit; cash drawer) is off to start with. It can be switched on under **Approvals** on the **Staff** page once one person who may approve has a PIN.
+
+### Trusted tills and PINs
+
+A trusted till is a counter computer that works without anyone's sign-in key. It can sell and refund, and can never open the back office.
+
+> **The till screen for PINs is not built yet.** The office pages below already work; until the screen is there, keep signing in on the till with a sign-in key, and do not press **Use this computer as a till**.
+
+- **Make one:** sign in to the office on the till computer itself, open **Staff**, and under **Tills** press **Use this computer as a till**. You are signed out of the office there.
+- **Give people PINs:** on the **Staff** page, type one for each person, or press **Make a PIN for me to hand over**, which shows it once. No two people can have the same PIN.
+- **Lost or stolen till:** remove it under **Tills**, then give everyone a new PIN. A till keeps what it needs to check PINs while the internet is down, so someone who can get into the computer itself could work them out. 6 digits is much harder than 4.
+- **Wrong PINs:** after five in a row the till makes everyone wait before the next try. Someone already signed in carries on.
 
 ---
 

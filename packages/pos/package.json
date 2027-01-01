@@ -26,7 +26,7 @@
     "./sale": "./src/sale.ts",
     "./scan": "./src/scan.ts",
     "./stored-value": "./src/stored-value.ts",
-    "./till-names": "./src/till-names.ts"
+    "./till-state": "./src/till-state.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

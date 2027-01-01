@@ -667,7 +667,7 @@ const V15 = [
 ];
 
 const V16 = [
-  // A browser the owner trusts as a till. staff_id is the name picked on it now.
+  // A browser the owner trusts as a till. staff_id is who is signed in on it, or null while it is locked.
   `CREATE TABLE till_devices (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -675,30 +675,29 @@ const V16 = [
     created_at TEXT NOT NULL,
     created_by TEXT NOT NULL,
     removed_at TEXT,
-    staff_id TEXT,
-    staff_proven INTEGER NOT NULL DEFAULT 0 CHECK (staff_proven IN (0, 1))
+    staff_id TEXT
   ) WITHOUT ROWID`,
   `CREATE UNIQUE INDEX till_devices_token ON till_devices (token_hash)`,
-  // staff_id is 'owner' for the owner. set_at_till marks a PIN nobody proved the right to choose.
+  // staff_id is 'owner' for the owner. lookup is a keyed hash that finds the person a PIN belongs to.
   `CREATE TABLE staff_pins (
     staff_id TEXT PRIMARY KEY,
     salt TEXT NOT NULL,
     hash TEXT NOT NULL,
-    set_at_till INTEGER NOT NULL CHECK (set_at_till IN (0, 1)),
+    lookup TEXT NOT NULL,
     set_at TEXT NOT NULL
   ) WITHOUT ROWID`,
+  `CREATE INDEX staff_pins_lookup ON staff_pins (lookup)`,
+  `CREATE TABLE pin_key (id INTEGER PRIMARY KEY CHECK (id = 1), key TEXT NOT NULL)`,
+  // Wrong PINs on one till: in a row, and the times of those in the last hour.
   `CREATE TABLE pin_tries (
-    device_id TEXT NOT NULL,
-    staff_id TEXT NOT NULL,
+    device_id TEXT PRIMARY KEY,
     fails INTEGER NOT NULL,
-    locked_until TEXT,
-    PRIMARY KEY (device_id, staff_id)
+    wait_until TEXT,
+    recent TEXT NOT NULL
   ) WITHOUT ROWID`,
-  // Asking for a PIN when the person changes is on in a new store. A store that already exists keeps
-  // working as it did: only it has its own record when this runs.
-  `INSERT INTO settings (key, value, updated_at) SELECT 'till.pin_to_pick', 'false', updated_at FROM settings WHERE key = 'tenant'`,
-  // The till could not reach the server to check a PIN when this sale's name was picked.
-  `ALTER TABLE sales ADD COLUMN without_pin INTEGER NOT NULL DEFAULT 0 CHECK (without_pin IN (0, 1))`,
+  // PINs are on in a new store. A store that already exists keeps working as it did: only it has its own
+  // record when this runs.
+  `INSERT INTO settings (key, value, updated_at) SELECT 'till.pins', 'false', updated_at FROM settings WHERE key = 'tenant'`,
 ];
 
 export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16];

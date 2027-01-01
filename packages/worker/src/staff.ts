@@ -3,6 +3,7 @@ import { type Permission, PERMISSIONS, type Permissions, ROLES, type Role, type 
 import { z } from "zod";
 import { permissionsOf, recordApprovalChange, roleDefaults } from "./approvals.ts";
 import { hashKey, newStaffKey, requireRole } from "./auth.ts";
+import { dropTakenPin } from "./till.ts";
 import { type TenantContext, nowIso } from "./context.ts";
 import { invalid, parseInput } from "./edi/partners.ts";
 import { conflict, notFound } from "./errors.ts";
@@ -127,6 +128,7 @@ export async function setStaffActive(ctx: TenantContext, id: string, active: boo
       ctx.sql.run("DELETE FROM sessions WHERE staff_id = ?", id);
     }
     // Reactivating restores no key: the owner issues a new one.
+    else dropTakenPin(ctx, id);
     ctx.sql.run("UPDATE staff SET active = ?, updated_at = ? WHERE id = ?", active ? 1 : 0, nowIso(ctx), id);
   });
   return readStaff(ctx, id);

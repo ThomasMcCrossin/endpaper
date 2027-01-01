@@ -56,10 +56,11 @@ export interface ApprovalChange {
   new_value: boolean;
 }
 export interface ApprovalsView { settings: ApprovalSettings; changes: ApprovalChange[]; without_pin: string[] }
-/** Trusted tills and who has a PIN that counts. Ids are staff ids, or `owner`. */
-export interface TillsView {
+/** How the tills ask who is there. `pins` off: they sell with nobody signed in. */
+export interface TillSettings { pins: boolean; pin_length: 4 | 6; lock_minutes: number }
+/** Trusted tills and who has a PIN. Ids are staff ids, or `owner`. */
+export interface TillsView extends TillSettings {
   tills: { id: string; name: string; created_at: string; created_by: string }[];
-  pin_to_pick: boolean;
   has_pin: string[];
 }
 /** `sign_in_key` is returned once, when it is made. Only its hash is stored. */
@@ -944,8 +945,8 @@ export interface SetupState {
   catalogue: CatalogueSettings | null;
   providers: ProviderSettings | null;
   accounting: AccountingSettings | null;
-  /** Whether the till asks for a PIN when the person changes, and whether the owner has one. */
-  pins: { pin_to_pick: boolean; owner_has_pin: boolean };
+  /** How the tills ask who is there, and whether the owner has a PIN. */
+  pins: TillSettings & { owner_has_pin: boolean };
   directory: DirectoryEntry[];
   partners: Partner[];
   /** What each provider kind needs, from the contracts package. */
