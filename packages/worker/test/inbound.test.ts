@@ -461,4 +461,25 @@ describe("live and practice partners", () => {
     expect(await upload(ctx, answer)).toMatchObject({ duplicate: true });
     expect(getFile(ctx, kept.file_id).partner_id).toBe(practice.id);
   });
+
+  it("refuses to apply an oversized 855 whose later lines were not read", async () => {
+    const { ctx, p, bytes, id } = await ordered();
+    const base855 = (await answers(bytes))["855"];
+    const bigBytes = edit(base855, (t) => {
+      const term = t[105]!;
+      const oneLine = (n: number) => `PO1*${n}*1*UN*10.00*NT*EN*${A}${term}ACK*AC*1*UN***DR*20261224${term}`;
+      const pattern = new RegExp(`PO1\\*[\\s\\S]*?CTT\\*\\d+\\*\\d+\\${term}`);
+      const replaced = t.replace(pattern, `${Array.from({ length: 2001 }, (_, i) => oneLine(i + 1)).join("")}CTT*2001*2001${term}`);
+      const segs = replaced.split(term).map((s) => s.trim()).filter(Boolean);
+      const stIdx = segs.findIndex((s) => s.startsWith("ST*"));
+      const seIdx = segs.findIndex((s) => s.startsWith("SE*"));
+      return replaced.replace(/SE\*\d+\*/, `SE*${seIdx - stIdx + 1}*`);
+    });
+    const stored = await collect(ctx, bigBytes, p.id);
+    const tx = getFile(ctx, stored.file_id).transactions[0]!;
+    expect(tx.status).toBe("held");
+    expect(tx.findings.some((f) => f.code === "TOO_MANY_LINES")).toBe(true);
+    expect(() => applyHeld(ctx, tx.id)).toThrow(/more than 2,000 lines/);
+    expect(getOrder(ctx, id).status).toBe("frozen");
+  });
 });

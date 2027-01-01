@@ -336,6 +336,8 @@ function fileHeld(ctx: TenantContext, transaction_id: string): EdiTransactionSum
   const group = staged.groups.find((g) => g.transactions.some((t) => `${partner.id}/${t.key}` === key));
   const tx = group?.transactions.find((t) => `${partner.id}/${t.key}` === key);
   if (!group || !tx) throw conflict("cannot_apply", "The document could not be found in the stored file.");
+  if ((tx.document.type === "855" || tx.document.type === "810") && tx.document.value.findings.some((f) => f.code === "TOO_MANY_LINES"))
+    throw conflict("cannot_apply", "This document has more than 2,000 lines, so later lines were not read. Ask the supplier to split it into smaller documents.");
 
   ctx.sql.run("DELETE FROM transactions WHERE id = ?", row.id);
   ctx.sql.run("DELETE FROM transaction_orders WHERE transaction_id = ?", row.id);
