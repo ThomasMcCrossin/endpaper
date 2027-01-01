@@ -369,7 +369,7 @@ describe("outbox staff_id, headers, and zero-PIN storage guarantees", () => {
       online: () => true,
       fetch: fetchMock,
       staffId: () => "s_1",
-      isTrustedWithPins: () => true,
+      isTrustedTill: () => true,
       isOfflinePin: () => false,
     });
 
@@ -459,7 +459,7 @@ describe("outbox staff_id, headers, and zero-PIN storage guarantees", () => {
       store,
       money: (c) => `$${(c / 100).toFixed(2)}`,
       online: () => true,
-      isTrustedWithPins: () => false,
+      isTrustedTill: () => false,
       fetch: async () =>
         new Response(JSON.stringify({ may_refund: true, may_approve: false, areas: { refunds: { needs_approval: true } } }), {
           status: 200,
