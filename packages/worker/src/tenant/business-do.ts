@@ -167,6 +167,8 @@ export class BusinessDO extends DurableObject<Env> {
         });
       }
     });
+    // Suspending the store during a mailbox check also stops the steps after it.
+    if (this.record()?.status !== "active") return;
     await step("daily email", async () => { await sendDigest(context); });
     await step("order emails", async () => { await flushOrderEmails(context); });
     await step("backup", async () => {

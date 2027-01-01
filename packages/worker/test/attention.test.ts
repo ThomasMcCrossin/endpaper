@@ -109,6 +109,52 @@ describe("what needs a person", () => {
     }));
   });
 
+  it("says a stored file could not be moved rather than collected", async () => {
+    const { ctx, partner, out } = await setup();
+    ctx.sql.run("UPDATE outbound SET status = 'cancelled' WHERE id = ?", out);
+    ctx.sql.run(`UPDATE partners SET transport = '{"kind":"virtual"}' WHERE id = ?`, partner);
+    writeSetting(ctx, `edi.poll_failed:${partner}`, [{
+      id: "in:far.edi", filename: "far.edi", byte_length: 10, received_at: "2026-12-21T14:00:00.000Z",
+      tries: 0, failures: 3, error: "Archive folder unavailable.", since: "2026-12-21T13:30:00.000Z", stage: "settle",
+    }]);
+    expect(attention(ctx).items).toContainEqual(expect.objectContaining({
+      kind: "mailbox_failing", ref_id: partner,
+      title: "far.edi was collected but could not be moved after 3 checks",
+      detail: expect.stringContaining("does not need sending again"),
+    }));
+    expect(attention(ctx).items.find((item) => item.kind === "mailbox_failing")?.title).not.toContain("could not be collected");
+  });
+
+  it("shows one mailbox warning instead of repeating it per file when the mailbox is down", async () => {
+    const { ctx, partner, out } = await setup();
+    ctx.sql.run("UPDATE outbound SET status = 'cancelled' WHERE id = ?", out);
+    ctx.sql.run(`UPDATE partners SET transport = '{"kind":"virtual"}' WHERE id = ?`, partner);
+    writeSetting(ctx, `edi.poll_down:${partner}`, { checks: 3, since: "2026-12-21T13:00:00.000Z" });
+    writeSetting(ctx, `edi.poll_skipped:${partner}`, {
+      count: 1, shown: ["café.edi: bad name"], more: 0, since: "2026-12-21T13:00:00.000Z",
+    });
+    writeSetting(ctx, `edi.poll_failed:${partner}`, [{
+      id: "in:far.edi", filename: "far.edi", byte_length: 10, received_at: "2026-12-21T14:00:00.000Z",
+      tries: 0, failures: 3, error: "Connection reset.", since: "2026-12-21T13:30:00.000Z",
+    }]);
+    expect(attention(ctx).items.filter((item) => item.kind === "mailbox_failing")).toMatchObject([
+      { title: "The mailbox failed its last 3 checks", ref_id: partner },
+    ]);
+  });
+
+  it("still shows a persistent failing file when the mailbox itself is reachable", async () => {
+    const { ctx, partner, out } = await setup();
+    ctx.sql.run("UPDATE outbound SET status = 'cancelled' WHERE id = ?", out);
+    ctx.sql.run(`UPDATE partners SET transport = '{"kind":"virtual"}' WHERE id = ?`, partner);
+    writeSetting(ctx, `edi.poll_failed:${partner}`, [{
+      id: "in:far.edi", filename: "far.edi", byte_length: 10, received_at: "2026-12-21T14:00:00.000Z",
+      tries: 0, failures: 3, error: "Connection reset.", since: "2026-12-21T13:30:00.000Z",
+    }]);
+    expect(attention(ctx).items).toContainEqual(expect.objectContaining({
+      kind: "mailbox_failing", ref_id: partner, title: "far.edi could not be collected after 3 checks",
+    }));
+  });
+
   it("chases an order with no reply three days after it was sent", async () => {
     const { ctx, order, out } = await setup();
     ctx.sql.run("UPDATE outbound SET status = 'sent', sent_at = '2026-12-21T15:00:00.000Z', ack_status = 'accepted' WHERE id = ?", out);

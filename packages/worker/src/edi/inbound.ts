@@ -9,7 +9,7 @@ import { cursorId, deleteSetting, pageLimit, type PageRequest, putBytes, readByt
 import { AppError, conflict, notFound } from "../errors.ts";
 import { applyDocument, type DocumentInput, LaterFiled, recordTransaction } from "./documents.ts";
 import { queueAck } from "./outbound.ts";
-import { downKey, findPartnerByMailbox, getPartner, storeIdentity } from "./partners.ts";
+import { downKey, failedKey, findPartnerByMailbox, getPartner, skippedKey, storeIdentity } from "./partners.ts";
 import { CALL_MS, openTransport, TimedOut, within } from "./transports.ts";
 
 export interface IngestInput {
@@ -374,13 +374,13 @@ export interface FailedFile {
   filename?: string;
   error?: string;
   since?: string;
+  /** Where the last attempt failed. Older records have no stage and failed at "collect". */
+  stage?: "collect" | "settle";
 }
-const failedKey = (partner_id: string): string => `edi.poll_failed:${partner_id}`;
 export const failedFiles = (ctx: TenantContext, partner_id: string): FailedFile[] => readSetting<FailedFile[]>(ctx.sql, failedKey(partner_id)) ?? [];
 
 /** The latest files a mailbox listed but could not collect, cleared once a check lists none. */
 export interface SkippedFiles { count: number; shown: string[]; more: number; since: string }
-const skippedKey = (partner_id: string): string => `edi.poll_skipped:${partner_id}`;
 export const skippedFiles = (ctx: TenantContext, partner_id: string): SkippedFiles | null => readSetting<SkippedFiles>(ctx.sql, skippedKey(partner_id));
 
 /** Consecutive checks of a mailbox that failed, and when the first did. */
@@ -462,12 +462,14 @@ export async function pollPartner(ctx: TenantContext, partner_id: string): Promi
       let failures = previous?.failures ?? 0;
       let since = previous?.since;
       let lastError = previous?.error;
+      // Where this attempt is: reading from the mailbox, or settling a file already stored.
+      let stage: NonNullable<FailedFile["stage"]> = "collect";
       const forget = () => { failed = failed.filter((f) => f.id !== object.id); };
       const note = () => {
         forget();
         failed.push({
           id: object.id, byte_length: object.byte_length, received_at: object.received_at, tries, failures, filename: object.filename,
-          ...(since ? { since } : {}), ...(lastError ? { error: lastError } : {}),
+          ...(since ? { since } : {}), ...(lastError ? { error: lastError } : {}), ...(stage === "settle" ? { stage } : {}),
         });
         save();
       };
@@ -480,8 +482,9 @@ export async function pollPartner(ctx: TenantContext, partner_id: string): Promi
           if (++tries < UNREADABLE_TRIES) throw new Error(`${why} It will be looked at again at the next check.`);
           // Recorded before it is moved away, so it is never gone without a trace.
           if (recordSetAside(ctx, partner_id, object, bytes?.length ?? object.byte_length, why)) out.held += 1;
-          await call(() => transport.settle(object.id, { outcome: "rejected", note: why }));
           taken += 1;
+          stage = "settle";
+          await call(() => transport.settle(object.id, { outcome: "rejected", note: why }));
           out.errors.push(`${object.filename}: ${why} It was set aside as rejected after ${tries} checks. Ask the supplier to send it again.`);
         } else {
           const result = await ingestFile(ctx, { bytes, filename: object.filename, source: "transport", transport_object_id: object.id, partner_id });
@@ -490,6 +493,7 @@ export async function pollPartner(ctx: TenantContext, partner_id: string): Promi
           if (result.duplicate) out.duplicates += 1;
           else if (result.status === "held") out.held += 1;
           // Settled only once stored: a crash before this fetches the file again, which is harmless.
+          stage = "settle";
           await call(() => transport.settle(object.id, { outcome: result.status === "held" ? "archived" : "accepted" }));
         }
         forget();
@@ -526,7 +530,7 @@ export async function pollPartner(ctx: TenantContext, partner_id: string): Promi
   return out;
 }
 
-/** A few at a time, longest overdue first, so one alarm always gets on to sending. The rest stay due. */
+/** A few at a time, longest overdue first, so a long list of due mailboxes does not hold up the rest of the alarm. The rest stay due. */
 export const duePolls = (ctx: TenantContext): string[] =>
   ctx.sql.all<{ id: string }>(
     `SELECT id FROM partners WHERE next_poll_at IS NOT NULL AND next_poll_at <= ? AND json_extract(transport, '$.kind') <> 'manual'

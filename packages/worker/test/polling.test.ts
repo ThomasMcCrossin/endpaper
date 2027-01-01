@@ -177,6 +177,18 @@ describe("files collected from a mailbox", () => {
     }));
   });
 
+  it("marks a stored file whose move fails as a settle failure", async () => {
+    const { ctx, p } = await setup();
+    const box = mailbox([{ name: "text.edi", bytes: text("hello") }]);
+    box.transport.settle.mockRejectedValueOnce(new Error("Archive folder unavailable."));
+    const result = await pollPartner(ctx, p.id);
+    expect(result.errors).toEqual(["text.edi: Archive folder unavailable."]);
+    expect(listFiles(ctx).items).toMatchObject([{ filename: "text.edi", partner_id: p.id }]);
+    expect(failedFiles(ctx, p.id)).toContainEqual(expect.objectContaining({
+      id: "text.edi", filename: "text.edi", failures: 1, stage: "settle", error: "Archive folder unavailable.",
+    }));
+  });
+
   it("puts a file that kills the check behind the others next time", async () => {
     const { ctx, p } = await setup();
     const box = mailbox([{ name: "killer.edi", bytes: text("one") }, { name: "good.edi", bytes: text("two") }]);
