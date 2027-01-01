@@ -45,22 +45,27 @@ const anyPin = (ctx: TenantContext): boolean => ctx.sql.get("SELECT 1 AS x FROM 
 
 export function setTillSettings(ctx: TenantContext, input: unknown): TillSettings {
   requireRole(ctx, "owner");
-  const { confirm_new_pins, ...changes } = parseInput(settingsSchema, input);
+  const parsed = parseInput(settingsSchema, input);
   return ctx.sql.tx(() => {
     requireRole(ctx, "owner");
-    const before = tillSettings(ctx);
-    if (changes.pin_length !== undefined && changes.pin_length !== before.pin_length && anyPin(ctx)) {
-      if (!confirm_new_pins) {
-        const message = "Changing the PIN length removes every PIN, so everyone needs a new one. Tick the box to go ahead.";
-        throw new AppError(409, "new_pins_needed", message, { confirm_new_pins: message });
-      }
-      ctx.sql.run("DELETE FROM staff_pins /* every row */");
-      ctx.sql.run("UPDATE till_devices SET staff_id = NULL /* every row */");
-    }
-    if (changes.pins !== undefined && changes.pins !== before.pins) ctx.sql.run("UPDATE till_devices SET staff_id = NULL /* every row */");
-    for (const [key, value] of Object.entries(changes)) if (value !== undefined) writeSetting(ctx, `till.${key}`, value);
-    return tillSettings(ctx);
+    return applyTillSettings(ctx, parsed);
   });
+}
+
+/** Call inside the transaction that writes. */
+function applyTillSettings(ctx: TenantContext, { confirm_new_pins, ...changes }: z.infer<typeof settingsSchema>): TillSettings {
+  const before = tillSettings(ctx);
+  if (changes.pin_length !== undefined && changes.pin_length !== before.pin_length && anyPin(ctx)) {
+    if (!confirm_new_pins) {
+      const message = "Changing the PIN length removes every PIN, so everyone needs a new one. Tick the box to go ahead.";
+      throw new AppError(409, "new_pins_needed", message, { confirm_new_pins: message });
+    }
+    ctx.sql.run("DELETE FROM staff_pins /* every row */");
+    ctx.sql.run("UPDATE till_devices SET staff_id = NULL /* every row */");
+  }
+  if (changes.pins !== undefined && changes.pins !== before.pins) ctx.sql.run("UPDATE till_devices SET staff_id = NULL /* every row */");
+  for (const [key, value] of Object.entries(changes)) if (value !== undefined) writeSetting(ctx, `till.${key}`, value);
+  return tillSettings(ctx);
 }
 
 // --- People and their PINs -------------------------------------------------------------------------
@@ -243,7 +248,7 @@ export function tillSession(ctx: TenantContext, hash: string): { device: { id: s
   const current = (): Actor | null => {
     const now = device(ctx, hash);
     if (!now) return null;
-    if (signedIn === null) return { id: found.id, name: found.name, role: "associate", ...(pins ? { locked: true } : {}) };
+    if (signedIn === null) return { id: found.id, name: found.name, role: "associate", ...(tillSettings(ctx).pins ? { locked: true } : {}) };
     return tillSettings(ctx).pins && now.staff_id === signedIn ? person(ctx, signedIn) : null;
   };
   return { device: { id: found.id, name: found.name }, actor: current()!, current };
@@ -373,6 +378,7 @@ export async function changePin(ctx: TenantContext, input: unknown): Promise<{ o
   const made = await preparePin(ctx, pin);
   return ctx.sql.tx(() => {
     assertStillTill(ctx);
+    if (!tillSettings(ctx).pins) throw conflict("pins_off", "This store does not use PINs.");
     checkLength(ctx, pin);
     writePin(ctx, unchanged(ctx, found).id, made);
     return { ok: true as const };
@@ -396,16 +402,14 @@ export const pinState = (ctx: TenantContext): TillSettings & { owner_has_pin: bo
 export async function savePinStep(ctx: TenantContext, input: unknown): Promise<void> {
   requireRole(ctx, "owner");
   const { pin, ...settings } = parseInput(settingsSchema.extend({ pin: z.string().max(20).optional() }), input);
-  const typedPin = pin === "" ? undefined : pin;
-  // A PIN that will be refused must be refused before a new length removes anyone's.
-  if (typedPin !== undefined) {
-    const before = tillSettings(ctx).pin_length;
-    const length = settings.pin_length ?? before;
-    const message = `Use ${length} digits.`;
-    if (typedPin.length !== length || !/^\d+$/.test(typedPin)) throw new AppError(422, "invalid", message, { pin: message });
-    const other = length === before ? holder(ctx, await lookupOf(ctx, typedPin)) : null;
-    if (other && other.who.id !== OWNER.id) throw taken();
-  }
-  setTillSettings(ctx, settings);
-  if (typedPin !== undefined) await setPinByOwner(ctx, OWNER.id, { pin: typedPin });
+  // Hashed before anything is written, so the settings and the PIN are saved together or not at all.
+  const made = pin ? await preparePin(ctx, pin) : null;
+  ctx.sql.tx(() => {
+    requireRole(ctx, "owner");
+    applyTillSettings(ctx, settings);
+    if (!made) return;
+    checkLength(ctx, pin!);
+    writePin(ctx, OWNER.id, made);
+    ctx.sql.run("UPDATE till_devices SET staff_id = NULL WHERE staff_id = ?", OWNER.id);
+  });
 }

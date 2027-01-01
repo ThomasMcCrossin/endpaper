@@ -410,7 +410,10 @@ async function withApprover(ctx: TenantContext, request: Request): Promise<Tenan
   const pin = request.headers.get("x-approver-pin");
   if (!ctx.device || pin === null) return ctx;
   requireUnlocked(ctx, request);
-  return { ...ctx, approver: await approverFrom(ctx, pin) };
+  const approver = await approverFrom(ctx, pin);
+  // The till may have locked or changed hands while the PIN was being checked.
+  requireUnlocked(ctx, request);
+  return { ...ctx, approver };
 }
 
 async function api(ctx: TenantContext, request: Request, url: URL): Promise<Response> {

@@ -315,6 +315,17 @@ describe("the store's choices", () => {
     expect(tillSession(ctx, hash)!.actor.locked).toBe(true);
   });
 
+  it("removes no PIN when the owner is signed out while the setup step is being saved", async () => {
+    const base = testTenant();
+    let signedIn = true;
+    const ctx = { ...base, current: () => (signedIn ? base.actor : null) };
+    await setPinByOwner(ctx, "owner", { pin: PIN });
+    const saving = savePinStep(ctx, { pin_length: 4, confirm_new_pins: true, pin: "1234" });
+    signedIn = false;
+    await expect(saving).rejects.toThrow();
+    expect([tillSettings(base).pin_length, base.sql.all("SELECT staff_id FROM staff_pins /* every row */").length]).toEqual([6, 1]);
+  });
+
   it("removes no PIN when the setup step is refused", async () => {
     const ctx = testTenant();
     await setPinByOwner(ctx, "owner", { pin: PIN });
