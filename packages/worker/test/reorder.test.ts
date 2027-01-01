@@ -1008,4 +1008,36 @@ describe("Friday Reorder never orders twice or at another supplier's price", () 
 
     expect(getReorderView(ctx).run.suppliers[0]!.lines[0]!.unit_cost_cents).toBe(101);
   });
+
+  it("avoids per-line catalogue lookups, per-title created_at queries, and per-title unsent draft queries", async () => {
+    const { ctx, maple } = await soldOut();
+    // Sell the same title four more times (5 sales total) so repeated lines hit the cache.
+    sell(ctx, "2026-12-20T16:00:00.000Z", [{ isbn13: ISBN_A, qty: 1 }]);
+    sell(ctx, "2026-12-21T16:00:00.000Z", [{ isbn13: ISBN_A, qty: 1 }]);
+    sell(ctx, "2026-12-22T16:00:00.000Z", [{ isbn13: ISBN_A, qty: 1 }]);
+    sell(ctx, "2026-12-23T16:00:00.000Z", [{ isbn13: ISBN_A, qty: 1 }]);
+    order(ctx, maple.id, "NL-OPEN-DRAFT");
+    const sent = order(ctx, maple.id, "NL-OPEN-SENT");
+    ctx.sql.run("UPDATE orders SET status = 'sent' WHERE id = ?", sent.id);
+
+    const queries: string[] = [];
+    const origAll = ctx.sql.all.bind(ctx.sql);
+    ctx.sql.all = ((query: string, ...bindings: unknown[]) => {
+      queries.push(query);
+      return origAll(query, ...(bindings as never[]));
+    }) as typeof ctx.sql.all;
+
+    const view = getReorderView(ctx);
+    const line = view.run.suppliers[0]!.lines[0]!;
+    expect(line.gross_sold).toBe(12);
+    expect(line.on_order).toBeGreaterThan(0);
+    expect(line.flags.map((f) => f.kind)).toContain("in_draft_order");
+
+    expect(queries.filter((q) => q.includes("SELECT created_at FROM catalogue_items WHERE key = ?"))).toEqual([]);
+    expect(queries.filter((q) => q.includes("WHERE l.isbn13 = ? AND o.status IN ('draft', 'frozen')"))).toEqual([]);
+    expect(queries.filter((q) => q.includes("SELECT id, partner_id FROM orders INDEXED BY orders_receivable"))).toHaveLength(1);
+    // 1 lookup for listReorderRules + 1 cached lookup shared across all 5 sales in computeRunData.
+    const itemLookups = queries.filter((q) => q.includes("FROM catalogue_items WHERE key = ?"));
+    expect(itemLookups).toHaveLength(2);
+  });
 });

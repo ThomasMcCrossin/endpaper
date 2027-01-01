@@ -728,4 +728,37 @@ describe("R2 backup storage, round-trip proof, and overview warnings", () => {
     expect((await purgeArchive.list("tenant_a")).length).toBe(0);
     expect((await purgeArchive.list("tenant_b")).length).toBe(1);
   });
+
+  it("exports catalogue_search from its content shadow table in O(N) instead of paginating the FTS5 virtual table", async () => {
+    const { ctx } = await store();
+    for (let i = 1001; i <= 1600; i += 1) {
+      ctx.sql.run(
+        "INSERT INTO catalogue_search (rowid, title, contributors, publisher) VALUES (?, ?, ?, ?)",
+        i, `Northern Harbour ${i}`, "Claire Roy", "Maple Press",
+      );
+    }
+    const queries: string[] = [];
+    const origAll = ctx.sql.all.bind(ctx.sql);
+    ctx.sql.all = ((query: string, ...bindings: unknown[]) => {
+      queries.push(query);
+      return origAll(query, ...(bindings as never[]));
+    }) as typeof ctx.sql.all;
+
+    const backup = await exportBackup(ctx);
+    const ftsQueries = queries.filter((q) => q.includes('FROM "catalogue_search"'));
+    const shadowQueries = queries.filter((q) => q.includes('FROM "catalogue_search_content"'));
+    expect(ftsQueries).toEqual([]);
+    expect(shadowQueries.length).toBe(2);
+
+    const restored = await store();
+    await restoreBackup(restored.ctx, backup.chunks, NAME);
+    const matched = restored.ctx.sql.all<{ id: number }>(
+      "SELECT rowid AS id FROM catalogue_search WHERE catalogue_search MATCH '\"Harbour\"' LIMIT 5",
+    );
+    expect(matched).toHaveLength(5);
+    const first = restored.ctx.sql.get<{ title: string }>(
+      "SELECT title FROM catalogue_search WHERE rowid = 1001",
+    );
+    expect(first?.title).toBe("Northern Harbour 1001");
+  });
 });
