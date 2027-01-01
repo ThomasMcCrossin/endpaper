@@ -1,0 +1,749 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { start } from "../src/app/main.ts";
+import { createRefundScreen } from "../src/app/refund.ts";
+import { refundableState, type RefundDocument } from "../src/refund.ts";
+import * as sale from "../src/sale.ts";
+import { openStore } from "../src/store.ts";
+import { fakeIsbn, syntheticCatalogue } from "./support/catalogue.ts";
+
+const APP_DIR = fileURLToPath(new URL("../src/app/", import.meta.url));
+const INDEX_HTML = readFileSync(path.join(APP_DIR, "index.html"), "utf8");
+const STYLES_CSS = readFileSync(path.join(APP_DIR, "styles.css"), "utf8");
+
+/** Minimal DOM implementation for driving `src/app/main.ts` and `src/app/refund.ts` in Node. */
+class FakeNode {
+  parentNode: FakeElement | null = null;
+  _text = "";
+  get textContent(): string { return this._text; }
+  set textContent(v: string) { this._text = v; }
+}
+
+class FakeText extends FakeNode {
+  constructor(text: string) {
+    super();
+    this._text = text;
+  }
+}
+
+class FakeElement extends FakeNode {
+  tagName: string;
+  doc: FakeDocument;
+  attrs = new Map<string, string>();
+  children: FakeNode[] = [];
+  dataset: Record<string, string> = {};
+  value = "";
+  type = "";
+  href = "";
+  disabled = false;
+  hidden = false;
+  tabIndex = 0;
+  scrollTop = 0;
+  scrollHeight = 0;
+  offsetHeight = 16;
+  innerHTML = "";
+  onclick: ((event: FakeEvent) => void) | null = null;
+  onsubmit: ((event: FakeEvent) => void) | null = null;
+  oninput: ((event: FakeEvent) => void) | null = null;
+  onchange: ((event: FakeEvent) => void) | null = null;
+  listeners = new Map<string, { fn: (event: FakeEvent) => void; once: boolean }[]>();
+  textWrites: string[] = [];
+
+  constructor(tagName: string, doc: FakeDocument) {
+    super();
+    this.tagName = tagName.toUpperCase();
+    this.doc = doc;
+  }
+
+  get id(): string { return this.attrs.get("id") ?? ""; }
+  set id(v: string) { this.attrs.set("id", v); }
+
+  get className(): string { return this.attrs.get("class") ?? ""; }
+  set className(v: string) { this.attrs.set("class", v); }
+
+  get classList() {
+    const classes = () => new Set((this.attrs.get("class") ?? "").split(/\s+/).filter(Boolean));
+    const save = (set: Set<string>) => this.attrs.set("class", [...set].join(" "));
+    return {
+      contains: (c: string) => classes().has(c),
+      toggle: (c: string, force?: boolean) => {
+        const set = classes();
+        const add = force ?? !set.has(c);
+        if (add) set.add(c);
+        else set.delete(c);
+        save(set);
+      },
+    };
+  }
+
+  override get textContent(): string {
+    if (this.children.length === 0) return this._text;
+    return this.children.map((c) => c.textContent).join("");
+  }
+  override set textContent(v: string) {
+    this.textWrites.push(v);
+    for (const c of this.children) c.parentNode = null;
+    this.children = [];
+    this._text = v;
+  }
+
+  getAttribute(name: string): string | null { return this.attrs.get(name) ?? null; }
+  setAttribute(name: string, value: string): void { this.attrs.set(name, String(value)); }
+  removeAttribute(name: string): void { this.attrs.delete(name); }
+
+  append(...nodes: (FakeNode | string)[]): void {
+    for (const n of nodes) {
+      const child = typeof n === "string" ? new FakeText(n) : n;
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      this.children.push(child);
+    }
+  }
+
+  removeChild(child: FakeNode): void {
+    const idx = this.children.indexOf(child);
+    if (idx >= 0) this.children.splice(idx, 1);
+    child.parentNode = null;
+  }
+
+  replaceChildren(...nodes: (FakeNode | string)[]): void {
+    const hadFocus = this.doc.activeElement !== null && this.contains(this.doc.activeElement);
+    for (const c of this.children) c.parentNode = null;
+    this.children = [];
+    this._text = "";
+    this.append(...nodes);
+    if (hadFocus && !this.contains(this.doc.activeElement!)) this.doc.activeElement = this.doc.body;
+  }
+
+  contains(node: FakeNode | null): boolean {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  closest(sel: string): FakeElement | null {
+    let cur: FakeElement | null = this;
+    while (cur) {
+      if (matches(cur, sel)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  focus(): void {
+    if (this.disabled) return;
+    this.doc.activeElement = this;
+  }
+
+  scrollTo(): void {}
+
+  addEventListener(type: string, fn: (event: FakeEvent) => void, opts?: boolean | { once?: boolean }): void {
+    const once = typeof opts === "object" && Boolean(opts?.once);
+    const list = this.listeners.get(type) ?? [];
+    list.push({ fn, once });
+    this.listeners.set(type, list);
+  }
+
+  dispatchEvent(event: FakeEvent): boolean {
+    const list = [...(this.listeners.get(event.type) ?? [])];
+    for (const entry of list) {
+      if (entry.once) {
+        const cur = this.listeners.get(event.type) ?? [];
+        this.listeners.set(event.type, cur.filter((e) => e !== entry));
+      }
+      entry.fn(event);
+    }
+    if (event.type === "input") this.oninput?.(event);
+    if (event.type === "change") this.onchange?.(event);
+    return !event.defaultPrevented;
+  }
+
+  click(): void {
+    if (this.disabled) return;
+    this.focus();
+    const ev = new FakeEvent("click");
+    this.onclick?.(ev);
+    if (this.tagName === "BUTTON" && this.type === "submit") {
+      this.closest("form")?.submit();
+    }
+  }
+
+  submit(): void {
+    const ev = new FakeEvent("submit");
+    this.onsubmit?.(ev);
+  }
+
+  querySelectorAll(sel: string): FakeElement[] {
+    const out: FakeElement[] = [];
+    const visit = (node: FakeElement) => {
+      for (const child of node.children) {
+        if (child instanceof FakeElement) {
+          if (matches(child, sel)) out.push(child);
+          visit(child);
+        }
+      }
+    };
+    visit(this);
+    return out;
+  }
+
+  querySelector(sel: string): FakeElement | null {
+    return this.querySelectorAll(sel)[0] ?? null;
+  }
+}
+
+class FakeEvent {
+  type: string;
+  defaultPrevented = false;
+  target: unknown = null;
+  key = "";
+  ctrlKey = false;
+  altKey = false;
+  metaKey = false;
+  constructor(type: string, init: Record<string, unknown> = {}) {
+    this.type = type;
+    Object.assign(this, init);
+  }
+  preventDefault(): void { this.defaultPrevented = true; }
+}
+
+function matches(el: FakeElement, sel: string): boolean {
+  if (sel.startsWith("#")) return el.id === sel.slice(1);
+  if (sel.startsWith(".")) return el.classList.contains(sel.slice(1));
+  const dataKey = /^\[data-key="([^"]+)"\]$/.exec(sel);
+  if (dataKey) return el.dataset.key === dataKey[1];
+  const ariaLabel = /^button\[aria-label="([^"]+)"\]$/.exec(sel);
+  if (ariaLabel) return el.tagName === "BUTTON" && el.getAttribute("aria-label") === ariaLabel[1];
+  return el.tagName === sel.toUpperCase();
+}
+
+class FakeDocument {
+  body: FakeElement;
+  activeElement: FakeElement | null;
+  visibilityState = "visible";
+  listeners = new Map<string, ((event: FakeEvent) => void)[]>();
+
+  constructor() {
+    this.body = new FakeElement("body", this);
+    this.activeElement = this.body;
+    // Build the real shell ids from index.html.
+    const el = (tag: string, id?: string, attrs: Record<string, string> = {}) => {
+      const node = new FakeElement(tag, this);
+      if (id) node.id = id;
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === "hidden") node.hidden = true;
+        else node.setAttribute(k, v);
+      }
+      return node;
+    };
+    const app = el("div", "app");
+    const header = el("header", undefined, { class: "bar" });
+    header.append(el("h1", "store-name"), el("p", "status", { role: "status" }));
+    const actions = el("div", undefined, { class: "bar-actions" });
+    actions.append(
+      el("a", "sign-in", { href: "/admin/login?next=till", hidden: "" }),
+      el("button", "update", { hidden: "" }),
+      el("button", "refund-button"),
+      el("button", "sales-button"),
+    );
+    header.append(actions);
+    const main = el("main");
+    const side = el("section", "side", { class: "side scroll", "aria-label": "Find items" });
+    const find = el("div", "find");
+    const scanForm = el("form", "scan-form");
+    scanForm.append(el("input", "scan"));
+    find.append(el("h2", undefined, { class: "sr-only" }), scanForm);
+    const more = el("div", "more");
+    more.append(el("ul", "results"), el("div", "manual"), el("button", "manual-button"), el("button", "refresh"), el("p", "prices"));
+    side.append(find, el("p", "announce", { "aria-live": "polite" }), more, el("div", "panel", { hidden: "" }));
+    const saleSection = el("section", undefined, { class: "sale" });
+    const total = el("output", "total", { "aria-labelledby": "total-label", "aria-live": "polite", "aria-atomic": "true" });
+    total.textContent = "$0.00";
+    saleSection.append(el("h2", "sale-heading"), el("ol", "lines"), el("dl", "sums"), total, el("button", "clear"), el("button", "pay"));
+    main.append(side, saleSection);
+    app.append(header, el("p", "alert", { role: "alert" }), el("p", "clock", { role: "alert" }), main);
+    this.body.append(app, el("div", "print"));
+  }
+
+  createElement(tag: string): FakeElement { return new FakeElement(tag, this); }
+  getElementById(id: string): FakeElement | null { return this.body.querySelector(`#${id}`); }
+  addEventListener(type: string, fn: (event: FakeEvent) => void): void {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+  dispatchKey(init: { key: string; target?: FakeElement }): FakeEvent {
+    const ev = new FakeEvent("keydown", { key: init.key, target: init.target ?? this.activeElement ?? this.body });
+    for (const fn of this.listeners.get("keydown") ?? []) fn(ev);
+    return ev;
+  }
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 1000): Promise<void> {
+  const end = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > end) throw new Error("waitFor timed out");
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
+const flush = () => new Promise<void>((r) => setTimeout(r, 20));
+
+afterEach(async () => {
+  await flush();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+async function mountApp(options: { salesStatus?: number; permissions?: unknown; lookup?: unknown; refundReply?: unknown } = {}) {
+  const doc = new FakeDocument();
+  const catalogue = { ...syntheticCatalogue(), generated_at: new Date().toISOString() };
+  const idb = new IDBFactory();
+
+  const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+    const url = String(input);
+    const reply = (status: number, body: unknown) =>
+      new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+    if (url.startsWith("/api/pos/catalogue")) return reply(200, catalogue);
+    if (url.startsWith("/api/pos/sales/lookup")) return reply(200, options.lookup ?? {});
+    if (url.startsWith("/api/pos/sales")) {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { sale_id: string };
+      if (options.salesStatus === 422) return reply(422, { error: "bad_sale", message: "Synthetic parked error." });
+      return reply(201, { sale_id: body.sale_id, status: "accepted" });
+    }
+    if (url.startsWith("/api/pos/permissions")) {
+      return reply(200, options.permissions ?? { may_refund: true, may_approve: false, areas: { refunds: { needs_approval: false } } });
+    }
+    if (url.startsWith("/api/pos/refunds") && init?.method === "POST") {
+      return reply(201, options.refundReply ?? {});
+    }
+    return reply(404, { error: "not_found" });
+  });
+
+  vi.stubGlobal("BroadcastChannel", undefined);
+  vi.stubGlobal("document", doc);
+  vi.stubGlobal("window", { addEventListener: () => {}, scrollTo: () => {}, print: () => {} });
+  vi.stubGlobal("navigator", { onLine: true, storage: undefined });
+  vi.stubGlobal("indexedDB", idb);
+  vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+  vi.stubGlobal("fetch", fetchMock);
+  vi.stubGlobal("confirm", () => true);
+  vi.stubGlobal("HTMLInputElement", FakeElement);
+  vi.stubGlobal("HTMLTextAreaElement", class FakeTextArea {});
+  vi.stubGlobal("Event", FakeEvent);
+
+  // Prevent background 15s interval from leaking between tests.
+  const origSetInterval = globalThis.setInterval;
+  vi.stubGlobal("setInterval", () => 0);
+  try {
+    await start();
+    await waitFor(() => doc.getElementById("store-name")?.textContent === catalogue.store.name);
+  } finally {
+    vi.stubGlobal("setInterval", origSetInterval);
+  }
+  return { doc, catalogue, idb };
+}
+
+function makeMixedSale(): sale.SaleDocument {
+  let cart = sale.addItem(sale.emptyCart(), {
+    sku: "NL-1001", isbn: fakeIsbn(1), barcode: null, title: "The Lantern Keeper's Almanac", unit_cents: 2499, tax_class: "book",
+  }, 2);
+  cart = sale.addStoredValueTender(cart, {
+    account_id: "sv_1", account_number: "GC-1001", stored_value_kind: "gift_card", code_last4: "4242", customer_name: null, amount_cents: 1500,
+  });
+  cart = sale.addStandaloneCardTender(cart, 2000, "AUTH-991");
+  cart = sale.addCashTender(cart, 1750);
+  const built = sale.buildSale(cart, {
+    sale_id: "00000000-0000-4000-8000-000000000001",
+    register_id: "ABCD",
+    receipt_number: "ABCD-000101",
+    sold_at: new Date("2026-01-15T17:00:00Z"),
+    store: syntheticCatalogue().store,
+  });
+  if (!built.ok) throw new Error(built.error.kind);
+  return built.sale;
+}
+
+describe("till accessibility rules", () => {
+  it("never places prohibited aria-label on generic span elements in sale or refund lines", async () => {
+    const mixed = makeMixedSale();
+    const { doc } = await mountApp({
+      lookup: {
+        sale: mixed,
+        sale_meta: { received_at: mixed.sold_at, actor_id: "s", actor_name: "Casey", flag: null },
+        refunds: [],
+        refundable: refundableState(mixed, []),
+      },
+    });
+    const scan = doc.getElementById("scan")!;
+    scan.value = "NL-1001";
+    doc.getElementById("scan-form")!.submit();
+    await flush();
+
+    const saleQty = doc.getElementById("lines")!.querySelector(".qty")!;
+    expect(saleQty.getAttribute("aria-label")).toBeNull();
+    expect(saleQty.querySelector(".sr-only")?.textContent).toBe("Quantity ");
+
+    doc.getElementById("refund-button")!.click();
+    await flush();
+    const receipt = doc.getElementById("panel")!.querySelector("input")!;
+    receipt.value = mixed.receipt_number;
+    receipt.oninput?.(new FakeEvent("input"));
+    doc.getElementById("panel")!.querySelector("form")!.submit();
+    await flush();
+    doc.getElementById("panel")!.querySelector('[data-key="L1-more"]')!.click();
+    await flush();
+
+    const refundSpans = doc.getElementById("panel")!.querySelectorAll("span");
+    expect(refundSpans.filter((s) => s.getAttribute("aria-label") !== null)).toEqual([]);
+  });
+
+  it("keeps #alert and #clock in the accessibility tree while empty and re-announces repeated errors", async () => {
+    expect(INDEX_HTML).toContain('<p id="alert" role="alert"></p>');
+    expect(INDEX_HTML).toContain('<p id="clock" role="alert"></p>');
+    expect(STYLES_CSS).toMatch(/#alert:empty,\s*#clock:empty\s*\{[^}]*padding:\s*0;[^}]*border:\s*0;/);
+
+    const { doc } = await mountApp();
+    const alert = doc.getElementById("alert")!;
+    expect(alert.hidden).toBe(false);
+
+    doc.getElementById("manual-button")!.click();
+    const form = doc.getElementById("manual")!.querySelector("form")!;
+    form.submit();
+    expect(alert.hidden).toBe(false);
+    expect(alert.textContent).toContain("Enter a description");
+    const writesBefore = alert.textWrites.length;
+
+    // Submitting the same invalid form a second time clears and re-sets so AT announces it again.
+    form.submit();
+    expect(alert.textWrites.slice(writesBefore)).toEqual(["", alert.textContent]);
+  });
+
+  it("labels total and refund outputs as polite live regions, skips redundant total writes, and announces recorded refunds", async () => {
+    expect(INDEX_HTML).toContain('<span id="total-label">Total</span> <output id="total" aria-labelledby="total-label" aria-live="polite" aria-atomic="true">$0.00</output>');
+
+    const mixed = makeMixedSale();
+    const recorded: RefundDocument = {
+      schema: "endpaper.pos_refund/1",
+      refund_id: "ref-1",
+      refund_number: "REF-0001",
+      sale_id: mixed.sale_id,
+      receipt_number: mixed.receipt_number,
+      register_id: "ABCD",
+      refunded_at: "2026-01-16T15:00:00Z",
+      business_date: "2026-01-16",
+      sale_business_date: mixed.business_date,
+      currency: "CAD",
+      store: mixed.store,
+      reason: "Changed mind",
+      actor_id: "s",
+      actor_name: "Casey",
+      card_money_as_cash_cents: 0,
+      lines: [{ line_id: "L1", sku: "NL-1001", isbn: fakeIsbn(1), barcode: null, title: mixed.lines[0]!.title, quantity: 1, restock_quantity: 1, unit_cents: 2499, net_cents: -2499, tax_class: "book", tax_cents: -125 }],
+      totals: { subtotal_cents: -2499, tax_cents: -125, total_cents: -2624, cash_rounding_cents: -1, tax_components: [], tax_breakdown: [] },
+      tenders: [{ kind: "cash", amount_cents: 2625 }],
+    };
+
+    const { doc } = await mountApp({
+      lookup: {
+        sale: mixed,
+        sale_meta: { received_at: mixed.sold_at, actor_id: "s", actor_name: "Casey", flag: null },
+        refunds: [],
+        refundable: refundableState(mixed, []),
+      },
+    });
+    const scan = doc.getElementById("scan")!;
+    scan.value = "NL-1001";
+    doc.getElementById("scan-form")!.submit();
+    await waitFor(() => doc.getElementById("lines")!.querySelector('[data-key="L1-edit"]') !== null);
+
+    // Toggling the line editor does not change the total and must not rewrite the live <output>.
+    const total = doc.getElementById("total")!;
+    const writesAfterAdd = total.textWrites.length;
+    doc.getElementById("lines")!.querySelector('[data-key="L1-edit"]')!.click();
+    expect(total.textWrites.length).toBe(writesAfterAdd);
+
+    // Refund Pick output is labelled and live, and Refund Done announces the cash to give.
+    const store = await openStore({ factory: new IDBFactory() });
+    await store.replaceCatalogue({ ...syntheticCatalogue(), generated_at: new Date().toISOString() });
+    const announced: string[] = [];
+    const screen = createRefundScreen({
+      store,
+      money: (c) => `$${(c / 100).toFixed(2)}`,
+      alertUser: () => {},
+      announce: (m) => announced.push(m),
+      onSaved: () => {},
+      draw: () => {},
+      close: () => {},
+      locale: () => "en-CA",
+      printControls: () => doc.createElement("div") as unknown as HTMLElement,
+    });
+    // Override fetch to echo the submitted refund_id so desk.record() accepts it.
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const reply = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+      if (url.startsWith("/api/pos/permissions")) return reply({ may_refund: true, may_approve: false, areas: { refunds: { needs_approval: false } } });
+      if (url.startsWith("/api/pos/sales/lookup")) return reply({ sale: mixed, sale_meta: { received_at: mixed.sold_at, actor_id: "s", actor_name: "Casey", flag: null }, refunds: [], refundable: refundableState(mixed, []) });
+      if (url.startsWith("/api/pos/refunds") && init?.method === "POST") {
+        const req = JSON.parse(String(init.body)) as { refund_id: string };
+        return new Response(JSON.stringify({ refund_id: req.refund_id, status: "accepted", refund: { ...recorded, refund_id: req.refund_id } }), { status: 201, headers: { "Content-Type": "application/json" } });
+      }
+      return reply({});
+    }));
+
+    const box = doc.getElementById("panel")!;
+    await screen.desk.start();
+    await screen.desk.find(mixed.receipt_number);
+    await screen.desk.choose(mixed.lines[0] ? refundableState(mixed, []).lines[0]! : null as never, 1, 0);
+    await screen.render(box as unknown as HTMLElement, () => true);
+
+    const refundOut = box.querySelector("output")!;
+    expect(refundOut.getAttribute("aria-labelledby")).toBe("refund-total-label");
+    expect(refundOut.getAttribute("aria-live")).toBe("polite");
+    expect(refundOut.getAttribute("aria-atomic")).toBe("true");
+    expect(box.querySelector("#refund-total-label")?.textContent).toBe("Refund");
+
+    await screen.desk.toPay("Changed mind");
+    await screen.desk.record();
+    await screen.render(box as unknown as HTMLElement, () => true);
+    expect(announced.at(-1)).toBe("Refund recorded. Give $26.25 cash.");
+  });
+
+  it("moves focus to the manual entry heading, not a text field, when a barcode is unknown", async () => {
+    const { doc } = await mountApp();
+    const scan = doc.getElementById("scan")!;
+    scan.value = fakeIsbn(99);
+    doc.getElementById("scan-form")!.submit();
+    await waitFor(() => doc.getElementById("manual")!.querySelector("h2") !== null);
+    expect(doc.activeElement).toBe(doc.getElementById("manual")!.querySelector("h2"));
+    expect(doc.getElementById("announce")!.textContent).toBe("Not in the catalogue. Enter it by hand.");
+  });
+
+  it("keeps focus on meaningful controls instead of dropping to body across sale, payment and refund updates", async () => {
+    const mixed = makeMixedSale();
+    const { doc } = await mountApp({
+      lookup: {
+        sale: mixed,
+        sale_meta: { received_at: mixed.sold_at, actor_id: "s", actor_name: "Casey", flag: null },
+        refunds: [],
+        refundable: refundableState(mixed, []),
+      },
+    });
+
+    const scan = doc.getElementById("scan")!;
+
+    // 1. Line editor Apply returns focus to the line's Edit button, and Remove moves focus to remaining line.
+    scan.value = "NL-1001";
+    doc.getElementById("scan-form")!.submit();
+    await waitFor(() => doc.getElementById("lines")!.querySelector('[data-key="L1-edit"]') !== null);
+    scan.value = "NL-2001";
+    doc.getElementById("scan-form")!.submit();
+    await waitFor(() => doc.getElementById("lines")!.querySelector('[data-key="L2-remove"]') !== null);
+
+    doc.getElementById("lines")!.querySelector('[data-key="L1-edit"]')!.click();
+    doc.getElementById("lines")!.querySelector(".line-edit")!.submit();
+    await waitFor(() => doc.getElementById("lines")!.querySelector(".line-edit") === null);
+    expect(doc.activeElement?.dataset.key).toBe("L1-edit");
+
+    doc.getElementById("lines")!.querySelector('[data-key="L2-remove"]')!.click();
+    await waitFor(() => doc.getElementById("lines")!.querySelector('[data-key="L2-remove"]') === null);
+    expect(doc.activeElement?.dataset.key).toBe("L1-remove");
+
+    // 2. Partial cash tender in Payment keeps focus on #panel h2 instead of dropping to body.
+    doc.getElementById("pay")!.click();
+    const panel = doc.getElementById("panel")!;
+    await waitFor(() => panel.querySelector("form") !== null);
+    const cashForm = panel.querySelector("form")!;
+    const cashInput = cashForm.querySelector("input")!;
+    cashInput.focus();
+    cashInput.value = "10.00";
+    cashForm.submit();
+    await waitFor(() => panel.querySelector(".rows") !== null);
+    expect(doc.activeElement).toBe(panel.querySelector("h2"));
+
+    // 3. Refund Pick disabled stepper moves focus to sibling stepper, and Refund Pay tender update focuses h2.
+    doc.getElementById("refund-button")!.click();
+    await waitFor(() => panel.querySelector(".refund-find") !== null);
+    const rcpt = panel.querySelector("input")!;
+    rcpt.value = mixed.receipt_number;
+    rcpt.oninput?.(new FakeEvent("input"));
+    panel.querySelector("form")!.submit();
+    await waitFor(() => panel.querySelector('[data-key="L1-more"]') !== null);
+
+    panel.querySelector('[data-key="L1-more"]')!.click();
+    await waitFor(() => panel.querySelector('[data-key="L1-less"]')?.disabled === false);
+    panel.querySelector('[data-key="L1-less"]')!.click();
+    await waitFor(() => panel.querySelector('[data-key="L1-less"]')?.disabled === true);
+    expect(doc.activeElement?.dataset.key).toBe("L1-more");
+
+    panel.querySelector('[data-key="L1-more"]')!.click();
+    await waitFor(() => panel.querySelector(".qty")?.textContent === "1");
+    panel.querySelector('[data-key="L1-more"]')!.click();
+    await waitFor(() => panel.querySelector('[data-key="L1-more"]')?.disabled === true);
+    // Now at max quantity (2/2), L1-more is disabled so focus falls back to L1-less.
+    expect(doc.activeElement?.dataset.key).toBe("L1-less");
+
+    const reasonBtn = panel.querySelectorAll("button").find((b) => b.textContent === "Changed mind")!;
+    reasonBtn.click();
+    panel.querySelector('[data-key="next"]')!.click();
+    await waitFor(() => panel.querySelectorAll("button").some((b) => b.textContent.startsWith("Put ")));
+    const svBtn = panel.querySelectorAll("button").find((b) => b.textContent.startsWith("Put "))!;
+    svBtn.click();
+    await waitFor(() => panel.querySelector(".rows") !== null);
+    expect(doc.activeElement).toBe(panel.querySelector("h2"));
+  });
+
+  it("adds phone scroll padding above the sticky total bar and tablet/laptop padding around the scrolling line list", () => {
+    const phoneBlock = /@media\s*\(width\s*<\s*48rem\)\s*\{[\s\S]*?\n\}/.exec(STYLES_CSS)?.[0] ?? "";
+    expect(phoneBlock).toMatch(/scroll-padding-block-end:\s*16rem/);
+    const wideBlock = /@media\s*\(width\s*>=\s*48rem\)\s*\{[\s\S]*?\n\}/.exec(STYLES_CSS)?.[0] ?? "";
+    expect(wideBlock).toMatch(/\.sale\s+\.scroll\s*\{[^}]*padding:\s*0\.375rem/);
+  });
+
+  it("wraps header actions and sales/tender rows to prevent horizontal overflow on narrow phones", () => {
+    expect(STYLES_CSS).toMatch(/\.bar-actions\s*\{[^}]*flex-wrap:\s*wrap/);
+    expect(STYLES_CSS).toMatch(/\.rows\s*>\s*li\s*\{[^}]*flex-wrap:\s*wrap/);
+    expect(STYLES_CSS).toMatch(/\.rows\s+\.grow\s*\{[^}]*flex:\s*1\s+1\s+12rem/);
+  });
+
+  it("gives the Find screen an h2 heading and updates the side landmark label per screen", async () => {
+    expect(INDEX_HTML).toContain('<h2 class="sr-only">Find items</h2>');
+
+    const { doc } = await mountApp();
+    const side = doc.getElementById("side")!;
+    expect(side.getAttribute("aria-label")).toBe("Find items");
+
+    const scan = doc.getElementById("scan")!;
+    scan.value = "NL-1001";
+    doc.getElementById("scan-form")!.submit();
+    await waitFor(() => !doc.getElementById("pay")!.disabled);
+
+    doc.getElementById("pay")!.click();
+    expect(side.getAttribute("aria-label")).toBe("Payment");
+
+    doc.getElementById("panel")!.querySelectorAll("button").find((b) => b.textContent.startsWith("Exact"))!.click();
+    await waitFor(() => doc.getElementById("panel")!.dataset.kind === "done");
+    expect(side.getAttribute("aria-label")).toBe("Sale saved");
+
+    doc.getElementById("sales-button")!.click();
+    await waitFor(() => doc.getElementById("panel")!.dataset.kind === "sales");
+    expect(side.getAttribute("aria-label")).toBe("Sales on this till");
+
+    doc.getElementById("refund-button")!.click();
+    await waitFor(() => doc.getElementById("panel")!.dataset.kind === "refund");
+    expect(side.getAttribute("aria-label")).toBe("Refund");
+  });
+
+  it("gives repeated action buttons distinct accessible names that preserve the visible label", async () => {
+    const mixed = makeMixedSale();
+    const { doc } = await mountApp({
+      salesStatus: 422,
+      lookup: {
+        sale: mixed,
+        sale_meta: { received_at: mixed.sold_at, actor_id: "s", actor_name: "Casey", flag: null },
+        refunds: [],
+        refundable: refundableState(mixed, []),
+      },
+    });
+    const scan = doc.getElementById("scan")!;
+    scan.value = "NL-1001";
+    doc.getElementById("scan-form")!.submit();
+    await waitFor(() => !doc.getElementById("pay")!.disabled);
+
+    // Payment partial tender Remove button
+    doc.getElementById("pay")!.click();
+    const panel = doc.getElementById("panel")!;
+    await waitFor(() => panel.querySelector("form") !== null);
+    const cashForm = panel.querySelector("form")!;
+    cashForm.querySelector("input")!.value = "10.00";
+    cashForm.submit();
+    await waitFor(() => panel.querySelector(".rows") !== null);
+    const payRemove = panel.querySelectorAll("button").find((b) => b.textContent === "Remove")!;
+    expect(payRemove.getAttribute("aria-label")).toBe("Remove cash payment, $10.00");
+
+    // Finish sale (parked by 422) and check Sales panel button labels
+    panel.querySelectorAll("button").find((b) => b.textContent.startsWith("Exact"))!.click();
+    await waitFor(() => panel.dataset.kind === "done");
+    await flush();
+    doc.getElementById("sales-button")!.click();
+    await waitFor(() => panel.querySelectorAll("button").some((b) => b.textContent === "Send again"));
+    const sendAgain = panel.querySelectorAll("button").find((b) => b.textContent === "Send again")!;
+    const saveCopy = panel.querySelectorAll("button").find((b) => b.textContent === "Save a copy")!;
+    const printBtn = panel.querySelectorAll("button").find((b) => b.textContent === "Print")!;
+    expect(sendAgain.getAttribute("aria-label")).toMatch(/^Send again, receipt /);
+    expect(saveCopy.getAttribute("aria-label")).toMatch(/^Save a copy, receipt /);
+    expect(printBtn.getAttribute("aria-label")).toMatch(/^Print receipt /);
+
+    // Refund Pay tender Remove button
+    doc.getElementById("refund-button")!.click();
+    await waitFor(() => panel.querySelector(".refund-find") !== null);
+    const rcpt = panel.querySelector("input")!;
+    rcpt.value = mixed.receipt_number;
+    rcpt.oninput?.(new FakeEvent("input"));
+    panel.querySelector("form")!.submit();
+    await waitFor(() => panel.querySelector('[data-key="L1-more"]') !== null);
+    panel.querySelector('[data-key="L1-more"]')!.click();
+    await waitFor(() => panel.querySelector(".qty")?.textContent === "1");
+    panel.querySelectorAll("button").find((b) => b.textContent === "Changed mind")!.click();
+    panel.querySelector('[data-key="next"]')!.click();
+    await waitFor(() => panel.querySelectorAll("button").some((b) => b.textContent.startsWith("Put ")));
+    panel.querySelectorAll("button").find((b) => b.textContent.startsWith("Put "))!.click();
+    await waitFor(() => panel.querySelector(".rows") !== null);
+    const refundRemove = panel.querySelectorAll("button").find((b) => b.textContent === "Remove")!;
+    expect(refundRemove.getAttribute("aria-label")).toBe("Remove gift card ending 4242 refund, $15.00");
+  });
+
+  it("marks invalid form inputs with aria-invalid, focuses the first invalid input, clears it on edit, and links Edit via aria-controls", async () => {
+    const { doc } = await mountApp();
+
+    // Manual entry validation
+    doc.getElementById("manual-button")!.click();
+    const manualForm = doc.getElementById("manual")!.querySelector("form")!;
+    const [descInput, priceInput] = manualForm.querySelectorAll("input");
+    manualForm.submit();
+    expect(descInput!.getAttribute("aria-invalid")).toBe("true");
+    expect(priceInput!.getAttribute("aria-invalid")).toBe("true");
+    expect(doc.activeElement).toBe(descInput);
+    descInput!.dispatchEvent(new FakeEvent("input"));
+    expect(descInput!.getAttribute("aria-invalid")).toBeNull();
+
+    // Line editor aria-controls and validation
+    const scan = doc.getElementById("scan")!;
+    scan.value = "NL-1001";
+    doc.getElementById("scan-form")!.submit();
+    await flush();
+    const editBtn = doc.getElementById("lines")!.querySelector('[data-key="L1-edit"]')!;
+    expect(editBtn.getAttribute("aria-controls")).toBeNull();
+    editBtn.click();
+    const editAfter = doc.getElementById("lines")!.querySelector('[data-key="L1-edit"]')!;
+    const lineForm = doc.getElementById("lines")!.querySelector(".line-edit")!;
+    expect(editAfter.getAttribute("aria-controls")).toBe(lineForm.id);
+    const discountInput = lineForm.querySelector("input")!;
+    discountInput.value = "999";
+    lineForm.submit();
+    expect(discountInput.getAttribute("aria-invalid")).toBe("true");
+    expect(doc.activeElement).toBe(discountInput);
+
+    // Payment cash & card validation
+    doc.getElementById("pay")!.click();
+    const panel = doc.getElementById("panel")!;
+    const [cashForm, cardForm] = panel.querySelectorAll("form");
+    const cashInput = cashForm!.querySelector("input")!;
+    cashInput.value = "abc";
+    cashForm!.submit();
+    expect(cashInput.getAttribute("aria-invalid")).toBe("true");
+    expect(doc.activeElement).toBe(cashInput);
+
+    const [, approvalInput] = cardForm!.querySelectorAll("input");
+    approvalInput!.value = "";
+    cardForm!.submit();
+    expect(approvalInput!.getAttribute("aria-invalid")).toBe("true");
+    expect(doc.activeElement).toBe(approvalInput);
+  });
+});
