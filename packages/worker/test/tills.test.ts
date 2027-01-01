@@ -1,7 +1,9 @@
 // Trusted tills, names and PINs, against the whole Worker: what a till may reach, who it acts as, and what
 // it takes to act as someone else.
 import { cashRound } from "@endpaper/domain";
+import * as posSale from "@endpaper/pos/sale";
 import type { SaleDocument } from "@endpaper/pos/sale";
+import { makeStoredValueTender } from "@endpaper/pos/stored-value";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { hashKey, setOwnerKeyHash } from "../src/auth.ts";
 import { exportBackup, restoreBackup } from "../src/backup.ts";
@@ -61,6 +63,39 @@ const refundOf = (id: string = crypto.randomUUID()) => ({
   },
 });
 const refund = (on: Till, headers: Headers = {}, made = refundOf()) => on.post("/api/pos/refunds", made.body, { "idempotency-key": made.id, ...headers });
+/** Posts a till request whose body finishes only after `during` has changed the till, mirroring a slow upload. */
+async function streamedTillPost(on: Till, path: string, body: unknown, during: () => Promise<void>): Promise<Reply> {
+  const encoded = new TextEncoder().encode(JSON.stringify(body));
+  const split = Math.min(20, Math.floor(encoded.length / 2));
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  let started!: () => void;
+  const readingStarted = new Promise<void>((resolve) => { started = resolve; });
+  let signalled = false;
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c;
+      c.enqueue(encoded.subarray(0, split));
+    },
+    pull() {
+      if (!signalled) {
+        signalled = true;
+        started();
+      }
+    },
+  });
+  const pending = app.fetch(`${ORIGIN}${path}`, {
+    method: "POST",
+    headers: { cookie: on.cookie, origin: ORIGIN, "content-type": "application/json" },
+    body: stream,
+    duplex: "half",
+  } as RequestInit);
+  await readingStarted;
+  await during();
+  controller.enqueue(encoded.subarray(split));
+  controller.close();
+  return pending;
+}
+
 const approval = (pin: string): Headers => ({ "x-approver-pin": pin });
 const unlock = (on: Till, pin: string) => on.post("/api/till/unlock", { pin });
 const signedIn = async (on: Till): Promise<string | null> => ok(await on.get("/api/till/state")).signed_in?.id ?? null;
@@ -127,6 +162,119 @@ describe("a trusted till", () => {
       .toEqual([{ actor_id: cashier.id, actor_name: "Kit" }]);
     // A PIN entered while offline: the server still holds Sam, and records nothing more under them.
     expect(codeOf(await refund(till, { "x-till-staff": cashier.id }))).toEqual([409, "locked"]);
+  });
+
+  it("still accepts sales from a locked till, including gift card and store credit sales rung before the lock", async () => {
+    const issued = ok(await store.post("/pos/stored-value/issue", {
+      command_id: "gc-locked-sale", kind: "gift_card", amount_cents: 10000, reason: "Test stock",
+    }));
+    const giftCode = issued.slip.code as string;
+    const customer = ok(await store.post("/pos/customers", { name: "Locked Sale Customer" })).customer;
+    ok(await store.post("/pos/stored-value/issue", {
+      command_id: "sc-locked-sale", kind: "store_credit", customer_id: customer.source_id, amount_cents: 10000, reason: "Test stock",
+    }));
+
+    const lockedTill = await newTill("Locked sale counter");
+    ok(await unlock(lockedTill, CASHIER_PIN));
+    const catalogue = ok(await lockedTill.get("/api/pos/catalogue"));
+    const item = catalogue.items.find((entry: { isbn?: string }) => entry.isbn === ISBN);
+    const lookedUp = ok(await lockedTill.post("/api/pos/stored-value/lookup", { code: giftCode }));
+    const credit = ok(await lockedTill.post("/api/pos/stored-value/lookup", { customer_id: customer.source_id }));
+    const sold_at = new Date();
+    let serial = 0;
+    const build = (cart: posSale.Cart): SaleDocument => {
+      serial += 1;
+      const built = posSale.buildSale(cart, {
+        sale_id: crypto.randomUUID(), register_id: "R1", receipt_number: `LS-${serial}`,
+        sold_at, store: catalogue.store,
+      });
+      if (!built.ok) throw new Error(JSON.stringify(built.error));
+      return built.sale;
+    };
+    const totalsOf = (cart: posSale.Cart) =>
+      posSale.cartTotals(cart, catalogue.store.province, posSale.storeDate(sold_at, catalogue.store.time_zone)).total_cents;
+    let giftLineCart = posSale.addGiftCardLine(posSale.emptyCart(), 2500);
+    giftLineCart = posSale.addCashTender(giftLineCart, 2500);
+    const giftLineSale = build(giftLineCart);
+    let giftSpendCart = posSale.addItem(posSale.emptyCart(), {
+      sku: item.sku, isbn: item.isbn ?? null, barcode: item.barcode ?? null,
+      title: item.title, unit_cents: item.price_cents, tax_class: item.tax_class,
+    });
+    giftSpendCart = posSale.addStoredValueTender(
+      giftSpendCart,
+      makeStoredValueTender(lookedUp.account, totalsOf(giftSpendCart), lookedUp.code_token),
+    );
+    const giftSpendSale = build(giftSpendCart);
+    let creditSpendCart = posSale.addItem(posSale.emptyCart(), {
+      sku: item.sku, isbn: item.isbn ?? null, barcode: item.barcode ?? null,
+      title: item.title, unit_cents: item.price_cents, tax_class: item.tax_class,
+    });
+    creditSpendCart = posSale.addStoredValueTender(
+      creditSpendCart,
+      makeStoredValueTender(credit.account, totalsOf(creditSpendCart)),
+    );
+    const creditSpendSale = build(creditSpendCart);
+
+    // All three sales were rung before the lock and are sent after it.
+    ok(await lockedTill.post("/api/till/lock", {}));
+    for (const doc of [giftLineSale, giftSpendSale, creditSpendSale]) {
+      const sent = await lockedTill.post("/api/pos/sales", doc, {
+        "idempotency-key": doc.sale_id, "x-till-staff": cashier.id,
+      });
+      expect(sent.status).toBe(201);
+      expect(sent.body.sale_id).toBe(doc.sale_id);
+    }
+    const rows = await app.sql(store, "SELECT command_id, actor_id, actor_name FROM sales WHERE command_id IN (?, ?, ?)",
+      giftLineSale.sale_id, giftSpendSale.sale_id, creditSpendSale.sale_id);
+    expect(rows).toHaveLength(3);
+    for (const row of rows) expect(row).toMatchObject({ actor_id: cashier.id, actor_name: "Kit" });
+    const entries = await app.sql(store,
+      "SELECT sale_id, entry_type, actor_id, actor_name FROM stored_value_entries WHERE sale_id IN (?, ?, ?) ORDER BY sale_id, seq",
+      giftLineSale.sale_id, giftSpendSale.sale_id, creditSpendSale.sale_id);
+    expect(entries.map((row) => [row.sale_id, row.entry_type]).sort()).toEqual([
+      [creditSpendSale.sale_id, "redeem"],
+      [giftLineSale.sale_id, "issue"],
+      [giftSpendSale.sale_id, "redeem"],
+    ].sort());
+    for (const row of entries) expect(row).toMatchObject({ actor_id: cashier.id, actor_name: "Kit" });
+  });
+
+  it("does not refuse till state, unlock, lock or pin because the person signed in when the request arrived has gone", async () => {
+    const t = await newTill("Control race counter");
+    ok(await unlock(t, PIN));
+
+    // Unlock arrives as Sam, then the till locks before the PIN body finishes.
+    const racedUnlock = await streamedTillPost(t, "/api/till/unlock", { pin: CASHIER_PIN }, async () => {
+      ok(await t.post("/api/till/lock", {}));
+    });
+    expect(racedUnlock.status).toBe(200);
+    expect(ok(racedUnlock).signed_in.id).toBe(cashier.id);
+
+    // Lock arrives as Kit, then someone else unlocks before the body finishes.
+    const racedLock = await streamedTillPost(t, "/api/till/lock", { seq: ok(await t.get("/api/till/state")).seq }, async () => {
+      ok(await unlock(t, PIN));
+    });
+    expect(racedLock.status).toBe(200);
+    expect(ok(racedLock).signed_in.id).toBe(manager.id);
+
+    // PIN change arrives as Sam, then the till locks; the right old PIN still changes it.
+    const newPin = "550123";
+    const racedPin = await streamedTillPost(t, "/api/till/pin", { old_pin: PIN, pin: newPin }, async () => {
+      ok(await t.post("/api/till/lock", {}));
+    });
+    expect(racedPin.status).toBe(200);
+    expect(codeOf(await t.post("/api/till/pin", { old_pin: PIN, pin: CASHIER_PIN }))).toEqual([409, "pin_wrong"]);
+    ok(await unlock(t, newPin));
+    expect(ok(await t.get("/api/till/state")).signed_in.id).toBe(manager.id);
+    await setPin(manager.id, PIN);
+
+    // A locked till still reads its state, and a removed till is still refused.
+    ok(await t.post("/api/till/lock", {}));
+    expect((await t.get("/api/till/state")).status).toBe(200);
+    const removed = await newTill("Control removed counter");
+    const { items } = ok(await store.get("/tills"));
+    ok(await store.post(`/tills/${items.find((entry: { name: string }) => entry.name === "Control removed counter").id}/remove`, {}));
+    expect((await removed.get("/api/till/state")).status).toBe(401);
   });
 
   it("still accepts a sale when the till locks while the sale body is uploading, keeping the arriving actor", async () => {

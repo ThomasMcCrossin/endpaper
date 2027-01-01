@@ -1650,6 +1650,77 @@ describe("till accessibility rules", () => {
       vi.stubGlobal("setInterval", origSetInterval);
     }
   });
+
+  it("does not let a barcode scanned before start-up loads the saved state reach the sale", async () => {
+    const doc = new FakeDocument();
+    const catalogue = { ...syntheticCatalogue(), generated_at: new Date().toISOString() };
+    const idb = new IDBFactory();
+    const seed = await openStore({ factory: idb });
+    await seed.replaceCatalogue(catalogue);
+    await seed.saveTillState({
+      till_id: "t_1", seq: 1, till: "Front counter", pins: false, pin_length: 4,
+      lock_minutes: 15, signed_in: null, offline: [], iterations: 1000,
+    });
+    seed.close();
+
+    let resolveState!: (res: Response) => void;
+    const statePromise = new Promise<Response>((resolve) => { resolveState = resolve; });
+    let stateAsked = false;
+    const fetchMock = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url === "/api/till/state") {
+        stateAsked = true;
+        return statePromise;
+      }
+      if (url.startsWith("/api/pos/catalogue")) {
+        return new Response(JSON.stringify(catalogue), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404, headers: { "Content-Type": "application/json" } });
+    });
+
+    vi.stubGlobal("BroadcastChannel", undefined);
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("window", { addEventListener: () => {}, scrollTo: () => {}, print: () => {} });
+    vi.stubGlobal("navigator", { onLine: true, storage: undefined });
+    vi.stubGlobal("indexedDB", idb);
+    vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("confirm", () => true);
+    vi.stubGlobal("HTMLInputElement", FakeElement);
+    vi.stubGlobal("HTMLTextAreaElement", class FakeTextArea {});
+    vi.stubGlobal("Event", FakeEvent);
+    let tick = 0;
+    const nowSpy = vi.spyOn(performance, "now").mockImplementation(() => {
+      tick += 5;
+      return tick;
+    });
+    const origSetInterval = globalThis.setInterval;
+    vi.stubGlobal("setInterval", () => 0);
+    const scan = doc.getElementById("scan")!;
+    const scanBarcode = () => {
+      for (const key of "NL-1001") doc.dispatchKey({ key, target: scan });
+      doc.dispatchKey({ key: "Enter", target: scan });
+    };
+    try {
+      const starting = start();
+      await waitFor(() => stateAsked);
+      scanBarcode();
+      const check = await openStore({ factory: idb });
+      expect((await check.loadCart()).cart.lines).toHaveLength(0);
+      check.close();
+      resolveState(new Response(JSON.stringify({
+        till_id: "t_1", seq: 1, till: "Front counter", pins: false, pin_length: 4,
+        lock_minutes: 15, signed_in: null, offline: [], iterations: 1000,
+      }), { status: 200 }));
+      await starting;
+      scanBarcode();
+      await waitFor(() => doc.getElementById("lines")!.querySelector('[data-key="L1-edit"]') !== null);
+    } finally {
+      resolveState(new Response("{}", { status: 500 }));
+      nowSpy.mockRestore();
+      vi.stubGlobal("setInterval", origSetInterval);
+    }
+  });
 });
 
 describe("till window lock", () => {
@@ -2020,7 +2091,7 @@ describe("till PIN stale answers, locked_here, and pad timeouts", () => {
     expect(doc.getElementById("staff-name")?.textContent).toBe("Robin");
   });
 
-  it("removes saved till state, locked_here, and PIN hashes when unlock answers 403 not_a_till", async () => {
+  it("removes saved till state and PIN hashes but keeps locked_here when unlock answers 403 not_a_till", async () => {
     let stateCalls = 0;
     const offlineRow = { staff_id: "s_1", name: "Casey", may_approve: false, salt: "s", hash: "ab" };
 
@@ -2051,7 +2122,7 @@ describe("till PIN stale answers, locked_here, and pad timeouts", () => {
 
     const check = await openStore({ factory: idb });
     expect(await check.loadTillState()).toBeUndefined();
-    expect(await check.loadLockedHere()).toBe(false);
+    expect(await check.loadLockedHere()).toBe(true);
     expect(await check.loadOfflinePinTries()).toBeUndefined();
     expect(await check.loadLastActivity()).toBeUndefined();
     check.close();

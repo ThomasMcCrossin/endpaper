@@ -353,10 +353,13 @@ export function createPinKeyBuffer(options: PinKeyBufferOptions) {
   }
 
   function appendDigit(digit: string, fromTap: boolean): void {
-    if (inBarcode) return;
     if (fromTap) {
+      const blocked = inBarcode;
+      inBarcode = false;
+      lastKeyAt = 0;
       cancelPending();
       burstCount = 0;
+      if (blocked) value = "";
       if (value.length >= length) return;
       value += digit;
       options.onDigits(value);
@@ -369,7 +372,20 @@ export function createPinKeyBuffer(options: PinKeyBufferOptions) {
 
     const at = now();
     const fast = lastKeyAt > 0 && at - lastKeyAt <= maxGapMs;
-    lastKeyAt = at;
+    if (inBarcode) {
+      if (fast) {
+        lastKeyAt = at;
+        return;
+      }
+      // A key after the scanner burst gap starts a new entry; the pad is not stuck ignoring digits.
+      inBarcode = false;
+      lastKeyAt = at;
+      beforeBurst = "";
+      burstCount = 1;
+      value = "";
+    } else {
+      lastKeyAt = at;
+    }
 
     if (fast) {
       burstCount += 1;
@@ -434,9 +450,17 @@ export function createPinKeyBuffer(options: PinKeyBufferOptions) {
 
   /** Feeds a non-digit key so a fast barcode burst clears even if it only started with digits. */
   function noteKey(key: string): void {
-    if (key === "Shift" || key === "CapsLock") return;
+    if (key === "Shift" || key === "CapsLock") {
+      const at = now();
+      if (!(lastKeyAt > 0 && at - lastKeyAt <= maxGapMs)) {
+        inBarcode = false;
+        burstCount = 0;
+      }
+      return;
+    }
     const at = now();
     const fast = lastKeyAt > 0 && at - lastKeyAt <= maxGapMs;
+    if (!fast) inBarcode = false;
     if ((key === "Enter" || key === "Tab") && (inBarcode || (fast && burstCount >= 4))) {
       blockBarcodeBurst();
       return;

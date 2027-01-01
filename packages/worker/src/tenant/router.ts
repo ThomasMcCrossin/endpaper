@@ -416,6 +416,16 @@ async function withApprover(ctx: TenantContext, request: Request): Promise<Tenan
   return { ...ctx, approver };
 }
 
+/** Till control and state work only while this computer is still a till, whatever person arrived signed in. */
+function tillControl(ctx: TenantContext): TenantContext {
+  if (!ctx.device) return ctx;
+  const device = ctx.device;
+  return {
+    ...ctx,
+    current: () => (stillTill(ctx) ? { id: device.id, name: device.name, role: "associate" } : null),
+  };
+}
+
 async function api(ctx: TenantContext, request: Request, url: URL): Promise<Response> {
   const path = url.pathname.slice("/api".length);
   const posWrite = find(POS_WRITES, path);
@@ -425,16 +435,18 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
     const found = find(READS, path)!;
     // A locked till reads only what it needs to stay ready: no customers, receipts or drawer.
     if (ctx.device && path.startsWith("/pos/") && !LOCKED_READS.includes(path)) requireUnlocked(ctx, request);
-    requireRole(ctx, found.access);
-    const result = await found.value(ctx, found.params, url);
+    const readCtx = ctx.device && path === "/till/state" ? tillControl(ctx) : ctx;
+    requireRole(readCtx, found.access);
+    const result = await found.value(readCtx, found.params, url);
     const response = result instanceof Response ? result : json(result);
     const renewed = path === "/till/state" ? renewedTillCookie(request) : null;
     if (renewed) response.headers.append("set-cookie", renewed);
     return response;
   }
   if (TILL_POSTS.includes(path)) {
-    const input = await allowed(ctx, "associate", () => readJson(request));
-    return json(await (path === "/till/unlock" ? unlock(ctx, input) : path === "/till/pin" ? changePin(ctx, input) : lock(ctx, input)));
+    const control = ctx.device ? tillControl(ctx) : ctx;
+    const input = await allowed(control, "associate", () => readJson(request));
+    return json(await (path === "/till/unlock" ? unlock(control, input) : path === "/till/pin" ? changePin(control, input) : lock(control, input)));
   }
   if (path === "/edi/inbound") {
     const result = await receive(ctx, await allowed(ctx, "manager", () => readBody(request, MAX_X12_BYTES)), url.searchParams.get("filename"));

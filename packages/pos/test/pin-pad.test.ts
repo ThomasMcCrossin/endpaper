@@ -228,6 +228,45 @@ describe("PIN key buffer and barcode scanner rejection", () => {
     vi.useRealTimers();
   });
 
+  it("accepts a tap or a key after the burst gap once a scanner burst ends without Enter", () => {
+    let clock = 1000;
+    const submitted: string[] = [];
+    const blocked: number[] = [];
+    const buffer = createPinKeyBuffer({
+      now: () => clock,
+      settleMs: 80,
+      maxGapMs: 50,
+      onDigits: () => {},
+      onSubmit: (p) => submitted.push(p),
+      onBarcodeBlocked: () => blocked.push(1),
+    });
+    buffer.reset(4);
+    for (const ch of "9780000000019") {
+      clock += 10;
+      buffer.typeDigit(ch);
+    }
+    expect(blocked.length).toBeGreaterThan(0);
+    expect(buffer.value).toBe("");
+
+    // A tap after the burst is accepted again and completes the PIN.
+    buffer.tapDigit("1");
+    buffer.tapDigit("2");
+    buffer.tapDigit("3");
+    buffer.tapDigit("4");
+    expect(submitted).toEqual(["1234"]);
+
+    // A keyed digit after the usual burst gap is accepted again too.
+    buffer.reset(4);
+    for (const ch of "9780000000019") {
+      clock += 10;
+      buffer.typeDigit(ch);
+    }
+    expect(buffer.value).toBe("");
+    clock += 60;
+    buffer.typeDigit("7");
+    expect(buffer.value).toBe("7");
+  });
+
   it("submits a human-paced physical keyboard PIN after the settle delay", () => {
     vi.useFakeTimers();
     let clock = 1000;

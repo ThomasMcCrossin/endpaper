@@ -1,13 +1,10 @@
 /**
  * Random-order model test for `till-machine.ts` against a stand-in of the real Worker server.
  *
- * Run all invariants against the current (unfixed) machine:
- *   RUN_TILL_RANDOM=1 npx vitest run --configLoader runner packages/pos/test/till-machine.random.test.ts
- * Override seed, run count, or filter to a single invariant/fault:
- *   RUN_TILL_RANDOM=1 TILL_RANDOM_SEED=42 TILL_INVARIANT=I1 npx vitest run --configLoader runner packages/pos/test/till-machine.random.test.ts
- *   RUN_TILL_RANDOM=1 TILL_FAULT=F1 npx vitest run --configLoader runner packages/pos/test/till-machine.random.test.ts
- *
- * Intentionally skipped by default during Step 1 because the unchanged machine fails invariants I1, I2, I5, I6 (F1, F2, F3, F5).
+ * Fixed default seed 1337; override the seed or run count, or filter to a single invariant/fault:
+ *   TILL_RANDOM_SEED=42 npx vitest run --configLoader runner packages/pos/test/till-machine.random.test.ts
+ *   TILL_INVARIANT=I1 TILL_RANDOM_RUNS=20000 npx vitest run --configLoader runner packages/pos/test/till-machine.random.test.ts
+ *   TILL_FAULT=F1 npx vitest run --configLoader runner packages/pos/test/till-machine.random.test.ts
  */
 import { describe, expect, it } from "vitest";
 import type { NumberedTillState, OfflinePinTries, TillApiError, TillHeaders } from "../src/pin-pad.ts";
@@ -186,59 +183,45 @@ function currentActor(server: SimServer, req: InFlightRequest): { id: string; lo
 }
 
 function handleServerRequest(server: SimServer, req: InFlightRequest): ServerResponse {
-  // Mirrors worker/src/tenant/router.ts: check current() after body read / await.
-  const actor = currentActor(server, req);
-  if (!actor) {
-    return {
-      ok: false,
-      status: 401,
-      err: { code: "unauthorized", message: "You have been signed out. Sign in again." },
-      headers: serverHeaders(server),
-      ...(req.kind === "refund" ? { refundOutcome: "error" as const } : {}),
-    };
-  }
-
-  switch (req.kind) {
-    case "state":
-      return {
-        ok: true,
-        status: 200,
-        parsed: serverTillState(server),
-        headers: serverHeaders(server),
-      };
-
-    case "unlock": {
-      if (!server.pins) {
+  const unauthorized = (): ServerResponse => ({
+    ok: false,
+    status: 401,
+    err: { code: "unauthorized", message: "You have been signed out. Sign in again." },
+    headers: serverHeaders(server),
+    ...(req.kind === "refund" ? { refundOutcome: "error" as const } : {}),
+  });
+  // Till control and state routes need only that this computer is still a till, as /pos/sales does.
+  if (req.kind !== "refund" && req.kind !== "headers_only") {
+    if (server.removed || req.arrivedRemoved) return unauthorized();
+    switch (req.kind) {
+      case "state":
         return {
-          ok: false,
-          status: 409,
-          err: { code: "pins_off", message: "This store does not use PINs." },
+          ok: true,
+          status: 200,
+          parsed: serverTillState(server),
           headers: serverHeaders(server),
         };
-      }
-      const match = [...server.staff.values()].find((s) => s.active && s.pin === req.pin);
-      if (!match) {
-        return {
-          ok: false,
-          status: 409,
-          err: { code: "pin_wrong", message: "That PIN is not right." },
-          headers: serverHeaders(server),
-        };
-      }
-      server.signedIn = match.id;
-      server.seq += 1;
-      server.unlockSeq = server.seq;
-      return {
-        ok: true,
-        status: 200,
-        parsed: serverTillState(server),
-        headers: serverHeaders(server),
-      };
-    }
-
-    case "lock": {
-      // Mirrors packages/worker/src/till.ts: late lock ignored if unlock_seq > seen seq.
-      if (req.lockSeq !== null && req.lockSeq !== undefined && server.unlockSeq > req.lockSeq) {
+      case "unlock": {
+        if (!server.pins) {
+          return {
+            ok: false,
+            status: 409,
+            err: { code: "pins_off", message: "This store does not use PINs." },
+            headers: serverHeaders(server),
+          };
+        }
+        const match = [...server.staff.values()].find((s) => s.active && s.pin === req.pin);
+        if (!match) {
+          return {
+            ok: false,
+            status: 409,
+            err: { code: "pin_wrong", message: "That PIN is not right." },
+            headers: serverHeaders(server),
+          };
+        }
+        server.signedIn = match.id;
+        server.seq += 1;
+        server.unlockSeq = server.seq;
         return {
           ok: true,
           status: 200,
@@ -246,50 +229,65 @@ function handleServerRequest(server: SimServer, req: InFlightRequest): ServerRes
           headers: serverHeaders(server),
         };
       }
-      server.signedIn = null;
-      server.seq += 1;
-      return {
-        ok: true,
-        status: 200,
-        parsed: serverTillState(server),
-        headers: serverHeaders(server),
-      };
+      case "lock": {
+        // Mirrors packages/worker/src/till.ts: late lock ignored if unlock_seq > seen seq.
+        if (req.lockSeq !== null && req.lockSeq !== undefined && server.unlockSeq > req.lockSeq) {
+          return {
+            ok: true,
+            status: 200,
+            parsed: serverTillState(server),
+            headers: serverHeaders(server),
+          };
+        }
+        server.signedIn = null;
+        server.seq += 1;
+        return {
+          ok: true,
+          status: 200,
+          parsed: serverTillState(server),
+          headers: serverHeaders(server),
+        };
+      }
+      case "pin": {
+        if (!server.pins) {
+          return {
+            ok: false,
+            status: 409,
+            err: { code: "pins_off", message: "This store does not use PINs." },
+            headers: serverHeaders(server),
+          };
+        }
+        const match = [...server.staff.values()].find((s) => s.active && s.pin === req.oldPin);
+        if (!match) {
+          return {
+            ok: false,
+            status: 409,
+            err: { code: "pin_wrong", message: "That PIN is not right." },
+            headers: serverHeaders(server),
+          };
+        }
+        const newPin = req.pin ?? "9999";
+        const taken = [...server.staff.values()].some((s) => s.active && s.id !== match.id && s.pin === newPin);
+        if (taken) {
+          return {
+            ok: false,
+            status: 409,
+            err: { code: "pin_taken", message: "Someone else already uses that PIN." },
+            headers: serverHeaders(server),
+          };
+        }
+        match.pin = newPin;
+        match.pinVersion += 1;
+        server.seq += 1;
+        return { ok: true, status: 200, headers: serverHeaders(server) };
+      }
     }
+  }
+  // Other routes check current() after body read / await.
+  const actor = currentActor(server, req);
+  if (!actor) return unauthorized();
 
-    case "pin": {
-      if (!server.pins) {
-        return {
-          ok: false,
-          status: 409,
-          err: { code: "pins_off", message: "This store does not use PINs." },
-          headers: serverHeaders(server),
-        };
-      }
-      const match = [...server.staff.values()].find((s) => s.active && s.pin === req.oldPin);
-      if (!match) {
-        return {
-          ok: false,
-          status: 409,
-          err: { code: "pin_wrong", message: "That PIN is not right." },
-          headers: serverHeaders(server),
-        };
-      }
-      const newPin = req.pin ?? "9999";
-      const taken = [...server.staff.values()].some((s) => s.active && s.id !== match.id && s.pin === newPin);
-      if (taken) {
-        return {
-          ok: false,
-          status: 409,
-          err: { code: "pin_taken", message: "Someone else already uses that PIN." },
-          headers: serverHeaders(server),
-        };
-      }
-      match.pin = newPin;
-      match.pinVersion += 1;
-      server.seq += 1;
-      return { ok: true, status: 200, headers: serverHeaders(server) };
-    }
-
+  switch (req.kind) {
     case "refund": {
       if (actor.locked || (req.clientStaffHeader !== null && req.clientStaffHeader !== actor.id)) {
         return {
@@ -1118,10 +1116,8 @@ function shrink(actions: readonly SimAction[], target: Failure, options: RunOpti
   return current;
 }
 
-const enabled = process.env.RUN_TILL_RANDOM === "1";
-
 describe("till-machine random-order invariants", () => {
-  it.skipIf(!enabled)("holds all 6 invariants across random event orderings", () => {
+  it("holds all 6 invariants across random event orderings", () => {
     const seed = Number(process.env.TILL_RANDOM_SEED ?? "1337");
     const runs = Number(process.env.TILL_RANDOM_RUNS ?? "5000");
     const checkOnly = process.env.TILL_INVARIANT as RunOptions["checkOnly"];
@@ -1142,6 +1138,8 @@ describe("till-machine random-order invariants", () => {
           `Seed: ${seed} (run ${run})`,
           `Invariant: ${failure.invariant}${failure.fault ? ` (${failure.fault})` : ""}`,
           `Reason: ${failure.reason}`,
+          `Failing event list (${actions.length}):`,
+          JSON.stringify(actions, null, 2),
           `Shortest failing event list (${minimal.length}):`,
           JSON.stringify(minimal, null, 2),
         ].join("\n");

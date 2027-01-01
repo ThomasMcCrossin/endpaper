@@ -59,6 +59,7 @@ export interface TillMachineState {
   readonly seenTillId: string | null;
   readonly seenSeq: number | null;
   readonly lockedHere: boolean;
+  readonly bootSignInPending: boolean;
   readonly onlineUnlockCount: number;
   readonly session: PinSession | null;
   readonly offlineHash: string | null;
@@ -76,9 +77,13 @@ export interface TillMachineState {
   readonly unlockInFlight: number;
   readonly stateSkippedDuringUnlock: boolean;
   readonly needRefreshAfterCurrent: boolean;
+  readonly newerHeaderSeq: number | null;
+  readonly refreshRetryCount: number;
   readonly pendingLock: boolean;
   readonly lockWaiting: boolean;
   readonly refundInFlight: boolean;
+  readonly refundId: string | null;
+  readonly staleRefundCount: number;
   readonly bootStateCheckUnlocksBefore: number | null;
   readonly lockContext: LockContext;
   readonly hasOpenSale: boolean;
@@ -150,9 +155,9 @@ export type TillEvent =
   | { readonly type: "pins_toggled"; readonly parsed: NumberedTillState; readonly nowMs: number }
   | { readonly type: "person_deactivated"; readonly parsed: NumberedTillState; readonly nowMs: number }
   | { readonly type: "pin_changed_seen"; readonly parsed: NumberedTillState; readonly nowMs: number }
-  | { readonly type: "refund_sent" }
-  | { readonly type: "refund_settled"; readonly nowMs: number }
-  | { readonly type: "refund_refused"; readonly nowMs: number }
+  | { readonly type: "refund_sent"; readonly refundId?: string }
+  | { readonly type: "refund_settled"; readonly nowMs: number; readonly refundId?: string }
+  | { readonly type: "refund_refused"; readonly nowMs: number; readonly refundId?: string }
   | { readonly type: "lock_context_changed"; readonly lockContext: LockContext; readonly hasOpenSale?: boolean; readonly hasOpenRefund?: boolean; readonly nowMs: number }
   | { readonly type: "sale_state_changed"; readonly lockContext: LockContext; readonly hasOpenSale: boolean; readonly hasOpenRefund: boolean; readonly nowMs: number }
   | { readonly type: "pending_lock_tick"; readonly nowMs: number }
@@ -232,6 +237,7 @@ export function initialTillMachineState(): TillMachineState {
     seenTillId: null,
     seenSeq: null,
     lockedHere: false,
+    bootSignInPending: false,
     onlineUnlockCount: 0,
     session: null,
     offlineHash: null,
@@ -249,9 +255,13 @@ export function initialTillMachineState(): TillMachineState {
     unlockInFlight: 0,
     stateSkippedDuringUnlock: false,
     needRefreshAfterCurrent: false,
+    newerHeaderSeq: null,
+    refreshRetryCount: 0,
     pendingLock: false,
     lockWaiting: false,
     refundInFlight: false,
+    refundId: null,
+    staleRefundCount: 0,
     bootStateCheckUnlocksBefore: null,
     lockContext: { cardOpen: false, hasPartPayment: false, unfinishedRefundOnScreen: false },
     hasOpenSale: false,
@@ -288,9 +298,13 @@ function seedSeen(saved: TillState | undefined): { seenTillId: string | null; se
   return { seenTillId, seenSeq };
 }
 
-function setLockedHere(state: TillMachineState, effects: TillEffect[], next: boolean): TillMachineState {
-  effects.push({ type: "persist_locked_here", locked: next });
-  return { ...state, lockedHere: next };
+/** Whether this device must ask for an online PIN after a reload. Derived from sign-in state. */
+function lockedHereOf(state: TillMachineState): boolean {
+  if (state.mode === "pins_off") return false;
+  if (state.mode !== "trusted") return state.lockedHere;
+  if (state.session !== null) return state.session.offline;
+  if (state.bootSignInPending) return false;
+  return true;
 }
 
 function setLockWaiting(state: TillMachineState, effects: TillEffect[], next: boolean): TillMachineState {
@@ -401,8 +415,7 @@ function closeSubPad(state: TillMachineState, effects: TillEffect[], ok: boolean
 
 function triggerRefreshState(state: TillMachineState, effects: TillEffect[]): TillMachineState {
   if (!state.online) return state;
-  // Fault F5 preserved: does NOT set needRefreshAfterCurrent when a state fetch is already in flight.
-  if (state.refreshingState) return state;
+  if (state.refreshingState) return { ...state, needRefreshAfterCurrent: true };
   effects.push({ type: "fetch_state", purpose: "refresh" });
   return { ...state, refreshingState: true };
 }
@@ -412,9 +425,14 @@ function finishRefreshState(state: TillMachineState, effects: TillEffect[], purp
   if (purpose === "confirm_auth") s = { ...s, confirmingAuth: false };
   if (purpose === "refresh") {
     s = { ...s, refreshingState: false };
-    if (s.needRefreshAfterCurrent) {
+    const behindNewerHeader =
+      s.newerHeaderSeq !== null && (s.seenSeq === null || s.seenSeq < s.newerHeaderSeq);
+    if (s.needRefreshAfterCurrent || behindNewerHeader) {
       s = { ...s, needRefreshAfterCurrent: false };
-      s = triggerRefreshState(s, effects);
+      if (s.refreshRetryCount < 8) {
+        s = { ...s, refreshRetryCount: s.refreshRetryCount + 1 };
+        s = triggerRefreshState(s, effects);
+      }
     }
   }
   return s;
@@ -449,7 +467,10 @@ function observeHeaders(state: TillMachineState, effects: TillEffect[], headers:
     return triggerRefreshState(state, effects);
   }
   if (headers.seq !== null && (state.seenSeq === null || headers.seq > state.seenSeq)) {
-    return triggerRefreshState(state, effects);
+    const newer = state.newerHeaderSeq === null ? headers.seq : Math.max(state.newerHeaderSeq, headers.seq);
+    const changed = { ...state, newerHeaderSeq: newer };
+    if (changed.refreshingState) return { ...changed, needRefreshAfterCurrent: true };
+    return triggerRefreshState(changed, effects);
   }
   return state;
 }
@@ -464,9 +485,9 @@ function lockNow(state: TillMachineState, effects: TillEffect[], nowMs: number):
     hasApprovalPending: false,
     session: null,
     offlineHash: null,
+    bootSignInPending: false,
   };
   effects.push({ type: "clear_pending_pins" });
-  s = setLockedHere(s, effects, true);
   s = openPad(s, effects, { kind: "unlock" }, nowMs).state;
   effects.push({ type: "announce", message: "Till locked." });
   effects.push({ type: "notify_change" });
@@ -476,13 +497,14 @@ function lockNow(state: TillMachineState, effects: TillEffect[], nowMs: number):
 }
 
 function removeTillLocally(state: TillMachineState, effects: TillEffect[]): TillMachineState {
+  const keepLockedHere = lockedHereOf(state);
   let s = clearPendingLock(state, effects);
   s = setLockWaiting(s, effects, false);
   effects.push({ type: "clear_till_state" });
+  if (keepLockedHere) effects.push({ type: "persist_locked_here", locked: true });
   effects.push({ type: "clear_pending_pins" });
   s = {
     ...s,
-    lockedHere: false,
     seenTillId: null,
     seenSeq: null,
     mode: "legacy",
@@ -494,6 +516,7 @@ function removeTillLocally(state: TillMachineState, effects: TillEffect[]): Till
     offlineTries: EMPTY_OFFLINE_TRIES,
     pendingAutoLockCheck: null,
     bootStateCheckUnlocksBefore: null,
+    bootSignInPending: false,
   };
   s = stopWait(s, effects);
   effects.push({ type: "render_pad" });
@@ -522,12 +545,13 @@ function finishApplyOnlineSignedIn(
   if (state.unlockInFlight > 0) {
     return { ...state, stateSkippedDuringUnlock: true };
   }
-  if (!isStateFresh(state, numbered) || state.lockedHere) return state;
+  if (!isStateFresh(state, numbered) || lockedHereOf(state)) return state;
   let s = clearPendingLock(state, effects);
   s = {
     ...s,
     offlineHash: null,
     session: { staff: numbered.signed_in!, offline: false },
+    bootSignInPending: false,
   };
   if (s.lastActivityAt === undefined) {
     s = recordActivity(s, effects, nowMs, true);
@@ -556,8 +580,7 @@ function applyTillState(
     if (!isStateFresh(s, numbered)) return s;
     s = recordStateSeq(s, numbered);
     if (!next.pins) {
-      s = { ...s, onlineUnlockCount: s.onlineUnlockCount + 1 };
-      s = setLockedHere(s, effects, false);
+      s = { ...s, onlineUnlockCount: s.onlineUnlockCount + 1, bootSignInPending: false };
       effects.push({ type: "persist_till_state_and_locked", state: next, locked: false });
     } else {
       effects.push({ type: "persist_till_state", state: next });
@@ -566,13 +589,14 @@ function applyTillState(
   s = setTillData(s, effects, next);
   if (!next.pins) {
     s = clearPendingLock(s, effects);
-    // Preserves current behaviour: lockWaiting is not cleared when PINs turn off.
+    s = setLockWaiting(s, effects, false);
     s = {
       ...s,
       mode: "pins_off",
       session: null,
       offlineHash: null,
       pad: null,
+      bootSignInPending: false,
     };
     effects.push({ type: "clear_pending_pins" });
     s = stopWait(s, effects);
@@ -598,7 +622,7 @@ function applyTillState(
       );
     if (stillValidOffline) {
       s = clearPendingLock(s, effects);
-      if (s.lockedHere && next.signed_in !== null) {
+      if (lockedHereOf(s) && next.signed_in !== null) {
         effects.push({ type: "post_lock", seq: numbered.seq });
       }
       effects.push({ type: "render_top_bar" });
@@ -616,16 +640,17 @@ function applyTillState(
   }
   if (next.signed_in === null) {
     s = clearPendingLock(s, effects);
-    // Fault F1 preserved: lockWaiting is NOT cleared on forced lock via state answer.
-    s = { ...s, session: null, offlineHash: null };
+    s = setLockWaiting(s, effects, false);
+    s = { ...s, session: null, offlineHash: null, bootSignInPending: false };
     if (s.pad?.mode.kind !== "unlock") s = openPad(s, effects, { kind: "unlock" }, nowMs).state;
     else effects.push({ type: "render_pad" });
     effects.push({ type: "render_top_bar" });
     effects.push({ type: "notify_change" });
     return s;
   }
-  if (s.lockedHere) {
+  if (lockedHereOf(s)) {
     s = clearPendingLock(s, effects);
+    s = setLockWaiting(s, effects, false);
     s = { ...s, session: null, offlineHash: null };
     if (s.pad?.mode.kind !== "unlock") s = openPad(s, effects, { kind: "unlock" }, nowMs).state;
     else effects.push({ type: "render_pad" });
@@ -642,12 +667,7 @@ function applyTillState(
       }
       if (isAutoLockDue(s.lastActivityAt, next.lock_minutes, nowMs)) {
         if (s.unlockInFlight > 0) return { ...s, stateSkippedDuringUnlock: true };
-        if (!isStateFresh(s, numbered) || s.lockedHere) return s;
-        if (s.refundInFlight) {
-          s = setLockWaiting(s, effects, true);
-        } else if (canAutoLock(s.lockContext)) {
-          return lockNow(s, effects, nowMs);
-        }
+        if (!isStateFresh(s, numbered) || lockedHereOf(s)) return s;
       }
     } else {
       s = {
@@ -696,7 +716,7 @@ function startOfflineCheck(
   return s;
 }
 
-export function step(state: TillMachineState, event: TillEvent): StepResult {
+function stepCore(state: TillMachineState, event: TillEvent): StepResult {
   const effects: TillEffect[] = [];
   let s = state;
 
@@ -708,6 +728,7 @@ export function step(state: TillMachineState, event: TillEvent): StepResult {
         seenTillId: seen.seenTillId,
         seenSeq: seen.seenSeq,
         lockedHere: event.savedLockedHere,
+        bootSignInPending: false,
         offlineTries: event.tries ?? EMPTY_OFFLINE_TRIES,
         lastActivityAt: event.activity,
         online: event.online,
@@ -716,18 +737,22 @@ export function step(state: TillMachineState, event: TillEvent): StepResult {
       if (event.saved?.pins) {
         s = applyTillState(s, effects, event.saved, false, event.nowMs);
         if (!event.online) {
-          s = setLockedHere(s, effects, true);
+          s = { ...s, bootSignInPending: false };
         } else {
-          s = { ...s, bootStateCheckUnlocksBefore: s.onlineUnlockCount };
+          s = {
+            ...s,
+            bootSignInPending: !event.savedLockedHere,
+            bootStateCheckUnlocksBefore: s.onlineUnlockCount,
+          };
           effects.push({ type: "fetch_state", purpose: "boot" });
         }
         return { state: s, effects };
       }
       if (event.saved) {
         s = setTillData(s, effects, event.saved);
-        s = { ...s, mode: "pins_off" };
+        s = { ...s, mode: "pins_off", bootSignInPending: false };
       } else {
-        s = { ...s, mode: "legacy" };
+        s = { ...s, mode: "legacy", bootSignInPending: event.online };
       }
       effects.push({ type: "render_pad" });
       effects.push({ type: "render_top_bar" });
@@ -813,7 +838,7 @@ export function step(state: TillMachineState, event: TillEvent): StepResult {
           if (check.refreshPurpose) s = finishRefreshState(s, effects, check.refreshPurpose);
           return { state: s, effects };
         }
-        if (!isStateFresh(s, numbered) || s.lockedHere) {
+        if (!isStateFresh(s, numbered) || lockedHereOf(s)) {
           if (check.refreshPurpose) s = finishRefreshState(s, effects, check.refreshPurpose);
           return { state: s, effects };
         }
@@ -851,9 +876,16 @@ export function step(state: TillMachineState, event: TillEvent): StepResult {
 
     case "unlock_answered": {
       if (event.status === 401 || (event.status === 403 && event.err?.code === "not_a_till")) {
-        // Fault F3 preserved: no message is set on 401 during unlock.
+        if (s.pad?.id === event.padId) {
+          effects.push({ type: "reset_buffer" });
+          s = {
+            ...s,
+            message: event.err?.message ?? "You have been signed out. Sign in again.",
+            isError: true,
+          };
+          effects.push({ type: "render_pad" });
+        }
         s = endUnlock(s, effects);
-        if (s.pad?.id === event.padId) effects.push({ type: "reset_buffer" });
         s = triggerConfirmUnauthorized(s, effects);
         s = setPadBusy(s, effects, event.padId, false);
         return { state: s, effects };
@@ -894,11 +926,11 @@ export function step(state: TillMachineState, event: TillEvent): StepResult {
           return { state: s, effects };
         }
         if (!parsed.pins) {
-          s = { ...s, onlineUnlockCount: s.onlineUnlockCount + 1 };
+          s = { ...s, onlineUnlockCount: s.onlineUnlockCount + 1, bootSignInPending: false };
           s = recordStateSeq(s, parsed);
-          s = { ...s, lockedHere: false };
           effects.push({ type: "persist_till_state_and_locked", state: parsed, locked: false });
           s = clearPendingLock(s, effects);
+          s = setLockWaiting(s, effects, false);
           s = setTillData(s, effects, parsed);
           s = { ...s, mode: "pins_off", session: null, offlineHash: null, pad: null };
           effects.push({ type: "render_pad" });
@@ -908,12 +940,11 @@ export function step(state: TillMachineState, event: TillEvent): StepResult {
           s = endUnlock(s, effects);
           return { state: s, effects };
         }
-        // Fault F1 preserved: lockWaiting is NOT cleared on online unlock.
-        s = { ...s, onlineUnlockCount: s.onlineUnlockCount + 1 };
+        s = { ...s, onlineUnlockCount: s.onlineUnlockCount + 1, bootSignInPending: false };
         s = recordStateSeq(s, parsed);
-        s = { ...s, lockedHere: false };
         effects.push({ type: "persist_till_state_and_locked", state: parsed, locked: false });
         s = clearPendingLock(s, effects);
+        s = setLockWaiting(s, effects, false);
         s = setTillData(s, effects, parsed);
         s = {
           ...s,
@@ -940,6 +971,8 @@ export function step(state: TillMachineState, event: TillEvent): StepResult {
       }
       effects.push({ type: "reset_buffer" });
       if (event.err?.code === "pins_off") {
+        s = { ...s, message: event.err.message || "This store does not use PINs.", isError: true };
+        effects.push({ type: "render_pad" });
         s = endUnlock(s, effects);
         s = triggerRefreshState(s, effects);
         s = setPadBusy(s, effects, event.padId, false);
@@ -958,7 +991,12 @@ export function step(state: TillMachineState, event: TillEvent): StepResult {
 
     case "unlock_timed_out": {
       if (s.pad?.id === event.padId) {
+        const before = effects.length;
         s = startOfflineCheck(s, effects, event.padId, event.nowMs, true);
+        if (!effects.slice(before).some((effect) => effect.type === "verify_offline_pin")) {
+          s = endUnlock(s, effects);
+          s = setPadBusy(s, effects, event.padId, false);
+        }
       } else {
         s = endUnlock(s, effects);
       }
@@ -982,8 +1020,8 @@ export function step(state: TillMachineState, event: TillEvent): StepResult {
             const nextTries: OfflinePinTries = { fails: 0, wait_until: null, recent };
             s = { ...s, offlineTries: nextTries };
             effects.push({ type: "persist_offline_tries", tries: nextTries });
-            // Fault F2 preserved: offline unlock NEVER sets lockedHere (and never clears it).
             s = clearPendingLock(s, effects);
+            s = setLockWaiting(s, effects, false);
             s = {
               ...s,
               offlineHash: event.matched.hash,
@@ -1032,9 +1070,16 @@ export function step(state: TillMachineState, event: TillEvent): StepResult {
     case "person_deactivated":
     case "pin_changed_seen": {
       const purpose = event.type === "state_answered" ? event.purpose : "refresh";
+      if (event.type === "state_answered") {
+        if (purpose === "boot" && s.bootStateCheckUnlocksBefore === null && !s.bootSignInPending) {
+          return { state: s, effects };
+        }
+        if (purpose === "refresh" && !s.refreshingState) return { state: s, effects };
+        if (purpose === "confirm_auth" && !s.confirmingAuth) return { state: s, effects };
+      }
       if (purpose === "boot") s = { ...s, bootStateCheckUnlocksBefore: null };
       if (s.unlockInFlight > 0) {
-        s = { ...s, stateSkippedDuringUnlock: true };
+        s = { ...s, stateSkippedDuringUnlock: true, ...(purpose === "boot" ? { bootSignInPending: false } : {}) };
         if (event.type === "state_answered") s = finishRefreshState(s, effects, purpose);
         return { state: s, effects };
       }
@@ -1042,6 +1087,10 @@ export function step(state: TillMachineState, event: TillEvent): StepResult {
         s = applyTillState(s, effects, event.parsed, true, event.nowMs, { value: event.persistedActivityAt, purpose }, purpose);
       } else {
         s = applyTillState(s, effects, event.parsed, true, event.nowMs, undefined, purpose);
+      }
+      if (purpose === "boot") s = { ...s, bootSignInPending: false };
+      if (s.newerHeaderSeq !== null && s.seenSeq !== null && s.seenSeq >= s.newerHeaderSeq) {
+        s = { ...s, newerHeaderSeq: null, refreshRetryCount: 0 };
       }
       if (event.type === "state_answered" && s.pendingAutoLockCheck?.kind !== "state_apply") {
         s = finishRefreshState(s, effects, purpose);
@@ -1051,17 +1100,14 @@ export function step(state: TillMachineState, event: TillEvent): StepResult {
 
     case "state_failed": {
       if (event.purpose === "boot") {
-        if (s.bootStateCheckUnlocksBefore !== null && s.onlineUnlockCount === s.bootStateCheckUnlocksBefore) {
-          s = setLockedHere(s, effects, true);
-        }
-        s = { ...s, bootStateCheckUnlocksBefore: null };
+        s = { ...s, bootStateCheckUnlocksBefore: null, bootSignInPending: false };
       }
       s = finishRefreshState(s, effects, event.purpose);
       return { state: s, effects };
     }
 
     case "state_not_a_till": {
-      if (event.purpose === "boot") s = { ...s, bootStateCheckUnlocksBefore: null };
+      if (event.purpose === "boot") s = { ...s, bootStateCheckUnlocksBefore: null, bootSignInPending: false };
       if (s.tillState !== null || event.hasSavedState) {
         s = removeTillLocally(s, effects);
       } else {
@@ -1075,7 +1121,7 @@ export function step(state: TillMachineState, event: TillEvent): StepResult {
     }
 
     case "state_removed": {
-      if (event.purpose === "boot") s = { ...s, bootStateCheckUnlocksBefore: null };
+      if (event.purpose === "boot") s = { ...s, bootStateCheckUnlocksBefore: null, bootSignInPending: false };
       s = removeTillLocally(s, effects);
       s = finishRefreshState(s, effects, event.purpose);
       return { state: s, effects };
@@ -1128,8 +1174,11 @@ export function step(state: TillMachineState, event: TillEvent): StepResult {
     }
 
     case "server_locked": {
-      if (s.mode !== "trusted") return { state: s, effects };
       const headers = event.info?.headers;
+      if (s.mode !== "trusted") {
+        if (headers) s = observeHeaders(s, effects, headers);
+        return { state: s, effects };
+      }
       if (headers) {
         if (headers.till_id !== null && s.seenTillId !== null && headers.till_id !== s.seenTillId) {
           s = triggerRefreshState(s, effects);
@@ -1162,12 +1211,29 @@ export function step(state: TillMachineState, event: TillEvent): StepResult {
     }
 
     case "refund_sent": {
-      return { state: { ...s, refundInFlight: true }, effects };
+      return {
+        state: { ...s, refundInFlight: true, refundId: event.refundId ?? null },
+        effects,
+      };
     }
 
     case "refund_settled":
     case "refund_refused": {
-      s = { ...s, refundInFlight: false };
+      const id = event.refundId;
+      if (id !== undefined) {
+        if (s.refundInFlight && s.refundId === id) {
+          s = { ...s, refundInFlight: false, refundId: null };
+        } else {
+          return { state: s, effects };
+        }
+      } else if (s.staleRefundCount > 0) {
+        // An answer for a refund sent before the last lock or person change does not touch this person.
+        return { state: { ...s, staleRefundCount: s.staleRefundCount - 1 }, effects };
+      } else if (s.refundInFlight) {
+        s = { ...s, refundInFlight: false, refundId: null };
+      } else {
+        return { state: s, effects };
+      }
       if (s.lockWaiting) {
         s = setLockWaiting(s, effects, false);
         if (s.mode === "trusted" && s.session !== null) {
@@ -1424,4 +1490,32 @@ export function step(state: TillMachineState, event: TillEvent): StepResult {
       return { state: s, effects };
     }
   }
+}
+
+/** Applies cross-cutting rules after every event: locked-here, waiting-to-lock, and stale refunds. */
+export function step(state: TillMachineState, event: TillEvent): StepResult {
+  const previous = state;
+  const result = stepCore(state, event);
+  let s = result.state;
+  let effects = result.effects;
+
+  const previousLocked = previous.lockedHere;
+  const nextLocked = lockedHereOf(s);
+  if (s.lockedHere !== nextLocked) s = { ...s, lockedHere: nextLocked };
+  if (nextLocked !== previousLocked) effects = [...effects, { type: "persist_locked_here", locked: nextLocked }];
+
+  // Any lock, sign-in change, or mode change ends a waiting-to-lock request and makes an old refund answer stale.
+  const prevPerson = previous.session ? `${previous.session.staff.id}:${previous.session.offline ? "offline" : "online"}` : null;
+  const nextPerson = s.session ? `${s.session.staff.id}:${s.session.offline ? "offline" : "online"}` : null;
+  const changedHands = prevPerson !== nextPerson || previous.mode !== s.mode || (previous.session !== null && s.session === null);
+  if (changedHands) {
+    if (s.lockWaiting) {
+      s = { ...s, lockWaiting: false };
+      effects = [...effects, { type: "notify_lock_waiting", waiting: false }];
+    }
+    if (s.refundInFlight) {
+      s = { ...s, refundInFlight: false, refundId: null, staleRefundCount: s.staleRefundCount + 1 };
+    }
+  }
+  return { state: s, effects };
 }

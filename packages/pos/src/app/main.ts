@@ -147,12 +147,12 @@ export async function start(options: AppOptions = {}): Promise<void> {
         if (panel.kind === "refund") show({ kind: "find" });
       }
       lastTurn = nextTurn;
-      void renderRefundNotices();
-      void renderStatus();
+      void renderRefundNotices().catch(() => {});
+      void renderStatus().catch(() => {});
     },
     onTillRemoved: () => {
       signedOut = true;
-      void renderStatus();
+      void renderStatus().catch(() => {});
     },
     onClosePad: () => {
       if (panel.kind === "find") scanInput.focus({ preventScroll: true });
@@ -167,10 +167,16 @@ export async function start(options: AppOptions = {}): Promise<void> {
       onTillHeaders: (headers) => pins.observeHeaders(headers),
     }),
     locks: navigator.locks as never,
-    onChange: () => void renderStatus(),
+    onChange: () => void renderStatus().catch(() => {}),
   });
   const drain = (ignoreBackoff = false) =>
-    sync.drain({ ignoreBackoff }).catch(() => alertUser("Could not read the unsent sales on this device. Reload the till."));
+    sync.drain({ ignoreBackoff }).catch(() => {
+      try {
+        alertUser("Could not read the unsent sales on this device. Reload the till.");
+      } catch {
+        // The page was torn down while a background check was still running.
+      }
+    });
 
   /** Saves a cart change, then shows what was saved. */
   async function change(fn: (cart: sale.Cart) => sale.Cart): Promise<{ cart: sale.Cart }> {
@@ -779,8 +785,8 @@ export async function start(options: AppOptions = {}): Promise<void> {
     isSubmitting: () => pins.isRefundInFlight(),
     onNoticeRecorded: (notice) => {
       pins.recordNotice(notice);
-      void renderRefundButton();
-      void renderRefundNotices();
+      void renderRefundButton().catch(() => {});
+      void renderRefundNotices().catch(() => {});
     },
     onSubmittingChange: (submitting) => {
       if (submitting) pins.onRefundSent();
@@ -789,11 +795,11 @@ export async function start(options: AppOptions = {}): Promise<void> {
     requestApproval: (submit) => pins.requestApproval(submit),
     onSaved: () => {
       channel?.postMessage("changed");
-      void renderRefundButton();
-      void renderRefundNotices();
+      void renderRefundButton().catch(() => {});
+      void renderRefundNotices().catch(() => {});
       if (!refunds.desk.signedOut) return;
       signedOut = true;
-      void renderStatus();
+      void renderStatus().catch(() => {});
     },
     draw: () => {
       if (panel.kind === "refund") renderPanel();
@@ -867,7 +873,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
       if (turn !== drawn) return;
       box.replaceChildren(...nodes);
       box.querySelector<HTMLElement>("h2")?.focus();
-    });
+    }).catch(() => {});
   }
 
   function renderAllButPanel(): void {
@@ -876,7 +882,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
     byId("prices").textContent = till.pricesFrom(catalogueAt, profile?.time_zone);
     renderSale();
     pins.onSaleStateChanged();
-    void renderStatus();
+    void renderStatus().catch(() => {});
   }
 
   function render(): void {
@@ -907,13 +913,13 @@ export async function start(options: AppOptions = {}): Promise<void> {
       if (response.status === 401) {
         await pins.confirmUnauthorized();
         signedOut = catalogueRefused = true;
-        void renderStatus();
+        void renderStatus().catch(() => {});
         if (loud() && pins.mode === "legacy") alertUser("Sign in to download the catalogue.");
         return;
       }
       if (response.status === 403) {
         signedOut = catalogueRefused = true;
-        void renderStatus();
+        void renderStatus().catch(() => {});
         if (loud()) alertUser("Sign in to download the catalogue.");
         return;
       }
@@ -922,7 +928,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
         if (typeof reply?.message === "string") {
           signedOut = false;
           catalogueRefused = true;
-          void renderStatus();
+          void renderStatus().catch(() => {});
           if (loud()) alertUser(reply.message);
           return;
         }
@@ -958,7 +964,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
       return;
     }
     if (till.refreshDue(reason, { now: Date.now(), catalogueAt, triedAt, ahead })) {
-      void refreshCatalogue(false);
+      void refreshCatalogue(false).catch(() => {});
     }
   }
 
@@ -1029,7 +1035,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
     manualForm({ isbn: null, barcode: null });
     byId("manual").querySelector("input")?.focus();
   };
-  byId("refresh").onclick = () => void refreshCatalogue(true);
+  byId("refresh").onclick = () => void refreshCatalogue(true).catch(() => {});
   byId<HTMLFormElement>("scan-form").onsubmit = (event) => {
     event.preventDefault();
     if (scanInput.value.trim() !== "") void lookUp(scanInput.value, false);
@@ -1037,9 +1043,14 @@ export async function start(options: AppOptions = {}): Promise<void> {
 
   const collect = createScanCollector({ now: () => performance.now() });
   let before: { field: HTMLInputElement; value: string } | null = null;
+  let booted = false;
   document.addEventListener("pointerdown", () => pins.recordActivity(), true);
   document.addEventListener("touchstart", () => pins.recordActivity(), true);
   document.addEventListener("keydown", (event) => {
+    if (!booted) {
+      event.preventDefault();
+      return;
+    }
     if (pins.handleKeydown(event)) return;
     const target = event.target as HTMLElement;
     const field = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
@@ -1066,14 +1077,14 @@ export async function start(options: AppOptions = {}): Promise<void> {
 
   document.addEventListener("focusout", () => setTimeout(focusScan, 0));
   window.addEventListener("online", () => {
-    void renderStatus();
+    void renderStatus().catch(() => {});
     pins.setOnline(true);
     void drain(true);
     refreshIfDue("online");
   });
   window.addEventListener("offline", () => {
     pins.setOnline(false);
-    void renderStatus();
+    void renderStatus().catch(() => {});
   });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;
@@ -1096,21 +1107,28 @@ export async function start(options: AppOptions = {}): Promise<void> {
       catalogueAt = await store.catalogueAt();
       resetEditing("other_tab");
       await refunds.desk.changedElsewhere();
-      void renderRefundButton();
+      void renderRefundButton().catch(() => {});
       render();
     };
   }
 
   render();
-  void renderRefundButton();
+  void renderRefundButton().catch(() => {});
   await pins.boot();
-  void renderRefundNotices();
+  booted = true;
+  void renderRefundNotices().catch(() => {});
   if (!pins.padOpen) focusScan();
   void store.loadRefund().then((saved) => {
     if (saved?.sent) alertUser("A refund was sent from this till but never confirmed. Press Finish refund to check it.");
+  }).catch(() => {});
+  void registerWorker().catch(() => {
+    try {
+      alertUser("Offline use is not available in this browser window.");
+    } catch {
+      // The page was torn down while a background check was still running.
+    }
   });
-  void registerWorker().catch(() => alertUser("Offline use is not available in this browser window."));
   void requestPersistence(navigator.storage);
   void drain();
-  if (navigator.onLine) void refreshCatalogue(false);
+  if (navigator.onLine) void refreshCatalogue(false).catch(() => {});
 }
