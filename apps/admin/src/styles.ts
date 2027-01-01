@@ -202,6 +202,8 @@ button:active, .button:active { transform: scale(0.98); }
 .optional { font: 400 0.8rem var(--sans); color: var(--muted); }
 .checklist li { grid-template-columns: 9rem minmax(0, 1fr) auto; }
 .checklist li > span { max-inline-size: 100%; overflow-wrap: anywhere; }
+.checklist a, .wizard a:not(.button) { display: inline-flex; align-items: center; padding-block: 0.25rem; }
+.staff-manage { display: inline-flex; align-items: center; padding-block: 0.25rem; }
 
 /* Wire inspector */
 .inspector > * + * { margin-block-start: 0.75rem; }
@@ -296,6 +298,7 @@ pre.raw { overflow: auto; max-block-size: 24rem; background: var(--sheet); borde
   summary { padding-block: 0.65rem; min-block-size: 44px; }
   .reorder-rule summary { padding-block: 0.55rem; min-block-size: 44px; display: inline-flex; align-items: center; }
   .error-summary a { display: inline-flex; align-items: center; min-block-size: 44px; }
+  .checklist a, .wizard a:not(.button), .staff-manage { min-block-size: 44px; }
 }
 @media (max-width: 44rem) {
   .reorder-title { min-inline-size: 0; }
@@ -307,7 +310,7 @@ pre.raw { overflow: auto; max-block-size: 24rem; background: var(--sheet); borde
   table.reflow td { display: grid; grid-template-columns: 7rem minmax(0, 1fr); gap: 0.25rem 0.75rem; border: 0; padding-block: 0.15rem; text-align: start; overflow-wrap: anywhere; justify-items: start; }
   table.reflow td .mark { white-space: normal; }
   table.reflow td::before { content: attr(data-label); color: var(--muted); font-size: 0.78rem; grid-row: span 3; }
-  table.reflow td[data-label="Include"] { align-items: center; }
+  table.reflow td[data-label="Include"], table.reflow td[data-label="Manage"] { align-items: center; }
   table.reflow td > * { grid-column: 2; }
   table.reflow tr[class*="flag-"] > td:first-child { box-shadow: none; }
   table.reflow tr.flag-warn { box-shadow: inset 4px 0 var(--warn); }
