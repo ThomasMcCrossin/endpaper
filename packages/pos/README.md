@@ -67,7 +67,21 @@ Headers: `Content-Type: application/json`, `Idempotency-Key: <refund_id>`. The b
 - Card refunds record the terminal approval code and can never exceed what that card paid on the original sale.
 - A till guides card money back to the card, but cash is allowed: what goes beyond the sale's cash part (`cash_part_cents`, the total less what cards paid), in exact cents before rounding, is recorded as `card_money_as_cash_cents`. A till can warn before using the card terminal with `cardMoneyAsCash(saleCash(refundable), cents_to_be_paid_in_cash)`. Who may refund, and whether approval is needed, is decided by the server.
 - Each line records `restock_quantity` (`0..quantity`); un-restocked copies are damaged and stay off the shelf.
+- The till's refund screen also reads each earlier refund with `GET /api/pos/refunds/<refund_id>`, because the exact amounts of the next one depend on them, and `GET /api/pos/permissions`, to learn whether the signed-in person may refund.
 - Replaying the same `Idempotency-Key` with the same body answers `200 {"refund_id": "...", "status": "already_accepted", "refund": ...}`; a different body answers `409 idempotency_conflict`; exceeding remaining copies or card limits answers `409`.
+
+## Refunding at the till
+
+**Refund** in the header finds a sale by its receipt number, or from this till's latest sales. The cashier taps or scans what is coming back, marks damaged copies, gives a reason, and sees the exact refund with tax before anything is given back.
+
+- The screen offers what a gift card or store credit paid first, then the card, then cash. What was paid that way usually goes back that way, but cash for the rest is one button and asks nothing more. The till will not take more than a gift card, store credit or card payment can be given.
+- The till asks the server whether the person may refund when the screen opens, before it looks a sale up, and again just before the card step. Someone who may not is told to ask someone who may. Someone who needs approval is told that approval is not available yet, and is not offered a way to record.
+- The card is refunded on the terminal before the refund is recorded, so the till also looks the sale up again just before that step. If the server then refuses, the approval code stays on the screen and the till says nothing was recorded and not to refund the card again.
+- Cash is given only after the screen says the refund is recorded.
+- One refund at a time is kept in IndexedDB with its `refund_id`, so a reload does not lose it. It is never sent by itself. If an answer is lost, **Check again** repeats the same request under the same ID. A refund that was ever sent can be cancelled only once the server says it does not have it.
+- The receipt is shown on the screen and can be printed in English or French. Earlier refunds on a sale can be printed again.
+
+`src/refund-desk.ts` decides all of this without a screen; `src/app/refund.ts` draws it.
 
 ## How sales are kept
 
@@ -97,7 +111,8 @@ A new version waits. The Update button appears when the cart is empty. If every 
 
 ## Not built
 
-- Till screen UI for refunds (rules, receipt model, online client and server contract are in `src/refund.ts`)
+- Refunding a card through a connected terminal (the steps are in `src/refund.ts`; the refund screen uses the approval code from a separate terminal)
+- Choosing store credit for a named customer in place of cash or card on a refund (the server accepts it)
 - Till screen UI for gift cards and store credit (rules, code handling, bilingual card slip, online client and server contract are in `src/stored-value.ts`; [`@endpaper/worker`](../worker/README.md#gift-cards-and-store-credit) serves it)
 - Refunds without a receipt or separate sale voids (a mistaken sale is undone by refunding all of it)
 - Deposits, special orders

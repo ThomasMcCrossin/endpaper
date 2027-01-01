@@ -14,6 +14,7 @@ import {
   type SaleError,
   type StoreProfile,
 } from "./sale.ts";
+import type { OpenRefund } from "./refund-desk.ts";
 import type { ScanResult } from "./scan.ts";
 
 export const DB_NAME = "endpaper-pos";
@@ -363,6 +364,37 @@ export async function openStore(options: StoreOptions = {}) {
         tx.objectStore("meta").put(snapshot.store, "profile");
         tx.objectStore("meta").put(snapshot.generated_at, "catalogue_at");
         tx.objectStore("meta").put(snapshot.needs_review ?? [], "needs_review");
+      });
+    },
+
+    /** The id this till's sales and refunds carry. Made here if it has not sold anything yet. */
+    registerId(): Promise<string> {
+      return transact(["meta"], "readwrite", async (tx) => {
+        const register = (await getMeta<string>(tx, "register")) ?? newRegisterId();
+        tx.objectStore("meta").put(register, "register");
+        return register;
+      });
+    },
+
+    loadRefund: () => transact(["meta"], "readonly", (tx) => getMeta<OpenRefund>(tx, "refund")),
+
+    /** One refund at a time on a device, and never over a newer save from another window. */
+    saveRefund(next: OpenRefund): Promise<OpenRefund> {
+      return transact(["meta"], "readwrite", async (tx) => {
+        const current = await getMeta<OpenRefund>(tx, "refund");
+        if (current && current.refund_id !== next.refund_id) {
+          throw new Error("Another refund is open on this till. Finish or cancel it first.");
+        }
+        if ((current?.rev ?? 0) !== next.rev) throw new Error("The refund changed in another window. Check it and try again.");
+        const saved = { ...next, rev: next.rev + 1 };
+        tx.objectStore("meta").put(saved, "refund");
+        return saved;
+      });
+    },
+
+    clearRefund(refund_id: string): Promise<void> {
+      return transact(["meta"], "readwrite", async (tx) => {
+        if ((await getMeta<OpenRefund>(tx, "refund"))?.refund_id === refund_id) tx.objectStore("meta").delete("refund");
       });
     },
 
