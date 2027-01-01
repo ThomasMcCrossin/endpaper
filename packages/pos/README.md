@@ -34,7 +34,7 @@ Receipts start in French when `province` is `QC` and in English otherwise. The c
 
 A store not registered for GST/HST sends `"gst_hst_number": null`. The till then charges no GST or HST and leaves the registration line off receipts. In Quebec it charges no QST either, unless `qst_number` is sent. A missing or empty number is refused.
 
-`tax_class` is `book`, `standard`, `zero` or `exempt`. SKUs must be unique. A SKU made only of digits must not be 10, 12, 13, 15 or 18 long, or 11, 14, 16, 17 or more than 18, because those read as barcodes or partial barcodes.
+`tax_class` is `book`, `standard`, `zero` or `exempt`. SKUs must be unique. A SKU made only of digits must be shorter than 10 digits, because 10 or more digits are read as barcodes, partial barcodes, or bad lengths.
 
 An item with `"tax_class": "needs_review"` is not for sale. The till keeps its SKU, title and codes so a scan can be told apart from an unknown one.
 
