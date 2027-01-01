@@ -81,15 +81,21 @@ export function build850Body(order: Edi850Order): string[][] {
     seen.add(l.isbn13);
     if (!Number.isSafeInteger(l.qty) || l.qty < 1 || l.qty > MAX_850_QTY) throw new X12RenderError(`Line ${i + 1}: quantity must be a positive whole number.`);
     units += l.qty;
-    const explicit = "price_basis" in l || "unit_price_cents" in l;
-    if (explicit && (l.price_basis !== "SR" && l.price_basis !== "NT" || "net_unit_cents" in l))
-      throw new X12RenderError(`Line ${i + 1}: specify an SR or NT price basis and unit price, without a legacy net cost.`);
-    const basis = explicit ? l.price_basis! : "NT";
-    const cents = explicit ? l.unit_price_cents : l.net_unit_cents;
+    let basis: "SR" | "NT";
+    let cents: number | null | undefined;
+    if ("price_basis" in l || "unit_price_cents" in l) {
+      if ((l.price_basis !== "SR" && l.price_basis !== "NT") || "net_unit_cents" in l)
+        throw new X12RenderError(`Line ${i + 1}: specify an SR or NT price basis and unit price, without a legacy net cost.`);
+      basis = l.price_basis;
+      cents = l.unit_price_cents;
+    } else {
+      basis = "NT";
+      cents = l.net_unit_cents;
+    }
     const label = basis === "SR" ? "list unit price" : "net unit cost";
-    if (!Number.isSafeInteger(cents) || cents! <= 0)
+    if (typeof cents !== "number" || !Number.isSafeInteger(cents) || cents <= 0)
       throw new X12RenderError(`PO ${order.po_number}, line ${i + 1}, ISBN ${l.isbn13}: enter a positive known ${label} in ${order.currency} (whole cents) before creating an 850.`);
-    body.push(["PO1", String(i + 1), String(l.qty), "UN", centsToX12(cents!), basis, "EN", l.isbn13]);
+    body.push(["PO1", String(i + 1), String(l.qty), "UN", centsToX12(cents), basis, "EN", l.isbn13]);
     const description = pidText(l.description);
     if (description) body.push(["PID", "F", "", "", "", description]);
   });
