@@ -6,7 +6,8 @@ import {
   type OrderStatus, type Role, SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrderDetailPage, shopOrdersPage, staffMemberPage, staffPage, taxReviewPage,
 } from "@endpaper/admin";
 import { approvalsView, posPermissions } from "../approvals.ts";
-import { assertSameOrigin, authenticate, clearedCookie, requireRole, sessionCookie, sessionToken, signIn, signOut } from "../auth.ts";
+import { assertSameOrigin, authenticate, clearedCookie, renewedTillCookie, requireRole, sessionCookie, sessionToken, signIn, signOut, tillCookie } from "../auth.ts";
+import { approverFrom, listTills, pick, rungUnder, setPinAtTill, tillNames, trustTill } from "../till.ts";
 import { backupStatus, exportBackup, getStoredBackup, listStoredBackups, MAX_BACKUP_BYTES, restoreBackup, restoreStoredBackup } from "../backup.ts";
 import { MAX_X12_BYTES, normalizeIsbn } from "@endpaper/edi";
 import { journalDay, journalResponse, revisionsResponse } from "../books/filing.ts";
@@ -155,6 +156,8 @@ const READS: readonly Row<Reader>[] = [
   ["/receiving/open/:id", (ctx, { id }) => getOpenOrder(ctx, id!), "associate"],
   ["/receiving/receipts", (ctx, _params, url) => listReceipts(ctx, receiptFilter(url)), "associate"],
   ["/receiving/receipts/:id", (ctx, { id }) => getReceipt(ctx, id!), "associate"],
+  ["/till/names", (ctx) => tillNames(ctx), "associate"],
+  ["/tills", (ctx) => listTills(ctx)],
   ["/pos/permissions", (ctx) => posPermissions(ctx), "associate"],
   ["/pos/catalogue", (ctx) => posCatalogue(ctx), "associate"],
   ["/pos/sales", (ctx, _params, url) => listSales(ctx, paging(url)), "manager"],
@@ -376,33 +379,63 @@ function checkMethod(request: Request, read: Match, write: Match, what: string):
 }
 const only = (request: Request, ...methods: string[]): void => { if (!methods.includes(request.method)) throw new MethodError(methods); };
 const API_UPLOADS = ["/edi/inbound", "/pos/sales", "/pos/refunds", "/admin/backup/restore", "/import/preview"];
+/** Posts with a route of their own below. */
+const TILL_POSTS = ["/till/pick", "/till/pin"];
+
+/** Money and stock need a person, not just a till. */
+function requirePicked(ctx: TenantContext): void {
+  if (requireRole(ctx, "associate").unpicked) throw conflict("pick_name", "Tap your name on the till first.");
+}
+
+/** Adds the approver a till named, once their PIN is right. Nobody else can name one. */
+async function withApprover(ctx: TenantContext, request: Request): Promise<TenantContext> {
+  const id = request.headers.get("x-approver"), pin = request.headers.get("x-approver-pin");
+  if (!ctx.device || id === null || pin === null) return ctx;
+  requirePicked(ctx);
+  return { ...ctx, approver: await approverFrom(ctx, id, pin) };
+}
 
 async function api(ctx: TenantContext, request: Request, url: URL): Promise<Response> {
   const path = url.pathname.slice("/api".length);
   const posWrite = find(POS_WRITES, path);
   const restoreCopy = matchPath("/admin/backup/copies/:id/restore", path);
-  checkMethod(request, find(READS, path), API_UPLOADS.includes(path) ? EXACT : restoreCopy ? { params: restoreCopy } : posWrite ?? find(ACTION_TABLE, path), "That address");
+  checkMethod(request, find(READS, path), API_UPLOADS.includes(path) || TILL_POSTS.includes(path) ? EXACT : restoreCopy ? { params: restoreCopy } : posWrite ?? find(ACTION_TABLE, path), "That address");
   if (reading(request)) {
     const found = find(READS, path)!;
     requireRole(ctx, found.access);
     const result = await found.value(ctx, found.params, url);
-    return result instanceof Response ? result : json(result);
+    const response = result instanceof Response ? result : json(result);
+    const renewed = path === "/till/names" ? renewedTillCookie(request) : null;
+    if (renewed) response.headers.append("set-cookie", renewed);
+    return response;
+  }
+  if (TILL_POSTS.includes(path)) {
+    const input = await allowed(ctx, "associate", () => readJson(request));
+    return json(await (path === "/till/pick" ? pick(ctx, input) : setPinAtTill(ctx, input)));
   }
   if (path === "/edi/inbound") {
     const result = await receive(ctx, await allowed(ctx, "manager", () => readBody(request, MAX_X12_BYTES)), url.searchParams.get("filename"));
     return json(result, result.duplicate ? 200 : 201);
   }
   if (path === "/pos/sales") {
-    const { status, body } = await recordSale(ctx, request.headers.get("idempotency-key"), await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES)));
+    const bytes = await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES));
+    // A till may send a sale later, under another name: it says who rang it.
+    const named = ctx.device ? request.headers.get("x-till-staff") : null;
+    const rung = named === null ? null : rungUnder(ctx, named);
+    const { status, body } = await recordSale(rung ? { ...ctx, actor: rung } : ctx, request.headers.get("idempotency-key"), bytes);
     return json(body, status);
   }
   if (path === "/pos/refunds") {
-    const { status, body } = await recordRefund(ctx, request.headers.get("idempotency-key"), await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES)));
+    const bytes = await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES));
+    requirePicked(ctx);
+    const acting = await withApprover(ctx, request);
+    const { status, body } = await recordRefund(acting, request.headers.get("idempotency-key"), bytes);
     return json(body, status);
   }
   if (posWrite) {
     const input = await allowed(ctx, posWrite.access, () => readJson(request));
-    const { status, body } = posWrite.value(ctx, posWrite.params.id ?? "", input);
+    requirePicked(ctx);
+    const { status, body } = posWrite.value(await withApprover(ctx, request), posWrite.params.id ?? "", input);
     return json(body, status);
   }
   if (path === "/admin/backup/restore") {
@@ -559,6 +592,17 @@ export async function handleTenant(ctx: TenantContext, request: Request): Promis
 
     const who = await authenticate(ctx, request);
     if (who?.via !== "key") assertSameOrigin(request);
+    if (url.pathname === "/api/tills" && request.method === "POST") {
+      // Only the owner, signed in on the computer that is to be the till. Signing out there is the point.
+      if (who?.via !== "session") throw new AppError(403, "forbidden", "Sign in to admin on the computer that is to be a till.");
+      const owner = { ...ctx, actor: who.actor, current: who.current };
+      const made = await trustTill(owner, await allowed(owner, "owner", () => readJson(request)));
+      await signOut(ctx, sessionToken(request) ?? "");
+      const response = json({ id: made.id, name: made.name }, 201);
+      response.headers.append("set-cookie", tillCookie(made.token));
+      response.headers.append("set-cookie", clearedCookie());
+      return response;
+    }
     if (url.pathname === "/admin/login") { only(request, "GET", "HEAD", "POST"); return await login(ctx, request, who !== null); }
     if (url.pathname === "/api/auth/sign-in") { only(request, "POST"); return await signInWithJson(ctx, request); }
     if (!who) {
@@ -572,7 +616,7 @@ export async function handleTenant(ctx: TenantContext, request: Request): Promis
       response.headers.append("set-cookie", clearedCookie());
       return response;
     }
-    const acting: TenantContext = { ...ctx, actor: who.actor, current: who.current };
+    const acting: TenantContext = { ...ctx, actor: who.actor, current: who.current, ...(who.device ? { device: who.device } : {}) };
     return await (isApi ? api(acting, request, url) : admin(acting, request, url));
   } catch (error) {
     if (!(error instanceof AppError)) throw error;

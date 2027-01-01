@@ -8,6 +8,7 @@ import { type Actor, type TenantContext, nowIso } from "./context.ts";
 import { readSetting, writeSetting } from "./db/store.ts";
 import { parseInput } from "./edi/partners.ts";
 import { conflict } from "./errors.ts";
+import { anyApproverHasPin, approversWithoutPin } from "./till.ts";
 
 export type { ApprovalArea };
 
@@ -32,7 +33,7 @@ export function permissionsOf(ctx: TenantContext, person: { id: string; role: Ro
 const isOn = (ctx: TenantContext, area: ApprovalArea): boolean => readSetting<boolean>(ctx.sql, `approvals.${area}`) === true;
 
 const needsApproval = (ctx: TenantContext, area: ApprovalArea, actor: Actor): boolean =>
-  isOn(ctx, area) && !permissionsOf(ctx, actor).may_approve;
+  isOn(ctx, area) && (actor.unproven === true || !permissionsOf(ctx, actor).may_approve);
 
 /**
  * Who approved an action in `area`, to record as approved_by: null while the area's setting is off, the
@@ -50,8 +51,11 @@ export function approvalFor(ctx: TenantContext, area: ApprovalArea): Actor | nul
 
 /** For refunds only, whatever the setting. Call inside the transaction that writes. */
 export function assertMayRefund(ctx: TenantContext): void {
-  const { may_refund, may_approve } = permissionsOf(ctx, requireRole(ctx, "associate"));
-  if (!may_refund && !may_approve) throw conflict("refund_not_allowed", "You may not make refunds. Ask someone who may.");
+  const actor = requireRole(ctx, "associate");
+  const { may_refund, may_approve } = permissionsOf(ctx, actor);
+  // An approver picked without their PIN does not count as one where approval is asked for.
+  const approver = may_approve && !(actor.unproven && isOn(ctx, "refunds"));
+  if (!may_refund && !approver) throw conflict("refund_not_allowed", "You may not make refunds. Ask someone who may.");
 }
 
 export function posPermissions(ctx: TenantContext): PosPermissions {
@@ -73,7 +77,7 @@ export function approvalsView(ctx: TenantContext): ApprovalsView {
     "SELECT at, actor_id, actor_name, subject_id, subject_name, what, old_value, new_value FROM approval_changes WHERE id < '~' ORDER BY id DESC LIMIT ?",
     SHOWN_CHANGES,
   ).map((row) => ({ ...row, old_value: row.old_value === 1, new_value: row.new_value === 1 }));
-  return { settings: settings(ctx), changes };
+  return { settings: settings(ctx), changes, without_pin: approversWithoutPin(ctx) };
 }
 
 /** Writes down a change by the signed-in person, if it is one. Call inside the transaction that makes it. */
@@ -95,10 +99,12 @@ const settingsSchema = z.strictObject({ refunds: choice, stored_value: choice, d
 export function setApprovalSettings(ctx: TenantContext, input: unknown): ApprovalSettings {
   requireRole(ctx, "owner");
   const changes = parseInput(settingsSchema, input);
-  // Nobody can give approval on another person's sign-in yet, so no area can be turned on.
-  if (Object.values(changes).includes(true)) throw conflict("approval_unavailable", "Approval is not available yet.");
   return ctx.sql.tx(() => {
     requireRole(ctx, "owner");
+    // Approval is a name and that person's PIN, so one approver needs a PIN first.
+    if (Object.values(changes).includes(true) && !anyApproverHasPin(ctx)) {
+      throw conflict("pin_needed", "Set a PIN for someone who may approve first.");
+    }
     for (const area of ["refunds", "stored_value", "drawer"] as const) {
       const value = changes[area];
       if (value === undefined) continue;

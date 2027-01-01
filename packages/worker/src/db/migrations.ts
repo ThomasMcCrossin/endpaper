@@ -666,7 +666,37 @@ const V15 = [
   `ALTER TABLE drawer_events ADD COLUMN approved_by_name TEXT`,
 ];
 
-export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15];
+const V16 = [
+  // A browser the owner trusts as a till. staff_id is the name picked on it now.
+  `CREATE TABLE till_devices (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    removed_at TEXT,
+    staff_id TEXT,
+    staff_proven INTEGER NOT NULL DEFAULT 0 CHECK (staff_proven IN (0, 1))
+  ) WITHOUT ROWID`,
+  `CREATE UNIQUE INDEX till_devices_token ON till_devices (token_hash)`,
+  // staff_id is 'owner' for the owner. set_at_till marks a PIN nobody proved the right to choose.
+  `CREATE TABLE staff_pins (
+    staff_id TEXT PRIMARY KEY,
+    salt TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    set_at_till INTEGER NOT NULL CHECK (set_at_till IN (0, 1)),
+    set_at TEXT NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE pin_tries (
+    device_id TEXT NOT NULL,
+    staff_id TEXT NOT NULL,
+    fails INTEGER NOT NULL,
+    locked_until TEXT,
+    PRIMARY KEY (device_id, staff_id)
+  ) WITHOUT ROWID`,
+];
+
+export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16];
 
 export function migrate(sql: Sql): void {
   sql.run("CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");

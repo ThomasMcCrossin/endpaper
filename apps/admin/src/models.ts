@@ -55,7 +55,7 @@ export interface ApprovalChange {
   old_value: boolean;
   new_value: boolean;
 }
-export interface ApprovalsView { settings: ApprovalSettings; changes: ApprovalChange[] }
+export interface ApprovalsView { settings: ApprovalSettings; changes: ApprovalChange[]; without_pin: string[] }
 /** `sign_in_key` is returned once, when it is made. Only its hash is stored. */
 export interface StaffWithKey { staff: StaffMember; sign_in_key: string }
 

@@ -9,6 +9,7 @@ import type { TenantContext } from "../context.ts";
 import { AppError } from "../errors.ts";
 import { createStaff, resetStaffKey, setStaffActive, setStaffPermissions, updateStaff } from "../staff.ts";
 import { setApprovalSettings } from "../approvals.ts";
+import { removeTill, resetPin, setOwnPin, setPinByOwner, setTillSettings } from "../till.ts";
 import { formRows, type FormTree, type Params } from "../http.ts";
 import { closeOrderShort, reopenOrderShort } from "../edi/close-short.ts";
 import { getSendHold, placeSendHold, releaseRestoreHold, releaseSendHold } from "../edi/holds.ts";
@@ -354,6 +355,12 @@ export const ACTIONS: readonly Action[] = [
   { path: "/staff/:id/reset-key", run: async (ctx, { id }) => withKey(await resetStaffKey(ctx, id!), 200) },
   { path: "/staff/:id/deactivate", run: async (ctx, { id }) => { const saved = await setStaffActive(ctx, id!, false); return done(saved, `/admin/staff/${id}`, `${saved.name} is signed out and can no longer sign in.`); } },
   { path: "/staff/:id/activate", run: async (ctx, { id }) => { const saved = await setStaffActive(ctx, id!, true); return done(saved, `/admin/staff/${id}`, `${saved.name} is active again. Issue a new key so they can sign in.`); } },
+
+  { path: "/tills/:id/remove", run: (ctx, { id }) => done(removeTill(ctx, id!), "/admin/staff", "That computer is no longer a till.") },
+  { path: "/till-settings", form: (tree) => ({ pin_to_pick: isOn(tree.pin_to_pick) }), run: (ctx, _params, input) => done(setTillSettings(ctx, input), "/admin/staff", "Saved.") },
+  { path: "/staff/:id/pin", run: async (ctx, { id }, input) => done(await setPinByOwner(ctx, id!, input), "/admin/staff", "The PIN is set.") },
+  { path: "/staff/:id/pin/reset", run: (ctx, { id }) => done(resetPin(ctx, id!), "/admin/staff", "The PIN is removed.") },
+  { path: "/my-pin", access: "associate", run: async (ctx, _params, input) => done(await setOwnPin(ctx, input), "/admin/edi", "Your PIN is set.") },
 
   {
     path: "/approvals",

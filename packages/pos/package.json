@@ -25,7 +25,8 @@
     "./refund-desk": "./src/refund-desk.ts",
     "./sale": "./src/sale.ts",
     "./scan": "./src/scan.ts",
-    "./stored-value": "./src/stored-value.ts"
+    "./stored-value": "./src/stored-value.ts",
+    "./till": "./src/till.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

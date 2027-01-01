@@ -26,7 +26,7 @@ const HOUR_MS = 60 * 60_000;
 /** Says whose records are in the store, once a restore has brought in records that were made elsewhere. */
 const DATA_ID = "backup.store_id";
 
-const EXCLUDED_TABLES = new Set(["sessions", "credentials", "schema_version"]);
+const EXCLUDED_TABLES = new Set(["sessions", "credentials", "schema_version", "till_devices", "staff_pins", "pin_tries"]);
 const FTS_SHADOWS = ["data", "idx", "content", "docsize", "config"];
 /** The one table whose rowid carries meaning: it is the catalogue item's id. */
 const SEARCH = "catalogue_search";
@@ -465,7 +465,9 @@ export async function restoreBackup(
     const filings = sql.all("SELECT * FROM journal_filings /* every row */");
     const notices = sql.all("SELECT * FROM journal_notices /* every row */");
     const staff = sql.all("SELECT * FROM staff");
-    const approvalSettings = sql.all(`SELECT * FROM settings WHERE key >= 'approvals.' AND key < 'approvals/'`);
+    const approvalSettings = sql.all(`SELECT * FROM settings WHERE key = 'till.pin_to_pick' OR (key >= 'approvals.' AND key < 'approvals/')`);
+    // Never in the file, so the tills and PINs here stay as they are.
+    const tills = (["till_devices", "staff_pins", "pin_tries"] as const).map((name) => [name, sql.all(`SELECT * FROM ${name} /* every row */`)] as const);
     const permissions = sql.all<SqlRow>("SELECT * FROM staff_permissions /* every row */");
     const approvalChanges = sql.all("SELECT * FROM approval_changes /* every row */");
     const counters = sql.all<{ name: string; value: number }>("SELECT name, value FROM counters").filter((row) => isKeptCounter(row.name));
@@ -488,6 +490,7 @@ export async function restoreBackup(
     const uses = credentialUses(sql);
     for (const row of credentials) if (uses.get(row.name as string) === usesBefore.get(row.name as string)) put(sql, "credentials", row);
     for (const row of sessions) put(sql, "sessions", row);
+    for (const [name, rows] of tills) for (const row of rows) put(sql, name, row);
     // An old backup must never bring back access that was taken away.
     const restored = sql.all("SELECT * FROM staff ORDER BY id");
     sql.run("DELETE FROM staff");

@@ -19,7 +19,15 @@ export interface SftpIdentity {
 }
 
 /** Who is making a request. The owner key acts as `OWNER`; everyone else is a row in `staff`. */
-export interface Actor { readonly id: string; readonly name: string; readonly role: Role }
+export interface Actor {
+  readonly id: string;
+  readonly name: string;
+  readonly role: Role;
+  /** A trusted till with nobody picked: it may read and send sales, and nothing that needs a person. */
+  readonly unpicked?: boolean;
+  /** Picked on a till without a PIN, so not trusted to approve. */
+  readonly unproven?: boolean;
+}
 export const OWNER: Actor = { id: "owner", name: "Owner", role: "owner" };
 
 export interface TenantContext {
@@ -28,8 +36,10 @@ export interface TenantContext {
   readonly actor: Actor | null;
   /** Looks the actor up again: access may have been taken away while a request was still arriving. */
   readonly current?: () => Actor | null;
-  /** Someone other than the actor approving this request, looked up when called. Nothing sets it yet. */
+  /** Someone approving this request with their PIN on a trusted till, looked up when called. */
   readonly approver?: () => Actor;
+  /** Set when the request came from a trusted till. */
+  readonly device?: { readonly id: string; readonly name: string };
   readonly sql: Sql;
   now(): Date;
   /** A unique id that sorts by creation time, e.g. `po_0mbx...`. */
