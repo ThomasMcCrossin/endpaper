@@ -53,19 +53,22 @@ function longDate(page: Page, date: string | undefined): string | undefined {
   return new Intl.DateTimeFormat(page.locale, { dateStyle: "long", timeZone: "UTC" }).format(parsed);
 }
 
+const langAttr = (lang: string | undefined): SafeHtml | null => (lang ? html` lang="${lang}"` : null);
+
 export function bookGrid(page: Page, titles: readonly Title[], level: 2 | 3): SafeHtml {
   return html`<ul class="books">${titles.map((title, index) => {
-    const link = html`<a href="${page.href(`/books/${title.isbn13}`)}">${title.title}</a>`;
+    const byline = authors(title);
+    const link = html`<a href="${page.href(`/books/${title.isbn13}`)}"${langAttr(title.language)}>${title.title}</a>`;
     return html`<li class="book">${cover(page, title, index < 6)}
-<div class="flow">${level === 2 ? html`<h2>${link}</h2>` : html`<h3>${link}</h3>`}<p class="byline">${authors(title)}</p></div>
+<div class="flow">${level === 2 ? html`<h2>${link}</h2>` : html`<h3>${link}</h3>`}${byline ? html`<p class="byline">${byline}</p>` : null}</div>
 <div>${price(page, title)}<p class="availability">${availability(page, title, false)}</p></div></li>`;
   })}</ul>`;
 }
 
-function categoryLinks(page: Page, categories: readonly Category[]): SafeHtml | null {
+function categoryLinks(page: Page, categories: readonly Category[], active?: string): SafeHtml | null {
   if (categories.length === 0) return null;
   return html`<nav aria-label="${page.t.browse}"><ul class="link-list">${categories.map(
-    (c) => html`<li><a href="${page.href(`/search?category=${encodeURIComponent(c.slug)}`)}">${page.text(c.name)}</a></li>`,
+    (c) => html`<li><a href="${page.href(`/search?category=${encodeURIComponent(c.slug)}`)}"${c.slug === active ? html` aria-current="page"` : null}>${page.text(c.name)}</a></li>`,
   )}</ul></nav>`;
 }
 
@@ -143,7 +146,7 @@ export function homePage(
         })),
       },
     ],
-    body: html`<div class="intro"><h1>${store.name}</h1><p class="muted">${page.text(store.tagline)}</p></div>
+    body: html`<div class="intro"><h1>${store.name}</h1>${tagline ? html`<p class="muted">${tagline}</p>` : null}</div>
 <section class="flow" aria-labelledby="shelves"><h2 id="shelves">${t.onOurShelves}</h2>${bookGrid(page, titles, 3)}
 <p><a class="tap" href="${page.href("/search")}">${t.seeAll}</a></p></section>
 ${categoryLinks(page, categories)}
@@ -185,7 +188,7 @@ export function searchPage(
     path: "/search",
     switchPath: params(input.page),
     body: html`<div class="intro"><h1>${heading}</h1><p class="muted">${t.resultCount(input.total)}</p></div>
-${categoryLinks(page, input.categories)}
+${categoryLinks(page, input.categories, input.category?.slug)}
 ${input.items.length > 0 ? bookGrid(page, input.items, 2) : html`<p>${t.noResults}</p>`}
 ${input.pages > 1 ? html`<nav aria-label="${t.pagination}"><ul class="link-list">
 ${input.page > 1 ? html`<li><a rel="prev" href="${page.href(params(Math.min(input.page - 1, input.pages)))}">${t.previous}</a></li>` : null}
@@ -260,7 +263,7 @@ export function bookPage(page: Page, title: Title, categories: readonly Category
     body: html`${crumbs.nav}
 <article class="product">${cover(page, title, true)}
 <div class="details stack">
-<div class="flow"><h1 lang="${title.language}">${title.title}</h1>${title.subtitle ? html`<p class="subtitle">${title.subtitle}</p>` : null}<p>${t.by(byline)}</p></div>
+<div class="flow"><h1${langAttr(title.language)}>${title.title}</h1>${title.subtitle ? html`<p class="subtitle"${langAttr(title.language)}>${title.subtitle}</p>` : null}${byline ? html`<p>${t.by(byline)}</p>` : null}</div>
 <div class="flow">${price(page, title)}<p>${availability(page, title, true)}</p>
 ${sellable ? html`<form method="post" action="${page.href("/cart")}">
 <input type="hidden" name="action" value="add"><input type="hidden" name="item" value="${title.isbn13}">

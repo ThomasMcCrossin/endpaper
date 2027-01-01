@@ -1,7 +1,9 @@
 import { BASE_CSS, contentHash, themeCss } from "./assets.ts";
 import { cartCookie, cartOrderKey, isCartKey, MAX_ENTRIES, ORDER_KEY, parseCart, type Cart } from "./cart.ts";
 import { fulfilmentOr, provinceOr, readCheckout, type CheckoutValues, type Errors } from "./form.ts";
-import { escapeHtml, safeUrl } from "./html.ts";
+import { escapeHtml, html, safeUrl } from "./html.ts";
+import { en } from "./i18n/en.ts";
+import { fr } from "./i18n/fr.ts";
 import { toIsbn13 } from "./isbn.ts";
 import * as catalogue from "./pages/catalogue.ts";
 import { createPage, languagePrefix, localePrefix, rootLocale, type Page } from "./pages/context.ts";
@@ -98,6 +100,31 @@ async function readForm(request: Request): Promise<FormBody> {
   return { ok: true, form: new URLSearchParams(text + decoder.decode()) };
 }
 
+function fallbackErrorHtml(request: Request, cssPath: string): string {
+  const pathname = new URL(request.url).pathname;
+  const frPath = pathname === "/fr" || pathname.startsWith("/fr/");
+  const enPath = pathname === "/en" || pathname.startsWith("/en/");
+  const french = frPath || (!enPath && /^\s*fr\b/i.test(request.headers.get("accept-language") ?? ""));
+  const locale: Locale = french ? "fr-CA" : "en-CA";
+  const t = french ? fr : en;
+  const home = frPath ? "/fr" : enPath ? "/en" : "/";
+  return html`<!doctype html>
+<html lang="${locale}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>${t.errorPageHeading}</title>
+<meta name="robots" content="noindex">
+<link rel="stylesheet" href="${cssPath}">
+</head>
+<body>
+<main id="main" tabindex="-1"><div class="wrap stack"><div class="flow prose"><h1>${t.errorPageHeading}</h1><p>${t.errorPageText}</p><p><a class="tap" href="${home}">${t.home}</a></p></div></div></main>
+</body>
+</html>
+`.value;
+}
+
 interface Route {
   methods: readonly ("GET" | "POST")[];
   handle(page: Page, request: Request): Promise<Response>;
@@ -106,8 +133,8 @@ interface Route {
 export function createStorefront(options: StorefrontOptions): Storefront {
   const { source, orders, now } = options;
 
-  async function stylesheet(store: StoreProfile) {
-    const css = themeCss(store.brand.accent) + BASE_CSS;
+  async function stylesheet(accent: string) {
+    const css = themeCss(accent) + BASE_CSS;
     return { path: `/assets/app.${await contentHash(css)}.css`, body: css, type: "text/css; charset=utf-8" };
   }
 
@@ -519,11 +546,16 @@ export function createStorefront(options: StorefrontOptions): Storefront {
 
   async function respond(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    const read = request.method === "GET" || request.method === "HEAD";
+    const notAllowed = (allow: string) => reply(405, "Method Not Allowed\n", TEXT, "no-store", { allow });
+    const fallbackStyles = await stylesheet("");
+    if (url.pathname === fallbackStyles.path) {
+      return read ? reply(200, fallbackStyles.body, fallbackStyles.type, IMMUTABLE_CACHE) : notAllowed("GET, HEAD");
+    }
     const store = await source.getStore();
     const root = rootLocale(store);
     let path = url.pathname;
     let locale: Locale = root;
-    const read = request.method === "GET" || request.method === "HEAD";
     const other = store.locales.find((l) => l !== root);
     if (other) {
       const rest = underPrefix(path, localePrefix(store, other));
@@ -540,8 +572,7 @@ export function createStorefront(options: StorefrontOptions): Storefront {
         // A redirect would drop a form's contents, so a post from a page opened earlier is handled here.
       }
     }
-    const notAllowed = (allow: string) => reply(405, "Method Not Allowed\n", TEXT, "no-store", { allow });
-    const styles = await stylesheet(store);
+    const styles = await stylesheet(store.brand.accent);
     const page = createPage({
       store,
       locale,
@@ -561,9 +592,15 @@ export function createStorefront(options: StorefrontOptions): Storefront {
     if (!route) return notFound(page);
     const method = request.method === "HEAD" ? "GET" : request.method;
     if (!(route.methods as readonly string[]).includes(method)) {
-      return notAllowed(route.methods.map((m) => (m === "GET" ? "GET, HEAD" : m)).join(", "));
+      const allow = route.methods.map((m) => (m === "GET" ? "GET, HEAD" : m)).join(", ");
+      return privateHtml(page, catalogue.messagePage(page, page.t.methodNotAllowedHeading, page.t.methodNotAllowedText), 405, { allow });
     }
-    return route.handle(page, request);
+    try {
+      return await route.handle(page, request);
+    } catch (error) {
+      console.error(error);
+      return privateHtml(page, catalogue.messagePage(page, page.t.errorPageHeading, page.t.errorPageText), 500);
+    }
   }
 
   return {
@@ -573,7 +610,8 @@ export function createStorefront(options: StorefrontOptions): Storefront {
         response = await respond(request);
       } catch (error) {
         console.error(error);
-        response = reply(500, "Something went wrong. Please try again in a moment.\n", TEXT, "no-store");
+        const styles = await stylesheet("");
+        response = reply(500, fallbackErrorHtml(request, styles.path), HTML, "no-store");
       }
       if (request.method !== "HEAD") return response;
       return new Response(null, { status: response.status, headers: response.headers });
