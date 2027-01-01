@@ -7,10 +7,10 @@ import type { SourceTotals } from "./records.ts";
 
 export interface ReportOptions {
   /** Show customer names, email addresses, phone numbers, addresses and card codes. */
-  reveal_pii?: boolean;
+  reveal_pii?: boolean | undefined;
   /** Findings and changes listed in full; counts are always complete. */
-  max_detail?: number;
-  locale?: MoneyLocale;
+  max_detail?: number | undefined;
+  locale?: MoneyLocale | undefined;
 }
 
 export interface ReportChange {

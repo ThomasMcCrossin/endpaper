@@ -101,6 +101,15 @@ describe("planning an import", () => {
     expect(p.updates[0]!.after).toMatchObject({ isbn13: null, sku: "S-1" });
   });
 
+  it("refuses to fold two labelled ISBNs onto one item stored by its SKU alone", async () => {
+    const store = await storeWith({ catalogue: "SKU,Title,Price,Format\nS-1,A,10.00,Paperback\n" });
+    const rows = [BOOK_A, BOOK_B].map((isbn) => `ISBN ${isbn},S-1,A,10.00,Paperback`).join("\n");
+    const p = await plan({ catalogue: `ISBN,SKU,Title,Price,Format\n${rows}\n` }, store.snapshot);
+    expect(errorCodes(p)).toEqual(["identifier_conflict"]);
+    expect(p.blocked.map((b) => b.line)).toEqual([2, 3]);
+    expect(p.operations).toEqual([]);
+  });
+
   it("blocks a new customer from taking an existing customer's card code", async () => {
     const store = await storeWith({ customers: CUSTOMERS });
     const p = await plan({ customers: "ID,Card Code,Name\nC-2,CARD-1,Robin Madeup\n" }, store.snapshot);

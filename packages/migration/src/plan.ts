@@ -37,15 +37,15 @@ const PLAIN_ISBN = /^\d[\d\s-]*[\dXx]$/;
 
 export interface PlanOptions extends ParseOptions {
   /** Let opening balances replace non-zero existing stock or credit. */
-  allow_existing_balances?: boolean;
-  batch_size?: number;
+  allow_existing_balances?: boolean | undefined;
+  batch_size?: number | undefined;
 }
 
 export interface PlanInput {
   files: Partial<Record<ImportKind, FileInput>>;
   /** Or a reader of just the records these files can match, for a store too large to hold whole. */
-  existing?: Snapshot | ((wanted: Wanted) => Snapshot);
-  options?: PlanOptions;
+  existing?: Snapshot | ((wanted: Wanted) => Snapshot) | undefined;
+  options?: PlanOptions | undefined;
 }
 
 export type Operation = {
@@ -295,7 +295,30 @@ export async function planImport({ files, existing: given = emptySnapshot(), opt
   const adoptAll = <T extends ItemRef>(entity: ImportKind, rows: readonly ParsedRow<T>[]) => rows.flatMap((row) => adopt(entity, row) ?? []);
 
   if (parsed.catalogue) {
-    const rows = dedupe<CatalogueRecord>("catalogue", adoptAll("catalogue", parsed.catalogue.rows), catalogueKey);
+    const adopted = adoptAll("catalogue", parsed.catalogue.rows);
+    // A row matched by its SKU alone drops its labelled ISBN, so different ISBNs on one stored SKU would fold into one item.
+    const isbnsByKey = new Map<string, Map<string, ParsedRow<CatalogueRecord>[]>>();
+    for (const row of adopted) {
+      if (row.record.isbn13 !== null || !row.isbn_cell) continue;
+      const read = parseIdentifier(row.isbn_cell);
+      if (!read.ok || read.value.isbn13 === null) continue;
+      const key = catalogueKey(row.record);
+      const byIsbn = isbnsByKey.get(key) ?? new Map();
+      isbnsByKey.set(key, byIsbn);
+      byIsbn.set(read.value.isbn13, [...(byIsbn.get(read.value.isbn13) ?? []), row]);
+    }
+    const kept: ParsedRow<CatalogueRecord>[] = [];
+    for (const row of adopted) {
+      const byIsbn = isbnsByKey.get(catalogueKey(row.record));
+      if (byIsbn && byIsbn.size > 1) continue;
+      kept.push(row);
+    }
+    for (const [key, byIsbn] of isbnsByKey) {
+      if (byIsbn.size <= 1) continue;
+      const group = [...byIsbn.values()].flat();
+      block("catalogue", key, group, "identifier_conflict", "These rows give the same stored SKU different ISBNs.", "Keep one row, or correct the ISBNs.");
+    }
+    const rows = dedupe<CatalogueRecord>("catalogue", kept, catalogueKey);
     const skuUses = new Map<string, Set<string>>();
     for (const { record } of rows) {
       if (record.sku) skuUses.set(record.sku, (skuUses.get(record.sku) ?? new Set()).add(catalogueKey(record)));
