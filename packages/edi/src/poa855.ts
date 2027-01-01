@@ -107,7 +107,8 @@ export function parse855(tx: X12Transaction, element = "*"): Edi855 {
   let sawCur = false;
   let sawCtt = false;
   const text = (v: string) => elementText(v, () => { badText = true; });
-  tx.segments.forEach((seg, index) => {
+  for (let index = 0; index < tx.segments.length; index++) {
+    const seg = tx.segments[index]!;
     // Every element is read as UTF-8 (a byte-order mark is kept, never stripped into a valid id)
     // text, references and identifiers as much as names: a multi-byte character never contains a
     // delimiter, so each element decodes alone. Structural checks run on the decoded value, and a
@@ -142,6 +143,11 @@ export function parse855(tx: X12Transaction, element = "*"): Edi855 {
         out.parties[e(1)] = { name: e(2), qualifier: e(3), id: e(4) };
         break;
       case "PO1": {
+        if (out.lines.length === MAX_LINES) {
+          if (badText) warn("TEXT_ENCODING", "Some text is not UTF-8; it is shown as Latin-1. The original bytes are kept.", null);
+          err("TOO_MANY_LINES", `The acknowledgement has more than ${MAX_LINES} lines; the limit is ${MAX_LINES}, so it is held.`, seg);
+          return out;
+        }
         const ids: { qualifier: string; id: string }[] = [];
         for (let i = 6; i <= seg.elements.length; i += 2) {
           if (present(e(i)) && present(e(i + 1))) ids.push({ qualifier: e(i), id: e(i + 1) });
@@ -230,13 +236,12 @@ export function parse855(tx: X12Transaction, element = "*"): Edi855 {
       case "ST": case "SE": case "REF": case "DTM": case "PER": case "N2": case "N3": case "N4": break;
       default: warn("UNHANDLED_SEGMENT", `Segment ${seg.id} is kept in the source but not read.`, seg);
     }
-  });
+  }
   if (badText) warn("TEXT_ENCODING", "Some text is not UTF-8; it is shown as Latin-1. The original bytes are kept.", null);
   if (!sawBak) err("NO_BAK", "No BAK segment.", null);
   if (!sawCtt) err("NO_CTT", "No CTT totals segment (mandatory); the acknowledgement is held.", null);
   if (!out.po_number) err("NO_PO", "BAK03 carries no purchase order number.", null);
   if (!out.lines.length) err("NO_LINES", "The acknowledgement has no PO1 lines.", null);
-  if (out.lines.length > MAX_LINES) err("TOO_MANY_LINES", `The acknowledgement has ${out.lines.length} lines; the limit is ${MAX_LINES}, so it is held.`, null);
   if (out.ctt_lines !== null && out.ctt_lines !== out.lines.length) err("CTT01", `CTT01 says ${out.ctt_lines} lines; the document has ${out.lines.length}. The acknowledgement is held.`, null);
   const units = out.lines.reduce((s, l) => s + (l.qty_ordered ?? 0), 0);
   if (out.ctt_units !== null && out.ctt_units !== units) err("CTT02", `CTT02 says ${out.ctt_units} units; the PO1 lines total ${units}. The acknowledgement is held.`, null);

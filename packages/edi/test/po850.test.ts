@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  build850Body, centsToX12, parse850, parseX12, render850, renderX12, X12RenderError, x12ToCents,
+  build850Body, centsToX12, MAX_850_LINES, parse850, parseX12, render850, renderX12, X12RenderError, x12ToCents,
   type Edi850Line, type Edi850Order,
 } from "../src/index.ts";
 
@@ -161,5 +161,38 @@ describe("reading an 850", () => {
     expect(codes(changed("PO1", 3, "CS"))).toEqual(["PO103"]);
     expect(codes(changed("PO1", 4, "12.345"))).toEqual(["PO104"]);
     expect(codes(changed("PO1", 4, "0.00"))).toEqual(["PO104"]);
+  });
+
+  it("accepts 2,000 PO1 lines and stops at 2,000 on line 2,001 with TOO_MANY_LINES", () => {
+    const isbn = (n: number) => {
+      const body = `978${String(n).padStart(9, "0")}`;
+      const sum = [...body].reduce((acc, ch, i) => acc + Number(ch) * (i % 2 === 0 ? 1 : 3), 0);
+      return `${body}${(10 - (sum % 10)) % 10}`;
+    };
+    const header = BODY.slice(0, 8);
+    const makeLines = (count: number) =>
+      Array.from({ length: count }, (_, i) => ["PO1", String(i + 1), "1", "UN", "10.00", "NT", "EN", isbn(i + 1)]);
+
+    const exact = readBody([...header, ...makeLines(MAX_850_LINES), ["CTT", String(MAX_850_LINES), String(MAX_850_LINES)]]);
+    expect(exact.lines).toHaveLength(MAX_850_LINES);
+    expect(exact.ctt_lines).toBe(MAX_850_LINES);
+    expect(exact.ctt_units).toBe(MAX_850_LINES);
+    expect(exact.findings).toEqual([]);
+
+    const extraLine = ["PO1", String(MAX_850_LINES + 1), "1", "CS", "10.00", "NT", "EN", "invalid"];
+    const over = readBody([...header, ...makeLines(MAX_850_LINES), extraLine, ["CTT", String(MAX_850_LINES + 1), String(MAX_850_LINES + 1)]]);
+    expect(over.po_number).toBe("PO-12345");
+    expect(over.lines).toHaveLength(MAX_850_LINES);
+    expect(over.ctt_lines).toBeNull();
+    expect(over.ctt_units).toBeNull();
+    expect(over.findings.map((f) => [f.severity, f.code])).toEqual([["error", "TOO_MANY_LINES"]]);
+    expect(over.findings[0]!.offset).not.toBeNull();
+
+    const badLines = Array.from({ length: MAX_850_LINES }, (_, i) => ["PO1", String(i + 1), "0", "CS", "0.00", "NT", "EN", isbn(i + 1)]);
+    const flooded = readBody([...header, ...badLines, extraLine, ["CTT", String(MAX_850_LINES + 1), "0"]]);
+    expect(flooded.lines).toHaveLength(MAX_850_LINES);
+    expect(flooded.findings).toHaveLength(200);
+    expect(flooded.findings.at(-1)).toMatchObject({ severity: "error", code: "TOO_MANY_ISSUES" });
+    expect(flooded.findings.some((f) => f.code === "TOO_MANY_LINES")).toBe(true);
   });
 });
