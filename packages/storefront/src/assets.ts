@@ -61,7 +61,7 @@ export const BASE_CSS = `
 --gutter:clamp(1rem,0.5rem + 2.5vw,3rem);
 --space:clamp(1.5rem,1rem + 2vw,3rem);
 --radius:0.25rem;
-scrollbar-gutter:stable;text-wrap:pretty;overflow-wrap:break-word;font-synthesis:none;-webkit-text-size-adjust:100%}
+scrollbar-gutter:stable;text-wrap:pretty;overflow-wrap:anywhere;font-synthesis:none;-webkit-text-size-adjust:100%}
 body{margin:0;min-height:100svh;display:flex;flex-direction:column;background:var(--paper);color:var(--ink);font:1rem/1.55 var(--sans)}
 h1,h2,h3{font-family:var(--serif);font-weight:600;line-height:1.2;text-wrap:balance;margin:0}
 h1{font-size:clamp(1.6rem,1.2rem + 1.6vw,2.4rem)}
@@ -69,10 +69,12 @@ h2{font-size:clamp(1.25rem,1.1rem + 0.7vw,1.6rem)}
 p,ul,ol,dl,dd,figure{margin:0}
 img{display:block;max-width:100%;height:auto}
 a{color:var(--accent-text);text-underline-offset:0.2em;touch-action:manipulation}
+[aria-current=page]{font-weight:700;text-decoration-thickness:2px}
 :focus-visible{outline:2px solid var(--accent-text);outline-offset:3px}
+main:focus-visible{outline-offset:-2px}
 .wrap{inline-size:min(100% - var(--gutter) * 2,76rem);margin-inline:auto}
 .hidden-label{position:absolute;inline-size:1px;block-size:1px;overflow:clip;clip-path:inset(50%);white-space:nowrap}
-.skip{position:absolute;inset-inline-start:var(--gutter);inset-block-start:-10rem;background:var(--surface);padding:0.75rem 1rem;z-index:2}
+.skip{position:absolute;inset-inline-start:var(--gutter);inset-block-start:-10rem;background:var(--surface);border:1px solid var(--accent-text);border-radius:var(--radius);padding:0.75rem 1rem;z-index:2}
 .skip:focus{inset-block-start:0.5rem}
 
 .site-header{border-block-end:1px solid var(--line);padding-block:0.75rem}
@@ -92,7 +94,7 @@ main{flex:1;padding-block:var(--space)}
 .flow{display:flex;flex-direction:column;gap:0.75rem}
 .prose{max-inline-size:65ch}
 .muted{color:var(--muted)}
-.tap{display:inline-flex;align-items:center;min-block-size:44px;min-inline-size:44px}
+.tap{display:inline-flex;align-items:center;min-block-size:44px;min-inline-size:44px;max-inline-size:100%}
 .actions{display:flex;flex-wrap:wrap;gap:0.75rem}
 .intro{display:flex;flex-wrap:wrap;align-items:baseline;gap:0.25rem 1rem}
 .link-list{display:flex;flex-wrap:wrap;gap:0 1.25rem;list-style:none;padding:0}
@@ -128,22 +130,25 @@ main{flex:1;padding-block:var(--space)}
 
 input,select,button,.button{font:inherit;min-block-size:44px;border-radius:var(--radius)}
 input,select{padding:0.5rem 0.75rem;border:1px solid var(--field-line);background:var(--surface);color:var(--ink);max-inline-size:100%}
+::placeholder{color:var(--muted);opacity:1}
 input[type=radio]{min-block-size:0;inline-size:1.25rem;block-size:1.25rem;accent-color:var(--accent-text);flex:none}
 input[type=number]{inline-size:5.5rem}
 input[aria-invalid=true],select[aria-invalid=true]{border:2px solid var(--danger)}
 button,.button{display:inline-flex;align-items:center;justify-content:center;padding:0.5rem 1.25rem;border:1px solid var(--accent-text);background:var(--accent);color:var(--on-accent);font-weight:600;cursor:pointer;text-decoration:none;text-align:center;touch-action:manipulation}
 button.secondary{background:transparent;color:var(--accent-text)}
-button:active,.button:active{filter:brightness(0.88)}
+button:active,.button:active{box-shadow:inset 0 0 0 2px var(--on-accent)}
+button.secondary:active{box-shadow:inset 0 0 0 2px var(--accent-text)}
 @media (hover:hover) and (pointer:fine){
 a:hover{text-decoration-thickness:2px}
-button:hover,.button:hover{filter:brightness(1.1)}
+button:hover,.button:hover{text-decoration:underline;text-decoration-thickness:2px}
 .book:hover h2 a,.book:hover h3 a{text-decoration:underline}}
 .start{align-self:flex-start}
 
 .notice{border-inline-start:4px solid var(--accent-text);background:var(--surface);padding:0.75rem 1rem}
-.errors{border:2px solid var(--danger);border-radius:var(--radius);padding:1rem}
+.errors{display:flex;flex-direction:column;gap:0.75rem;border:2px solid var(--danger);border-radius:var(--radius);padding:1rem}
+.errors ul{display:flex;flex-direction:column;gap:0.25rem;padding-inline-start:1.25rem}
 .errors a,.error{color:var(--danger)}
-.errors a{display:inline-flex;align-items:center;min-block-size:44px}
+.errors a{display:inline-flex;align-items:center;min-block-size:44px;max-inline-size:100%}
 .error{font-weight:600}
 .columns{display:flex;flex-wrap:wrap;align-items:flex-start;gap:var(--space)}
 .columns>.primary{flex:999 1 24rem}

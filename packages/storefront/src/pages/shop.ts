@@ -64,10 +64,10 @@ export function cartPage(page: Page, view: CartView): Document {
     const name = lineName(page, item);
     const max = item.kind === "book" ? maxQuantity(item.title) : 99;
     return html`<li class="line">
-<div class="what">${item.kind === "book" ? html`<a class="tap" href="${page.href(`/books/${item.key}`)}">${name}</a>` : html`<span>${name}</span>`}</div>
+<div class="what">${item.kind === "book" ? html`<a class="tap" href="${page.href(`/books/${item.key}`)}"${item.title.language ? html` lang="${item.title.language}"` : null}>${name}</a>` : html`<span>${name}</span>`}</div>
 <form method="post" action="${action}"><input type="hidden" name="action" value="update">${estimate}<input type="hidden" name="item" value="${item.key}">
 <label class="field">${t.quantity}<input type="number" name="quantity" value="${item.quantity}" min="0" max="${max}" aria-label="${t.quantityFor(name)}"></label>
-<button class="secondary" type="submit">${t.update}</button></form>
+<button class="secondary" type="submit" aria-label="${t.updateItem(name)}">${t.update}</button></form>
 <form method="post" action="${action}"><input type="hidden" name="action" value="remove">${estimate}<input type="hidden" name="item" value="${item.key}">
 <button class="secondary" type="submit" aria-label="${t.removeItem(name)}">${t.remove}</button></form>
 <p class="price">${page.money(item.amount_cents)}</p></li>`;
@@ -118,15 +118,16 @@ export function checkoutPage(page: Page, view: CheckoutView): Document {
     html`<div class="field"><label for="${name}">${label}</label>
 <input id="${name}" name="${name}" type="${type}" autocomplete="${autocomplete}" value="${values[name]}"${required ? html` required` : null}${describe(name)}>${message(name)}</div>`;
 
+  const baseTitle = `${t.checkout} — ${store.name}`;
   return {
-    title: `${t.checkout} — ${store.name}`,
+    title: errorFields.length > 0 ? t.titleWithError(baseTitle) : baseTitle,
     description: page.text(store.description),
     noindex: true,
     path: "/checkout",
     switchPath:
       values.fulfilment === "shipping" ? `/checkout?fulfilment=shipping&province=${values.province}` : "/checkout",
     body: html`<h1>${t.checkout}</h1>
-${errorFields.length > 0 ? html`<div class="errors" role="alert" tabindex="-1" autofocus><h2>${t.errorHeading}</h2><ul>${errorFields.map(
+${errorFields.length > 0 ? html`<div class="errors" role="alert" aria-labelledby="error-heading" tabindex="-1" autofocus><h2 id="error-heading">${t.errorHeading}</h2><ul>${errorFields.map(
       (name) => html`<li><a href="#${name}">${t[errors[name]!]}</a></li>`,
     )}</ul></div>` : null}
 ${view.notices.map((notice) => html`<p class="notice" role="alert">${notice}</p>`)}
@@ -155,7 +156,7 @@ ${store.features.shipping ? html`<button class="secondary" type="submit" name="i
 </form>
 <section class="aside flow" aria-labelledby="summary"><h2 id="summary">${t.summary}</h2>
 <ul class="lines">${view.lines.map(
-      (line) => html`<li class="line"><span class="what">${line.quantity} × ${lineName(page, line)}${isSpecialOrder(line) ? html` <small>${t.specialOrder}</small>` : null}</span><span class="price">${page.money(line.amount_cents)}</span></li>`,
+      (line) => html`<li class="line"><span class="what">${line.quantity} × ${line.kind === "book" && line.title.language ? html`<span lang="${line.title.language}">${line.title.title}</span>` : lineName(page, line)}${isSpecialOrder(line) ? html` <small>${t.specialOrder}</small>` : null}</span><span class="price">${page.money(line.amount_cents)}</span></li>`,
     )}</ul>
 ${totalsList(page, view.totals)}</section>
 </div>`,

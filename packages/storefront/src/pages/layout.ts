@@ -28,12 +28,13 @@ function header(page: Page, doc: Document): SafeHtml {
   const logoUrl = safeUrl(logo?.url);
   const other = page.locale === "en-CA" ? "fr-CA" : "en-CA";
   const query = page.route === "/search" ? (page.url.searchParams.get("q") ?? "") : "";
+  const current = (route: string) => (page.route === route ? html` aria-current="page"` : null);
   return html`<header class="site-header"><div class="wrap">
 <a class="brand" href="${page.href("/")}">${logo && logoUrl ? html`<img src="${logoUrl}" alt="" width="${logo.width}" height="${logo.height}">` : null}<span>${store.name}</span></a>
 <nav class="site-nav" aria-label="${t.navLabel}"><ul>
-${store.features.events ? html`<li><a href="${page.href("/events")}">${t.events}</a></li>` : null}
-${store.features.gift_cards ? html`<li><a href="${page.href("/gift-cards")}">${t.giftCards}</a></li>` : null}
-<li><a href="${page.href("/cart")}">${t.cart}</a></li>
+${store.features.events ? html`<li><a href="${page.href("/events")}"${current("/events")}>${t.events}</a></li>` : null}
+${store.features.gift_cards ? html`<li><a href="${page.href("/gift-cards")}"${current("/gift-cards")}>${t.giftCards}</a></li>` : null}
+<li><a href="${page.href("/cart")}"${current("/cart")}>${t.cart}</a></li>
 ${store.locales.length > 1 ? html`<li><a href="${page.href(doc.switchPath ?? doc.path ?? "/", other)}" lang="${other}" hreflang="${other}">${t.otherLanguage}</a></li>` : null}
 </ul></nav>
 <form class="search" role="search" method="get" action="${page.href("/search")}">
