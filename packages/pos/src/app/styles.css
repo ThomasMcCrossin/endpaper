@@ -181,6 +181,7 @@ main {
 .form > label { display: grid; gap: 0.25rem; }
 .form > .wide, .form > .actions { grid-column: 1 / -1; }
 .actions, .sum-actions, .find-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.actions button { flex: 0 1 auto; max-inline-size: 100%; }
 
 .sum {
   display: grid;
@@ -322,6 +323,7 @@ main {
   text-align: center;
 }
 
+#pin-heading:focus { outline: none; }
 .pin-note { color: var(--muted); }
 .pin-status { color: var(--muted); font-weight: 600; }
 .pin-status:empty, .pin-error:empty, .pin-wait:empty { display: none; }

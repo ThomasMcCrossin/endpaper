@@ -113,7 +113,7 @@ const pinSection = (member: StaffMember, tills: TillsView) => section("Till PIN"
 export function staffPinPage(shell: Shell, made: { name: string; pin: string }): string {
   return layout(shell, `PIN for ${made.name}`, [
     pageHead(`PIN for ${made.name}`, "For the till"),
-    html`<div class="status-block"><p><code class="hash">${made.pin}</code></p>
+    html`<div class="status-block"><p><code class="pin-shown">${made.pin}</code></p>
 <p><strong>Write it down now. It is not shown again.</strong></p>
 <p>Give it to them in person. They can change it on the till.</p></div>`,
     html`<p>${linkButton("/admin/staff", "Back to staff", true)}</p>`,

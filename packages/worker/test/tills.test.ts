@@ -425,7 +425,7 @@ describe("the office pages", () => {
     expect((await form("/admin/staff/owner/pin", session, { pin: "12" })).headers.get("location")).toBe("/admin/staff");
     expect((await form("/admin/staff/owner/pin", session, { pin: OTHER_PIN })).status).toBe(303);
     const made = await form(`/admin/staff/${second.id}/pin/make`, session, {});
-    expect([made.status, /<code class="hash">\d{6}<\/code>/.test(made.text)]).toEqual([200, true]);
+    expect([made.status, /<code class="pin-shown">\d{6}<\/code>/.test(made.text)]).toEqual([200, true]);
     // Every box unticked switches every area off.
     expect((await form("/admin/approvals", session, {})).status).toBe(303);
     expect(ok(await store.get("/approvals")).settings).toEqual({ refunds: false, stored_value: false, drawer: false });

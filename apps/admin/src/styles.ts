@@ -37,6 +37,7 @@ small { display: block; font-size: 0.82rem; color: var(--muted); }
 .muted, .sub { color: var(--muted); }
 .sr { position: absolute; width: 1px; height: 1px; overflow: clip; clip-path: inset(50%); white-space: nowrap; }
 .hash, .wrap { overflow-wrap: anywhere; }
+.pin-shown { display: block; font-size: 2.5rem; font-weight: 700; letter-spacing: 0.2em; }
 :focus-visible, input[type="date"]:focus-within { outline: 2px solid var(--link); outline-offset: 2px; }
 .skip { position: absolute; inset-inline-start: -999rem; }
 .skip:focus { inset-inline-start: 1rem; inset-block-start: 1rem; background: var(--sheet); border: 1px solid var(--edge); padding: 0.5rem; z-index: 2; }
