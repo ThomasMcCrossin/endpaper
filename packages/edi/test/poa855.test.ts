@@ -236,6 +236,53 @@ describe("855 holds", () => {
     expect(hold(["PO1", "1", "1", "BX", "10.00", "NT", "EN", BOOK])).toEqual(["UNIT"]);
     expect(oneLine(1, ack("AC").map((v) => (v === "UN" ? "BX" : v))).hold_codes).toEqual(["UNIT"]);
   });
+
+  it("accepts 2,000 lines and stops at 2,000 on line 2,001 with TOO_MANY_LINES", () => {
+    const isbn = (n: number) => {
+      const body = `978${String(n).padStart(9, "0")}`;
+      const sum = [...body].reduce((acc, ch, i) => acc + Number(ch) * (i % 2 === 0 ? 1 : 3), 0);
+      return `${body}${(10 - (sum % 10)) % 10}`;
+    };
+    const makeLines = (count: number) =>
+      Array.from({ length: count }, (_, i) => [
+        ["PO1", String(i + 1), "1", "UN", "10.00", "NT", "EN", isbn(i + 1)],
+        ack("AC"),
+      ]).flat();
+
+    const exactPoa = parse([...HEADER, ...makeLines(2000), ["CTT", "2000", "2000"]]);
+    expect(exactPoa.lines).toHaveLength(2000);
+    expect(exactPoa.findings).toEqual([]);
+    const exactSummary = summarize855(exactPoa);
+    expect(exactSummary.held).toBe(false);
+    expect(exactSummary.counts.shipping).toBe(2000);
+
+    const extraLine = ["PO1", "2001", "1", "BX", "10.00", "NT", "EN", "invalid"];
+    const overPoa = parse([...HEADER, ...makeLines(2000), extraLine, ack("AC"), ["CTT", "2001", "2001"]]);
+    expect(overPoa.po_number).toBe("PO-1001");
+    expect(overPoa.lines).toHaveLength(2000);
+    expect(overPoa.ctt_lines).toBeNull();
+    expect(overPoa.ctt_units).toBeNull();
+    expect(overPoa.findings.map((f) => [f.severity, f.code])).toEqual([["error", "TOO_MANY_LINES"]]);
+    expect(overPoa.findings[0]!.offset).not.toBeNull();
+
+    const overSummary = summarize855(overPoa);
+    expect(overSummary.held).toBe(true);
+    expect(overSummary.hold_codes).toEqual(["TOO_MANY_LINES"]);
+    expect(overSummary.issues[0]!.message).toContain("lines after 2000 were not read");
+    expect(overSummary.lines).toHaveLength(2000);
+    expect(overSummary.declared_lines).toBeNull();
+    expect(overSummary.declared_units).toBeNull();
+
+    const badLines = Array.from({ length: 2000 }, (_, i) => [
+      ["PO1", String(i + 1), "1", "BX", "10.00", "NT", "EN", isbn(i + 1)],
+      ack("AC"),
+    ]).flat();
+    const floodedSummary = summarize855(parse([...HEADER, ...badLines, extraLine, ack("AC"), ["CTT", "2001", "2001"]]));
+    expect(floodedSummary.held).toBe(true);
+    expect(floodedSummary.issues).toHaveLength(200);
+    expect(floodedSummary.issues.at(-1)).toMatchObject({ severity: "error", code: "TOO_MANY_ISSUES" });
+    expect(floodedSummary.hold_codes).toContain("TOO_MANY_LINES");
+  });
 });
 
 describe("855 addressing", () => {
