@@ -15,7 +15,9 @@ import {
   type StoreProfile,
 } from "./sale.ts";
 import type { OpenRefund } from "./refund-desk.ts";
+import { LAST_ACTIVITY_KEY, OFFLINE_TRIES_KEY, TILL_STATE_KEY, type OfflinePinTries } from "./pin-pad.ts";
 import type { ScanResult } from "./scan.ts";
+import type { TillState } from "./till-state.ts";
 
 export const DB_NAME = "endpaper-pos";
 
@@ -49,6 +51,8 @@ export interface OutboxEntry {
   synced_at: number | null;
   /** Why the last try failed or why the sale is parked. */
   problem: string | null;
+  /** The person signed in when this sale was rung up on a trusted till. Sent as X-Till-Staff. */
+  staff_id?: string | null;
 }
 
 export interface StoredSale extends OutboxEntry {
@@ -214,7 +218,7 @@ export async function openStore(options: StoreOptions = {}) {
     },
 
     /** Writes the sale, its outbox entry, the receipt number and the cleared cart together. */
-    async completeSale(input: { rev: number; sale_id: string; sold_at: Date }): Promise<CompleteResult> {
+    async completeSale(input: { rev: number; sale_id: string; sold_at: Date; staff_id?: string | null }): Promise<CompleteResult> {
       try {
         return await transact(
           ["cart", "sales", "outbox", "meta"],
@@ -247,6 +251,7 @@ export async function openStore(options: StoreOptions = {}) {
               next_attempt_at: 0,
               synced_at: null,
               problem: null,
+              ...(input.staff_id ? { staff_id: input.staff_id } : {}),
             };
             tx.objectStore("sales").add({ sale_id: input.sale_id, body: JSON.stringify(built.sale) });
             tx.objectStore("outbox").add(entry);
@@ -401,6 +406,37 @@ export async function openStore(options: StoreOptions = {}) {
     profile: () => transact(["meta"], "readonly", (tx) => getMeta<StoreProfile>(tx, "profile")),
 
     catalogueAt: () => transact(["meta"], "readonly", (tx) => getMeta<string>(tx, "catalogue_at")),
+
+    loadTillState: () => transact(["meta"], "readonly", (tx) => getMeta<TillState>(tx, TILL_STATE_KEY)),
+
+    saveTillState: (state: TillState): Promise<void> =>
+      transact(["meta"], "readwrite", async (tx) => {
+        tx.objectStore("meta").put(state, TILL_STATE_KEY);
+      }),
+
+    clearTillState: (): Promise<void> =>
+      transact(["meta"], "readwrite", async (tx) => {
+        const meta = tx.objectStore("meta");
+        meta.delete(TILL_STATE_KEY);
+        meta.delete(OFFLINE_TRIES_KEY);
+        meta.delete(LAST_ACTIVITY_KEY);
+      }),
+
+    loadOfflinePinTries: () =>
+      transact(["meta"], "readonly", (tx) => getMeta<OfflinePinTries>(tx, OFFLINE_TRIES_KEY)),
+
+    saveOfflinePinTries: (tries: OfflinePinTries): Promise<void> =>
+      transact(["meta"], "readwrite", async (tx) => {
+        tx.objectStore("meta").put(tries, OFFLINE_TRIES_KEY);
+      }),
+
+    loadLastActivity: () =>
+      transact(["meta"], "readonly", (tx) => getMeta<number>(tx, LAST_ACTIVITY_KEY)),
+
+    saveLastActivity: (atMs: number): Promise<void> =>
+      transact(["meta"], "readwrite", async (tx) => {
+        tx.objectStore("meta").put(atMs, LAST_ACTIVITY_KEY);
+      }),
 
     /** An item waiting for a tax decision, so a scan can say so. It is not for sale. */
     findHeld(scan: ScanResult): Promise<NeedsReviewItem | undefined> {

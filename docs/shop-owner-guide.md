@@ -190,12 +190,16 @@ On the back-office screens that exist today:
 
 A trusted till is a counter computer that works without anyone's sign-in key. It can sell and refund, and can never open the back office.
 
-> **The till screen for PINs is not built yet.** The office pages below already work; until the screen is there, keep signing in on the till with a sign-in key, and do not press **Use this computer as a till**.
-
 - **Make one:** sign in to the office on the till computer itself, open **Staff**, and under **Tills** press **Use this computer as a till**. You are signed out of the office there.
 - **Give people PINs:** on the **Staff** page, type one for each person, or press **Make a PIN for me to hand over**, which shows it once. No two people can have the same PIN.
+- **Unlock the till:** when PINs are turned on, the till opens to a number pad with no name list. Enter your PIN (on the screen or a physical keyboard); it signs you in on the last digit and shows your name in the top bar. Any open sale or kept refund carries on under whoever unlocks the till next.
+- **Lock the till:** press **Lock** in the top bar. The till also locks itself after the quiet minutes you chose, except while a card step, a part payment, or an unfinished refund step is on screen. Reloading the page does not extend a timed-out session.
+- **Change your PIN:** while signed in online, press **Change PIN** in the top bar, enter your current PIN, then enter your new PIN.
+- **Working offline:** once a till has opened online, it keeps hashed copies of active PINs so staff can unlock it without the internet for **sales only**. Queued sales still carry who rang them and still send even while the till is locked. Refunds and approvals need a connection; after an offline PIN, reconnect and enter your PIN again before refunding or approving.
+- **Approvals:** when approval is turned on for refunds, the till asks for an approver's PIN on the same number pad.
+- **PINs off:** if you turn PINs off, the till shows no number pad and no Lock button and simply sells.
 - **Lost or stolen till:** remove it under **Tills**, then give everyone a new PIN. A till keeps what it needs to check PINs while the internet is down, so someone who can get into the computer itself could work them out. 6 digits is much harder than 4.
-- **Wrong PINs:** after five in a row the till makes everyone wait before the next try. Someone already signed in carries on.
+- **Wrong PINs:** after five in a row the till makes everyone wait before the next try (30 seconds, then 60 seconds for each further wrong try; more than 20 in an hour wait 60 seconds each). The same rule applies offline. Someone already signed in carries on.
 
 ---
 

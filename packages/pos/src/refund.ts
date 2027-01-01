@@ -13,6 +13,7 @@ import {
   type TaxComponentAmount,
   type TaxRule,
 } from "@endpaper/domain";
+import { parseTillError } from "./pin-pad.ts";
 import {
   assertApprovalRef,
   MAX_QUANTITY,
@@ -1403,6 +1404,7 @@ export type LookupOutcome =
   | { kind: "ambiguous"; message: string; sales: AmbiguousSaleCandidate[] }
   | { kind: "offline"; message: string }
   | { kind: "sign_in"; message: string }
+  | { kind: "locked"; message: string }
   | { kind: "error"; message: string };
 
 export type RefundSubmitOutcome =
@@ -1410,6 +1412,7 @@ export type RefundSubmitOutcome =
   | { kind: "already_accepted"; refund: RefundDocument }
   | { kind: "offline"; retry_same_id: boolean; message: string }
   | { kind: "sign_in"; message: string }
+  | { kind: "pin_error"; code: string; message: string; waitSeconds?: number }
   | { kind: "not_found"; message: string }
   | { kind: "conflict"; code: string; message: string }
   | { kind: "rejected"; code: string; message: string }
@@ -1421,11 +1424,17 @@ export interface RefundClientOptions {
   lookupUrl?: string;
   refundUrl?: string;
   timeoutMs?: number;
+  /** Sends `X-Till-Staff` of the person currently shown on a trusted till. */
+  staffId?: () => string | null;
+  /** Called on 401 so a trusted till confirms with `/api/till/state` before clearing saved state. */
+  onUnauthorized?: () => void;
+  /** Called on `409 locked` so the till shows the PIN pad. */
+  onLocked?: (message: string) => void;
 }
 
 export interface RefundClient {
   lookup(receiptNumber: string, saleId?: string): Promise<LookupOutcome>;
-  submit(request: RefundRequest): Promise<RefundSubmitOutcome>;
+  submit(request: RefundRequest, submitOptions?: { approverPin?: string }): Promise<RefundSubmitOutcome>;
 }
 
 const defaultOnline = (): boolean =>
@@ -1450,8 +1459,10 @@ export function createRefundClient(options: RefundClientOptions = {}): RefundCli
       let response: Response;
       let reply: Record<string, unknown> = {};
       try {
+        const staff = options.staffId?.();
         response = await send(`${lookupBase}?${params.toString()}`, {
           method: "GET",
+          ...(staff ? { headers: { "X-Till-Staff": staff } } : {}),
           redirect: "manual",
           signal: AbortSignal.timeout(timeoutMs),
         });
@@ -1461,10 +1472,18 @@ export function createRefundClient(options: RefundClientOptions = {}): RefundCli
         return { kind: "offline", message: "The server could not be reached. Refunds need a connection to the server." };
       }
       const { status } = response;
-      if ((response.type as string) === "opaqueredirect" || (status >= 300 && status < 400) || status === 401 || status === 403) {
+      if (status === 401) {
+        options.onUnauthorized?.();
+        return { kind: "sign_in", message: "Sign in to look up sales and process refunds." };
+      }
+      if ((response.type as string) === "opaqueredirect" || (status >= 300 && status < 400) || status === 403) {
         return { kind: "sign_in", message: "Sign in to look up sales and process refunds." };
       }
       const said = typeof reply.message === "string" ? reply.message : `The server answered ${status}.`;
+      if (status === 409 && reply.error === "locked") {
+        options.onLocked?.(said);
+        return { kind: "locked", message: said };
+      }
       if (status === 200 && typeof reply.sale === "object" && reply.sale !== null && typeof reply.refundable === "object" && reply.refundable !== null) {
         return { kind: "found", lookup: reply as unknown as SaleLookupResult };
       }
@@ -1475,7 +1494,7 @@ export function createRefundClient(options: RefundClientOptions = {}): RefundCli
       return { kind: "error", message: said };
     },
 
-    async submit(request) {
+    async submit(request, submitOptions) {
       if (!isOnline()) {
         // Always advise keeping the same refund_id in case an earlier attempt timed out after committing.
         return { kind: "offline", retry_same_id: true, message: OFFLINE_REFUND_MESSAGE };
@@ -1483,12 +1502,17 @@ export function createRefundClient(options: RefundClientOptions = {}): RefundCli
       let response: Response;
       let reply: Record<string, unknown> = {};
       try {
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+          "Idempotency-Key": request.refund_id,
+        };
+        const staff = options.staffId?.();
+        if (staff) headers["X-Till-Staff"] = staff;
+        // Sent on this request only; never stored on `request` or persisted anywhere.
+        if (submitOptions?.approverPin) headers["X-Approver-PIN"] = submitOptions.approverPin;
         response = await send(refundUrl, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Idempotency-Key": request.refund_id,
-          },
+          headers,
           body: JSON.stringify(request),
           redirect: "manual",
           signal: AbortSignal.timeout(timeoutMs),
@@ -1504,11 +1528,16 @@ export function createRefundClient(options: RefundClientOptions = {}): RefundCli
         };
       }
       const { status } = response;
-      if ((response.type as string) === "opaqueredirect" || (status >= 300 && status < 400) || status === 401 || status === 403) {
+      if (status === 401) {
+        options.onUnauthorized?.();
         return { kind: "sign_in", message: "Sign in to record refunds." };
       }
-      const said = typeof reply.message === "string" ? reply.message : `The server answered ${status}.`;
-      const code = typeof reply.error === "string" ? reply.error : `http_${status}`;
+      if ((response.type as string) === "opaqueredirect" || (status >= 300 && status < 400) || status === 403) {
+        return { kind: "sign_in", message: "Sign in to record refunds." };
+      }
+      const parsedError = parseTillError(status, reply, response.headers.get("Retry-After"));
+      const said = parsedError.message;
+      const code = parsedError.code;
       if (status >= 200 && status < 300) {
         const refund = reply.refund as RefundDocument | undefined;
         if (
@@ -1519,6 +1548,18 @@ export function createRefundClient(options: RefundClientOptions = {}): RefundCli
           return { kind: reply.status, refund };
         }
         return { kind: "error", retry_same_id: true, message: "The reply did not confirm the refund." };
+      }
+      if ((status === 409 && code === "pin_wrong") || (status === 429 && code === "pin_wait")) {
+        return {
+          kind: "pin_error",
+          code,
+          message: said,
+          ...(parsedError.waitSeconds !== undefined ? { waitSeconds: parsedError.waitSeconds } : {}),
+        };
+      }
+      if (status === 409 && code === "locked") {
+        options.onLocked?.(said);
+        return { kind: "conflict", code, message: said };
       }
       if (status === 404) return { kind: "not_found", message: said };
       if (status === 409) return { kind: "conflict", code, message: said };

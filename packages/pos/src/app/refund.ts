@@ -5,6 +5,7 @@ import { parseCents, type SaleDocument, type SaleTender } from "../sale.ts";
 import type { PosStore } from "../store.ts";
 import { cashRoundingNote } from "../till.ts";
 import { byId, h } from "./dom.ts";
+import type { ApprovalSubmitResult } from "./pins.ts";
 
 export interface RefundScreenOptions {
   store: PosStore;
@@ -18,6 +19,13 @@ export interface RefundScreenOptions {
   close: () => void;
   locale: () => MoneyLocale;
   printControls: (print: () => void, onLanguage?: () => void) => HTMLElement;
+  staffId?: () => string | null;
+  isTrustedWithPins?: () => boolean;
+  isOfflinePin?: () => boolean;
+  onUnauthorized?: () => void;
+  onLocked?: (message: string) => void;
+  onNeedsReauth?: () => void;
+  requestApproval?: (submit: (pin: string) => Promise<ApprovalSubmitResult>) => Promise<boolean>;
 }
 
 const REASONS = ["Changed mind", "Damaged", "Wrong item", "Rung up by mistake"];
@@ -26,7 +34,39 @@ const RECENT = 8;
 /** The refund panel. The rules and the server conversation are in `../refund-desk.ts`. */
 export function createRefundScreen(options: RefundScreenOptions) {
   const { store, money, alertUser, announce, draw } = options;
-  const desk = createRefundDesk({ store, money, online: () => navigator.onLine });
+  const desk = createRefundDesk({
+    store,
+    money,
+    online: () => navigator.onLine,
+    ...(options.staffId ? { staffId: options.staffId } : {}),
+    ...(options.isTrustedWithPins ? { isTrustedWithPins: options.isTrustedWithPins } : {}),
+    ...(options.isOfflinePin ? { isOfflinePin: options.isOfflinePin } : {}),
+    ...(options.onUnauthorized ? { onUnauthorized: options.onUnauthorized } : {}),
+    ...(options.onLocked ? { onLocked: options.onLocked } : {}),
+    ...(options.onNeedsReauth ? { onNeedsReauth: options.onNeedsReauth } : {}),
+  });
+
+  async function recordWithApproval(): Promise<void> {
+    if (desk.needsApproval && options.requestApproval) {
+      await options.requestApproval(async (pin) => {
+        const said = await desk.record(pin);
+        options.onSaved();
+        draw();
+        if (desk.lastPinError) return { ok: false, pinError: desk.lastPinError };
+        if (said === null) {
+          alertUser("");
+          return { ok: true };
+        }
+        alertUser(said);
+        return { ok: false, close: true };
+      });
+      return;
+    }
+    await run(desk.record());
+    if (desk.approvalNeededNow && options.requestApproval) {
+      await recordWithApproval();
+    }
+  }
   // Kept across redraws so a tap on a quantity does not wipe what the cashier is typing.
   let typedReason: { refund_id: string; text: string } | null = null;
   let typedReceipt = "";
@@ -261,7 +301,8 @@ export function createRefundScreen(options: RefundScreenOptions) {
     if (!plan.cash) {
       nodes.push(
         h("p", {}, plan.total_cents === 0 ? "There is no money to give back." : "All of it is given back. Record the refund to finish."),
-        button("Record refund", () => void run(desk.record()), "primary big"),
+        ...(desk.needsApproval ? [h("p", { className: "line-meta" }, "This refund needs an approver's PIN.")] : []),
+        button("Record refund", () => void recordWithApproval(), "primary big"),
         h("div", { className: "actions" }, back, cancelButton(), leave()));
       return nodes;
     }
@@ -309,9 +350,10 @@ export function createRefundScreen(options: RefundScreenOptions) {
     if (note) nodes.push(h("p", { className: "line-meta" }, note));
     const label = cash.due_cents === 0 ? "Record refund, no cash to give" : `Record refund, ${money(cash.due_cents)} cash`;
     nodes.push(
+      ...(desk.needsApproval ? [h("p", { className: "line-meta" }, "This refund needs an approver's PIN.")] : []),
       // Above the button, so it is read before the tap.
       ...(cash.due_cents === 0 ? [] : [h("p", { className: "cash-warning" }, "Give the cash only after the screen says the refund is recorded.")]),
-      button(label, () => void run(desk.record()), "primary big"));
+      button(label, () => void recordWithApproval(), "primary big"));
     return nodes;
   }
 

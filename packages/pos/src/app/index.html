@@ -17,6 +17,11 @@
         <h1 id="store-name">Endpaper till</h1>
         <p id="status" role="status">Starting.</p>
         <div class="bar-actions">
+          <span id="staff-info" class="staff-info" hidden>
+            <span id="staff-name"></span>
+            <button type="button" id="change-pin-button" hidden>Change PIN</button>
+            <button type="button" id="lock-button" hidden>Lock</button>
+          </span>
           <a id="sign-in" hidden>Sign in</a>
           <button type="button" id="update" hidden>Update</button>
           <button type="button" id="refund-button">Refund</button>
@@ -64,6 +69,7 @@
         </section>
       </main>
     </div>
+    <section id="pin-screen" class="pin-screen" role="dialog" aria-modal="true" aria-labelledby="pin-heading" hidden></section>
     <div id="print"></div>
   </body>
 </html>

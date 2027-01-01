@@ -5,11 +5,13 @@ import { receiptHtml, receiptModel } from "../receipt.ts";
 import * as sale from "../sale.ts";
 import { createScanCollector, parseScan, type UnreadableReason } from "../scan.ts";
 import { clockProblem } from "../clock.ts";
+import { OFFLINE_REAUTH_MESSAGE } from "../pin-pad.ts";
 import { statusLine } from "../status.ts";
 import { openStore, requestPersistence, type OpenCart, type PosStore, type StoredSale } from "../store.ts";
 import { createSync, httpTransport } from "../sync.ts";
 import * as till from "../till.ts";
 import { byId, h } from "./dom.ts";
+import { createPinScreen } from "./pins.ts";
 import { createRefundScreen } from "./refund.ts";
 
 /** No terminal adapter ships yet. A host that has one passes it to `start`. */
@@ -110,9 +112,34 @@ export async function start(options: AppOptions = {}): Promise<void> {
     if (editing === null) editor = null;
   }
 
+  const pins = createPinScreen({
+    store,
+    hasOpenSale: () => !sale.isEmptyCart(open.cart),
+    hasOpenRefund: () => refundOpen,
+    canLockNow: () => ({
+      cardOpen: open.cart.card !== null,
+      hasPartPayment: open.cart.tenders.length > 0 || (open.cart.stored_value_tenders?.length ?? 0) > 0,
+      unfinishedRefundOnScreen:
+        panel.kind === "refund" && refunds.desk.step !== "find" && refunds.desk.step !== "done",
+    }),
+    announce,
+    alertUser,
+    onChange: () => {
+      void renderStatus();
+    },
+    onTillRemoved: () => {
+      signedOut = true;
+      void renderStatus();
+    },
+    onClosePad: () => {
+      if (panel.kind === "find") scanInput.focus({ preventScroll: true });
+      else byId("panel").querySelector<HTMLElement>("h2")?.focus();
+    },
+  });
+
   const sync = createSync({
     store,
-    transport: httpTransport(),
+    transport: httpTransport({ onUnauthorized: () => void pins.confirmUnauthorized() }),
     locks: navigator.locks as never,
     onChange: () => void renderStatus(),
   });
@@ -136,6 +163,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   const act = (fn: (cart: sale.Cart) => sale.Cart) => void change(fn).catch(() => {});
 
   function focusScan(): void {
+    if (pins.padOpen) return;
     const active = document.activeElement;
     // Never take focus from another control.
     if (panel.kind === "find" && (!active || active === document.body)) scanInput.focus({ preventScroll: true });
@@ -440,7 +468,12 @@ export async function start(options: AppOptions = {}): Promise<void> {
   async function complete(): Promise<void> {
     if (saving) return;
     saving = true;
-    const result = await store.completeSale({ rev: open.rev, sale_id: crypto.randomUUID(), sold_at: new Date() });
+    const result = await store.completeSale({
+      rev: open.rev,
+      sale_id: crypto.randomUUID(),
+      sold_at: new Date(),
+      staff_id: pins.staffId(),
+    });
     saving = false;
     // After an upgrade by a newer till the reload also fails; the message below must still show.
     open = await store.loadCart().catch(() => open);
@@ -705,6 +738,13 @@ export async function start(options: AppOptions = {}): Promise<void> {
     announce,
     printControls,
     locale: () => till.receiptLocale(profile, pickedLocale),
+    staffId: () => pins.staffId(),
+    isTrustedWithPins: () => pins.isTrustedWithPins(),
+    isOfflinePin: () => pins.isOfflinePin(),
+    onUnauthorized: () => void pins.confirmUnauthorized(),
+    onLocked: (msg) => pins.onServerLocked(msg),
+    onNeedsReauth: () => pins.onNeedsReauth(),
+    requestApproval: (submit) => pins.requestApproval(submit),
     onSaved: () => {
       channel?.postMessage("changed");
       void renderRefundButton();
@@ -761,6 +801,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
     byId("store-name").textContent = profile?.name ?? "Endpaper till";
     byId("prices").textContent = till.pricesFrom(catalogueAt, profile?.time_zone);
     renderSale();
+    pins.onSaleStateChanged();
     void renderStatus();
   }
 
@@ -772,10 +813,11 @@ export async function start(options: AppOptions = {}): Promise<void> {
 
   async function renderStatus(): Promise<void> {
     const [pending, parked, state] = await Promise.all([store.outbox("pending"), store.outbox("parked"), store.syncState()]);
-    byId("sign-in").hidden = !(signedOut || state.blocked === "sign_in");
+    const showSignIn = pins.mode === "legacy" && (signedOut || state.blocked === "sign_in");
+    byId("sign-in").hidden = !showSignIn;
     byId("status").textContent = statusLine({
       online: navigator.onLine,
-      blocked: state.blocked,
+      blocked: pins.mode === "legacy" ? state.blocked : state.blocked === "unreachable" ? "unreachable" : null,
       pending: pending.length,
       parked: parked.length,
     });
@@ -787,7 +829,14 @@ export async function start(options: AppOptions = {}): Promise<void> {
     triedAt = Date.now();
     try {
       const response = await fetch("/api/pos/catalogue", { cache: "no-store" });
-      if (response.status === 401 || response.status === 403) {
+      if (response.status === 401) {
+        await pins.confirmUnauthorized();
+        signedOut = catalogueRefused = true;
+        void renderStatus();
+        if (loud() && pins.mode === "legacy") alertUser("Sign in to download the catalogue.");
+        return;
+      }
+      if (response.status === 403) {
         signedOut = catalogueRefused = true;
         void renderStatus();
         if (loud()) alertUser("Sign in to download the catalogue.");
@@ -892,6 +941,11 @@ export async function start(options: AppOptions = {}): Promise<void> {
   byId("sales-button").onclick = () => show({ kind: "sales" });
   byId("refund-button").onclick = () => {
     if (panel.kind === "refund") return;
+    if (pins.isOfflinePin()) {
+      alertUser(OFFLINE_REAUTH_MESSAGE);
+      if (navigator.onLine) pins.onNeedsReauth();
+      return;
+    }
     alertUser("");
     show({ kind: "refund" });
     refunds.open();
@@ -908,7 +962,10 @@ export async function start(options: AppOptions = {}): Promise<void> {
 
   const collect = createScanCollector({ now: () => performance.now() });
   let before: { field: HTMLInputElement; value: string } | null = null;
+  document.addEventListener("pointerdown", () => pins.recordActivity(), true);
+  document.addEventListener("touchstart", () => pins.recordActivity(), true);
   document.addEventListener("keydown", (event) => {
+    if (pins.handleKeydown(event)) return;
     const target = event.target as HTMLElement;
     const field = target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement;
     const outcome = collect({
@@ -935,6 +992,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   document.addEventListener("focusout", () => setTimeout(focusScan, 0));
   window.addEventListener("online", () => {
     void renderStatus();
+    void pins.refreshState();
     void drain(true);
     refreshIfDue("online");
   });
@@ -942,11 +1000,14 @@ export async function start(options: AppOptions = {}): Promise<void> {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;
     checkClock();
+    pins.checkAutoLock();
+    void pins.refreshState();
     void drain();
     refreshIfDue("visible");
   });
   setInterval(() => {
     checkClock();
+    pins.checkAutoLock();
     refreshIfDue("tick");
   }, 15_000);
   if (channel) {
@@ -962,8 +1023,9 @@ export async function start(options: AppOptions = {}): Promise<void> {
   }
 
   render();
-  focusScan();
   void renderRefundButton();
+  await pins.boot();
+  if (!pins.padOpen) focusScan();
   void store.loadRefund().then((saved) => {
     if (saved?.sent) alertUser("A refund was sent from this till but never confirmed. Press Finish refund to check it.");
   });

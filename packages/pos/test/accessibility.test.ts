@@ -246,7 +246,14 @@ class FakeDocument {
     const header = el("header", undefined, { class: "bar" });
     header.append(el("h1", "store-name"), el("p", "status", { role: "status" }));
     const actions = el("div", undefined, { class: "bar-actions" });
+    const staffInfo = el("span", "staff-info", { class: "staff-info", hidden: "" });
+    staffInfo.append(
+      el("span", "staff-name"),
+      el("button", "change-pin-button", { hidden: "" }),
+      el("button", "lock-button", { hidden: "" }),
+    );
     actions.append(
+      staffInfo,
       el("a", "sign-in", { href: "/admin/login?next=till", hidden: "" }),
       el("button", "update", { hidden: "" }),
       el("button", "refund-button"),
@@ -268,7 +275,11 @@ class FakeDocument {
     saleSection.append(el("h2", "sale-heading"), el("ol", "lines"), el("dl", "sums"), total, el("button", "clear"), el("button", "pay"));
     main.append(side, saleSection);
     app.append(header, el("p", "alert", { role: "alert" }), el("p", "clock", { role: "alert" }), main);
-    this.body.append(app, el("div", "print"));
+    this.body.append(
+      app,
+      el("section", "pin-screen", { class: "pin-screen", role: "dialog", "aria-modal": "true", "aria-labelledby": "pin-heading", hidden: "" }),
+      el("div", "print"),
+    );
   }
 
   createElement(tag: string): FakeElement { return new FakeElement(tag, this); }
@@ -740,10 +751,325 @@ describe("till accessibility rules", () => {
     expect(cashInput.getAttribute("aria-invalid")).toBe("true");
     expect(doc.activeElement).toBe(cashInput);
 
-    const [, approvalInput] = cardForm!.querySelectorAll("input");
+    const approvalInput = cardForm!.querySelectorAll("input")[1];
     approvalInput!.value = "";
     cardForm!.submit();
     expect(approvalInput!.getAttribute("aria-invalid")).toBe("true");
     expect(doc.activeElement).toBe(approvalInput);
+  });
+
+  it("exposes an accessible PIN pad dialog with large targets, no name picker, open-sale notice, and no 320px overflow", async () => {
+    expect(INDEX_HTML).toContain('id="pin-screen"');
+    expect(INDEX_HTML).toContain('role="dialog"');
+    expect(INDEX_HTML).toContain('aria-modal="true"');
+    expect(STYLES_CSS).toMatch(/\.pin-key\s*\{[^}]*min-block-size:\s*4\.5rem;[^}]*min-inline-size:\s*4\.5rem;/);
+    expect(STYLES_CSS).toMatch(/\.pin-grid\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(4\.5rem,\s*1fr\)\)/);
+
+    const doc = new FakeDocument();
+    const catalogue = { ...syntheticCatalogue(), generated_at: new Date().toISOString() };
+    const idb = new IDBFactory();
+    let signedIn: { id: string; name: string; may_approve: boolean } | null = null;
+    let unlockCalls = 0;
+
+    const tillReply = () => ({
+      till: "Front counter",
+      pins: true,
+      pin_length: 4 as const,
+      lock_minutes: 15,
+      signed_in: signedIn,
+      offline: [],
+      iterations: 1000,
+    });
+
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const reply = (status: number, body: unknown) =>
+        new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+      if (url === "/api/till/state") return reply(200, tillReply());
+      if (url === "/api/till/unlock") {
+        unlockCalls += 1;
+        const { pin } = JSON.parse(String(init?.body ?? "{}")) as { pin: string };
+        if (pin === "1234") {
+          signedIn = { id: "s_1", name: "Casey", may_approve: true };
+          return reply(200, tillReply());
+        }
+        return reply(409, { error: { code: "pin_wrong", message: "That PIN is not right.", fields: {} } });
+      }
+      if (url === "/api/till/lock") {
+        signedIn = null;
+        return reply(200, tillReply());
+      }
+      if (url.startsWith("/api/pos/catalogue")) return reply(200, catalogue);
+      return reply(404, { error: "not_found" });
+    });
+
+    vi.stubGlobal("BroadcastChannel", undefined);
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("window", { addEventListener: () => {}, scrollTo: () => {}, print: () => {} });
+    vi.stubGlobal("navigator", { onLine: true, storage: undefined });
+    vi.stubGlobal("indexedDB", idb);
+    vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("confirm", () => true);
+    vi.stubGlobal("HTMLInputElement", FakeElement);
+    vi.stubGlobal("HTMLTextAreaElement", class FakeTextArea {});
+    vi.stubGlobal("Event", FakeEvent);
+
+    const origSetInterval = globalThis.setInterval;
+    vi.stubGlobal("setInterval", () => 0);
+    try {
+      await start();
+      await waitFor(() => !doc.getElementById("pin-screen")!.hidden);
+    } finally {
+      vi.stubGlobal("setInterval", origSetInterval);
+    }
+
+    const screen = doc.getElementById("pin-screen")!;
+    expect(doc.getElementById("app")!.hidden).toBe(true);
+    expect(screen.querySelectorAll("select")).toHaveLength(0);
+    expect(screen.querySelectorAll("input")).toHaveLength(0);
+    expect(doc.activeElement?.id).toBe("pin-heading");
+    expect(screen.querySelector('button[aria-label="Backspace"]')).not.toBeNull();
+    expect(screen.querySelectorAll("button").some((b) => /enter/i.test(b.textContent))).toBe(false);
+
+    // Wrong PIN shows server message and stays on the pad with dots cleared.
+    const tap = (label: string) => screen.querySelectorAll("button").find((b) => b.textContent === label)!.click();
+    tap("9");
+    tap("9");
+    tap("9");
+    tap("9");
+    await waitFor(() => screen.querySelector("#pin-error")?.textContent === "That PIN is not right.");
+    expect(screen.querySelector("#pin-dot-count")?.textContent).toBe("Enter 4 digits");
+
+    // Right PIN unlocks and shows who is signed in with a Lock button.
+    tap("1");
+    tap("2");
+    tap("3");
+    tap("4");
+    await waitFor(() => screen.hidden);
+    expect(unlockCalls).toBe(2);
+    expect(doc.getElementById("app")!.hidden).toBe(false);
+    expect(doc.getElementById("staff-name")?.textContent).toBe("Casey");
+    expect(doc.getElementById("lock-button")?.hidden).toBe(false);
+    expect(doc.getElementById("announce")?.textContent).toBe("Signed in as Casey.");
+
+    // Open a sale, lock, and confirm the pad says the next PIN carries it on.
+    const scan = doc.getElementById("scan")!;
+    scan.value = "NL-1001";
+    doc.getElementById("scan-form")!.submit();
+    await waitFor(() => !doc.getElementById("pay")!.disabled);
+    doc.getElementById("lock-button")!.click();
+    await waitFor(() => !screen.hidden);
+    expect(screen.querySelector("#pin-note")?.textContent).toContain("A sale is open. The next PIN carries it on.");
+
+    // Unlocking again keeps the open sale line intact.
+    tap("1");
+    tap("2");
+    tap("3");
+    tap("4");
+    await waitFor(() => screen.hidden);
+    expect(doc.getElementById("lines")!.querySelector('[data-key="L1-edit"]')).not.toBeNull();
+  });
+
+  it("handles pin_wait countdown, change PIN, barcode scans at the pad, pins:false, and auto-lock on reload", async () => {
+    // 1. pins: false shows no pad and no Lock button.
+    {
+      const doc = new FakeDocument();
+      const catalogue = { ...syntheticCatalogue(), generated_at: new Date().toISOString() };
+      const idb = new IDBFactory();
+      const fetchMock = vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        const reply = (status: number, body: unknown) =>
+          new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+        if (url === "/api/till/state") {
+          return reply(200, {
+            till: "Front counter",
+            pins: false,
+            pin_length: 4,
+            lock_minutes: 15,
+            signed_in: null,
+            offline: [],
+            iterations: 1000,
+          });
+        }
+        if (url.startsWith("/api/pos/catalogue")) return reply(200, catalogue);
+        return reply(404, { error: "not_found" });
+      });
+      vi.stubGlobal("BroadcastChannel", undefined);
+      vi.stubGlobal("document", doc);
+      vi.stubGlobal("window", { addEventListener: () => {}, scrollTo: () => {}, print: () => {} });
+      vi.stubGlobal("navigator", { onLine: true, storage: undefined });
+      vi.stubGlobal("indexedDB", idb);
+      vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+      vi.stubGlobal("fetch", fetchMock);
+      vi.stubGlobal("confirm", () => true);
+      vi.stubGlobal("HTMLInputElement", FakeElement);
+      vi.stubGlobal("HTMLTextAreaElement", class FakeTextArea {});
+      vi.stubGlobal("Event", FakeEvent);
+      const origSetInterval = globalThis.setInterval;
+      vi.stubGlobal("setInterval", () => 0);
+      try {
+        await start();
+        await flush();
+      } finally {
+        vi.stubGlobal("setInterval", origSetInterval);
+      }
+      expect(doc.getElementById("pin-screen")!.hidden).toBe(true);
+      expect(doc.getElementById("lock-button")!.hidden).toBe(true);
+      expect(doc.getElementById("staff-info")!.hidden).toBe(true);
+      expect(doc.getElementById("app")!.hidden).toBe(false);
+    }
+
+    // 2. Reloading a timed-out session locks immediately even if the server still reports signed_in.
+    {
+      const doc = new FakeDocument();
+      const catalogue = { ...syntheticCatalogue(), generated_at: new Date().toISOString() };
+      const idb = new IDBFactory();
+      const seed = await openStore({ factory: idb });
+      await seed.saveLastActivity(Date.now() - 20 * 60_000);
+      seed.close();
+
+      let lockPosted = 0;
+      const fetchMock = vi.fn(async (input: string | URL) => {
+        const url = String(input);
+        const reply = (status: number, body: unknown) =>
+          new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+        if (url === "/api/till/state") {
+          return reply(200, {
+            till: "Front counter",
+            pins: true,
+            pin_length: 4,
+            lock_minutes: 15,
+            signed_in: { id: "s_1", name: "Casey", may_approve: false },
+            offline: [],
+            iterations: 1000,
+          });
+        }
+        if (url === "/api/till/lock") {
+          lockPosted += 1;
+          return reply(200, {
+            till: "Front counter",
+            pins: true,
+            pin_length: 4,
+            lock_minutes: 15,
+            signed_in: null,
+            offline: [],
+            iterations: 1000,
+          });
+        }
+        if (url.startsWith("/api/pos/catalogue")) return reply(200, catalogue);
+        return reply(404, { error: "not_found" });
+      });
+
+      vi.stubGlobal("BroadcastChannel", undefined);
+      vi.stubGlobal("document", doc);
+      vi.stubGlobal("window", { addEventListener: () => {}, scrollTo: () => {}, print: () => {} });
+      vi.stubGlobal("navigator", { onLine: true, storage: undefined });
+      vi.stubGlobal("indexedDB", idb);
+      vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+      vi.stubGlobal("fetch", fetchMock);
+      vi.stubGlobal("confirm", () => true);
+      vi.stubGlobal("HTMLInputElement", FakeElement);
+      vi.stubGlobal("HTMLTextAreaElement", class FakeTextArea {});
+      vi.stubGlobal("Event", FakeEvent);
+      const origSetInterval = globalThis.setInterval;
+      vi.stubGlobal("setInterval", () => 0);
+      try {
+        await start();
+        await waitFor(() => !doc.getElementById("pin-screen")!.hidden);
+      } finally {
+        vi.stubGlobal("setInterval", origSetInterval);
+      }
+      expect(lockPosted).toBe(1);
+    }
+
+    // 3. Barcode scanned at the pad is rejected and does not unlock or add to the sale; pin_wait disables keys; change PIN posts old_pin + pin.
+    {
+      const doc = new FakeDocument();
+      const catalogue = { ...syntheticCatalogue(), generated_at: new Date().toISOString() };
+      const idb = new IDBFactory();
+      let signedIn: { id: string; name: string; may_approve: boolean } | null = null;
+      let unlockCount = 0;
+      let pinChangePayload: { old_pin: string; pin: string } | null = null;
+      const tillReply = () => ({
+        till: "Front counter",
+        pins: true,
+        pin_length: 4 as const,
+        lock_minutes: 15,
+        signed_in: signedIn,
+        offline: [],
+        iterations: 1000,
+      });
+      const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        const reply = (status: number, body: unknown) =>
+          new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+        if (url === "/api/till/state") return reply(200, tillReply());
+        if (url === "/api/till/unlock") {
+          unlockCount += 1;
+          const { pin } = JSON.parse(String(init?.body ?? "{}")) as { pin: string };
+          if (pin === "0000") {
+            return reply(429, {
+              error: { code: "pin_wait", message: "Too many wrong PINs. Wait 1 second.", fields: { seconds: "1" } },
+            });
+          }
+          if (pin === "1234") {
+            signedIn = { id: "s_1", name: "Casey", may_approve: false };
+            return reply(200, tillReply());
+          }
+          return reply(409, { error: { code: "pin_wrong", message: "That PIN is not right.", fields: {} } });
+        }
+        if (url === "/api/till/pin") {
+          pinChangePayload = JSON.parse(String(init?.body ?? "{}")) as { old_pin: string; pin: string };
+          return reply(200, { ok: true });
+        }
+        if (url.startsWith("/api/pos/catalogue")) return reply(200, catalogue);
+        return reply(404, { error: "not_found" });
+      });
+
+      vi.stubGlobal("BroadcastChannel", undefined);
+      vi.stubGlobal("document", doc);
+      vi.stubGlobal("window", { addEventListener: () => {}, scrollTo: () => {}, print: () => {} });
+      vi.stubGlobal("navigator", { onLine: true, storage: undefined });
+      vi.stubGlobal("indexedDB", idb);
+      vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+      vi.stubGlobal("fetch", fetchMock);
+      vi.stubGlobal("confirm", () => true);
+      vi.stubGlobal("HTMLInputElement", FakeElement);
+      vi.stubGlobal("HTMLTextAreaElement", class FakeTextArea {});
+      vi.stubGlobal("Event", FakeEvent);
+      await start();
+      await waitFor(() => !doc.getElementById("pin-screen")!.hidden);
+
+      const screen = doc.getElementById("pin-screen")!;
+      // Fast barcode burst of digits + Enter must not unlock or add to the sale.
+      for (const ch of "9780000000019") {
+        doc.dispatchKey({ key: ch, target: screen });
+      }
+      doc.dispatchKey({ key: "Enter", target: screen });
+      await flush();
+      expect(unlockCount).toBe(0);
+      expect(doc.getElementById("lines")!.querySelector('[data-key="L1-edit"]')).toBeNull();
+
+      // pin_wait disables all pad buttons and re-enables after countdown.
+      const tap = (label: string) => screen.querySelectorAll("button").find((b) => b.textContent === label)!.click();
+      tap("0"); tap("0"); tap("0"); tap("0");
+      await waitFor(() => screen.querySelector("#pin-wait")?.textContent === "Too many wrong PINs. Wait 1 second.");
+      expect(screen.querySelectorAll(".pin-key").every((b) => b.disabled)).toBe(true);
+      await waitFor(() => screen.querySelectorAll(".pin-key").every((b) => !b.disabled), 2500);
+
+      // Unlock and change PIN: old PIN then new PIN.
+      tap("1"); tap("2"); tap("3"); tap("4");
+      await waitFor(() => screen.hidden);
+      doc.getElementById("change-pin-button")!.click();
+      await waitFor(() => !screen.hidden);
+      expect(screen.querySelector("#pin-heading")?.textContent).toBe("Change PIN");
+      tap("1"); tap("2"); tap("3"); tap("4");
+      await waitFor(() => screen.querySelector("#pin-note")?.textContent === "Enter your new PIN.");
+      tap("5"); tap("6"); tap("7"); tap("8");
+      await waitFor(() => screen.hidden);
+      expect(pinChangePayload).toEqual({ old_pin: "1234", pin: "5678" });
+      expect(doc.getElementById("announce")?.textContent).toBe("Your PIN is changed.");
+    }
   });
 });
