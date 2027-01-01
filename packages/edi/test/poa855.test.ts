@@ -268,9 +268,20 @@ describe("855 holds", () => {
     const overSummary = summarize855(overPoa);
     expect(overSummary.held).toBe(true);
     expect(overSummary.hold_codes).toEqual(["TOO_MANY_LINES"]);
+    expect(overSummary.issues[0]!.message).toContain("lines after 2000 were not read");
     expect(overSummary.lines).toHaveLength(2000);
     expect(overSummary.declared_lines).toBeNull();
     expect(overSummary.declared_units).toBeNull();
+
+    const badLines = Array.from({ length: 2000 }, (_, i) => [
+      ["PO1", String(i + 1), "1", "BX", "10.00", "NT", "EN", isbn(i + 1)],
+      ack("AC"),
+    ]).flat();
+    const floodedSummary = summarize855(parse([...HEADER, ...badLines, extraLine, ack("AC"), ["CTT", "2001", "2001"]]));
+    expect(floodedSummary.held).toBe(true);
+    expect(floodedSummary.issues).toHaveLength(200);
+    expect(floodedSummary.issues.at(-1)).toMatchObject({ severity: "error", code: "TOO_MANY_ISSUES" });
+    expect(floodedSummary.hold_codes).toContain("TOO_MANY_LINES");
   });
 });
 

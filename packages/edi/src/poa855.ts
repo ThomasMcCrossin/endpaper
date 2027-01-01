@@ -145,7 +145,7 @@ export function parse855(tx: X12Transaction, element = "*"): Edi855 {
       case "PO1": {
         if (out.lines.length === MAX_LINES) {
           if (badText) warn("TEXT_ENCODING", "Some text is not UTF-8; it is shown as Latin-1. The original bytes are kept.", null);
-          err("TOO_MANY_LINES", `The acknowledgement has more than ${MAX_LINES} lines; the limit is ${MAX_LINES}, so it is held.`, seg);
+          err("TOO_MANY_LINES", `The acknowledgement has more than ${MAX_LINES} lines; the limit is ${MAX_LINES}, so lines after ${MAX_LINES} were not read and it is held.`, seg);
           return out;
         }
         const ids: { qualifier: string; id: string }[] = [];
@@ -560,10 +560,14 @@ export function summarize855(poa: Edi855, transactionFindings: X12Finding[] = []
   const bounded = issues.map((i) => i.message.length <= 1000 ? i
     : { severity: "error" as const, code: i.code, line: i.line, message: `${cut(i.message, 940)}... (cut: too long for one issue; the acknowledgement is held)` });
   const ordered = [...bounded.filter((i) => i.severity === "error"), ...bounded.filter((i) => i.severity !== "error")];
-  const kept = ordered.length <= 200 ? ordered : [...ordered.slice(0, 199), {
+  let kept = ordered.length <= 200 ? ordered : [...ordered.slice(0, 199), {
     severity: "error" as const, code: "TOO_MANY_ISSUES", line: null,
     message: `${ordered.length - 199} more issues are not shown. The acknowledgement is held; read the source file.`,
   }];
+  if (ordered.length > 200 && !kept.some((i) => i.code === "TOO_MANY_LINES")) {
+    const tooMany = ordered.find((i) => i.code === "TOO_MANY_LINES");
+    if (tooMany) kept = [...kept.slice(0, 198), tooMany, kept[199]!];
+  }
 
   const holdCodes = [...new Set(kept.filter((i) => i.severity === "error" || HOLD_CODES.has(i.code)).map((i) => i.code))];
   return {
