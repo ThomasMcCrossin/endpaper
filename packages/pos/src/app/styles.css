@@ -51,6 +51,10 @@ input, select {
   border-radius: 0.375rem;
 }
 
+input[aria-invalid="true"], select[aria-invalid="true"] {
+  border: 2px solid var(--danger);
+}
+
 button {
   flex: none;
   min-block-size: var(--tap);
@@ -105,7 +109,7 @@ button:active:not(:disabled) { transform: scale(0.97); }
 }
 
 #status { flex: 1 1 14rem; font-weight: 600; }
-.bar-actions { display: flex; gap: 0.5rem; margin-inline-start: auto; }
+.bar-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-inline-start: auto; }
 .bar-actions > a {
   display: flex;
   align-items: center;
@@ -123,6 +127,9 @@ button:active:not(:disabled) { transform: scale(0.97); }
   color: var(--danger);
   font-weight: 650;
 }
+
+/* Kept in the accessibility tree while empty so screen readers announce new alerts. */
+#alert:empty, #clock:empty { padding: 0; border: 0; }
 
 main {
   display: grid;
@@ -142,7 +149,8 @@ main {
   .sale { grid-area: 1 / 1; min-block-size: 0; }
   .side { grid-area: 1 / 2; border-block-end: 0; border-inline-start: 1px solid var(--line); }
   .scroll { overflow-y: auto; overscroll-behavior: contain; }
-  .sale .scroll { flex: 1; min-block-size: 4rem; }
+  /* Room for the focus outline inside the scrolling line list. */
+  .sale .scroll { flex: 1; min-block-size: 4rem; padding: 0.375rem; margin-inline: -0.375rem; }
 }
 
 #lines > li, .refund-lines > li {
@@ -203,8 +211,9 @@ main {
 
 /* Stacked on narrow phones: keep the sticky total bar compact and un-stick it while a panel is open. */
 @media (width < 48rem) {
+  html:not(:has(#panel:not([hidden]))) { scroll-padding-block-end: 16rem; }
   .sale { padding-block-end: 0; }
-  #lines { padding-block-end: 1rem; }
+  #lines { padding-block-end: 1.5rem; }
   .sum {
     position: sticky;
     inset-block-end: 0;
@@ -225,7 +234,15 @@ main {
 #announce { font-weight: 600; }
 /* Still rendered when empty or off the finder, so screen readers do not miss what is put in it. */
 #announce:empty { margin-block-start: -0.75rem; }
-#find[hidden] ~ #announce { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
+.sr-only,
+#find[hidden] ~ #announce {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
 
 .rows > li, #results > li, .picks > li {
   display: flex;
@@ -235,7 +252,9 @@ main {
   padding-block: 0.5rem;
 }
 
-.rows .grow, #results .grow, .picks .grow { flex: 1; }
+.rows > li { flex-wrap: wrap; }
+.rows .grow { flex: 1 1 12rem; }
+#results .grow, .picks .grow { flex: 1; }
 #results button, .picks button { flex: 1; display: flex; justify-content: space-between; gap: 0.75rem; text-align: start; }
 
 .due { font-size: 1.75rem; font-weight: 700; font-variant-numeric: tabular-nums; }

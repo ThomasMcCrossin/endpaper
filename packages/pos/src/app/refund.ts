@@ -79,7 +79,9 @@ export function createRefundScreen(options: RefundScreenOptions) {
   const sums = (rows: [string, number][], total: number) =>
     h("div", { className: "refund-sum" },
       h("dl", { className: "sums" }, ...rows.flatMap(([label, cents]) => [h("dt", {}, label), h("dd", {}, money(cents))])),
-      h("p", { className: "due refund-total" }, h("span", {}, "Refund"), h("output", {}, money(total))));
+      h("p", { className: "due refund-total" },
+        h("span", { id: "refund-total-label" }, "Refund"),
+        h("output", { aria: { labelledby: "refund-total-label", live: "polite", atomic: "true" } }, money(total))));
 
   /** Why this person may not refund, and what that means for money already given back. */
   const refused = () =>
@@ -191,12 +193,12 @@ export function createRefundScreen(options: RefundScreenOptions) {
         h("div", { className: "amount" }, amount ? money(amount.net_cents) : ""),
         line.remaining_quantity > 0 && h("div", { className: "line-controls" },
           stepper("less", `One fewer ${line.title} coming back`, "−", [quantity - 1, damaged], quantity === 0),
-          h("span", { className: "qty", aria: { label: "Coming back" } }, String(quantity)),
+          h("span", { className: "qty" }, String(quantity)),
           stepper("more", `One more ${line.title} coming back`, "+", [quantity + 1, damaged], quantity >= line.remaining_quantity),
           h("span", { className: "line-meta" }, `of ${line.remaining_quantity} coming back`)),
         quantity > 0 && !giftCards.has(line.line_id) && h("div", { className: "line-controls" },
           stepper("sound", `One fewer damaged ${line.title}`, "−", [quantity, damaged - 1], damaged === 0),
-          h("span", { className: "qty", aria: { label: "Damaged" } }, String(damaged)),
+          h("span", { className: "qty" }, String(damaged)),
           stepper("damaged", `One more damaged ${line.title}`, "+", [quantity, damaged + 1], damaged >= quantity),
           h("span", { className: "line-meta" }, "damaged")));
     });
@@ -213,6 +215,7 @@ export function createRefundScreen(options: RefundScreenOptions) {
         button(text, () => {
           reason.value = text;
           keep();
+          announce(`Reason set to ${text}.`);
         }))),
     );
     if (now) nodes.push(sums([["Subtotal", now.subtotal_cents], ...now.tax_components.map((c): [string, number] => [c.kind, c.collected_cents])], now.total_cents));
@@ -243,7 +246,11 @@ export function createRefundScreen(options: RefundScreenOptions) {
           button("Remove", () => {
             if (t.kind === "card" && !confirm("This card was refunded on the terminal. Reverse it there before removing it. Remove?")) return;
             void run(desk.removeTender(i));
-          })))));
+          }, "", t.kind === "card"
+            ? `Remove card refund, approval ${t.approval_ref}, ${money(t.amount_cents)}`
+            : t.kind === "stored_value"
+              ? `Remove ${storedName(t)} refund, ${money(t.amount_cents)}`
+              : `Remove cash refund, ${money(t.amount_cents)}`)))));
     }
     if (plan.over_cents > 0) {
       nodes.push(
@@ -354,11 +361,37 @@ export function createRefundScreen(options: RefundScreenOptions) {
       const step = desk.step;
       const nodes = await steps[step]();
       if (!current()) return;
-      const key = (document.activeElement as HTMLElement | null)?.dataset.key;
+      const active = document.activeElement as HTMLElement | null;
+      const hadFocus = active !== null && box.contains(active);
+      const key = active?.dataset.key;
       box.replaceChildren(...nodes);
       const view = `${step}/${desk.candidates.length}`;
-      if (view === shown) return void (key && box.querySelector<HTMLElement>(`[data-key="${key}"]`)?.focus());
+      if (view === shown) {
+        const restore = key ? box.querySelector<HTMLButtonElement>(`[data-key="${key}"]`) : null;
+        if (restore && !restore.disabled) restore.focus();
+        else if (key) {
+          const fallback = key.endsWith("-less")
+            ? `${key.slice(0, -5)}-more`
+            : key.endsWith("-more")
+              ? `${key.slice(0, -5)}-less`
+              : key.endsWith("-sound")
+                ? `${key.slice(0, -6)}-damaged`
+                : key.endsWith("-damaged")
+                  ? `${key.slice(0, -8)}-sound`
+                  : null;
+          const sibling = fallback ? box.querySelector<HTMLButtonElement>(`[data-key="${fallback}"]`) : null;
+          if (sibling && !sibling.disabled) sibling.focus();
+          else if (hadFocus) box.querySelector<HTMLElement>("h2")?.focus();
+        } else if (hadFocus) {
+          box.querySelector<HTMLElement>("h2")?.focus();
+        }
+        return;
+      }
       shown = view;
+      if (step === "done" && desk.recorded) {
+        const cash = cashToGive(desk.recorded);
+        announce(cash > 0 ? `Refund recorded. Give ${money(cash)} cash.` : "Refund recorded. No cash to give.");
+      }
       box.closest(".side")?.scrollTo(0, 0);
       window.scrollTo(0, 0);
       box.querySelector<HTMLElement>("h2")?.focus();
