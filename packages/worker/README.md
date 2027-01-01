@@ -20,7 +20,7 @@ npm run dev
 `npm run dev` stays running on `http://localhost:8787`. In a second terminal in `packages/worker`, load the token from `.env` and create a store with `localhost` as its hostname:
 
 ```bash
-set -a; source .env; set +a
+source .env
 curl http://localhost:8787/platform/tenants \
   -H "authorization: Bearer $PLATFORM_ADMIN_TOKEN" -H "content-type: application/json" \
   -d '{"name": "Northern Leaf Books", "hostname": "localhost"}'

@@ -23,7 +23,7 @@ The build is not locked to the runtime: every domain package is plain TypeScript
 - `apps/admin` (`@endpaper/admin`) — the admin screens as pure functions from data to HTML, and the types they share with the worker's JSON API.
 - `apps/playground` (`@endpaper/playground`) — a single offline HTML page that explains and validates an EDI file in the browser. Depends on `edi`.
 - `packages/storefront` (`@endpaper/storefront`) — a `fetch(request)` handler that renders the public shop. Store data and order submission come through the `StorefrontSource` and `OrderPort` interfaces. Depends on `domain`.
-- `packages/pos` (`@endpaper/pos`) — the browser till: IndexedDB sale queue, service worker and sync. Its README defines the two server endpoints and the idempotency rules they must follow. Depends on `domain` and the ISBN helpers in `edi`.
+- `packages/pos` (`@endpaper/pos`) — the browser till: IndexedDB sale queue, service worker and sync. Its README defines the four server endpoints and the idempotency rules they must follow. Depends on `domain` and the ISBN helpers in `edi`.
 - `packages/migration` (`@endpaper/migration`) — CSV parsing, validation and import planning. Writing goes through an `ImportSink` that the runtime supplies. Depends on `domain` and the ISBN helpers in `edi`.
 - Future: `packages/onix` (ONIX 3.x metadata ingestion).
 
