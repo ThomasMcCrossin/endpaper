@@ -50,18 +50,18 @@ export function inspector(view: InspectorView | null, basePath: string): SafeHtm
   const separators = [...new Map(view.envelopes.map((e) => [JSON.stringify(e.delimiters), e.delimiters])).values()];
   const rawText = rawSegments(view);
 
-  const paging = view.offset > 0 || view.next_offset !== null
-    ? html`<nav class="pager" aria-label="Segment pages">${previous === null ? "" : html`<a href="${basePath}?offset=0#wire">First</a><a href="${basePath}?offset=${previous}#wire">Previous</a>`}
+  const paging = (label: string) => (view.offset > 0 || view.next_offset !== null
+    ? html`<nav class="pager" aria-label="${label}">${previous === null ? "" : html`<a href="${basePath}?offset=0#wire">First</a><a href="${basePath}?offset=${previous}#wire">Previous</a>`}
 <span>Segments ${view.segments[0]?.index ?? 0} to ${view.segments.at(-1)?.index ?? 0} of ${view.segment_total}</span>
 ${view.next_offset === null ? "" : html`<a href="${basePath}?offset=${view.next_offset}#wire">Next</a>`}</nav>`
-    : "";
+    : "");
 
   return html`<div class="inspector">
 <p class="muted">${view.ok ? mark("ok", "Readable X12") : mark("bad", "Framing error")} ${byteSize(view.byte_length)}, ${view.segment_total} segments${separators.map(
     (d, i) => html`${i ? "; also" : ". Separators:"} element <code>${d.element}</code> component <code>${d.component}</code> segment <code>${JSON.stringify(d.segment).slice(1, -1)}</code>`,
   )}</p>
 ${findingList(view.file_findings)}
-${view.raw_preview === null ? "" : html`<h3>Start of the file, as text</h3><pre class="raw">${view.raw_preview}</pre>`}
+${view.raw_preview === null ? "" : html`<h3>Start of the file, as text</h3><pre class="raw" tabindex="0">${view.raw_preview}</pre>`}
 ${view.envelopes.length ? html`<ul class="tree" aria-label="Envelopes">${view.envelopes.map(
     (env) => html`<li><p><code>ISA ${env.isa13}</code> ${env.sender.trim()} to ${env.receiver.trim()} <span class="muted">${env.created}, ${env.usage === "P" ? "live" : env.usage === "T" ? "test" : env.usage}</span></p>
 <ul>${env.groups.map(
@@ -71,7 +71,7 @@ ${view.envelopes.length ? html`<ul class="tree" aria-label="Envelopes">${view.en
       )}</ul></li>`,
     )}</ul></li>`,
   )}</ul>` : ""}
-${view.segments.length ? html`${paging}<ol class="segments">${view.segments.map(segmentRow)}</ol>${paging}` : ""}
+${view.segments.length ? html`${paging("Segment pages (top)")}<ol class="segments">${view.segments.map(segmentRow)}</ol>${paging("Segment pages (bottom)")}` : ""}
 ${rawText ? html`<details class="rawbox"><summary>These segments as raw text</summary><pre class="raw" id="raw-text" tabindex="0">${rawText}</pre><p><button type="button" data-copy="raw-text" hidden>Copy text</button></p></details>` : ""}
 </div>`;
 }

@@ -53,9 +53,9 @@ function currentNav(path: string): string {
   return NAV.slice(1).find(([href]) => clean === href || clean.startsWith(`${href}/`))?.[0] ?? "/admin/edi";
 }
 
-export function documentFrame(title: string, body: SafeHtml, bodyClass = ""): string {
+export function documentFrame(title: string, body: SafeHtml, bodyClass = "", lang = "en-CA"): string {
   return String(html`<!doctype html>
-<html lang="en-CA">
+<html lang="${lang}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">

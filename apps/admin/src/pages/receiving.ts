@@ -283,10 +283,13 @@ export function invoicesPage(shell: Shell, page: Page<Invoice>): string {
               i.file_id ? html`<a href="${url`/admin/edi/files/${i.file_id}`}">${i.invoice_number}</a>` : i.invoice_number,
               html`${i.partner_name} ${environmentMark(i.environment)}`,
               formatDate(i.invoice_date),
-              i.po_numbers.map((po, idx) => {
-                const ord = i.orders?.find((x) => x.po_number === po);
-                return html`${idx ? ", " : ""}${ord ? orderLink(ord.id, ord.po_number) : po}`;
-              }),
+              (() => {
+                const pos = i.po_numbers.map((po, idx) => {
+                  const ord = i.orders?.find((x) => x.po_number === po);
+                  return html`${idx ? ", " : ""}${ord ? orderLink(ord.id, ord.po_number) : po}`;
+                });
+                return i.po_numbers.length > 1 ? html`<span>${pos}</span>` : pos;
+              })(),
               money(i.total_cents, i.currency),
               i.residual_cents === null ? "Cannot check" : money(i.residual_cents),
               matchStatusMark(i.match),
