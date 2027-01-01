@@ -23,11 +23,12 @@
           <button type="button" id="sales-button">Sales</button>
         </div>
       </header>
-      <p id="alert" role="alert" hidden></p>
-      <p id="clock" role="alert" hidden></p>
+      <p id="alert" role="alert"></p>
+      <p id="clock" role="alert"></p>
       <main>
-        <section class="side scroll" aria-label="Find items or take payment">
+        <section id="side" class="side scroll" aria-label="Find items">
           <div id="find">
+            <h2 class="sr-only">Find items</h2>
             <form id="scan-form" autocomplete="off">
               <label for="scan">Scan or search</label>
               <div class="field-row">
@@ -54,7 +55,7 @@
           <ol id="lines" class="scroll"></ol>
           <div class="sum">
             <dl id="sums"></dl>
-            <p class="total"><span>Total</span> <output id="total">$0.00</output></p>
+            <p class="total"><span id="total-label">Total</span> <output id="total" aria-labelledby="total-label" aria-live="polite" aria-atomic="true">$0.00</output></p>
             <div class="sum-actions">
               <button type="button" id="clear">Clear sale</button>
               <button type="button" id="pay" class="primary">Pay</button>

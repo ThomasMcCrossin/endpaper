@@ -19,6 +19,14 @@ export interface AppOptions {
 
 type Panel = { kind: "find" } | { kind: "pay" } | { kind: "done"; sale_id: string } | { kind: "sales" } | { kind: "refund" };
 
+const PANEL_LABEL: Record<Panel["kind"], string> = {
+  find: "Find items",
+  pay: "Payment",
+  done: "Sale saved",
+  sales: "Sales on this till",
+  refund: "Refund",
+};
+
 const UNREADABLE: Record<UnreadableReason, string> = {
   empty: "Nothing was read.",
   bad_check_digit: "Misread barcode: the check digit is wrong. Scan it again.",
@@ -47,6 +55,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   let editing: string | null = null;
   // Kept across re-renders so a scan does not wipe what the cashier is typing.
   let editor: { id: string; form: HTMLElement } | null = null;
+  let pendingSaleFocus: string | null = null;
   let lineCount = 0;
   let pickedLocale: MoneyLocale | null = null;
   let saving = false;
@@ -63,12 +72,20 @@ export async function start(options: AppOptions = {}): Promise<void> {
   const totals = () => till.tillTotals(open.cart, profile, catalogueAt, new Date());
 
   const scanInput = byId<HTMLInputElement>("scan");
-  const announce = (message: string) => (byId("announce").textContent = message);
-
-  function alertUser(message: string): void {
-    const box = byId("alert");
+  function setLive(id: string, message: string): void {
+    const box = byId(id);
+    if (message !== "" && box.textContent === message) {
+      box.textContent = "";
+      void box.offsetHeight;
+    }
     box.textContent = message;
-    box.hidden = message === "";
+  }
+  const announce = (message: string) => setLive("announce", message);
+  const alertUser = (message: string) => setLive("alert", message);
+
+  function markInvalid(field: HTMLInputElement | HTMLSelectElement): void {
+    field.setAttribute("aria-invalid", "true");
+    field.addEventListener("input", () => field.removeAttribute("aria-invalid"), { once: true });
   }
 
   function showClock(): void {
@@ -78,7 +95,6 @@ export async function start(options: AppOptions = {}): Promise<void> {
     const box = byId("clock");
     // Rewriting an alert announces it again.
     if (box.textContent !== message) box.textContent = message;
-    box.hidden = message === "";
     if (behind && panel.kind === "pay") panel = { kind: "find" };
   }
 
@@ -188,7 +204,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
     const form = h(
       "form",
       { className: "form", noValidate: true },
-      h("h2", { className: "wide" }, code ? `Manual entry for ${code}` : "Manual entry"),
+      h("h2", { className: "wide", tabIndex: -1 }, code ? `Manual entry for ${code}` : "Manual entry"),
       h("label", { className: "wide" }, "Description", title),
       h("label", {}, "Price", price),
       h("label", {}, "Tax class", tax),
@@ -201,8 +217,12 @@ export async function start(options: AppOptions = {}): Promise<void> {
     );
     form.onsubmit = (event) => {
       event.preventDefault();
+      const titleBlank = title.value.trim() === "";
       const cents = sale.parseCents(price.value);
-      if (title.value.trim() === "" || cents === null) {
+      if (titleBlank || cents === null) {
+        if (titleBlank) markInvalid(title);
+        if (cents === null) markInvalid(price);
+        (titleBlank ? title : price).focus();
         alertUser("Enter a description and a price such as 12.99.");
         return;
       }
@@ -251,6 +271,8 @@ export async function start(options: AppOptions = {}): Promise<void> {
         isbn: scan.kind === "isbn" ? scan.isbn : null,
         barcode: scan.kind === "ean" ? scan.ean : null,
       });
+      // The heading, not a field: a field would open a touch till's keyboard and take the next scan as text.
+      byId("manual").querySelector<HTMLElement>("h2")?.focus();
       return;
     }
     const matches = await store.search(raw);
@@ -282,7 +304,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
     const note = h("input", { value: line.note, maxLength: 200 });
     const form = h(
       "form",
-      { className: "form line-edit", noValidate: true },
+      { id: `line-edit-${line.id}`, className: "form line-edit", noValidate: true },
       h("label", {}, "Discount type", kind),
       h("label", {}, "Discount", value),
       h("label", { className: "wide" }, "Note", note),
@@ -295,13 +317,17 @@ export async function start(options: AppOptions = {}): Promise<void> {
       if (text !== "") {
         const amount = kind.value === "percent" ? (/^\d{1,3}$/.test(text) ? Number(text) : null) : sale.parseCents(text);
         if (amount === null || (kind.value === "percent" && amount > 100)) {
+          markInvalid(value);
+          value.focus();
           return alertUser("Enter a whole percent up to 100, or dollars such as 2.50.");
         }
         discount = kind.value === "percent" ? { kind: "percent", percent: amount } : { kind: "cents", cents: amount };
       }
       editing = null;
       editor = null;
-      act((cart) => sale.setLineNote(sale.setDiscount(cart, line.id, discount), line.id, note.value.trim()));
+      pendingSaleFocus = `${line.id}-edit`;
+      void change((cart) => sale.setLineNote(sale.setDiscount(cart, line.id, discount), line.id, note.value.trim()))
+        .then(() => announce(`Updated ${line.title}.`), () => {});
     };
     return form;
   }
@@ -311,14 +337,25 @@ export async function start(options: AppOptions = {}): Promise<void> {
     const sums = byId("sums");
     const t = totals();
     const active = document.activeElement as HTMLElement | null;
-    const focused = active?.dataset.key;
+    const focused = pendingSaleFocus ?? active?.dataset.key;
+    pendingSaleFocus = null;
     const typing = active && editor?.form.contains(active) ? active : null;
-    const qtyButton = (line: sale.CartLine, key: string, label: string, text: string, quantity: number) => {
+    const focusAfterRemoval = (index: number, suffix: string) => {
+      const next = open.cart.lines[index + 1] ?? open.cart.lines[index - 1];
+      pendingSaleFocus = next ? `${next.id}-${suffix}` : "";
+    };
+    const qtyButton = (line: sale.CartLine, index: number, key: string, label: string, text: string, quantity: number) => {
       const button = h("button", {
         type: "button",
         disabled: quantity > sale.MAX_QUANTITY,
         aria: { label },
-        onclick: () => act((cart) => sale.setQuantity(cart, line.id, quantity)),
+        onclick: () => {
+          if (quantity === 0) focusAfterRemoval(index, "less");
+          void change((cart) => sale.setQuantity(cart, line.id, quantity))
+            .then(() => {
+              if (quantity === 0) announce(`Removed ${line.title}.`);
+            }, () => {});
+        },
       }, text);
       button.dataset.key = `${line.id}-${key}`;
       return button;
@@ -328,9 +365,14 @@ export async function start(options: AppOptions = {}): Promise<void> {
         ? [h("li", { className: "empty" }, profile ? "Scan an item to start a sale." : "Connect once to download the catalogue.")]
         : open.cart.lines.map((line, i) => {
             const amounts = t?.lines[i] ?? sale.lineAmounts(line);
+            const expanded = editing === line.id;
             const edit = h("button", {
               type: "button",
-              aria: { expanded: String(editing === line.id), label: `Edit discount or note for ${line.title}` },
+              aria: {
+                expanded: String(expanded),
+                ...(expanded ? { controls: `line-edit-${line.id}` } : {}),
+                label: `Edit discount or note for ${line.title}`,
+              },
               onclick: () => {
                 editing = editing === line.id ? null : line.id;
                 editor = null;
@@ -338,6 +380,16 @@ export async function start(options: AppOptions = {}): Promise<void> {
               },
             }, "Edit");
             edit.dataset.key = `${line.id}-edit`;
+            const remove = h("button", {
+              type: "button",
+              aria: { label: `Remove ${line.title}` },
+              onclick: () => {
+                focusAfterRemoval(i, "remove");
+                void change((c) => sale.removeLine(c, line.id))
+                  .then(() => announce(`Removed ${line.title}.`), () => {});
+              },
+            }, "Remove");
+            remove.dataset.key = `${line.id}-remove`;
             return h(
               "li",
               {},
@@ -350,17 +402,25 @@ export async function start(options: AppOptions = {}): Promise<void> {
               ),
               h("div", { className: "amount" }, money(amounts.net_cents)),
               h("div", { className: "line-controls" },
-                qtyButton(line, "less", `One fewer ${line.title}`, "−", line.quantity - 1),
-                h("span", { className: "qty", aria: { label: "Quantity" } }, String(line.quantity)),
-                qtyButton(line, "more", `One more ${line.title}`, "+", line.quantity + 1),
+                qtyButton(line, i, "less", `One fewer ${line.title}`, "−", line.quantity - 1),
+                h("span", { className: "qty" }, h("span", { className: "sr-only" }, "Quantity "), String(line.quantity)),
+                qtyButton(line, i, "more", `One more ${line.title}`, "+", line.quantity + 1),
                 edit,
-                h("button", { type: "button", aria: { label: `Remove ${line.title}` }, onclick: () => act((c) => sale.removeLine(c, line.id)) }, "Remove"),
+                remove,
               ),
-              editing === line.id && (editor?.id === line.id ? editor : (editor = { id: line.id, form: lineEditor(line) })).form,
+              expanded && (editor?.id === line.id ? editor : (editor = { id: line.id, form: lineEditor(line) })).form,
             );
           })),
     );
-    if (focused) list.querySelector<HTMLElement>(`[data-key="${focused}"]`)?.focus();
+    if (focused !== undefined) {
+      if (focused === "") {
+        if (panel.kind === "find") scanInput.focus({ preventScroll: true });
+      } else {
+        const target = list.querySelector<HTMLButtonElement>(`[data-key="${focused}"]`);
+        if (target && !target.disabled) target.focus();
+        else if (focused.endsWith("-more")) list.querySelector<HTMLElement>(`[data-key="${focused.slice(0, -5)}-less"]`)?.focus();
+      }
+    }
     typing?.focus();
     // New lines go at the bottom; keep the latest one in sight.
     if (open.cart.lines.length > lineCount) list.scrollTop = list.scrollHeight;
@@ -369,7 +429,9 @@ export async function start(options: AppOptions = {}): Promise<void> {
       ? [["Subtotal", t.subtotal_cents], ...t.tax.components.map((c): [string, number] => [c.kind, c.collected_cents])]
       : [];
     sums.replaceChildren(...rows.flatMap(([label, cents]) => [h("dt", {}, label), h("dd", {}, money(cents))]));
-    byId("total").textContent = behind ? "—" : money(t?.total_cents ?? 0);
+    const totalEl = byId("total");
+    const nextTotal = behind ? "—" : money(t?.total_cents ?? 0);
+    if (totalEl.textContent !== nextTotal) totalEl.textContent = nextTotal;
     byId<HTMLButtonElement>("pay").disabled = behind || panel.kind === "pay" || sale.isEmptyCart(open.cart);
     byId<HTMLButtonElement>("clear").disabled = sale.isEmptyCart(open.cart);
     offerUpdate();
@@ -407,8 +469,13 @@ export async function start(options: AppOptions = {}): Promise<void> {
     try {
       await change(fn);
       if (!clockOk()) return;
-      const paid = sale.settle(totals()!.total_cents, open.cart.tenders);
+      const total = totals()!.total_cents;
+      const paid = sale.settle(total, open.cart.tenders);
       if (paid.remaining_cents === 0 && open.cart.card === null) await complete();
+      else {
+        const nextCashDue = sale.settle(total, [...open.cart.tenders, { kind: "cash", tendered_cents: 0 }]).remaining_cents;
+        announce(`Payment added. Cash due ${money(nextCashDue)}.`);
+      }
     } catch {
       // `change` has already said why.
     } finally {
@@ -433,9 +500,14 @@ export async function start(options: AppOptions = {}): Promise<void> {
             h("span", { className: "amount" }, money(t.kind === "cash" ? t.tendered_cents : t.amount_cents)),
             h("button", {
               type: "button",
+              aria: {
+                label: t.kind === "cash"
+                  ? `Remove cash payment, ${money(t.tendered_cents)}`
+                  : `Remove card payment, approval ${t.approval_ref}, ${money(t.amount_cents)}`,
+              },
               onclick: () => {
                 if (t.kind === "card" && !confirm("This card was charged. Refund it on the terminal before removing it. Remove?")) return;
-                act((c) => sale.removeTender(c, i));
+                void change((c) => sale.removeTender(c, i)).then(() => announce("Payment removed."), () => {});
               },
             }, "Remove"),
           ))),
@@ -477,6 +549,8 @@ export async function start(options: AppOptions = {}): Promise<void> {
     const cardCents = () => {
       const cents = sale.parseCents(cardAmount.value);
       if (cents !== null && cents > 0 && cents <= owing) return cents;
+      markInvalid(cardAmount);
+      cardAmount.focus();
       alertUser(`Enter a card amount up to ${money(owing)}.`);
       return null;
     };
@@ -488,7 +562,11 @@ export async function start(options: AppOptions = {}): Promise<void> {
     cashForm.onsubmit = (event) => {
       event.preventDefault();
       const cents = sale.parseCents(cash.value);
-      if (cents === null) return alertUser("Enter the cash received, such as 20.00.");
+      if (cents === null) {
+        markInvalid(cash);
+        cash.focus();
+        return alertUser("Enter the cash received, such as 20.00.");
+      }
       void tender((c) => sale.addCashTender(c, cents));
     };
 
@@ -516,6 +594,8 @@ export async function start(options: AppOptions = {}): Promise<void> {
       try {
         sale.assertApprovalRef(approval.value);
       } catch (error) {
+        markInvalid(approval);
+        approval.focus();
         return alertUser((error as Error).message);
       }
       void tender((c) => sale.addStandaloneCardTender(c, cents, approval.value));
@@ -607,12 +687,12 @@ export async function start(options: AppOptions = {}): Promise<void> {
             h("strong", {}, entry.receipt_number), ` ${state[entry.state]}`,
             entry.problem ? h("div", { className: "line-meta" }, entry.problem) : null),
           entry.state === "parked"
-            ? h("button", { type: "button", onclick: () => void store.requeue(entry.sale_id).then(() => drain(true)).then(render) }, "Send again")
+            ? h("button", { type: "button", aria: { label: `Send again, receipt ${entry.receipt_number}` }, onclick: () => void store.requeue(entry.sale_id).then(() => drain(true)).then(render) }, "Send again")
             : null,
           entry.state === "parked"
-            ? h("button", { type: "button", onclick: () => void saveCopies([entry.sale_id], ([s]) => till.saleCopy(s!)) }, "Save a copy")
+            ? h("button", { type: "button", aria: { label: `Save a copy, receipt ${entry.receipt_number}` }, onclick: () => void saveCopies([entry.sale_id], ([s]) => till.saleCopy(s!)) }, "Save a copy")
             : null,
-          h("button", { type: "button", onclick: () => void printReceipt(entry.sale_id) }, "Print"),
+          h("button", { type: "button", aria: { label: `Print receipt ${entry.receipt_number}` }, onclick: () => void printReceipt(entry.sale_id) }, "Print"),
         ))),
       rows.length === 0 ? h("p", {}, "No sales yet.") : h("p", { className: "line-meta" }, "A sale that needs attention stays here. Save a copy to give a manager or bookkeeper the sale exactly as recorded; it also stays on the till. Ask a manager to check the server before sending it again."),
     ];
@@ -650,6 +730,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   let kept = "";
   function renderPanel(): void {
     const box = byId("panel");
+    byId("side").setAttribute("aria-label", PANEL_LABEL[panel.kind]);
     byId("find").hidden = byId("more").hidden = panel.kind !== "find";
     box.hidden = panel.kind === "find";
     box.dataset.kind = panel.kind;
@@ -661,7 +742,12 @@ export async function start(options: AppOptions = {}): Promise<void> {
     const turn = ++drawn;
     if (panel.kind === "find") return box.replaceChildren();
     if (panel.kind === "refund") return void refunds.render(box, () => turn === drawn);
-    if (panel.kind === "pay") return box.replaceChildren(...payPanel());
+    if (panel.kind === "pay") {
+      const hadFocus = document.activeElement !== null && box.contains(document.activeElement);
+      box.replaceChildren(...payPanel());
+      if (hadFocus) box.querySelector<HTMLElement>("h2")?.focus();
+      return;
+    }
     const work = panel.kind === "done" ? donePanel(panel.sale_id) : salesPanel();
     void work.then((nodes) => {
       if (turn !== drawn) return;
@@ -799,6 +885,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
     void change(() => sale.emptyCart()).then(() => {
       resetEditing("cleared");
       renderSale();
+      announce("Sale cleared.");
     }, () => {});
     show({ kind: "find" });
   };
