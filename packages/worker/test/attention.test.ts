@@ -87,6 +87,28 @@ describe("what needs a person", () => {
     expect(attention(ctx).items).toMatchObject([{ kind: "mailbox_failing", ref_id: partner, since: "2026-12-21T13:00:00.000Z" }]);
   });
 
+  it("lists files a mailbox skipped or keeps failing to collect", async () => {
+    const { ctx, partner, out } = await setup();
+    ctx.sql.run("UPDATE outbound SET status = 'cancelled' WHERE id = ?", out);
+    ctx.sql.run(`UPDATE partners SET transport = '{"kind":"virtual"}' WHERE id = ?`, partner);
+    writeSetting(ctx, `edi.poll_skipped:${partner}`, {
+      count: 2, shown: ["café.edi: bad name", "long.edi: bad name"], more: 0, since: "2026-12-21T13:00:00.000Z",
+    });
+    expect(attention(ctx).items).toContainEqual(expect.objectContaining({
+      kind: "mailbox_failing", ref_id: partner, partner_name: "Maple Book Distribution",
+      title: "2 files in the mailbox could not be collected", detail: expect.stringContaining("café.edi"),
+      since: "2026-12-21T13:00:00.000Z",
+    }));
+    writeSetting(ctx, `edi.poll_failed:${partner}`, [{
+      id: "in:far.edi", filename: "far.edi", byte_length: 10, received_at: "2026-12-21T14:00:00.000Z",
+      tries: 0, failures: 3, error: "Connection reset.", since: "2026-12-21T13:30:00.000Z",
+    }]);
+    expect(attention(ctx).items).toContainEqual(expect.objectContaining({
+      kind: "mailbox_failing", ref_id: partner, title: "far.edi could not be collected after 3 checks",
+      detail: expect.stringContaining("Connection reset."), since: "2026-12-21T13:30:00.000Z",
+    }));
+  });
+
   it("chases an order with no reply three days after it was sent", async () => {
     const { ctx, order, out } = await setup();
     ctx.sql.run("UPDATE outbound SET status = 'sent', sent_at = '2026-12-21T15:00:00.000Z', ack_status = 'accepted' WHERE id = ?", out);

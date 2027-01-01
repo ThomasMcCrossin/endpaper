@@ -157,9 +157,14 @@ const inCents = (cents: number | null) => (cents === null ? null : { numerator: 
 function facts855(poa: Edi855, orders: Map<string, Order>): FactRow[] {
   const summary = summarize855(poa);
   const out: FactRow[] = [];
+  const first = orders.values().next().value;
   for (const line of summary.lines) {
     const order = orders.get(poa.lines[line.line - 1]!.po_override ?? poa.po_number);
-    if (!order) continue;
+    if (!order) {
+      // Answered for a PO of no order here: a fact with no ISBN keeps the difference visible.
+      if (first) out.push({ order_id: first.id, isbn13: null, currency: summary.currency_raw });
+      continue;
+    }
     out.push({
       order_id: order.id,
       isbn13: line.isbn13,
@@ -179,9 +184,12 @@ function facts855(poa: Edi855, orders: Map<string, Order>): FactRow[] {
 
 function facts856(asn: Edi856, orders: Map<string, Order>): FactRow[] {
   const out: FactRow[] = [];
+  const first = orders.values().next().value;
   for (const item of asn.items) {
     const order = item.po_number ? orders.get(item.po_number) : undefined;
     if (order) out.push({ order_id: order.id, isbn13: item.isbn13, shipped: item.announced_qty ?? 0, currency: null });
+    // Shipped against no order here: a fact with no ISBN keeps the difference through every recompute.
+    else if (first) out.push({ order_id: first.id, isbn13: null, currency: null });
   }
   return out;
 }

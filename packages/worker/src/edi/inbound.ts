@@ -364,8 +364,24 @@ export function waiveObligation(ctx: TenantContext, obligation_id: string): void
 }
 
 /** A file that failed at an earlier check. `tries` counts the checks that found it unreadable. */
-interface Failed { id: string; byte_length: number; received_at: string; tries: number }
+export interface FailedFile {
+  id: string;
+  byte_length: number;
+  received_at: string;
+  tries: number;
+  /** Failed checks of any kind since the file was last read or changed. */
+  failures?: number;
+  filename?: string;
+  error?: string;
+  since?: string;
+}
 const failedKey = (partner_id: string): string => `edi.poll_failed:${partner_id}`;
+export const failedFiles = (ctx: TenantContext, partner_id: string): FailedFile[] => readSetting<FailedFile[]>(ctx.sql, failedKey(partner_id)) ?? [];
+
+/** The latest files a mailbox listed but could not collect, cleared once a check lists none. */
+export interface SkippedFiles { count: number; shown: string[]; more: number; since: string }
+const skippedKey = (partner_id: string): string => `edi.poll_skipped:${partner_id}`;
+export const skippedFiles = (ctx: TenantContext, partner_id: string): SkippedFiles | null => readSetting<SkippedFiles>(ctx.sql, skippedKey(partner_id));
 
 /** Consecutive checks of a mailbox that failed, and when the first did. */
 export interface MailboxDown { checks: number; since: string }
@@ -393,6 +409,7 @@ export async function pollPartner(ctx: TenantContext, partner_id: string): Promi
   if (partner.transport.kind === "manual") {
     ctx.sql.run("UPDATE partners SET next_poll_at = NULL WHERE id = ?", partner_id);
     deleteSetting(ctx.sql, key);
+    deleteSetting(ctx.sql, skippedKey(partner_id));
     deleteSetting(ctx.sql, downKey(partner_id));
     throw conflict("manual_partner", "This partner has no mailbox to check. Upload its files instead.");
   }
@@ -403,20 +420,30 @@ export async function pollPartner(ctx: TenantContext, partner_id: string): Promi
   const out = { fetched: 0, duplicates: 0, held: 0, errors: [] as string[] };
   const ends = Date.now() + POLL_MS;
   let unreached = false, tried = 0, taken = 0;
+  let listedOk = false;
+  let skippedSummary: SkippedFiles | null = null;
   const call = <T>(run: () => Promise<T>) => within(Math.min(CALL_MS, ends - Date.now()), run, LATE);
   // Oldest attempt first, so that failed files take turns.
-  let failed = readSetting<Failed[]>(ctx.sql, key) ?? [];
+  let failed = readSetting<FailedFile[]>(ctx.sql, key) ?? [];
   const save = () => (failed.length ? writeSetting(ctx, key, failed.slice(-MAX_FAILED)) : deleteSetting(ctx.sql, key));
   try {
     const transport = await call(() => openTransport(ctx, partner));
     const skipped: string[] = [];
     let unshown = 0;
-    const listed = (await call(() => transport.list((filename, reason) => {
+    const objects = await call(() => transport.list((filename, reason) => {
       if (skipped.length < MAX_SKIPPED_SHOWN) skipped.push(`${filename.slice(0, 100)}: ${reason.slice(0, 200)}`);
       else unshown += 1;
-    }))).filter((o) => o.direction === "inbound");
+    }));
+    listedOk = true;
+    const listed = objects.filter((o) => o.direction === "inbound");
     out.errors.push(...skipped);
     if (unshown) out.errors.push(`${unshown} more files could not be collected. Check the partner's folder.`);
+    if (skipped.length || unshown) {
+      const before = skippedFiles(ctx, partner_id);
+      skippedSummary = {
+        count: skipped.length + unshown, shown: skipped, more: unshown, since: before?.since ?? nowIso(ctx),
+      } satisfies SkippedFiles;
+    }
 
     // Forget files that have gone or changed; a changed file starts again.
     const byId = new Map(listed.map((o) => [o.id, o]));
@@ -430,11 +457,18 @@ export async function pollPartner(ctx: TenantContext, partner_id: string): Promi
         break;
       }
       tried += 1;
-      let tries = failed.find((f) => f.id === object.id)?.tries ?? 0;
+      const previous = failed.find((f) => f.id === object.id);
+      let tries = previous?.tries ?? 0;
+      let failures = previous?.failures ?? 0;
+      let since = previous?.since;
+      let lastError = previous?.error;
       const forget = () => { failed = failed.filter((f) => f.id !== object.id); };
       const note = () => {
         forget();
-        failed.push({ id: object.id, byte_length: object.byte_length, received_at: object.received_at, tries });
+        failed.push({
+          id: object.id, byte_length: object.byte_length, received_at: object.received_at, tries, failures, filename: object.filename,
+          ...(since ? { since } : {}), ...(lastError ? { error: lastError } : {}),
+        });
         save();
       };
       note(); // before it is read: a file that kills the check must not come first again
@@ -461,8 +495,11 @@ export async function pollPartner(ctx: TenantContext, partner_id: string): Promi
         forget();
         save();
       } catch (error) {
+        failures += 1;
+        since ??= nowIso(ctx);
+        lastError = message(error);
         note();
-        out.errors.push(`${object.filename}: ${message(error)}`);
+        out.errors.push(`${object.filename}: ${lastError}`);
         if (error instanceof TimedOut) break;
       }
     }
@@ -473,6 +510,10 @@ export async function pollPartner(ctx: TenantContext, partner_id: string): Promi
 
   // next_poll_at is left alone, so a pause or schedule change made during the check stands.
   ctx.sql.tx(() => {
+    if (listedOk) {
+      if (skippedSummary) writeSetting(ctx, skippedKey(partner_id), skippedSummary);
+      else deleteSetting(ctx.sql, skippedKey(partner_id));
+    }
     if (unreached || (tried && !taken)) {
       const before = mailboxDown(ctx, partner_id);
       writeSetting(ctx, downKey(partner_id), { checks: (before?.checks ?? 0) + 1, since: before?.since ?? nowIso(ctx) } satisfies MailboxDown);

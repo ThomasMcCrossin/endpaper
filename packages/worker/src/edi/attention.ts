@@ -11,7 +11,7 @@ import { gstRegistered } from "../setup/steps.ts";
 import { shopOrderAttention } from "../shop/orders.ts";
 import { localDate } from "../setup/tax-preview.ts";
 import { getSendHold } from "./holds.ts";
-import { listFiles, mailboxDown } from "./inbound.ts";
+import { failedFiles, listFiles, mailboxDown, skippedFiles } from "./inbound.ts";
 import { listOutbound } from "./outbound.ts";
 import { listPartners } from "./partners.ts";
 import { closedCopies, lineProgress, receivedCopies, substitutesToCome } from "./reconcile.ts";
@@ -218,6 +218,24 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
     kind: "mailbox_failing", title: `The mailbox failed its last ${row.checks} checks`,
     detail: `Confirmations, shipping notices and invoices may be waiting there. ${row.partner.last_error ?? ""}`.trim(),
     ref_id: row.partner.id, partner_name: row.partner.name, since: row.since,
+  }));
+  const skipped = partners.filter((p) => p.status === "active" && p.transport.kind !== "manual").flatMap((p) => {
+    const state = skippedFiles(ctx, p.id);
+    return state ? [{ ...state, partner: p }] : [];
+  });
+  take(skipped, (row) => ({
+    kind: "mailbox_failing", title: `${row.count} ${row.count === 1 ? "file" : "files"} in the mailbox could not be collected`,
+    detail: `${row.shown.join("; ")}${row.more ? `; and ${row.more} more` : ""}`.slice(0, 1000),
+    ref_id: row.partner.id, partner_name: row.partner.name, since: row.since,
+  }));
+  const failing = partners.filter((p) => p.status === "active" && p.transport.kind !== "manual").flatMap((p) =>
+    failedFiles(ctx, p.id)
+      .filter((file) => (file.failures ?? 0) >= MAILBOX_CHECKS)
+      .map((file) => ({ ...file, partner: p })));
+  take(failing, (row) => ({
+    kind: "mailbox_failing", title: `${row.filename ?? row.id} could not be collected after ${row.failures ?? MAILBOX_CHECKS} checks`,
+    detail: `The mailbox check failed on this file each time. ${row.error ?? row.partner.last_error ?? ""}`.trim(),
+    ref_id: row.partner.id, partner_name: row.partner.name, since: row.since ?? row.partner.last_polled_at ?? row.partner.created_at,
   }));
   take(sql.all<{ id: string; partner_id: string | null; filename: string; hold_reason: string | null; received_at: string }>(
     "SELECT id, partner_id, filename, hold_reason, received_at FROM files WHERE status = 'held' ORDER BY id LIMIT ?", EACH + 1), (row) => ({

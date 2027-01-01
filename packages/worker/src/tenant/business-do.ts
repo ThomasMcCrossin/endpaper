@@ -151,6 +151,11 @@ export class BusinessDO extends DurableObject<Env> {
     const step = async (name: string, run: () => Promise<void>): Promise<void> => {
       try { await run(); } catch (error) { failed = true; console.error(`${name} failed`, error); }
     };
+    await step("sending", async () => {
+      let changed = true; // a send that throws may have saved something first
+      try { changed = Object.values(await flushOutbound(context)).some(Boolean); } finally { if (changed && this.backupTarget()) noteChange(context); }
+    });
+    if (this.record()?.status !== "active") return;
     await step("mailbox checks", async () => {
       for (const partner of duePolls(context)) {
         if (this.record()?.status !== "active") return;
@@ -161,11 +166,6 @@ export class BusinessDO extends DurableObject<Env> {
           if ((fetched || held) && this.backupTarget()) noteChange(context);
         });
       }
-    });
-    if (this.record()?.status !== "active") return;
-    await step("sending", async () => {
-      let changed = true; // a send that throws may have saved something first
-      try { changed = Object.values(await flushOutbound(context)).some(Boolean); } finally { if (changed && this.backupTarget()) noteChange(context); }
     });
     await step("daily email", async () => { await sendDigest(context); });
     await step("order emails", async () => { await flushOrderEmails(context); });
