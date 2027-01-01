@@ -193,7 +193,8 @@ A trusted till is a counter computer that works without anyone's sign-in key. It
 - **Make one:** sign in to the office on the till computer itself, open **Staff**, and under **Tills** press **Use this computer as a till**. You are signed out of the office there.
 - **Give people PINs:** on the **Staff** page, type one for each person, or press **Make a PIN for them** (or **Make a PIN for me** for your own), which shows it once. No two people can have the same PIN.
 - **Unlock the till:** when PINs are turned on, the till opens to a number pad with no name list. Enter your PIN (on the screen or a physical keyboard); it signs you in on the last digit and shows your name in the top bar. Any open sale or kept refund carries on under whoever unlocks the till next.
-- **Lock the till:** press **Lock** in the top bar. The till also locks itself after the quiet minutes you chose, except while a card step, a part payment, or an unfinished refund step is on screen. Reloading the page does not extend a timed-out session.
+- **Lock the till:** press **Lock** in the top bar. If a refund request is waiting for its answer, the till says so and locks as soon as the refund is answered. The till also locks itself after the quiet minutes you chose, except while a card step, a part payment, or an unfinished refund step is on screen (and waits for any refund request that is already on its way). Reloading the page does not extend a timed-out session.
+- **One window at a time:** the till runs in one browser window at a time. A second window shows **This till is open in another window. Use the other window.** and starts by itself when the first closes.
 - **Change your PIN:** while signed in online, press **Change PIN** in the top bar, enter your current PIN, then enter your new PIN twice.
 - **Working offline:** once a till has opened online, it keeps hashed copies of active PINs so staff can unlock it without the internet for **sales only**. Queued sales still carry who rang them and still send even while the till is locked. Refunds and approvals need a connection; after an offline PIN, reconnect and enter your PIN again before refunding or approving.
 - **Approvals:** when approval is turned on for refunds, the till asks for an approver's PIN on the same number pad.
@@ -364,7 +365,9 @@ Endpaper shows the count receipt (`Counted for order …`) listing **Added**, **
    - **Cash:** Click **Record refund**. Cash is rounded to 5 cents.
 6. **Give the cash only after the screen says the refund is recorded.** Then print the refund receipt.
 
-If the till says **Not confirmed yet**, do not give cash or refund the card again. Click **Check again**; the refund is recorded only once.
+If the till says **Not confirmed yet**, do not give cash or refund the card again. Click **Check again**; the till first asks the server whether the refund was recorded. If it was, the refund is shown. If not yet, the till brings back the items, amount, reason, and payment details so you can record or cancel it, keeping the same refund number in case the first try still arrives.
+
+If a refund is recorded while the till locks before the person sees it, the next person sees a notice with the refund number, amount, how it was to be given back, **Check it was given.**, and a **Dismiss** button. The notice stays until dismissed, even after a reload.
 
 **Not on the till yet:** No screens exist today for cash drawer counts, gift cards, or store credit.
 

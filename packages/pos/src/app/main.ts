@@ -6,12 +6,13 @@ import * as sale from "../sale.ts";
 import { createScanCollector, parseScan, type UnreadableReason } from "../scan.ts";
 import { clockProblem } from "../clock.ts";
 import { OFFLINE_REAUTH_MESSAGE, parseTillHeaders } from "../pin-pad.ts";
+import { refundNoticeText } from "../refund-desk.ts";
 import { statusLine } from "../status.ts";
 import { openStore, requestPersistence, type OpenCart, type PosStore, type StoredSale } from "../store.ts";
 import { createSync, httpTransport } from "../sync.ts";
 import * as till from "../till.ts";
 import { byId, h } from "./dom.ts";
-import { createPinScreen } from "./pins.ts";
+import { createPinScreen, LOCK_WAITING_MESSAGE } from "./pins.ts";
 import { createRefundScreen } from "./refund.ts";
 
 /** No terminal adapter ships yet. A host that has one passes it to `start`. */
@@ -112,7 +113,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
     if (editing === null) editor = null;
   }
 
-  let lastStaffId: string | null = null;
+  let lastTurn: string | null = null;
   const pins = createPinScreen({
     store,
     hasOpenSale: () => !sale.isEmptyCart(open.cart),
@@ -123,19 +124,28 @@ export async function start(options: AppOptions = {}): Promise<void> {
       unfinishedRefundOnScreen:
         panel.kind === "refund" && refunds.desk.step !== "find" && refunds.desk.step !== "done",
     }),
+    isRefundRequestInFlight: () => refunds.desk.submitting,
+    onLockWaitingChange: (waiting) => {
+      const box = byId("lock-waiting");
+      box.textContent = waiting ? LOCK_WAITING_MESSAGE : "";
+      box.hidden = !waiting;
+    },
     announce,
     alertUser,
     onChange: () => {
       const nextStaffId = pins.staffId();
+      const nextTurn = pins.locked ? "locked" : (nextStaffId ?? `open:${pins.mode}`);
       if (pins.locked) {
         const printEl = byId("print");
         printEl.innerHTML = "";
         printEl.replaceChildren();
       }
-      if (pins.locked || (lastStaffId !== null && lastStaffId !== nextStaffId)) {
+      if (lastTurn !== nextTurn) {
+        refunds.reset(nextStaffId);
         if (panel.kind === "refund") show({ kind: "find" });
       }
-      lastStaffId = nextStaffId;
+      lastTurn = nextTurn;
+      void renderRefundNotices();
       void renderStatus();
     },
     onTillRemoved: () => {
@@ -763,10 +773,19 @@ export async function start(options: AppOptions = {}): Promise<void> {
     onTillHeaders: (headers) => pins.observeHeaders(headers),
     onNeedsReauth: () => pins.onNeedsReauth(),
     isLocked: () => pins.locked,
+    isLockWaiting: () => pins.isLockWaiting(),
+    onNoticeRecorded: () => {
+      void renderRefundButton();
+      void renderRefundNotices();
+    },
+    onSubmittingChange: (submitting) => {
+      if (!submitting) pins.onRefundRequestSettled();
+    },
     requestApproval: (submit) => pins.requestApproval(submit),
     onSaved: () => {
       channel?.postMessage("changed");
       void renderRefundButton();
+      void renderRefundNotices();
       if (!refunds.desk.signedOut) return;
       signedOut = true;
       void renderStatus();
@@ -783,6 +802,34 @@ export async function start(options: AppOptions = {}): Promise<void> {
     button.textContent = refundOpen ? "Finish refund" : "Refund";
     button.classList.toggle("primary", refundOpen);
     offerUpdate();
+  }
+
+  async function renderRefundNotices(): Promise<void> {
+    const box = byId("refund-notices");
+    if (pins.locked) {
+      box.replaceChildren();
+      box.hidden = true;
+      return;
+    }
+    const notices = await store.loadRefundNotices();
+    if (pins.locked || notices.length === 0) {
+      box.replaceChildren();
+      box.hidden = true;
+      return;
+    }
+    box.replaceChildren(
+      ...notices.map((notice) =>
+        h("div", { className: "refund-notice", role: "alert" },
+          h("p", {}, refundNoticeText(notice, money)),
+          h("button", {
+            type: "button",
+            aria: { label: `Dismiss notice for refund ${notice.refund_number}` },
+            onclick: () => {
+              void store.dismissRefundNotice(notice.refund_id).then(() => renderRefundNotices());
+            },
+          }, "Dismiss"))),
+    );
+    box.hidden = false;
   }
 
   let drawn = 0;
@@ -1046,6 +1093,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   render();
   void renderRefundButton();
   await pins.boot();
+  void renderRefundNotices();
   if (!pins.padOpen) focusScan();
   void store.loadRefund().then((saved) => {
     if (saved?.sent) alertUser("A refund was sent from this till but never confirmed. Press Finish refund to check it.");

@@ -131,6 +131,31 @@ button:active:not(:disabled) { transform: scale(0.97); }
 /* Kept in the accessibility tree while empty so screen readers announce new alerts. */
 #alert:empty, #clock:empty { padding: 0; border: 0; }
 
+#lock-waiting {
+  padding: 0.75rem;
+  border-block-end: 3px solid var(--danger);
+  font-weight: 650;
+}
+
+.refund-notices {
+  display: flex;
+  flex-direction: column;
+  border-block-end: 2px solid var(--danger);
+}
+
+.refund-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  padding: 0.75rem;
+  border-block-end: 1px solid var(--line);
+}
+
+.refund-notice:last-child { border-block-end: 0; }
+.refund-notice > p { flex: 1 1 14rem; font-weight: 650; }
+
 main {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -255,6 +280,15 @@ main {
 
 .rows > li { flex-wrap: wrap; }
 .rows .grow { flex: 1 1 12rem; }
+.refund-items > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  border-block-end: 1px solid var(--line);
+  padding-block: 0.5rem;
+}
+.refund-items .grow { flex: 1 1 12rem; }
 #results .grow, .picks .grow { flex: 1; }
 #results button, .picks button { flex: 1; display: flex; justify-content: space-between; gap: 0.75rem; text-align: start; }
 

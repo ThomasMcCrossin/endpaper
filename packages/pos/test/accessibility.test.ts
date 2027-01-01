@@ -275,7 +275,14 @@ class FakeDocument {
     total.textContent = "$0.00";
     saleSection.append(el("h2", "sale-heading"), el("ol", "lines"), el("dl", "sums"), total, el("button", "clear"), el("button", "pay"));
     main.append(side, saleSection);
-    app.append(header, el("p", "alert", { role: "alert" }), el("p", "clock", { role: "alert" }), main);
+    app.append(
+      header,
+      el("p", "alert", { role: "alert" }),
+      el("p", "clock", { role: "alert" }),
+      el("p", "lock-waiting", { role: "status", hidden: "" }),
+      el("section", "refund-notices", { class: "refund-notices", "aria-label": "Refund notices", hidden: "" }),
+      main,
+    );
     this.body.append(
       app,
       el("section", "pin-screen", { class: "pin-screen", role: "dialog", "aria-modal": "true", "aria-labelledby": "pin-heading", hidden: "" }),
@@ -2534,6 +2541,9 @@ describe("till PIN stale answers, locked_here, and pad timeouts", () => {
       await flush();
 
       expect(await check.loadRefund()).toBeUndefined();
+      const notices = await check.loadRefundNotices();
+      expect(notices).toHaveLength(1);
+      expect(notices[0]!.refund_number).toBe("REF-0099");
       expect(screen.hidden).toBe(false);
       expect(screen.querySelector("#pin-heading")?.textContent).toBe("Enter your PIN");
       expect(screen.querySelector("#pin-dot-count")?.textContent).toBe("1 of 4 digits entered");
@@ -2589,6 +2599,9 @@ describe("till PIN stale answers, locked_here, and pad timeouts", () => {
       await flush();
 
       expect(await check.loadRefund()).toBeUndefined();
+      const notices = await check.loadRefundNotices();
+      expect(notices).toHaveLength(1);
+      expect(notices[0]!.refund_number).toBe("REF-0099");
       expect(screen.hidden).toBe(false);
       expect(doc.getElementById("staff-info")!.hidden).toBe(true);
       expect(printCalls).toBe(0);
@@ -2737,6 +2750,304 @@ describe("till PIN stale answers, locked_here, and pad timeouts", () => {
       const [recent] = await check.recentSales(1);
       expect(recent?.staff_id).toBe("s_1");
     } finally {
+      check.close();
+    }
+  });
+
+  it("shows a saved refund notice to the next person across reloads and dismisses each notice on its own", async () => {
+    const { recorded, lookup } = makeRefundFixture();
+    let signedIn: Person | null = casey;
+    let seq = 1;
+    const heldRefund = deferred<Response>();
+    let sentRefundId = "";
+
+    const makeFetch = () => (url: string, init?: RequestInit) => {
+      if (url === "/api/till/state") return Promise.resolve(reply(200, tillReply(signedIn, [], { seq })));
+      if (url === "/api/till/unlock" && init?.method === "POST") {
+        seq += 1;
+        signedIn = robin;
+        return Promise.resolve(reply(200, tillReply(robin, [], { seq })));
+      }
+      if (url.startsWith("/api/pos/permissions")) {
+        return Promise.resolve(reply(200, { may_refund: true, may_approve: false, areas: { refunds: { needs_approval: false } } }));
+      }
+      if (url.startsWith("/api/pos/sales/lookup")) return Promise.resolve(reply(200, lookup));
+      if (url.startsWith("/api/pos/refunds") && init?.method === "POST") {
+        const req = JSON.parse(String(init.body)) as { refund_id: string };
+        sentRefundId = req.refund_id;
+        heldRefund.start();
+        return heldRefund.promise;
+      }
+      return Promise.resolve(reply(404, { error: "not_found" }));
+    };
+
+    const first = await mountTill({ fetch: makeFetch() });
+    const seed = await openStore({ factory: first.idb });
+    // Pre-seed a second notice to verify per-notice dismissal.
+    await seed.recordUnseenRefund({ refund_id: "other-ref", refund_number: "R-9", total_cents: 1000, how: "card (approval A1)" });
+    seed.close();
+
+    const screen = first.doc.getElementById("pin-screen")!;
+    await waitFor(() => first.doc.getElementById("staff-name")?.textContent === "Casey" && first.doc.getElementById("prices")?.textContent !== "");
+
+    const recordBtn = await startRefundToPay(first.doc, lookup.sale.receipt_number);
+    recordBtn.click();
+    await heldRefund.started;
+
+    // Server forces lock while the refund request is waiting.
+    seq = 2;
+    signedIn = null;
+    first.fireVisibility();
+    await waitFor(() => !screen.hidden);
+    expect(first.doc.getElementById("refund-notices")!.hidden).toBe(true);
+
+    // Refund is recorded after the forced lock.
+    heldRefund.resolve(reply(201, { refund_id: sentRefundId, status: "accepted", refund: { ...recorded, refund_id: sentRefundId } }));
+    await waitFor(() => first.doc.getElementById("refund-button")?.textContent === "Refund");
+
+    // Robin unlocks and immediately sees both notices with plain words.
+    tap(first.doc, "5"); tap(first.doc, "6"); tap(first.doc, "7"); tap(first.doc, "8");
+    await waitFor(() => screen.hidden && first.doc.getElementById("staff-name")?.textContent === "Robin");
+    await waitFor(() => !first.doc.getElementById("refund-notices")!.hidden);
+    const noticeText = first.doc.getElementById("refund-notices")!.textContent;
+    expect(noticeText).toContain("Refund REF-0099 ($26.25, cash). Check it was given.");
+    expect(noticeText).toContain("Refund R-9 ($10.00, card (approval A1)). Check it was given.");
+
+    // Reload: notices survive reload.
+    const reloaded = await mountTill({ idb: first.idb, fetch: makeFetch() });
+    await waitFor(() => reloaded.doc.getElementById("staff-name")?.textContent === "Robin");
+    await waitFor(() => !reloaded.doc.getElementById("refund-notices")!.hidden);
+    expect(reloaded.doc.getElementById("refund-notices")!.textContent).toContain("Refund REF-0099 ($26.25, cash). Check it was given.");
+
+    // Dismiss only REF-0099; R-9 stays visible.
+    const dismissRef = reloaded.doc.getElementById("refund-notices")!.querySelectorAll("button").find((b) => b.getAttribute("aria-label") === "Dismiss notice for refund REF-0099")!;
+    dismissRef.click();
+    await waitFor(() => !reloaded.doc.getElementById("refund-notices")!.textContent.includes("REF-0099"));
+    expect(reloaded.doc.getElementById("refund-notices")!.textContent).toContain("R-9");
+  });
+
+  it("keeps the kept refund as sent when a replaced desk gets a non-recorded outcome", async () => {
+    const { lookup } = makeRefundFixture();
+    let signedIn: Person | null = casey;
+    let seq = 1;
+    const heldRefund = deferred<Response>();
+
+    const { doc, idb, fireVisibility } = await mountTill({
+      fetch: (url, init) => {
+        if (url === "/api/till/state") return Promise.resolve(reply(200, tillReply(signedIn, [], { seq })));
+        if (url.startsWith("/api/pos/permissions")) {
+          return Promise.resolve(reply(200, { may_refund: true, may_approve: false, areas: { refunds: { needs_approval: false } } }));
+        }
+        if (url.startsWith("/api/pos/sales/lookup")) return Promise.resolve(reply(200, lookup));
+        if (url.startsWith("/api/pos/refunds") && init?.method === "POST") {
+          heldRefund.start();
+          return heldRefund.promise;
+        }
+        return Promise.resolve(reply(404, { error: "not_found" }));
+      },
+    });
+    const check = await openStore({ factory: idb });
+    try {
+      const screen = doc.getElementById("pin-screen")!;
+      await waitFor(() => doc.getElementById("staff-name")?.textContent === "Casey" && doc.getElementById("prices")?.textContent !== "");
+
+      const recordBtn = await startRefundToPay(doc, lookup.sale.receipt_number);
+      recordBtn.click();
+      await heldRefund.started;
+
+      seq = 2;
+      signedIn = null;
+      fireVisibility();
+      await waitFor(() => !screen.hidden);
+
+      // Replaced desk receives a conflict/non-recorded answer -> writes nothing, kept refund stays sent.
+      heldRefund.resolve(reply(409, { error: "totals_changed", message: "Changed." }));
+      await flush();
+
+      const kept = await check.loadRefund();
+      expect(kept?.sent).not.toBeNull();
+      expect(await check.loadRefundNotices()).toEqual([]);
+      expect(screen.hidden).toBe(false);
+    } finally {
+      check.close();
+    }
+  });
+
+  it("waits to lock when Lock is pressed while a refund request waits, shows message, then locks and saves the notice", async () => {
+    const { recorded, lookup } = makeRefundFixture();
+    let signedIn: Person | null = casey;
+    let seq = 1;
+    let lockPosts = 0;
+    let printCalls = 0;
+    const heldRefund = deferred<Response>();
+    let sentRefundId = "";
+
+    const { doc, idb } = await mountTill({
+      onPrint: () => { printCalls += 1; },
+      fetch: (url, init) => {
+        if (url === "/api/till/state") return Promise.resolve(reply(200, tillReply(signedIn, [], { seq })));
+        if (url === "/api/till/lock" && init?.method === "POST") {
+          lockPosts += 1;
+          seq += 1;
+          signedIn = null;
+          return Promise.resolve(reply(200, tillReply(null, [], { seq })));
+        }
+        if (url === "/api/till/unlock" && init?.method === "POST") {
+          seq += 1;
+          signedIn = robin;
+          return Promise.resolve(reply(200, tillReply(robin, [], { seq })));
+        }
+        if (url.startsWith("/api/pos/permissions")) {
+          return Promise.resolve(reply(200, { may_refund: true, may_approve: false, areas: { refunds: { needs_approval: false } } }));
+        }
+        if (url.startsWith("/api/pos/sales/lookup")) return Promise.resolve(reply(200, lookup));
+        if (url.startsWith("/api/pos/refunds") && init?.method === "POST") {
+          const req = JSON.parse(String(init.body)) as { refund_id: string };
+          sentRefundId = req.refund_id;
+          heldRefund.start();
+          return heldRefund.promise;
+        }
+        return Promise.resolve(reply(404, { error: "not_found" }));
+      },
+    });
+    const check = await openStore({ factory: idb });
+    try {
+      const screen = doc.getElementById("pin-screen")!;
+      const lockWaiting = doc.getElementById("lock-waiting")!;
+      await waitFor(() => doc.getElementById("staff-name")?.textContent === "Casey" && doc.getElementById("prices")?.textContent !== "");
+
+      const recordBtn = await startRefundToPay(doc, lookup.sale.receipt_number);
+      recordBtn.click();
+      await heldRefund.started;
+
+      // Press Lock while refund POST is waiting.
+      doc.getElementById("lock-button")!.click();
+      await flush();
+      expect(screen.hidden).toBe(true);
+      expect(lockPosts).toBe(0);
+      expect(lockWaiting.hidden).toBe(false);
+      expect(lockWaiting.textContent).toBe("The till will lock when the refund is answered.");
+
+      // Refund is recorded -> notice saved atomically, no print, till locks immediately.
+      heldRefund.resolve(reply(201, { refund_id: sentRefundId, status: "accepted", refund: { ...recorded, refund_id: sentRefundId } }));
+      await waitFor(() => !screen.hidden && lockPosts === 1);
+      expect(lockWaiting.hidden).toBe(true);
+      expect(printCalls).toBe(0);
+      expect(await check.loadRefund()).toBeUndefined();
+      expect(await check.loadRefundNotices()).toEqual([{
+        refund_id: sentRefundId,
+        refund_number: "REF-0099",
+        total_cents: 2625,
+        how: "cash",
+      }]);
+
+      // Next person sees the notice immediately upon unlocking.
+      tap(doc, "5"); tap(doc, "6"); tap(doc, "7"); tap(doc, "8");
+      await waitFor(() => screen.hidden && doc.getElementById("staff-name")?.textContent === "Robin");
+      await waitFor(() => !doc.getElementById("refund-notices")!.hidden);
+      expect(doc.getElementById("refund-notices")!.textContent).toContain("Refund REF-0099 ($26.25, cash). Check it was given.");
+    } finally {
+      check.close();
+    }
+  });
+
+  it("shows items, amount, reason, and tenders on review after Check again gets 404", async () => {
+    const { lookup } = makeRefundFixture();
+    let signedIn: Person | null = casey;
+    let seq = 1;
+    let permissionsCalls = 0;
+
+    const { doc } = await mountTill({
+      fetch: (url, init) => {
+        if (url === "/api/till/state") return Promise.resolve(reply(200, tillReply(signedIn, [], { seq })));
+        if (url.startsWith("/api/pos/permissions")) {
+          permissionsCalls += 1;
+          return Promise.resolve(reply(200, { may_refund: true, may_approve: false, areas: { refunds: { needs_approval: false } } }));
+        }
+        if (url.startsWith("/api/pos/sales/lookup")) return Promise.resolve(reply(200, lookup));
+        if (url.startsWith("/api/pos/refunds/") && (!init?.method || init.method === "GET")) {
+          return Promise.resolve(reply(404, { error: "not_found", message: "Not found." }));
+        }
+        if (url.startsWith("/api/pos/refunds") && init?.method === "POST") {
+          return Promise.reject(new TypeError("network lost"));
+        }
+        return Promise.resolve(reply(404, { error: "not_found" }));
+      },
+    });
+    await waitFor(() => doc.getElementById("staff-name")?.textContent === "Casey" && doc.getElementById("prices")?.textContent !== "");
+
+    const recordBtn = await startRefundToPay(doc, lookup.sale.receipt_number);
+    recordBtn.click();
+    const panel = doc.getElementById("panel")!;
+    await waitFor(() => panel.querySelector("h2")?.textContent === "Not confirmed yet");
+
+    const permsBefore = permissionsCalls;
+    const checkBtn = panel.querySelectorAll("button").find((b) => b.textContent === "Check again")!;
+    checkBtn.click();
+    await waitFor(() => panel.querySelector("h2")?.textContent?.startsWith("Refund $") === true);
+    expect(permissionsCalls).toBe(permsBefore + 1);
+    expect(panel.textContent).toContain("The Lantern Keeper's Almanac");
+    expect(panel.textContent).toContain("Reason: Changed mind.");
+    expect(panel.textContent).toContain("Record refund");
+  });
+
+  it("waits on quiet-time lock while a refund request waits and locks when answered", async () => {
+    const { recorded, lookup } = makeRefundFixture();
+    let signedIn: Person | null = casey;
+    let seq = 1;
+    let lockPosts = 0;
+    const heldRefund = deferred<Response>();
+    let sentRefundId = "";
+    const origNow = Date.now;
+    const { doc, idb, fireVisibility } = await mountTill({
+      fetch: (url, init) => {
+        if (url === "/api/till/state") return Promise.resolve(reply(200, tillReply(signedIn, [], { seq })));
+        if (url === "/api/till/lock" && init?.method === "POST") {
+          lockPosts += 1;
+          seq += 1;
+          signedIn = null;
+          return Promise.resolve(reply(200, tillReply(null, [], { seq })));
+        }
+        if (url.startsWith("/api/pos/permissions")) {
+          return Promise.resolve(reply(200, { may_refund: true, may_approve: false, areas: { refunds: { needs_approval: false } } }));
+        }
+        if (url.startsWith("/api/pos/sales/lookup")) return Promise.resolve(reply(200, lookup));
+        if (url.startsWith("/api/pos/refunds") && init?.method === "POST") {
+          const req = JSON.parse(String(init.body)) as { refund_id: string };
+          sentRefundId = req.refund_id;
+          heldRefund.start();
+          return heldRefund.promise;
+        }
+        return Promise.resolve(reply(404, { error: "not_found" }));
+      },
+    });
+    const check = await openStore({ factory: idb });
+    try {
+      const screen = doc.getElementById("pin-screen")!;
+      const lockWaiting = doc.getElementById("lock-waiting")!;
+      await waitFor(() => doc.getElementById("staff-name")?.textContent === "Casey" && doc.getElementById("prices")?.textContent !== "");
+
+      const recordBtn = await startRefundToPay(doc, lookup.sale.receipt_number);
+      recordBtn.click();
+      await heldRefund.started;
+
+      // Quiet time elapses while the refund POST is waiting.
+      const past = origNow() - 20 * 60_000;
+      await check.saveLastActivity(past);
+      Date.now = () => origNow() + 20 * 60_000;
+      fireVisibility();
+      await waitFor(() => !lockWaiting.hidden);
+      expect(lockWaiting.textContent).toBe("The till will lock when the refund is answered.");
+      expect(screen.hidden).toBe(true);
+      expect(lockPosts).toBe(0);
+
+      // Refund answers -> notice saved and till locks.
+      heldRefund.resolve(reply(201, { refund_id: sentRefundId, status: "accepted", refund: { ...recorded, refund_id: sentRefundId } }));
+      await waitFor(() => !screen.hidden && lockPosts === 1);
+      expect(lockWaiting.hidden).toBe(true);
+      expect(await check.loadRefundNotices()).toHaveLength(1);
+    } finally {
+      Date.now = origNow;
       check.close();
     }
   });

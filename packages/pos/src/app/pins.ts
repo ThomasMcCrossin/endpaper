@@ -44,6 +44,10 @@ export interface PinScreenOptions {
   hasOpenSale: () => boolean;
   hasOpenRefund: () => boolean;
   canLockNow: () => { cardOpen: boolean; hasPartPayment: boolean; unfinishedRefundOnScreen: boolean };
+  /** True while a refund POST request is waiting for its answer. */
+  isRefundRequestInFlight?: () => boolean;
+  /** Called whenever a Lock press or quiet-time lock starts or stops waiting for a refund answer. */
+  onLockWaitingChange?: (waiting: boolean) => void;
   announce: (message: string) => void;
   alertUser: (message: string) => void;
   /** Called whenever mode or signed-in person changes so the main app can update status/focus. */
@@ -68,6 +72,7 @@ interface PadInstance {
 const ACTIVITY_PERSIST_MS = 5_000;
 const PENDING_LOCK_MS = 1_000;
 const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "clear", "0", "back"] as const;
+export const LOCK_WAITING_MESSAGE = "The till will lock when the refund is answered.";
 
 export function createPinScreen(options: PinScreenOptions) {
   const { store, announce, alertUser } = options;
@@ -98,6 +103,14 @@ export function createPinScreen(options: PinScreenOptions) {
   let approvalResolve: ((ok: boolean) => void) | null = null;
   let pendingLock = false;
   let pendingLockTimer: unknown;
+  let lockWaiting = false;
+
+  function setLockWaiting(next: boolean): void {
+    if (lockWaiting === next) return;
+    lockWaiting = next;
+    options.onLockWaitingChange?.(next);
+    if (next) announce(LOCK_WAITING_MESSAGE);
+  }
 
   function seedSeen(saved: TillState | undefined): void {
     seenTillId = typeof saved?.till_id === "string" && saved.till_id !== "" ? saved.till_id : null;
@@ -201,7 +214,7 @@ export function createPinScreen(options: PinScreenOptions) {
     }
     if (!canAutoLock(options.canLockNow())) return;
     clearPendingLock();
-    lock();
+    lockNow();
   }
 
   function startPendingLock(): void {
@@ -535,7 +548,7 @@ export function createPinScreen(options: PinScreenOptions) {
         return true;
       }
       clearPendingLock();
-      lock();
+      lockNow();
       return true;
     }
     if (next.signed_in === null) {
@@ -560,14 +573,19 @@ export function createPinScreen(options: PinScreenOptions) {
       return true;
     }
     const numbered = next as NumberedTillState;
-    if (canAutoLock(options.canLockNow()) && (await isStillAutoLockDue(next.lock_minutes)) && canAutoLock(options.canLockNow())) {
+    const sendingRefund = options.isRefundRequestInFlight?.() === true;
+    if ((sendingRefund || canAutoLock(options.canLockNow())) && (await isStillAutoLockDue(next.lock_minutes))) {
       if (unlockInFlight > 0) {
         stateSkippedDuringUnlock = true;
         return false;
       }
       if (!isStateFresh(numbered) || lockedHere) return false;
-      lock();
-      return true;
+      if (options.isRefundRequestInFlight?.()) {
+        setLockWaiting(true);
+      } else if (canAutoLock(options.canLockNow())) {
+        lockNow();
+        return true;
+      }
     }
     if (unlockInFlight > 0) {
       stateSkippedDuringUnlock = true;
@@ -589,6 +607,7 @@ export function createPinScreen(options: PinScreenOptions) {
 
   async function removeTillLocally(): Promise<void> {
     clearPendingLock();
+    setLockWaiting(false);
     lockedHere = false;
     seenTillId = null;
     seenSeq = null;
@@ -1068,9 +1087,10 @@ export function createPinScreen(options: PinScreenOptions) {
     else await submitApproval(pin, current);
   }
 
-  function lock(): void {
+  function lockNow(): void {
     if (mode !== "trusted") return;
     clearPendingLock();
+    setLockWaiting(false);
     const resolve = approvalResolve;
     approvalResolve = null;
     pendingOldPin = null;
@@ -1083,6 +1103,23 @@ export function createPinScreen(options: PinScreenOptions) {
     options.onChange();
     if (navigator.onLine) void postLock();
     resolve?.(false);
+  }
+
+  function lock(): void {
+    if (mode !== "trusted") return;
+    if (options.isRefundRequestInFlight?.()) {
+      setLockWaiting(true);
+      return;
+    }
+    lockNow();
+  }
+
+  function onRefundRequestSettled(): void {
+    if (!lockWaiting) return;
+    setLockWaiting(false);
+    if (mode === "trusted" && session !== null) {
+      lockNow();
+    }
   }
 
   function openChangePin(): void {
@@ -1104,7 +1141,7 @@ export function createPinScreen(options: PinScreenOptions) {
     if (mode !== "pins_off" && (mode !== "trusted" || !session)) return Promise.resolve(false);
     if (session?.offline) {
       alertUser("You signed in offline. Reconnect and enter your PIN again before approvals.");
-      lock();
+      lockNow();
       return Promise.resolve(false);
     }
     if (!navigator.onLine) {
@@ -1169,6 +1206,7 @@ export function createPinScreen(options: PinScreenOptions) {
     get padOpen() { return pad !== null; },
     get lockedHere() { return lockedHere; },
     get seenSeq() { return seenSeq; },
+    isLockWaiting: (): boolean => lockWaiting,
     /** The signed-in person's id when on a trusted till with PINs on, else null. */
     staffId: (): string | null => (mode === "trusted" && session ? session.staff.id : null),
     isTrustedTill: (): boolean => mode === "trusted" || mode === "pins_off",
@@ -1213,6 +1251,7 @@ export function createPinScreen(options: PinScreenOptions) {
     },
 
     lock,
+    onRefundRequestSettled,
     openChangePin,
     requestApproval,
     refreshState,
@@ -1222,14 +1261,19 @@ export function createPinScreen(options: PinScreenOptions) {
     handleKeydown,
     async checkAutoLock(): Promise<void> {
       if (mode !== "trusted" || !session || !tillState) return;
-      if (!canAutoLock(options.canLockNow())) return;
+      const sendingRefund = options.isRefundRequestInFlight?.() === true;
+      if (!sendingRefund && !canAutoLock(options.canLockNow())) return;
       const startedStaffId = session.staff.id;
       const startedSeq = seenSeq;
       if (!(await isStillAutoLockDue(tillState.lock_minutes))) return;
       if (mode !== "trusted" || !session || !tillState) return;
       if (session.staff.id !== startedStaffId || seenSeq !== startedSeq) return;
+      if (options.isRefundRequestInFlight?.()) {
+        setLockWaiting(true);
+        return;
+      }
       if (!canAutoLock(options.canLockNow())) return;
-      lock();
+      lockNow();
     },
     onServerLocked(msg?: string, info?: LockedResponseInfo): void {
       if (mode !== "trusted") return;
@@ -1248,13 +1292,13 @@ export function createPinScreen(options: PinScreenOptions) {
         if (headers) observeHeaders(headers);
         return;
       }
-      lock();
+      lockNow();
       if (msg) setMessage(msg, true);
       if (headers) observeHeaders(headers);
     },
     onNeedsReauth(): void {
       if (mode !== "trusted") return;
-      lock();
+      lockNow();
       setMessage("Reconnect and enter your PIN again before refunds or approvals.", true);
     },
     onSaleStateChanged(): void {

@@ -1,6 +1,6 @@
 import type { MoneyLocale } from "@endpaper/domain";
 import type { TillHeaders } from "../pin-pad.ts";
-import { cashToGive, createRefundDesk, type RefundPlan } from "../refund-desk.ts";
+import { cashToGive, createRefundDesk, type RefundDesk, type RefundNotice, type RefundPlan } from "../refund-desk.ts";
 import { MAX_REFUND_REASON, refundReceiptHtml, refundReceiptModel, type RefundDocument } from "../refund.ts";
 import { parseCents, type SaleDocument, type SaleTender } from "../sale.ts";
 import type { PosStore } from "../store.ts";
@@ -28,6 +28,9 @@ export interface RefundScreenOptions {
   onTillHeaders?: (headers: TillHeaders) => void;
   onNeedsReauth?: () => void;
   isLocked?: () => boolean;
+  isLockWaiting?: () => boolean;
+  onNoticeRecorded?: (notice: RefundNotice) => void;
+  onSubmittingChange?: (submitting: boolean) => void;
   requestApproval?: (submit: (pin: string) => Promise<ApprovalSubmitResult>) => Promise<boolean>;
 }
 
@@ -37,33 +40,41 @@ const RECENT = 8;
 /** The refund panel. The rules and the server conversation are in `../refund-desk.ts`. */
 export function createRefundScreen(options: RefundScreenOptions) {
   const { store, money, alertUser, announce, draw } = options;
-  const desk = createRefundDesk({
-    store,
-    money,
-    online: () => navigator.onLine,
-    ...(options.staffId ? { staffId: options.staffId } : {}),
-    ...(options.isTrustedTill ? { isTrustedTill: options.isTrustedTill } : {}),
-    ...(options.isOfflinePin ? { isOfflinePin: options.isOfflinePin } : {}),
-    ...(options.onUnauthorized ? { onUnauthorized: options.onUnauthorized } : {}),
-    ...(options.onLocked ? { onLocked: options.onLocked } : {}),
-    ...(options.onTillHeaders ? { onTillHeaders: options.onTillHeaders } : {}),
-    ...(options.onNeedsReauth ? { onNeedsReauth: options.onNeedsReauth } : {}),
-  });
 
-  const sameTurn = (startedStaff: string | null | undefined) =>
-    !options.isLocked?.() && options.staffId?.() === startedStaff;
+  function makeDesk(boundStaffId: string | null): RefundDesk {
+    return createRefundDesk({
+      store,
+      money,
+      online: () => navigator.onLine,
+      staffId: boundStaffId,
+      ...(options.isTrustedTill ? { isTrustedTill: options.isTrustedTill } : {}),
+      ...(options.isOfflinePin ? { isOfflinePin: options.isOfflinePin } : {}),
+      ...(options.isLockWaiting ? { isLockWaiting: options.isLockWaiting } : {}),
+      ...(options.onUnauthorized ? { onUnauthorized: options.onUnauthorized } : {}),
+      ...(options.onLocked ? { onLocked: options.onLocked } : {}),
+      ...(options.onTillHeaders ? { onTillHeaders: options.onTillHeaders } : {}),
+      ...(options.onNeedsReauth ? { onNeedsReauth: options.onNeedsReauth } : {}),
+      ...(options.onNoticeRecorded ? { onNoticeRecorded: options.onNoticeRecorded } : {}),
+      ...(options.onSubmittingChange ? { onSubmittingChange: options.onSubmittingChange } : {}),
+    });
+  }
+
+  let desk = makeDesk(options.staffId?.() ?? null);
+
+  const isCurrent = (activeDesk: RefundDesk) =>
+    activeDesk === desk && !activeDesk.replaced && !options.isLocked?.();
 
   async function recordWithApproval(): Promise<void> {
-    if (desk.needsApproval && options.requestApproval) {
+    const activeDesk = desk;
+    if (activeDesk.needsApproval && options.requestApproval) {
       await options.requestApproval(async (pin) => {
-        const startedStaff = options.staffId?.();
-        const said = await desk.record(pin);
+        const said = await activeDesk.record(pin);
         options.onSaved();
-        const current = sameTurn(startedStaff);
+        const current = isCurrent(activeDesk);
         if (current) draw();
         // A late refund answer is already saved in the desk and cleared from storage; do not touch the pad or screen.
         if (!current) return { ok: false, close: true };
-        if (desk.lastPinError) return { ok: false, pinError: desk.lastPinError };
+        if (activeDesk.lastPinError) return { ok: false, pinError: activeDesk.lastPinError };
         if (said === null) {
           alertUser("");
           return { ok: true };
@@ -73,9 +84,8 @@ export function createRefundScreen(options: RefundScreenOptions) {
       });
       return;
     }
-    const startedStaff = options.staffId?.();
-    await run(desk.record());
-    if (desk.approvalNeededNow && options.requestApproval && sameTurn(startedStaff)) {
+    await run(activeDesk.record());
+    if (activeDesk.approvalNeededNow && options.requestApproval && isCurrent(activeDesk)) {
       await recordWithApproval();
     }
   }
@@ -95,12 +105,12 @@ export function createRefundScreen(options: RefundScreenOptions) {
 
   /** Runs a step, then shows where it led and anything the cashier should know. */
   async function run(work: Promise<string | null>, done?: () => void): Promise<void> {
-    const startedStaff = options.staffId?.();
+    const activeDesk = desk;
     const box = byId("panel");
     box.setAttribute("aria-busy", "true");
     const said = await work;
-    box.removeAttribute("aria-busy");
-    const current = sameTurn(startedStaff);
+    const current = isCurrent(activeDesk);
+    if (current) box.removeAttribute("aria-busy");
     if (current) alertUser(said ?? "");
     options.onSaved();
     if (current && said === null) done?.();
@@ -291,6 +301,13 @@ export function createRefundScreen(options: RefundScreenOptions) {
     const nodes: Node[] = [
       heading(`Refund ${money(plan.total_cents)}`),
       h("p", { className: "line-meta" }, `Receipt ${draft.receipt_number}. ${[`Subtotal ${money(now.subtotal_cents)}`, ...now.tax_components.map((c) => `${c.kind} ${money(c.collected_cents)}`)].join(", ")}.`),
+      h("p", { className: "line-meta" }, `Reason: ${draft.reason || "None"}.`),
+      h("ul", { className: "refund-items" }, ...now.lines.map((line) => {
+        const damaged = line.quantity - line.restock_quantity;
+        return h("li", {},
+          h("span", { className: "grow" }, `${line.quantity} × ${line.title}${damaged > 0 ? ` (${damaged} damaged)` : ""}`),
+          h("span", { className: "amount" }, money(line.net_cents)));
+      })),
     ];
     if (draft.tenders.length > 0) {
       nodes.push(h("ul", { className: "rows" }, ...draft.tenders.map((t, i) =>
@@ -410,8 +427,19 @@ export function createRefundScreen(options: RefundScreenOptions) {
   let shown: string | null = null;
   const steps = { find: findStep, resume: resumeStep, pick: pickStep, pay: payStep, unanswered: unansweredStep, done: doneStep };
 
+  function reset(staffId: string | null): void {
+    desk.replace();
+    desk = makeDesk(staffId);
+    typedReason = null;
+    typedReceipt = "";
+    shown = null;
+  }
+
   return {
-    desk,
+    get desk() {
+      return desk;
+    },
+    reset,
     /** Draws the current step, unless `current` says that something else was drawn meanwhile. */
     async render(box: HTMLElement, current: () => boolean): Promise<void> {
       timeZone = (await store.profile())?.time_zone;

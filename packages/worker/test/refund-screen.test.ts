@@ -1,6 +1,6 @@
 // The till's refund screen against the real routes, sign-in and refund rules. Each step is what a cashier does.
 import { fmtCad } from "@endpaper/domain";
-import { createRefundDesk, cashToGive, type OpenRefund, type RefundStore } from "@endpaper/pos/refund-desk";
+import { createRefundDesk, cashToGive, type OpenRefund, type RefundNotice, type RefundStore } from "@endpaper/pos/refund-desk";
 import { refundReceiptModel } from "@endpaper/pos/refund";
 import * as sale from "@endpaper/pos/sale";
 import { expect, it } from "vitest";
@@ -20,6 +20,9 @@ const ORIGIN = "https://north.test";
 /** The till's storage in memory, with the same refusals. */
 function memoryStore(unsent: string[] = []): RefundStore {
   let held: OpenRefund | undefined;
+  let notices: RefundNotice[] = [];
+  const shown = new Set<string>();
+  const cancelled = new Map<string, string>();
   return {
     loadRefund: async () => structuredClone(held),
     async saveRefund(next) {
@@ -27,7 +30,29 @@ function memoryStore(unsent: string[] = []): RefundStore {
       held = { ...structuredClone(next), rev: next.rev + 1 };
       return structuredClone(held);
     },
-    clearRefund: async () => void (held = undefined),
+    clearRefund: async (refund_id, rememberForSaleId) => {
+      if (held?.refund_id === refund_id) held = undefined;
+      if (rememberForSaleId) cancelled.set(rememberForSaleId, refund_id);
+    },
+    loadRefundNotices: async () => structuredClone(notices),
+    dismissRefundNotice: async (refund_id) => { notices = notices.filter((n) => n.refund_id !== refund_id); },
+    recordShownRefund: async (refund_id, sale_id) => {
+      if (held?.refund_id === refund_id) held = undefined;
+      shown.add(refund_id);
+      notices = notices.filter((n) => n.refund_id !== refund_id);
+      if (sale_id && cancelled.get(sale_id) === refund_id) cancelled.delete(sale_id);
+    },
+    recordUnseenRefund: async (notice, sale_id) => {
+      if (held?.refund_id === notice.refund_id) held = undefined;
+      if (sale_id && cancelled.get(sale_id) === notice.refund_id) cancelled.delete(sale_id);
+      if (shown.has(notice.refund_id) || notices.some((n) => n.refund_id === notice.refund_id)) return false;
+      notices.push(structuredClone(notice));
+      return true;
+    },
+    cancelledRefundId: async (sale_id) => cancelled.get(sale_id),
+    forgetCancelledRefundId: async (sale_id, refund_id) => {
+      if (cancelled.get(sale_id) === refund_id) cancelled.delete(sale_id);
+    },
     registerId: async () => "TILL-9",
     outbox: async (state) => (state === "pending" ? unsent.map((receipt_number) => ({ receipt_number })) : []),
   };
@@ -272,7 +297,8 @@ it("shows a refusal of Check again plainly, and cancel still finds a refund that
   allow(false);
   const reloaded = till.open();
   await reloaded.start();
-  expect(await reloaded.checkAgain()).toBe("You may not make refunds. Ask someone who may. Nothing was recorded.");
+  expect(await reloaded.checkAgain()).toBe("You may not make refunds. Ask someone who may.");
+  expect(reloaded.refusal).toBe("You may not make refunds. Ask someone who may.");
   expect(reloaded.step).toBe("resume");
   allow(true);
   await till.net.deliver();
