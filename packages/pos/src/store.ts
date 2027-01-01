@@ -17,6 +17,7 @@ import {
 import type { OpenRefund } from "./refund-desk.ts";
 import {
   LAST_ACTIVITY_KEY,
+  LOCK_EPOCH_KEY,
   LOCK_UNSENT_KEY,
   OFFLINE_TRIES_KEY,
   TILL_STATE_KEY,
@@ -427,15 +428,36 @@ export async function openStore(options: StoreOptions = {}) {
         meta.delete(OFFLINE_TRIES_KEY);
         meta.delete(LAST_ACTIVITY_KEY);
         meta.delete(LOCK_UNSENT_KEY);
+        meta.delete(LOCK_EPOCH_KEY);
       }),
 
     loadLockUnsent: async (): Promise<boolean> =>
       (await transact(["meta"], "readonly", (tx) => getMeta<boolean>(tx, LOCK_UNSENT_KEY))) === true,
 
+    /** The lock epoch and unsent flag, read together so a caller sees one consistent state. */
+    loadLockStatus: (): Promise<{ epoch: number; lockUnsent: boolean }> =>
+      transact(["meta"], "readonly", async (tx) => ({
+        epoch: (await getMeta<number>(tx, LOCK_EPOCH_KEY)) ?? 0,
+        lockUnsent: (await getMeta<boolean>(tx, LOCK_UNSENT_KEY)) === true,
+      })),
+
+    loadLockEpoch: async (): Promise<number> =>
+      (await transact(["meta"], "readonly", (tx) => getMeta<number>(tx, LOCK_EPOCH_KEY))) ?? 0,
+
+    bumpLockEpoch: (): Promise<void> =>
+      transact(["meta"], "readwrite", async (tx) => {
+        const meta = tx.objectStore("meta");
+        const epoch = (await getMeta<number>(tx, LOCK_EPOCH_KEY)) ?? 0;
+        meta.put(epoch + 1, LOCK_EPOCH_KEY);
+      }),
+
     saveLockUnsent: (unsent: boolean): Promise<void> =>
       transact(["meta"], "readwrite", async (tx) => {
-        if (unsent) tx.objectStore("meta").put(true, LOCK_UNSENT_KEY);
-        else tx.objectStore("meta").delete(LOCK_UNSENT_KEY);
+        const meta = tx.objectStore("meta");
+        if (unsent) meta.put(true, LOCK_UNSENT_KEY);
+        else meta.delete(LOCK_UNSENT_KEY);
+        const epoch = (await getMeta<number>(tx, LOCK_EPOCH_KEY)) ?? 0;
+        meta.put(epoch + 1, LOCK_EPOCH_KEY);
       }),
 
     loadOfflinePinTries: () =>

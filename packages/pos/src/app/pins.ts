@@ -82,6 +82,7 @@ export function createPinScreen(options: PinScreenOptions) {
   let lastSavedActivityAt = 0;
   let confirmingAuth: Promise<void> | null = null;
   let refreshingState: Promise<void> | null = null;
+  let unlockInFlight = 0;
   let approvalResolve: ((ok: boolean) => void) | null = null;
   let pendingLock = false;
   let pendingLockTimer: unknown;
@@ -406,7 +407,7 @@ export function createPinScreen(options: PinScreenOptions) {
     return isAutoLockDue(lastActivityAt, lockMinutes, Date.now());
   }
 
-  async function applyTillState(next: TillState, isOnlineFetch: boolean): Promise<void> {
+  async function applyTillState(next: TillState, isOnlineFetch: boolean, lockUnsent?: boolean): Promise<void> {
     setTillState(next);
     if (isOnlineFetch) await store.saveTillState(next).catch(() => {});
     if (!next.pins) {
@@ -466,7 +467,7 @@ export function createPinScreen(options: PinScreenOptions) {
       options.onChange();
       return;
     }
-    if (await store.loadLockUnsent().catch(() => false)) {
+    if (lockUnsent ?? (await store.loadLockUnsent().catch(() => false))) {
       clearPendingLock();
       session = null;
       offlineHash = null;
@@ -513,7 +514,8 @@ export function createPinScreen(options: PinScreenOptions) {
     options.onChange();
   }
 
-  async function fetchState(): Promise<"ok" | "not_a_till" | "removed" | "offline"> {
+  async function fetchState(): Promise<"ok" | "not_a_till" | "removed" | "offline" | "dropped"> {
+    const epochBefore = await store.loadLockEpoch().catch(() => 0);
     try {
       const response = await fetch("/api/till/state", {
         cache: "no-store",
@@ -545,7 +547,11 @@ export function createPinScreen(options: PinScreenOptions) {
       if (!response.ok) return "offline";
       const parsed = parseTillState(await response.json().catch(() => null));
       if (!parsed) return "offline";
-      await applyTillState(parsed, true);
+      if (unlockInFlight > 0) return "dropped";
+      const lock = await store.loadLockStatus().catch(() => null);
+      if (!lock) return "dropped";
+      if (unlockInFlight > 0 || lock.epoch !== epochBefore) return "dropped";
+      await applyTillState(parsed, true, lock.lockUnsent);
       return "ok";
     } catch {
       return "offline";
@@ -576,6 +582,11 @@ export function createPinScreen(options: PinScreenOptions) {
       });
       if (response.status === 401) {
         await confirmUnauthorized();
+        return;
+      }
+      if (response.status === 403) {
+        const body: unknown = await response.json().catch(() => null);
+        if (parseTillError(response.status, body).code === "not_a_till") await confirmUnauthorized();
         return;
       }
       if (response.ok) {
@@ -620,6 +631,7 @@ export function createPinScreen(options: PinScreenOptions) {
     }
     if (matched) {
       clearPendingLock();
+      await store.bumpLockEpoch().catch(() => {});
       offlineHash = matched.hash;
       session = { staff: matched.person, offline: true };
       pad = null;
@@ -656,18 +668,36 @@ export function createPinScreen(options: PinScreenOptions) {
     busyText = "Checking PIN…";
     setMessage("", false);
     renderPadState();
+    unlockInFlight += 1;
+    let response: Response;
     try {
-      const response = await fetch("/api/till/unlock", {
+      response = await fetch("/api/till/unlock", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ pin }),
         redirect: "manual",
         signal: AbortSignal.timeout(10_000),
       });
+    } catch {
+      unlockInFlight -= 1;
+      busy = false;
+      busyText = "";
+      await unlockOffline(pin);
+      return;
+    }
+    unlockInFlight -= 1;
+    try {
       const body: unknown = await response.json().catch(() => null);
       busy = false;
       busyText = "";
+      const err = parseTillError(response.status, body, response.headers.get("Retry-After"));
       if (response.status === 401) {
+        buffer.reset();
+        await confirmUnauthorized();
+        renderPadState();
+        return;
+      }
+      if (response.status === 403 && err.code === "not_a_till") {
         buffer.reset();
         await confirmUnauthorized();
         renderPadState();
@@ -685,6 +715,7 @@ export function createPinScreen(options: PinScreenOptions) {
         await store.saveTillState(parsed).catch(() => {});
         if (!parsed.pins) {
           clearPendingLock();
+          await store.bumpLockEpoch().catch(() => {});
           mode = "pins_off";
           session = null;
           offlineHash = null;
@@ -714,7 +745,6 @@ export function createPinScreen(options: PinScreenOptions) {
         options.onClosePad();
         return;
       }
-      const err = parseTillError(response.status, body, response.headers.get("Retry-After"));
       buffer.reset();
       if (err.code === "pins_off") {
         await refreshState();
@@ -788,7 +818,15 @@ export function createPinScreen(options: PinScreenOptions) {
       const body: unknown = await response.json().catch(() => null);
       busy = false;
       busyText = "";
+      const err = parseTillError(response.status, body, response.headers.get("Retry-After"));
       if (response.status === 401) {
+        pendingOldPin = null;
+        pendingNewPin = null;
+        buffer.reset();
+        await confirmUnauthorized();
+        return;
+      }
+      if (response.status === 403 && err.code === "not_a_till") {
         pendingOldPin = null;
         pendingNewPin = null;
         buffer.reset();
@@ -803,7 +841,6 @@ export function createPinScreen(options: PinScreenOptions) {
         void refreshState();
         return;
       }
-      const err = parseTillError(response.status, body, response.headers.get("Retry-After"));
       buffer.reset();
       if (response.status === 429 && err.code === "pin_wait") {
         pendingOldPin = null;
@@ -916,7 +953,6 @@ export function createPinScreen(options: PinScreenOptions) {
       if (mode === "trusted" && session !== null) {
         lockInternal({ notifyServer: false, broadcast: false });
       }
-      if (navigator.onLine) void refreshState();
       return true;
     }
     if (msg.type === "till_sign_in") {
@@ -1031,7 +1067,13 @@ export function createPinScreen(options: PinScreenOptions) {
         if (!navigator.onLine) await store.saveLockUnsent(true).catch(() => {});
         await applyTillState(saved, false);
         // A server that cannot be reached is the same as no connection: the PIN is needed again.
-        if (navigator.onLine && (await fetchState()) === "offline") await store.saveLockUnsent(true).catch(() => {});
+        if (navigator.onLine) {
+          const epochBefore = await store.loadLockEpoch().catch(() => 0);
+          if ((await fetchState()) === "offline") {
+            const epochAfter = await store.loadLockEpoch().catch(() => 0);
+            if (epochAfter === epochBefore) await store.saveLockUnsent(true).catch(() => {});
+          }
+        }
         return;
       }
       if (saved) {
