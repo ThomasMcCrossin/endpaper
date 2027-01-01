@@ -13,7 +13,7 @@ import {
   type TaxComponentAmount,
   type TaxRule,
 } from "@endpaper/domain";
-import { parseTillError } from "./pin-pad.ts";
+import { parseTillError, type TurnMark } from "./pin-pad.ts";
 import {
   assertApprovalRef,
   MAX_QUANTITY,
@@ -1430,6 +1430,8 @@ export interface RefundClientOptions {
   onUnauthorized?: () => void;
   /** Called on `409 locked` so the till shows the PIN pad. */
   onLocked?: (message: string) => void;
+  /** Snapshots the till's shared lock counter when a request starts. */
+  markTurn?: () => TurnMark;
 }
 
 export interface RefundClient {
@@ -1458,6 +1460,7 @@ export function createRefundClient(options: RefundClientOptions = {}): RefundCli
       if (saleId) params.set("sale_id", saleId);
       let response: Response;
       let reply: Record<string, unknown> = {};
+      const mark = options.markTurn?.();
       try {
         const staff = options.staffId?.();
         response = await send(`${lookupBase}?${params.toString()}`, {
@@ -1481,7 +1484,7 @@ export function createRefundClient(options: RefundClientOptions = {}): RefundCli
       }
       const said = typeof reply.message === "string" ? reply.message : `The server answered ${status}.`;
       if (status === 409 && reply.error === "locked") {
-        options.onLocked?.(said);
+        if (!mark || (await mark.isCurrent())) options.onLocked?.(said);
         return { kind: "locked", message: said };
       }
       if (status === 200 && typeof reply.sale === "object" && reply.sale !== null && typeof reply.refundable === "object" && reply.refundable !== null) {
@@ -1501,6 +1504,7 @@ export function createRefundClient(options: RefundClientOptions = {}): RefundCli
       }
       let response: Response;
       let reply: Record<string, unknown> = {};
+      const mark = options.markTurn?.();
       try {
         const headers: Record<string, string> = {
           "Content-Type": "application/json",
@@ -1558,7 +1562,7 @@ export function createRefundClient(options: RefundClientOptions = {}): RefundCli
         };
       }
       if (status === 409 && code === "locked") {
-        options.onLocked?.(said);
+        if (!mark || (await mark.isCurrent())) options.onLocked?.(said);
         return { kind: "conflict", code, message: said };
       }
       if (status === 404) return { kind: "not_found", message: said };

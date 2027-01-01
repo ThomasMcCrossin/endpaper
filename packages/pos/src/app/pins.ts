@@ -19,6 +19,7 @@ import {
   type PinSession,
   type TillApiError,
   type TillMode,
+  type TurnMark,
 } from "../pin-pad.ts";
 import type { PosStore } from "../store.ts";
 import type { TillState } from "../till-state.ts";
@@ -83,9 +84,70 @@ export function createPinScreen(options: PinScreenOptions) {
   let confirmingAuth: Promise<void> | null = null;
   let refreshingState: Promise<void> | null = null;
   let unlockInFlight = 0;
+  let localEpoch = 0;
   let approvalResolve: ((ok: boolean) => void) | null = null;
   let pendingLock = false;
   let pendingLockTimer: unknown;
+
+  interface InternalMark extends TurnMark {
+    isLocalCurrent(): boolean;
+    status(): Promise<{ current: boolean; lockUnsent: boolean; lockUnsentAtStart: boolean; epoch: number }>;
+    /** Advances this mark only for a counter bump this operation itself performed. */
+    advance(nextEpoch: number): void;
+  }
+
+  /**
+   * One rule for late answers: take a mark when a request starts and only let its answer
+   * change who is signed in or what is on the pad while the counter is still the same.
+   * Combines a synchronous in-tab counter with the shared IndexedDB `lock_epoch`.
+   */
+  function markTurn(): InternalMark {
+    let expectedLocal = localEpoch;
+    let initial: { epoch: number; lockUnsent: boolean } | null = null;
+    // Kick off the IndexedDB read synchronously so it queues ahead of any later write on `meta`.
+    const startReady = store.loadLockStatus().catch(() => null);
+
+    const status = async (): Promise<{ current: boolean; lockUnsent: boolean; lockUnsentAtStart: boolean; epoch: number }> => {
+      const base = initial ?? (await startReady);
+      if (!base) {
+        return { current: false, lockUnsent: false, lockUnsentAtStart: false, epoch: -1 };
+      }
+      initial = base;
+      if (expectedLocal !== localEpoch) {
+        return { current: false, lockUnsent: false, lockUnsentAtStart: base.lockUnsent, epoch: base.epoch };
+      }
+      const lock = await store.loadLockStatus().catch(() => null);
+      if (!lock || expectedLocal !== localEpoch || lock.epoch !== base.epoch) {
+        return { current: false, lockUnsent: false, lockUnsentAtStart: base.lockUnsent, epoch: base.epoch };
+      }
+      return {
+        current: true,
+        lockUnsent: lock.lockUnsent,
+        lockUnsentAtStart: base.lockUnsent,
+        epoch: lock.epoch,
+      };
+    };
+
+    return {
+      isLocalCurrent: () => expectedLocal === localEpoch,
+      status,
+      isCurrent: () => status().then((s) => s.current),
+      advance(nextEpoch: number) {
+        localEpoch += 1;
+        expectedLocal = localEpoch;
+        initial = { epoch: nextEpoch, lockUnsent: initial?.lockUnsent ?? false };
+      },
+    };
+  }
+
+  function settingsDiffer(prev: TillState | undefined, next: TillState): boolean {
+    if (!prev) return true;
+    return (
+      prev.pins !== next.pins ||
+      prev.pin_length !== next.pin_length ||
+      prev.lock_minutes !== next.lock_minutes
+    );
+  }
 
   const pinScreen = () => byId("pin-screen");
   const appRoot = () => byId("app");
@@ -349,7 +411,11 @@ export function createPinScreen(options: PinScreenOptions) {
     headingEl?.focus();
   }
 
-  function closeSubPad(ok: boolean): void {
+  function closeSubPad(ok: boolean, expectedPad?: PadMode): void {
+    // A late change-PIN or approval answer must never close or replace the lock pad or someone else's pad.
+    if (expectedPad && pad !== expectedPad) return;
+    if (!pad || pad.kind === "unlock") return;
+    if (mode === "trusted" && session === null) return;
     const resolve = approvalResolve;
     approvalResolve = null;
     pendingOldPin = null;
@@ -359,18 +425,12 @@ export function createPinScreen(options: PinScreenOptions) {
     busyText = "";
     message = "";
     isError = false;
-    if (mode === "trusted" && session === null) {
-      pad = { kind: "unlock" };
-      renderPadState();
-      headingEl?.focus();
-    } else {
-      pad = null;
-      clearWaitTimer();
-      waitLeft = 0;
-      renderPadState();
-      renderTopBar();
-      options.onClosePad();
-    }
+    pad = null;
+    clearWaitTimer();
+    waitLeft = 0;
+    renderPadState();
+    renderTopBar();
+    options.onClosePad();
     resolve?.(ok);
   }
 
@@ -407,9 +467,41 @@ export function createPinScreen(options: PinScreenOptions) {
     return isAutoLockDue(lastActivityAt, lockMinutes, Date.now());
   }
 
-  async function applyTillState(next: TillState, isOnlineFetch: boolean, lockUnsent?: boolean): Promise<void> {
+  async function applyTillState(
+    next: TillState,
+    isOnlineFetch: boolean,
+    onlineContext?: { mark: InternalMark; epoch: number; lockUnsent: boolean },
+  ): Promise<boolean> {
+    if (isOnlineFetch && onlineContext) {
+      const { mark, epoch, lockUnsent } = onlineContext;
+      if (!mark.isLocalCurrent()) return false;
+      const prevStaffId = mode === "trusted" && session ? session.staff.id : null;
+      const willKeepOffline =
+        next.pins &&
+        session?.offline === true &&
+        offlineHash !== null &&
+        next.offline.some(
+          (row) => row.staff_id === session!.staff.id && sameHex(row.hash.toLowerCase(), offlineHash!.toLowerCase()),
+        );
+      const nextStaffId = !next.pins
+        ? null
+        : willKeepOffline
+          ? prevStaffId
+          : lockUnsent
+            ? null
+            : (next.signed_in?.id ?? null);
+      const shouldBump = (prev: TillState | undefined): boolean => {
+        if (settingsDiffer(prev, next)) return true;
+        if (willKeepOffline) return false;
+        if (lockUnsent && next.pins && next.signed_in !== null) return prevStaffId !== null;
+        if (prevStaffId !== nextStaffId) return true;
+        return (prev?.signed_in?.id ?? null) !== nextStaffId;
+      };
+      const saved = await store.saveTillStateIfEpoch(next, epoch, shouldBump).catch(() => null);
+      if (!saved || !saved.applied || !mark.isLocalCurrent()) return false;
+      if (saved.bumped) mark.advance(epoch + 1);
+    }
     setTillState(next);
-    if (isOnlineFetch) await store.saveTillState(next).catch(() => {});
     if (!next.pins) {
       clearPendingLock();
       mode = "pins_off";
@@ -423,7 +515,7 @@ export function createPinScreen(options: PinScreenOptions) {
       renderPadState();
       renderTopBar();
       options.onChange();
-      return;
+      return true;
     }
     mode = "trusted";
     if (!isOnlineFetch) {
@@ -433,7 +525,7 @@ export function createPinScreen(options: PinScreenOptions) {
       offlineHash = null;
       openPad({ kind: "unlock" });
       options.onChange();
-      return;
+      return true;
     }
     if (session?.offline) {
       const stillValidOffline =
@@ -445,17 +537,17 @@ export function createPinScreen(options: PinScreenOptions) {
         clearPendingLock();
         renderTopBar();
         options.onChange();
-        return;
+        return true;
       }
       if (!canAutoLock(options.canLockNow())) {
         startPendingLock();
         renderTopBar();
         options.onChange();
-        return;
+        return true;
       }
       clearPendingLock();
       lockInternal({ notifyServer: true, broadcast: true });
-      return;
+      return true;
     }
     if (next.signed_in === null) {
       clearPendingLock();
@@ -465,9 +557,11 @@ export function createPinScreen(options: PinScreenOptions) {
       else renderPadState();
       renderTopBar();
       options.onChange();
-      return;
+      return true;
     }
-    if (lockUnsent ?? (await store.loadLockUnsent().catch(() => false))) {
+    const unsent = onlineContext?.lockUnsent ?? (await store.loadLockUnsent().catch(() => false));
+    if (onlineContext && !onlineContext.mark.isLocalCurrent()) return false;
+    if (unsent) {
       clearPendingLock();
       session = null;
       offlineHash = null;
@@ -476,12 +570,14 @@ export function createPinScreen(options: PinScreenOptions) {
       renderTopBar();
       options.onChange();
       void postLock();
-      return;
+      return true;
     }
     if (canAutoLock(options.canLockNow()) && (await isStillAutoLockDue(next.lock_minutes)) && canAutoLock(options.canLockNow())) {
+      if (onlineContext && !(await onlineContext.mark.isCurrent())) return false;
       lockInternal({ notifyServer: true, broadcast: true });
-      return;
+      return true;
     }
+    if (onlineContext && !(await onlineContext.mark.isCurrent())) return false;
     clearPendingLock();
     offlineHash = null;
     session = { staff: next.signed_in, offline: false };
@@ -492,10 +588,12 @@ export function createPinScreen(options: PinScreenOptions) {
     }
     renderTopBar();
     options.onChange();
+    return true;
   }
 
   async function removeTillLocally(): Promise<void> {
     clearPendingLock();
+    localEpoch += 1;
     await store.clearTillState().catch(() => {});
     mode = "legacy";
     tillState = null;
@@ -515,7 +613,7 @@ export function createPinScreen(options: PinScreenOptions) {
   }
 
   async function fetchState(): Promise<"ok" | "not_a_till" | "removed" | "offline" | "dropped"> {
-    const epochBefore = await store.loadLockEpoch().catch(() => 0);
+    const mark = markTurn();
     try {
       const response = await fetch("/api/till/state", {
         cache: "no-store",
@@ -533,6 +631,7 @@ export function createPinScreen(options: PinScreenOptions) {
             await removeTillLocally();
             return "removed";
           }
+          if (!(await mark.isCurrent())) return "dropped";
           mode = "legacy";
           session = null;
           offlineHash = null;
@@ -548,11 +647,12 @@ export function createPinScreen(options: PinScreenOptions) {
       const parsed = parseTillState(await response.json().catch(() => null));
       if (!parsed) return "offline";
       if (unlockInFlight > 0) return "dropped";
-      const lock = await store.loadLockStatus().catch(() => null);
-      if (!lock) return "dropped";
-      if (unlockInFlight > 0 || lock.epoch !== epochBefore) return "dropped";
-      await applyTillState(parsed, true, lock.lockUnsent);
-      return "ok";
+      const status = await mark.status();
+      if (!status.current || unlockInFlight > 0) return "dropped";
+      // A lock post started while lock_unsent was true may have just cleared it; drop any pre-lock signed-in reply.
+      if (status.lockUnsentAtStart && !status.lockUnsent && parsed.signed_in !== null) return "dropped";
+      const applied = await applyTillState(parsed, true, { mark, epoch: status.epoch, lockUnsent: status.lockUnsent });
+      return applied ? "ok" : "dropped";
     } catch {
       return "offline";
     }
@@ -572,6 +672,7 @@ export function createPinScreen(options: PinScreenOptions) {
   }
 
   async function postLock(): Promise<void> {
+    const mark = markTurn();
     try {
       const response = await fetch("/api/till/lock", {
         method: "POST",
@@ -590,48 +691,68 @@ export function createPinScreen(options: PinScreenOptions) {
         return;
       }
       if (response.ok) {
-        await store.saveLockUnsent(false).catch(() => {});
         const parsed = parseTillState(await response.json().catch(() => null));
-        if (parsed) {
-          setTillState(parsed);
-          await store.saveTillState(parsed).catch(() => {});
-        }
+        const status = await mark.status();
+        if (!status.current) return;
+        const result = await store
+          .clearLockUnsentIfEpoch(status.epoch, parsed ?? undefined, (prev) => (parsed ? settingsDiffer(prev, parsed) : false))
+          .catch(() => null);
+        if (!result || !result.applied || !mark.isLocalCurrent()) return;
+        if (result.bumped) mark.advance(status.epoch + 1);
+        if (parsed) setTillState(parsed);
       }
     } catch {
       // Already locked locally; online check will sync later.
     }
   }
 
-  async function unlockOffline(pin: string): Promise<void> {
+  async function unlockOffline(pin: string, passedMark?: InternalMark): Promise<void> {
+    const mark = passedMark ?? markTurn();
     if (!tillState) {
-      setMessage("Cannot check PIN offline on this device.", true);
-      buffer.reset();
+      if (await mark.isCurrent()) {
+        setMessage("Cannot check PIN offline on this device.", true);
+        buffer.reset();
+      }
       return;
     }
     const nowMs = Date.now();
     const activeWait = remainingWaitSeconds(offlineTries, nowMs);
     if (activeWait > 0) {
-      buffer.reset();
-      startWait(activeWait);
+      if (await mark.isCurrent()) {
+        buffer.reset();
+        startWait(activeWait);
+      }
       return;
     }
     busy = true;
     busyText = "Checking PIN offline…";
     renderPadState();
     const matched = await matchOfflinePin(pin, tillState).catch(() => null);
+    const status = await mark.status();
+    if (!status.current) {
+      if (mark.isLocalCurrent() && pad?.kind === "unlock" && busy) {
+        busy = false;
+        busyText = "";
+        renderPadState();
+      }
+      return;
+    }
     busy = false;
     busyText = "";
     const step = nextOfflineTries(offlineTries, Date.now(), matched !== null);
     offlineTries = step.tries;
     await store.saveOfflinePinTries(offlineTries).catch(() => {});
+    if (!(await mark.isCurrent())) return;
     if (step.blocked) {
       buffer.reset();
       startWait(step.waitSeconds);
       return;
     }
     if (matched) {
+      const bumped = await store.bumpLockEpochIfEpoch(status.epoch).catch(() => false);
+      if (!bumped || !mark.isLocalCurrent()) return;
+      mark.advance(status.epoch + 1);
       clearPendingLock();
-      await store.bumpLockEpoch().catch(() => {});
       offlineHash = matched.hash;
       session = { staff: matched.person, offline: true };
       pad = null;
@@ -664,11 +785,19 @@ export function createPinScreen(options: PinScreenOptions) {
       await unlockOffline(pin);
       return;
     }
+    const mark = markTurn();
     busy = true;
     busyText = "Checking PIN…";
     setMessage("", false);
     renderPadState();
     unlockInFlight += 1;
+    let decremented = false;
+    const endUnlock = () => {
+      if (!decremented) {
+        decremented = true;
+        unlockInFlight -= 1;
+      }
+    };
     let response: Response;
     try {
       response = await fetch("/api/till/unlock", {
@@ -679,30 +808,57 @@ export function createPinScreen(options: PinScreenOptions) {
         signal: AbortSignal.timeout(10_000),
       });
     } catch {
-      unlockInFlight -= 1;
-      busy = false;
-      busyText = "";
-      await unlockOffline(pin);
+      try {
+        if (!(await mark.isCurrent())) {
+          if (mark.isLocalCurrent() && pad?.kind === "unlock" && busy) {
+            busy = false;
+            busyText = "";
+            renderPadState();
+          }
+          return;
+        }
+        busy = false;
+        busyText = "";
+        await unlockOffline(pin, mark);
+      } finally {
+        endUnlock();
+      }
       return;
     }
-    unlockInFlight -= 1;
     try {
       const body: unknown = await response.json().catch(() => null);
+      const err = parseTillError(response.status, body, response.headers.get("Retry-After"));
+      if (response.status === 401 || (response.status === 403 && err.code === "not_a_till")) {
+        endUnlock();
+        if (mark.isLocalCurrent()) {
+          busy = false;
+          busyText = "";
+          buffer.reset();
+        }
+        await confirmUnauthorized();
+        if (await mark.isCurrent()) renderPadState();
+        return;
+      }
+      const status = await mark.status();
+      if (!status.current) {
+        endUnlock();
+        if (response.ok) {
+          const parsed = parseTillState(body);
+          // The server may now think someone is signed in; keep the till locked and lock the server too.
+          if (!(parsed && !parsed.pins)) {
+            lockInternal({ notifyServer: true, broadcast: true });
+            return;
+          }
+        }
+        if (mark.isLocalCurrent() && pad?.kind === "unlock" && busy) {
+          busy = false;
+          busyText = "";
+          renderPadState();
+        }
+        return;
+      }
       busy = false;
       busyText = "";
-      const err = parseTillError(response.status, body, response.headers.get("Retry-After"));
-      if (response.status === 401) {
-        buffer.reset();
-        await confirmUnauthorized();
-        renderPadState();
-        return;
-      }
-      if (response.status === 403 && err.code === "not_a_till") {
-        buffer.reset();
-        await confirmUnauthorized();
-        renderPadState();
-        return;
-      }
       if (response.ok) {
         const parsed = parseTillState(body);
         if (!parsed || (!parsed.signed_in && parsed.pins)) {
@@ -711,11 +867,12 @@ export function createPinScreen(options: PinScreenOptions) {
           renderPadState();
           return;
         }
-        setTillState(parsed);
-        await store.saveTillState(parsed).catch(() => {});
         if (!parsed.pins) {
+          const result = await store.clearLockUnsentIfEpoch(status.epoch, parsed, () => true).catch(() => null);
+          if (!result || !result.applied || !mark.isLocalCurrent()) return;
+          mark.advance(status.epoch + 1);
           clearPendingLock();
-          await store.bumpLockEpoch().catch(() => {});
+          setTillState(parsed);
           mode = "pins_off";
           session = null;
           offlineHash = null;
@@ -726,8 +883,15 @@ export function createPinScreen(options: PinScreenOptions) {
           options.onClosePad();
           return;
         }
+        const result = await store.clearLockUnsentIfEpoch(status.epoch, parsed, () => true).catch(() => null);
+        if (!result || !result.applied || !mark.isLocalCurrent()) {
+          endUnlock();
+          lockInternal({ notifyServer: true, broadcast: true });
+          return;
+        }
+        mark.advance(status.epoch + 1);
         clearPendingLock();
-        await store.saveLockUnsent(false).catch(() => {});
+        setTillState(parsed);
         offlineHash = null;
         session = { staff: parsed.signed_in!, offline: false };
         pad = null;
@@ -747,6 +911,7 @@ export function createPinScreen(options: PinScreenOptions) {
       }
       buffer.reset();
       if (err.code === "pins_off") {
+        endUnlock();
         await refreshState();
         return;
       }
@@ -758,9 +923,19 @@ export function createPinScreen(options: PinScreenOptions) {
       setMessage(err.message, true);
       renderPadState();
     } catch {
+      if (!(await mark.isCurrent())) {
+        if (mark.isLocalCurrent() && pad?.kind === "unlock" && busy) {
+          busy = false;
+          busyText = "";
+          renderPadState();
+        }
+        return;
+      }
       busy = false;
       busyText = "";
-      await unlockOffline(pin);
+      await unlockOffline(pin, mark);
+    } finally {
+      endUnlock();
     }
   }
 
@@ -803,6 +978,8 @@ export function createPinScreen(options: PinScreenOptions) {
       return;
     }
     const old_pin = pendingOldPin ?? "";
+    const thisPad = pad;
+    const mark = markTurn();
     busy = true;
     busyText = "Saving new PIN…";
     setMessage("", false);
@@ -816,27 +993,25 @@ export function createPinScreen(options: PinScreenOptions) {
         signal: AbortSignal.timeout(10_000),
       });
       const body: unknown = await response.json().catch(() => null);
+      const err = parseTillError(response.status, body, response.headers.get("Retry-After"));
+      if (response.status === 401 || (response.status === 403 && err.code === "not_a_till")) {
+        if (mark.isLocalCurrent()) {
+          busy = false;
+          busyText = "";
+          pendingOldPin = null;
+          pendingNewPin = null;
+          buffer.reset();
+        }
+        await confirmUnauthorized();
+        return;
+      }
+      if (!(await mark.isCurrent())) return;
       busy = false;
       busyText = "";
-      const err = parseTillError(response.status, body, response.headers.get("Retry-After"));
-      if (response.status === 401) {
-        pendingOldPin = null;
-        pendingNewPin = null;
-        buffer.reset();
-        await confirmUnauthorized();
-        return;
-      }
-      if (response.status === 403 && err.code === "not_a_till") {
-        pendingOldPin = null;
-        pendingNewPin = null;
-        buffer.reset();
-        await confirmUnauthorized();
-        return;
-      }
       if (response.ok) {
         pendingOldPin = null;
         pendingNewPin = null;
-        closeSubPad(true);
+        closeSubPad(true, thisPad);
         announce("Your PIN is changed.");
         void refreshState();
         return;
@@ -865,6 +1040,7 @@ export function createPinScreen(options: PinScreenOptions) {
       renderPadState();
       if (err.waitSeconds !== undefined) startWait(err.waitSeconds);
     } catch {
+      if (!(await mark.isCurrent())) return;
       busy = false;
       busyText = "";
       pendingOldPin = null;
@@ -884,21 +1060,24 @@ export function createPinScreen(options: PinScreenOptions) {
       renderPadState();
       return;
     }
+    const thisPad = pad;
     const handler = pad.submit;
+    const mark = markTurn();
     busy = true;
     busyText = "Checking approval…";
     setMessage("", false);
     renderPadState();
     const result = await handler(pin);
+    if (!(await mark.isCurrent())) return;
     busy = false;
     busyText = "";
     if (result.ok) {
-      closeSubPad(true);
+      closeSubPad(true, thisPad);
       return;
     }
     buffer.reset();
     if (result.close) {
-      closeSubPad(false);
+      closeSubPad(false, thisPad);
       return;
     }
     if (result.pinError) {
@@ -935,8 +1114,12 @@ export function createPinScreen(options: PinScreenOptions) {
     announce("Till locked.");
     options.onChange();
     if (opts.notifyServer) {
+      localEpoch += 1;
       void store.saveLockUnsent(true).catch(() => {});
       if (navigator.onLine) void postLock();
+    } else {
+      localEpoch += 1;
+      void store.bumpLockEpoch().catch(() => {});
     }
     if (opts.broadcast) options.onBroadcast?.({ type: "till_lock" });
     resolve?.(false);
@@ -1064,14 +1247,20 @@ export function createPinScreen(options: PinScreenOptions) {
       lockButton().onclick = () => lock();
       changePinButton().onclick = () => openChangePin();
       if (saved?.pins) {
-        if (!navigator.onLine) await store.saveLockUnsent(true).catch(() => {});
+        if (!navigator.onLine) {
+          localEpoch += 1;
+          await store.saveLockUnsent(true).catch(() => {});
+        }
         await applyTillState(saved, false);
         // A server that cannot be reached is the same as no connection: the PIN is needed again.
         if (navigator.onLine) {
-          const epochBefore = await store.loadLockEpoch().catch(() => 0);
+          const mark = markTurn();
           if ((await fetchState()) === "offline") {
-            const epochAfter = await store.loadLockEpoch().catch(() => 0);
-            if (epochAfter === epochBefore) await store.saveLockUnsent(true).catch(() => {});
+            const status = await mark.status();
+            if (status.current) {
+              const savedUnsent = await store.saveLockUnsentIfEpoch(status.epoch, true).catch(() => false);
+              if (savedUnsent && mark.isLocalCurrent()) mark.advance(status.epoch + 1);
+            }
           }
         }
         return;
@@ -1094,12 +1283,15 @@ export function createPinScreen(options: PinScreenOptions) {
     requestApproval,
     refreshState,
     confirmUnauthorized,
+    markTurn: (): TurnMark => markTurn(),
     recordActivity,
     handleKeydown,
     async checkAutoLock(): Promise<void> {
       if (mode !== "trusted" || !session || !tillState) return;
       if (!canAutoLock(options.canLockNow())) return;
+      const mark = markTurn();
       if (!(await isStillAutoLockDue(tillState.lock_minutes))) return;
+      if (!(await mark.isCurrent())) return;
       if (mode !== "trusted" || !session || !tillState) return;
       if (!canAutoLock(options.canLockNow())) return;
       lock();

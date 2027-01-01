@@ -762,6 +762,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
     onLocked: (msg) => pins.onServerLocked(msg),
     onNeedsReauth: () => pins.onNeedsReauth(),
     isLocked: () => pins.locked,
+    markTurn: () => pins.markTurn(),
     requestApproval: (submit) => pins.requestApproval(submit),
     onSaved: () => {
       channel?.postMessage("changed");

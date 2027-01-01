@@ -1667,6 +1667,8 @@ describe("till PIN stale answers", () => {
     idb?: IDBFactory;
     broadcast?: unknown;
     seed?: (store: Awaited<ReturnType<typeof openStore>>) => Promise<void>;
+    onPrint?: () => void;
+    online?: () => boolean;
   }) {
     const doc = new FakeDocument();
     const idb = options.idb ?? new IDBFactory();
@@ -1690,9 +1692,11 @@ describe("till PIN stale answers", () => {
         winListeners.set(type, [...(winListeners.get(type) ?? []), fn]);
       },
       scrollTo: () => {},
-      print: () => {},
+      print: () => options.onPrint?.(),
     });
-    vi.stubGlobal("navigator", { onLine: true, storage: undefined });
+    const nav = { storage: undefined };
+    Object.defineProperty(nav, "onLine", { get: () => (options.online ? options.online() : true), configurable: true });
+    vi.stubGlobal("navigator", nav);
     vi.stubGlobal("indexedDB", idb);
     vi.stubGlobal("IDBKeyRange", IDBKeyRange);
     vi.stubGlobal("fetch", vi.fn(async (input: string | URL, init?: RequestInit) => {
@@ -1721,6 +1725,114 @@ describe("till PIN stale answers", () => {
         for (const fn of winListeners.get("online") ?? []) fn();
       },
     };
+  }
+
+  function deferred<T = void>() {
+    let resolve!: (value: T) => void;
+    let markStarted!: () => void;
+    const started = new Promise<void>((r) => { markStarted = r; });
+    const promise = new Promise<T>((r) => { resolve = r; });
+    return { promise, started, start: () => markStarted(), resolve };
+  }
+
+  function makeChannelClass() {
+    const channels = new Set<FakeBC>();
+    class FakeBC {
+      name: string;
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      sent: unknown[] = [];
+      constructor(name: string) {
+        this.name = name;
+        channels.add(this);
+      }
+      postMessage(data: unknown): void {
+        this.sent.push(data);
+        for (const other of channels) {
+          if (other !== this && other.name === this.name) {
+            queueMicrotask(() => other.onmessage?.({ data }));
+          }
+        }
+      }
+      close(): void { channels.delete(this); }
+    }
+    return {
+      FakeBC,
+      channels,
+      closeAll: () => {
+        for (const channel of channels) channel.close();
+      },
+    };
+  }
+
+  function makeRefundFixture() {
+    const mixed = makeMixedSale();
+    const recorded: RefundDocument = {
+      schema: "endpaper.pos_refund/1",
+      refund_id: "ref-late",
+      refund_number: "REF-0099",
+      sale_id: mixed.sale_id,
+      receipt_number: mixed.receipt_number,
+      register_id: "ABCD",
+      refunded_at: "2026-01-16T15:00:00Z",
+      business_date: "2026-01-16",
+      sale_business_date: mixed.business_date,
+      currency: "CAD",
+      store: mixed.store,
+      reason: "Changed mind",
+      actor_id: "s_1",
+      actor_name: "Casey",
+      card_money_as_cash_cents: 0,
+      lines: [
+        {
+          line_id: "L1",
+          sku: "NL-1001",
+          isbn: fakeIsbn(1),
+          barcode: null,
+          title: mixed.lines[0]!.title,
+          quantity: 1,
+          restock_quantity: 1,
+          unit_cents: 2499,
+          net_cents: -2499,
+          tax_class: "book",
+          tax_cents: -125,
+        },
+      ],
+      totals: {
+        subtotal_cents: -2499,
+        tax_cents: -125,
+        total_cents: -2624,
+        cash_rounding_cents: -1,
+        tax_components: [],
+        tax_breakdown: [],
+      },
+      tenders: [{ kind: "cash", amount_cents: 2625 }],
+    };
+    const lookup = {
+      sale: mixed,
+      sale_meta: { received_at: mixed.sold_at, actor_id: "s_1", actor_name: "Casey", flag: null },
+      refunds: [],
+      refundable: refundableState(mixed, []),
+    };
+    return { mixed, recorded, lookup };
+  }
+
+  async function startRefundToPay(doc: FakeDocument, receiptNumber: string): Promise<FakeElement> {
+    const panel = doc.getElementById("panel")!;
+    doc.getElementById("refund-button")!.click();
+    await waitFor(() => panel.querySelector('[data-key="receipt"]') !== null);
+    const receipt = panel.querySelector('[data-key="receipt"]')!;
+    receipt.value = receiptNumber;
+    receipt.oninput?.(new FakeEvent("input"));
+    panel.querySelector("form")!.submit();
+    await waitFor(() => panel.querySelector('[data-key="L1-more"]') !== null);
+    panel.querySelector('[data-key="L1-more"]')!.click();
+    await waitFor(() => panel.querySelector('[data-key="next"]')?.disabled === false);
+    const reason = panel.querySelector('[data-key="reason"]')!;
+    reason.value = "Changed mind";
+    reason.oninput?.(new FakeEvent("input"));
+    panel.querySelector('[data-key="next"]')!.click();
+    await waitFor(() => panel.querySelectorAll("button").some((b) => b.textContent.startsWith("Record refund")));
+    return panel.querySelectorAll("button").find((b) => b.textContent.startsWith("Record refund"))!;
   }
 
   it("drops a state answer that was requested before Lock and arrives after the lock post", async () => {
@@ -1926,8 +2038,531 @@ describe("till PIN stale answers", () => {
     expect(await check.loadTillState()).toBeUndefined();
     expect(await check.loadOfflinePinTries()).toBeUndefined();
     expect(await check.loadLastActivity()).toBeUndefined();
-    expect(await check.loadLockEpoch()).toBe(0);
+    expect(await check.loadLockEpoch()).toBeGreaterThan(0);
     check.close();
     expect(doc.getElementById("app")!.hidden).toBe(false);
+  });
+
+  it("bumps the counter on settings changes and drops a stale state reply after postLock clears lock_unsent", async () => {
+    let signedIn: Person | null = casey;
+    let pinLength: 4 | 6 = 4;
+    let lockMinutes = 15;
+    let pinsOn = true;
+    let stateCalls = 0;
+    const heldState = deferred<Response>();
+    const heldLock = deferred<Response>();
+
+    const { doc, idb, fireVisibility } = await mountTill({
+      fetch: (url, init) => {
+        if (url === "/api/till/state") {
+          stateCalls += 1;
+          if (stateCalls === 3) {
+            heldState.start();
+            return heldState.promise;
+          }
+          return Promise.resolve(reply(200, { ...tillReply(signedIn), pins: pinsOn, pin_length: pinLength, lock_minutes: lockMinutes }));
+        }
+        if (url === "/api/till/lock" && init?.method === "POST") {
+          signedIn = null;
+          heldLock.start();
+          return heldLock.promise;
+        }
+        return Promise.resolve(reply(404, { error: "not_found" }));
+      },
+    });
+    const check = await openStore({ factory: idb });
+    try {
+      await waitFor(() => doc.getElementById("staff-name")?.textContent === "Casey");
+      const epoch0 = await check.loadLockEpoch();
+
+      // Settings change (pin_length, then lock_minutes) must bump the counter.
+      pinLength = 6;
+      fireVisibility();
+      await waitFor(() => doc.getElementById("pin-screen")!.hidden);
+      await flush();
+      const epoch1 = await check.loadLockEpoch();
+      expect(epoch1).toBeGreaterThan(epoch0);
+
+      // Lock, start a state fetch while lock_unsent is true, let postLock clear lock_unsent, then release stale signed-in state.
+      doc.getElementById("lock-button")!.click();
+      await heldLock.started;
+      expect(await check.loadLockUnsent()).toBe(true);
+      fireVisibility();
+      await heldState.started;
+      heldLock.resolve(reply(200, { ...tillReply(null), pin_length: pinLength, lock_minutes: lockMinutes }));
+      await waitFor(() => !doc.getElementById("pin-screen")!.hidden);
+      await flush();
+      expect(await check.loadLockUnsent()).toBe(false);
+
+      heldState.resolve(reply(200, { ...tillReply(casey), pin_length: pinLength, lock_minutes: lockMinutes }));
+      await flush();
+      expect(doc.getElementById("pin-screen")!.hidden).toBe(false);
+      expect(doc.getElementById("staff-info")!.hidden).toBe(true);
+
+      // Confirm pins_off also bumps.
+      pinsOn = false;
+      lockMinutes = 10;
+      const epoch2 = await check.loadLockEpoch();
+      fireVisibility();
+      await waitFor(() => doc.getElementById("pin-screen")!.hidden);
+      await flush();
+      expect(await check.loadLockEpoch()).toBeGreaterThan(epoch2);
+    } finally {
+      check.close();
+    }
+  });
+
+  for (const twoTabs of [false, true]) {
+    const mode = twoTabs ? "in two tabs" : "in one tab";
+
+    it(`drops a late unlock answer and locks the server back ${mode}`, async () => {
+      const bc = twoTabs ? makeChannelClass() : null;
+      const heldUnlock = deferred<Response>();
+      let lockPosts = 0;
+
+      const { doc, idb } = await mountTill({
+        broadcast: bc?.FakeBC,
+        fetch: (url, init) => {
+          if (url === "/api/till/state") return Promise.resolve(reply(200, tillReply(null)));
+          if (url === "/api/till/unlock" && init?.method === "POST") {
+            heldUnlock.start();
+            return heldUnlock.promise;
+          }
+          if (url === "/api/till/lock" && init?.method === "POST") {
+            lockPosts += 1;
+            return Promise.resolve(reply(200, tillReply(null)));
+          }
+          return Promise.resolve(reply(404, { error: "not_found" }));
+        },
+      });
+      const check = await openStore({ factory: idb });
+      try {
+        const screen = doc.getElementById("pin-screen")!;
+        await waitFor(() => !screen.hidden);
+
+        tap(doc, "1"); tap(doc, "2"); tap(doc, "3"); tap(doc, "4");
+        await heldUnlock.started;
+
+        // While unlock is in flight, a lock bumps the shared counter.
+        await check.saveLockUnsent(true);
+        if (twoTabs && bc) {
+          new bc.FakeBC("endpaper-pos").postMessage({ type: "till_lock" });
+        }
+        await flush();
+
+        heldUnlock.resolve(reply(200, tillReply(casey)));
+        await waitFor(() => lockPosts === 1);
+        await flush();
+
+        expect(screen.hidden).toBe(false);
+        expect(doc.getElementById("staff-info")!.hidden).toBe(true);
+        expect((await check.loadTillState())?.signed_in).toBeNull();
+      } finally {
+        check.close();
+        bc?.closeAll();
+      }
+    });
+
+    it(`drops a late offline unlock hash check ${mode}`, async () => {
+      const bc = twoTabs ? makeChannelClass() : null;
+      const offlineRow = { staff_id: "s_1", name: "Casey", may_approve: false, salt: "s", hash: "00".repeat(32) };
+      const heldDerive = deferred<ArrayBuffer>();
+      const deriveSpy = vi.spyOn(crypto.subtle, "deriveBits").mockImplementation(() => {
+        heldDerive.start();
+        return heldDerive.promise;
+      });
+      try {
+        const { doc, idb } = await mountTill({
+          broadcast: bc?.FakeBC,
+          online: () => false,
+          seed: async (store) => {
+            await store.saveTillState(tillReply(null, [offlineRow]));
+          },
+          fetch: () => Promise.reject(new Error("offline")),
+        });
+        const check = await openStore({ factory: idb });
+        try {
+          const screen = doc.getElementById("pin-screen")!;
+          await waitFor(() => !screen.hidden);
+
+          tap(doc, "1"); tap(doc, "2"); tap(doc, "3"); tap(doc, "4");
+          await heldDerive.started;
+
+          await check.saveLockUnsent(true);
+          if (twoTabs && bc) new bc.FakeBC("endpaper-pos").postMessage({ type: "till_lock" });
+          await flush();
+
+          heldDerive.resolve(new Uint8Array(32).buffer);
+          await flush();
+
+          expect(screen.hidden).toBe(false);
+          expect(doc.getElementById("staff-info")!.hidden).toBe(true);
+        } finally {
+          check.close();
+        }
+      } finally {
+        deriveSpy.mockRestore();
+        bc?.closeAll();
+      }
+    });
+
+    it(`drops a late lock reply without overwriting saved state or clearing a newer lock_unsent ${mode}`, async () => {
+      const bc = twoTabs ? makeChannelClass() : null;
+      let signedIn: Person | null = casey;
+      const heldLock = deferred<Response>();
+      let lockCalls = 0;
+
+      const { doc, idb } = await mountTill({
+        broadcast: bc?.FakeBC,
+        fetch: (url, init) => {
+          if (url === "/api/till/state") return Promise.resolve(reply(200, tillReply(signedIn)));
+          if (url === "/api/till/lock" && init?.method === "POST") {
+            lockCalls += 1;
+            if (lockCalls === 1) {
+              heldLock.start();
+              return heldLock.promise;
+            }
+            return Promise.reject(new Error("offline"));
+          }
+          if (url === "/api/till/unlock" && init?.method === "POST") {
+            signedIn = robin;
+            return Promise.resolve(reply(200, tillReply(robin)));
+          }
+          return Promise.resolve(reply(404, { error: "not_found" }));
+        },
+      });
+      const check = await openStore({ factory: idb });
+      try {
+        const screen = doc.getElementById("pin-screen")!;
+        await waitFor(() => doc.getElementById("staff-name")?.textContent === "Casey");
+
+        doc.getElementById("lock-button")!.click();
+        await heldLock.started;
+        await waitFor(() => !screen.hidden);
+
+        if (twoTabs && bc) {
+          // Another tab unlocks as Robin and locks again with lock_unsent = true.
+          await check.bumpLockEpoch();
+          await check.saveTillState(tillReply(robin));
+          await check.saveLockUnsent(true);
+          new bc.FakeBC("endpaper-pos").postMessage({ type: "till_lock" });
+        } else {
+          // Same tab unlocks as Robin, then locks again with lock_unsent = true (2nd lock fails).
+          tap(doc, "5"); tap(doc, "6"); tap(doc, "7"); tap(doc, "8");
+          await waitFor(() => screen.hidden && doc.getElementById("staff-name")?.textContent === "Robin");
+          doc.getElementById("lock-button")!.click();
+          await waitFor(() => !screen.hidden && lockCalls === 2);
+        }
+        await flush();
+
+        heldLock.resolve(reply(200, { ...tillReply(null), pin_length: 6 }));
+        await flush();
+
+        expect(await check.loadLockUnsent()).toBe(true);
+        const saved = await check.loadTillState();
+        expect(saved?.pin_length).toBe(4);
+        expect(saved?.signed_in?.id).toBe("s_2");
+      } finally {
+        check.close();
+        bc?.closeAll();
+      }
+    });
+
+    it(`ignores a late change-PIN success so the lock pad is untouched ${mode}`, async () => {
+      const bc = twoTabs ? makeChannelClass() : null;
+      let signedIn: Person | null = casey;
+      let stateCalls = 0;
+      const heldPin = deferred<Response>();
+
+      const { doc, idb, fireVisibility } = await mountTill({
+        broadcast: bc?.FakeBC,
+        fetch: (url, init) => {
+          if (url === "/api/till/state") {
+            stateCalls += 1;
+            return Promise.resolve(reply(200, tillReply(signedIn)));
+          }
+          if (url === "/api/till/pin" && init?.method === "POST") {
+            heldPin.start();
+            return heldPin.promise;
+          }
+          return Promise.resolve(reply(404, { error: "not_found" }));
+        },
+      });
+      const check = await openStore({ factory: idb });
+      try {
+        const screen = doc.getElementById("pin-screen")!;
+        await waitFor(() => doc.getElementById("staff-name")?.textContent === "Casey");
+
+        doc.getElementById("change-pin-button")!.click();
+        tap(doc, "1"); tap(doc, "2"); tap(doc, "3"); tap(doc, "4");
+        tap(doc, "5"); tap(doc, "6"); tap(doc, "7"); tap(doc, "8");
+        tap(doc, "5"); tap(doc, "6"); tap(doc, "7"); tap(doc, "8");
+        await heldPin.started;
+
+        signedIn = null;
+        if (twoTabs && bc) {
+          await check.saveLockUnsent(true);
+          new bc.FakeBC("endpaper-pos").postMessage({ type: "till_lock" });
+        } else {
+          fireVisibility();
+        }
+        await waitFor(() => screen.querySelector("#pin-heading")?.textContent === "Enter your PIN");
+        tap(doc, "9");
+        expect(screen.querySelector("#pin-dot-count")?.textContent).toBe("1 of 4 digits entered");
+
+        heldPin.resolve(reply(200, { ok: true }));
+        await flush();
+
+        expect(screen.hidden).toBe(false);
+        expect(screen.querySelector("#pin-heading")?.textContent).toBe("Enter your PIN");
+        expect(screen.querySelector("#pin-dot-count")?.textContent).toBe("1 of 4 digits entered");
+        expect(doc.getElementById("announce")?.textContent).not.toBe("Your PIN is changed.");
+        expect(doc.getElementById("staff-info")!.hidden).toBe(true);
+        expect(stateCalls).toBeGreaterThanOrEqual(1);
+      } finally {
+        check.close();
+        bc?.closeAll();
+      }
+    });
+
+    it(`records a late approved refund without closing the lock pad or printing ${mode}`, async () => {
+      const bc = twoTabs ? makeChannelClass() : null;
+      const { recorded, lookup } = makeRefundFixture();
+      let signedIn: Person | null = casey;
+      let printCalls = 0;
+      const heldRefund = deferred<Response>();
+      let sentRefundId = "";
+
+      const { doc, idb, fireVisibility } = await mountTill({
+        broadcast: bc?.FakeBC,
+        onPrint: () => { printCalls += 1; },
+        fetch: (url, init) => {
+          if (url === "/api/till/state") return Promise.resolve(reply(200, tillReply(signedIn)));
+          if (url.startsWith("/api/pos/permissions")) {
+            return Promise.resolve(reply(200, { may_refund: true, may_approve: false, areas: { refunds: { needs_approval: true } } }));
+          }
+          if (url.startsWith("/api/pos/sales/lookup")) return Promise.resolve(reply(200, lookup));
+          if (url.startsWith("/api/pos/refunds") && init?.method === "POST") {
+            const req = JSON.parse(String(init.body)) as { refund_id: string };
+            sentRefundId = req.refund_id;
+            heldRefund.start();
+            return heldRefund.promise;
+          }
+          return Promise.resolve(reply(404, { error: "not_found" }));
+        },
+      });
+      const check = await openStore({ factory: idb });
+      try {
+        const screen = doc.getElementById("pin-screen")!;
+        await waitFor(() => doc.getElementById("staff-name")?.textContent === "Casey");
+
+        const recordBtn = await startRefundToPay(doc, lookup.sale.receipt_number);
+        recordBtn.click();
+        await waitFor(() => screen.querySelector("#pin-heading")?.textContent === "Approver PIN");
+        tap(doc, "9"); tap(doc, "9"); tap(doc, "9"); tap(doc, "9");
+        await heldRefund.started;
+        expect(await check.loadRefund()).toBeDefined();
+
+        signedIn = null;
+        if (twoTabs && bc) {
+          await check.saveLockUnsent(true);
+          new bc.FakeBC("endpaper-pos").postMessage({ type: "till_lock" });
+        } else {
+          fireVisibility();
+        }
+        await waitFor(() => screen.querySelector("#pin-heading")?.textContent === "Enter your PIN");
+        tap(doc, "7");
+        expect(screen.querySelector("#pin-dot-count")?.textContent).toBe("1 of 4 digits entered");
+
+        heldRefund.resolve(reply(201, { refund_id: sentRefundId, status: "accepted", refund: { ...recorded, refund_id: sentRefundId } }));
+        await waitFor(() => doc.getElementById("refund-button")?.textContent === "Refund");
+        await flush();
+
+        expect(await check.loadRefund()).toBeUndefined();
+        expect(screen.hidden).toBe(false);
+        expect(screen.querySelector("#pin-heading")?.textContent).toBe("Enter your PIN");
+        expect(screen.querySelector("#pin-dot-count")?.textContent).toBe("1 of 4 digits entered");
+        expect(doc.getElementById("staff-info")!.hidden).toBe(true);
+        expect(printCalls).toBe(0);
+      } finally {
+        check.close();
+        bc?.closeAll();
+      }
+    });
+
+    it(`records a late refund answer without unlocking or printing ${mode}`, async () => {
+      const bc = twoTabs ? makeChannelClass() : null;
+      const { recorded, lookup } = makeRefundFixture();
+      let signedIn: Person | null = casey;
+      let printCalls = 0;
+      const heldRefund = deferred<Response>();
+      let sentRefundId = "";
+
+      const { doc, idb, fireVisibility } = await mountTill({
+        broadcast: bc?.FakeBC,
+        onPrint: () => { printCalls += 1; },
+        fetch: (url, init) => {
+          if (url === "/api/till/state") return Promise.resolve(reply(200, tillReply(signedIn)));
+          if (url.startsWith("/api/pos/permissions")) {
+            return Promise.resolve(reply(200, { may_refund: true, may_approve: false, areas: { refunds: { needs_approval: false } } }));
+          }
+          if (url.startsWith("/api/pos/sales/lookup")) return Promise.resolve(reply(200, lookup));
+          if (url.startsWith("/api/pos/refunds") && init?.method === "POST") {
+            const req = JSON.parse(String(init.body)) as { refund_id: string };
+            sentRefundId = req.refund_id;
+            heldRefund.start();
+            return heldRefund.promise;
+          }
+          return Promise.resolve(reply(404, { error: "not_found" }));
+        },
+      });
+      const check = await openStore({ factory: idb });
+      try {
+        const screen = doc.getElementById("pin-screen")!;
+        await waitFor(() => doc.getElementById("staff-name")?.textContent === "Casey");
+
+        const recordBtn = await startRefundToPay(doc, lookup.sale.receipt_number);
+        recordBtn.click();
+        await heldRefund.started;
+        expect(await check.loadRefund()).toBeDefined();
+
+        signedIn = null;
+        if (twoTabs && bc) {
+          await check.saveLockUnsent(true);
+          new bc.FakeBC("endpaper-pos").postMessage({ type: "till_lock" });
+        } else {
+          fireVisibility();
+        }
+        await waitFor(() => !screen.hidden && screen.querySelector("#pin-heading")?.textContent === "Enter your PIN");
+
+        heldRefund.resolve(reply(201, { refund_id: sentRefundId, status: "accepted", refund: { ...recorded, refund_id: sentRefundId } }));
+        await waitFor(() => doc.getElementById("refund-button")?.textContent === "Refund");
+        await flush();
+
+        expect(await check.loadRefund()).toBeUndefined();
+        expect(screen.hidden).toBe(false);
+        expect(doc.getElementById("staff-info")!.hidden).toBe(true);
+        expect(printCalls).toBe(0);
+      } finally {
+        check.close();
+        bc?.closeAll();
+      }
+    });
+
+    it(`ignores a late refund 409 locked and 409 approval_needed after someone else unlocks ${mode}`, async () => {
+      for (const errCode of ["locked", "approval_needed"] as const) {
+        const bc = twoTabs ? makeChannelClass() : null;
+        const { lookup } = makeRefundFixture();
+        let signedIn: Person | null = casey;
+        const heldRefund = deferred<Response>();
+
+        const { doc, idb, fireVisibility } = await mountTill({
+          broadcast: bc?.FakeBC,
+          fetch: (url, init) => {
+            if (url === "/api/till/state") return Promise.resolve(reply(200, tillReply(signedIn)));
+            if (url === "/api/till/unlock" && init?.method === "POST") {
+              signedIn = robin;
+              return Promise.resolve(reply(200, tillReply(robin)));
+            }
+            if (url.startsWith("/api/pos/permissions")) {
+              return Promise.resolve(reply(200, { may_refund: true, may_approve: false, areas: { refunds: { needs_approval: false } } }));
+            }
+            if (url.startsWith("/api/pos/sales/lookup")) return Promise.resolve(reply(200, lookup));
+            if (url.startsWith("/api/pos/refunds") && init?.method === "POST") {
+              heldRefund.start();
+              return heldRefund.promise;
+            }
+            return Promise.resolve(reply(404, { error: "not_found" }));
+          },
+        });
+        const check = await openStore({ factory: idb });
+        try {
+          const screen = doc.getElementById("pin-screen")!;
+          await waitFor(() => doc.getElementById("staff-name")?.textContent === "Casey");
+
+          const recordBtn = await startRefundToPay(doc, lookup.sale.receipt_number);
+          recordBtn.click();
+          await heldRefund.started;
+
+          signedIn = null;
+          if (twoTabs && bc) {
+            await check.saveLockUnsent(true);
+            new bc.FakeBC("endpaper-pos").postMessage({ type: "till_lock" });
+          } else {
+            fireVisibility();
+          }
+          await waitFor(() => !screen.hidden);
+          tap(doc, "5"); tap(doc, "6"); tap(doc, "7"); tap(doc, "8");
+          await waitFor(() => screen.hidden && doc.getElementById("staff-name")?.textContent === "Robin");
+          await flush();
+
+          heldRefund.resolve(reply(409, { error: errCode, message: `Late ${errCode}.` }));
+          await flush();
+
+          expect(screen.hidden).toBe(true);
+          expect(doc.getElementById("staff-name")?.textContent).toBe("Robin");
+        } finally {
+          check.close();
+          bc?.closeAll();
+        }
+      }
+    });
+  }
+
+  it("keeps the original person on a sale even if someone else signs in before sync sends it", async () => {
+    let signedIn: Person | null = casey;
+    const sentStaff: (string | null)[] = [];
+    const heldSale = deferred<Response>();
+
+    const { doc, idb } = await mountTill({
+      fetch: (url, init) => {
+        if (url === "/api/till/state") return Promise.resolve(reply(200, tillReply(signedIn)));
+        if (url === "/api/till/lock" && init?.method === "POST") {
+          signedIn = null;
+          return Promise.resolve(reply(200, tillReply(null)));
+        }
+        if (url === "/api/till/unlock" && init?.method === "POST") {
+          signedIn = robin;
+          return Promise.resolve(reply(200, tillReply(robin)));
+        }
+        if (url.startsWith("/api/pos/sales") && init?.method === "POST") {
+          const headers = new Headers(init.headers);
+          sentStaff.push(headers.get("X-Till-Staff"));
+          const body = JSON.parse(String(init.body)) as { sale_id: string };
+          heldSale.start();
+          return heldSale.promise.then(() => reply(201, { sale_id: body.sale_id, status: "accepted" }));
+        }
+        return Promise.resolve(reply(404, { error: "not_found" }));
+      },
+    });
+    const check = await openStore({ factory: idb });
+    try {
+      const screen = doc.getElementById("pin-screen")!;
+      await waitFor(() => doc.getElementById("staff-name")?.textContent === "Casey");
+
+      const scan = doc.getElementById("scan")!;
+      scan.value = "NL-1001";
+      doc.getElementById("scan-form")!.submit();
+      await waitFor(() => !doc.getElementById("pay")!.disabled);
+      doc.getElementById("pay")!.click();
+      await waitFor(() => doc.getElementById("panel")!.querySelector(".quick")?.querySelector("button") !== null);
+      doc.getElementById("panel")!.querySelector(".quick")!.querySelector("button")!.click();
+      await heldSale.started;
+
+      doc.getElementById("lock-button")!.click();
+      await waitFor(() => !screen.hidden);
+      tap(doc, "5"); tap(doc, "6"); tap(doc, "7"); tap(doc, "8");
+      await waitFor(() => screen.hidden && doc.getElementById("staff-name")?.textContent === "Robin");
+
+      heldSale.resolve(new Response());
+      await waitFor(() => sentStaff.length === 1);
+      await flush();
+
+      expect(sentStaff).toEqual(["s_1"]);
+      const [recent] = await check.recentSales(1);
+      expect(recent?.staff_id).toBe("s_1");
+    } finally {
+      check.close();
+    }
   });
 });

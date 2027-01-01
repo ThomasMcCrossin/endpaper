@@ -428,7 +428,9 @@ export async function openStore(options: StoreOptions = {}) {
         meta.delete(OFFLINE_TRIES_KEY);
         meta.delete(LAST_ACTIVITY_KEY);
         meta.delete(LOCK_UNSENT_KEY);
-        meta.delete(LOCK_EPOCH_KEY);
+        // Never delete or reset the counter: in-flight requests from before removal must stay stale.
+        const epoch = (await getMeta<number>(tx, LOCK_EPOCH_KEY)) ?? 0;
+        meta.put(epoch + 1, LOCK_EPOCH_KEY);
       }),
 
     loadLockUnsent: async (): Promise<boolean> =>
@@ -451,6 +453,15 @@ export async function openStore(options: StoreOptions = {}) {
         meta.put(epoch + 1, LOCK_EPOCH_KEY);
       }),
 
+    bumpLockEpochIfEpoch: (expectedEpoch: number): Promise<boolean> =>
+      transact(["meta"], "readwrite", async (tx) => {
+        const meta = tx.objectStore("meta");
+        const epoch = (await getMeta<number>(tx, LOCK_EPOCH_KEY)) ?? 0;
+        if (epoch !== expectedEpoch) return false;
+        meta.put(epoch + 1, LOCK_EPOCH_KEY);
+        return true;
+      }),
+
     saveLockUnsent: (unsent: boolean): Promise<void> =>
       transact(["meta"], "readwrite", async (tx) => {
         const meta = tx.objectStore("meta");
@@ -458,6 +469,54 @@ export async function openStore(options: StoreOptions = {}) {
         else meta.delete(LOCK_UNSENT_KEY);
         const epoch = (await getMeta<number>(tx, LOCK_EPOCH_KEY)) ?? 0;
         meta.put(epoch + 1, LOCK_EPOCH_KEY);
+      }),
+
+    saveLockUnsentIfEpoch: (expectedEpoch: number, unsent: boolean): Promise<boolean> =>
+      transact(["meta"], "readwrite", async (tx) => {
+        const meta = tx.objectStore("meta");
+        const epoch = (await getMeta<number>(tx, LOCK_EPOCH_KEY)) ?? 0;
+        if (epoch !== expectedEpoch) return false;
+        if (unsent) meta.put(true, LOCK_UNSENT_KEY);
+        else meta.delete(LOCK_UNSENT_KEY);
+        meta.put(epoch + 1, LOCK_EPOCH_KEY);
+        return true;
+      }),
+
+    clearLockUnsentIfEpoch: (
+      expectedEpoch: number,
+      state?: TillState,
+      shouldBump: (prev: TillState | undefined) => boolean = () => true,
+    ): Promise<{ applied: boolean; bumped: boolean }> =>
+      transact(["meta"], "readwrite", async (tx) => {
+        const meta = tx.objectStore("meta");
+        const epoch = (await getMeta<number>(tx, LOCK_EPOCH_KEY)) ?? 0;
+        if (epoch !== expectedEpoch) return { applied: false, bumped: false };
+        const prev = await getMeta<TillState>(tx, TILL_STATE_KEY);
+        meta.delete(LOCK_UNSENT_KEY);
+        if (state) meta.put(state, TILL_STATE_KEY);
+        if (shouldBump(prev)) {
+          meta.put(epoch + 1, LOCK_EPOCH_KEY);
+          return { applied: true, bumped: true };
+        }
+        return { applied: true, bumped: false };
+      }),
+
+    saveTillStateIfEpoch: (
+      state: TillState,
+      expectedEpoch: number,
+      shouldBump: (prev: TillState | undefined) => boolean,
+    ): Promise<{ applied: boolean; bumped: boolean }> =>
+      transact(["meta"], "readwrite", async (tx) => {
+        const meta = tx.objectStore("meta");
+        const epoch = (await getMeta<number>(tx, LOCK_EPOCH_KEY)) ?? 0;
+        if (epoch !== expectedEpoch) return { applied: false, bumped: false };
+        const prev = await getMeta<TillState>(tx, TILL_STATE_KEY);
+        meta.put(state, TILL_STATE_KEY);
+        if (shouldBump(prev)) {
+          meta.put(epoch + 1, LOCK_EPOCH_KEY);
+          return { applied: true, bumped: true };
+        }
+        return { applied: true, bumped: false };
       }),
 
     loadOfflinePinTries: () =>

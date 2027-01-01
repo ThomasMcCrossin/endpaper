@@ -35,6 +35,12 @@ export interface TillApiError {
   waitSeconds?: number;
 }
 
+/** A snapshot of the till's shared lock counter taken when a request starts. */
+export interface TurnMark {
+  /** True only while no lock, unlock, person change, settings change or till removal has happened since. */
+  isCurrent(): Promise<boolean>;
+}
+
 export const EMPTY_OFFLINE_TRIES: OfflinePinTries = { fails: 0, wait_until: null, recent: [] };
 
 export const OFFLINE_REAUTH_MESSAGE =
