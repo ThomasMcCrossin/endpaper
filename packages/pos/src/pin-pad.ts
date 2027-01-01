@@ -4,6 +4,7 @@ import type { OfflinePin, TillPerson, TillState } from "./till-state.ts";
 export const TILL_STATE_KEY = "till_state";
 export const OFFLINE_TRIES_KEY = "pin_tries";
 export const LAST_ACTIVITY_KEY = "last_activity_at";
+export const LOCK_UNSENT_KEY = "lock_unsent";
 
 const IN_A_ROW = 5;
 const FIRST_WAIT_MS = 30_000;

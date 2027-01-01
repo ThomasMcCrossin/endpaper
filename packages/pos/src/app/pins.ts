@@ -58,6 +58,7 @@ type PadMode =
   | { kind: "approve"; submit: (pin: string) => Promise<ApprovalSubmitResult> };
 
 const ACTIVITY_PERSIST_MS = 5_000;
+const PENDING_LOCK_MS = 1_000;
 const KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "clear", "0", "back"] as const;
 
 export function createPinScreen(options: PinScreenOptions) {
@@ -82,6 +83,8 @@ export function createPinScreen(options: PinScreenOptions) {
   let confirmingAuth: Promise<void> | null = null;
   let refreshingState: Promise<void> | null = null;
   let approvalResolve: ((ok: boolean) => void) | null = null;
+  let pendingLock = false;
+  let pendingLockTimer: unknown;
 
   const pinScreen = () => byId("pin-screen");
   const appRoot = () => byId("app");
@@ -108,6 +111,31 @@ export function createPinScreen(options: PinScreenOptions) {
       announce("Barcode ignored. Type your PIN on the pad.");
     },
   });
+
+  function clearPendingLock(): void {
+    pendingLock = false;
+    if (pendingLockTimer !== undefined) {
+      clearInterval(pendingLockTimer as ReturnType<typeof setInterval>);
+      pendingLockTimer = undefined;
+    }
+  }
+
+  function tryPendingLock(): void {
+    if (!pendingLock) return;
+    if (mode !== "trusted" || !session?.offline) {
+      clearPendingLock();
+      return;
+    }
+    if (!canAutoLock(options.canLockNow())) return;
+    clearPendingLock();
+    lockInternal({ notifyServer: true, broadcast: true });
+  }
+
+  function startPendingLock(): void {
+    pendingLock = true;
+    if (pendingLockTimer !== undefined) return;
+    pendingLockTimer = setInterval(tryPendingLock, PENDING_LOCK_MS);
+  }
 
   function clearWaitTimer(): void {
     if (waitTimer !== undefined) {
@@ -382,6 +410,7 @@ export function createPinScreen(options: PinScreenOptions) {
     setTillState(next);
     if (isOnlineFetch) await store.saveTillState(next).catch(() => {});
     if (!next.pins) {
+      clearPendingLock();
       mode = "pins_off";
       session = null;
       offlineHash = null;
@@ -398,6 +427,7 @@ export function createPinScreen(options: PinScreenOptions) {
     mode = "trusted";
     if (!isOnlineFetch) {
       // Reloading offline always requires entering the PIN again.
+      clearPendingLock();
       session = null;
       offlineHash = null;
       openPad({ kind: "unlock" });
@@ -410,16 +440,24 @@ export function createPinScreen(options: PinScreenOptions) {
         next.offline.some(
           (row) => row.staff_id === session!.staff.id && sameHex(row.hash.toLowerCase(), offlineHash!.toLowerCase()),
         );
-      const otherSignedIn = next.signed_in !== null && next.signed_in.id !== session.staff.id;
-      if (!stillValidOffline || otherSignedIn) {
-        lockInternal({ notifyServer: false, broadcast: false });
+      if (stillValidOffline) {
+        clearPendingLock();
+        renderTopBar();
+        options.onChange();
         return;
       }
-      renderTopBar();
-      options.onChange();
+      if (!canAutoLock(options.canLockNow())) {
+        startPendingLock();
+        renderTopBar();
+        options.onChange();
+        return;
+      }
+      clearPendingLock();
+      lockInternal({ notifyServer: true, broadcast: true });
       return;
     }
     if (next.signed_in === null) {
+      clearPendingLock();
       session = null;
       offlineHash = null;
       if (pad?.kind !== "unlock") openPad({ kind: "unlock" });
@@ -428,10 +466,22 @@ export function createPinScreen(options: PinScreenOptions) {
       options.onChange();
       return;
     }
+    if (await store.loadLockUnsent().catch(() => false)) {
+      clearPendingLock();
+      session = null;
+      offlineHash = null;
+      if (pad?.kind !== "unlock") openPad({ kind: "unlock" });
+      else renderPadState();
+      renderTopBar();
+      options.onChange();
+      await postLock();
+      return;
+    }
     if (canAutoLock(options.canLockNow()) && (await isStillAutoLockDue(next.lock_minutes)) && canAutoLock(options.canLockNow())) {
       lockInternal({ notifyServer: true, broadcast: true });
       return;
     }
+    clearPendingLock();
     offlineHash = null;
     session = { staff: next.signed_in, offline: false };
     if (lastActivityAt === undefined) recordActivity(true);
@@ -444,6 +494,7 @@ export function createPinScreen(options: PinScreenOptions) {
   }
 
   async function removeTillLocally(): Promise<void> {
+    clearPendingLock();
     await store.clearTillState().catch(() => {});
     mode = "legacy";
     tillState = null;
@@ -528,6 +579,7 @@ export function createPinScreen(options: PinScreenOptions) {
         return;
       }
       if (response.ok) {
+        await store.saveLockUnsent(false).catch(() => {});
         const parsed = parseTillState(await response.json().catch(() => null));
         if (parsed) {
           setTillState(parsed);
@@ -567,6 +619,7 @@ export function createPinScreen(options: PinScreenOptions) {
       return;
     }
     if (matched) {
+      clearPendingLock();
       offlineHash = matched.hash;
       session = { staff: matched.person, offline: true };
       pad = null;
@@ -631,6 +684,7 @@ export function createPinScreen(options: PinScreenOptions) {
         setTillState(parsed);
         await store.saveTillState(parsed).catch(() => {});
         if (!parsed.pins) {
+          clearPendingLock();
           mode = "pins_off";
           session = null;
           offlineHash = null;
@@ -641,6 +695,8 @@ export function createPinScreen(options: PinScreenOptions) {
           options.onClosePad();
           return;
         }
+        clearPendingLock();
+        await store.saveLockUnsent(false).catch(() => {});
         offlineHash = null;
         session = { staff: parsed.signed_in!, offline: false };
         pad = null;
@@ -831,6 +887,7 @@ export function createPinScreen(options: PinScreenOptions) {
 
   function lockInternal(opts: { notifyServer: boolean; broadcast: boolean }): void {
     if (mode !== "trusted") return;
+    clearPendingLock();
     const resolve = approvalResolve;
     approvalResolve = null;
     pendingOldPin = null;
@@ -840,7 +897,10 @@ export function createPinScreen(options: PinScreenOptions) {
     openPad({ kind: "unlock" });
     announce("Till locked.");
     options.onChange();
-    if (opts.notifyServer && navigator.onLine) void postLock();
+    if (opts.notifyServer) {
+      void store.saveLockUnsent(true).catch(() => {});
+      if (navigator.onLine) void postLock();
+    }
     if (opts.broadcast) options.onBroadcast?.({ type: "till_lock" });
     resolve?.(false);
   }
@@ -968,6 +1028,7 @@ export function createPinScreen(options: PinScreenOptions) {
       lockButton().onclick = () => lock();
       changePinButton().onclick = () => openChangePin();
       if (saved?.pins) {
+        if (!navigator.onLine) await store.saveLockUnsent(true).catch(() => {});
         await applyTillState(saved, false);
         if (navigator.onLine) await fetchState();
         return;
@@ -1011,6 +1072,7 @@ export function createPinScreen(options: PinScreenOptions) {
       setMessage("Reconnect and enter your PIN again before refunds or approvals.", true);
     },
     onSaleStateChanged(): void {
+      tryPendingLock();
       if (pad?.kind === "unlock") renderPadState();
     },
   };

@@ -15,7 +15,13 @@ import {
   type StoreProfile,
 } from "./sale.ts";
 import type { OpenRefund } from "./refund-desk.ts";
-import { LAST_ACTIVITY_KEY, OFFLINE_TRIES_KEY, TILL_STATE_KEY, type OfflinePinTries } from "./pin-pad.ts";
+import {
+  LAST_ACTIVITY_KEY,
+  LOCK_UNSENT_KEY,
+  OFFLINE_TRIES_KEY,
+  TILL_STATE_KEY,
+  type OfflinePinTries,
+} from "./pin-pad.ts";
 import type { ScanResult } from "./scan.ts";
 import type { TillState } from "./till-state.ts";
 
@@ -420,6 +426,16 @@ export async function openStore(options: StoreOptions = {}) {
         meta.delete(TILL_STATE_KEY);
         meta.delete(OFFLINE_TRIES_KEY);
         meta.delete(LAST_ACTIVITY_KEY);
+        meta.delete(LOCK_UNSENT_KEY);
+      }),
+
+    loadLockUnsent: async (): Promise<boolean> =>
+      (await transact(["meta"], "readonly", (tx) => getMeta<boolean>(tx, LOCK_UNSENT_KEY))) === true,
+
+    saveLockUnsent: (unsent: boolean): Promise<void> =>
+      transact(["meta"], "readwrite", async (tx) => {
+        if (unsent) tx.objectStore("meta").put(true, LOCK_UNSENT_KEY);
+        else tx.objectStore("meta").delete(LOCK_UNSENT_KEY);
       }),
 
     loadOfflinePinTries: () =>

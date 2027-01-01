@@ -1524,13 +1524,12 @@ describe("till accessibility rules", () => {
       await flush();
       expect(screen.hidden).toBe(true);
 
-      // Server now shows changed hash for s_1 -> locks on refresh.
+      // Server now shows changed hash for s_1 -> locks on refresh and tells the server.
       offlineRows = [{ staff_id: "s_1", name: "Casey", may_approve: false, salt: "salt-new", hash: await derivePinHash("9999", "salt-new", 100) }];
       for (const fn of docListeners.get("visibilitychange") ?? []) fn();
-      await waitFor(() => !screen.hidden);
-      expect(lockPosts).toBe(0);
+      await waitFor(() => !screen.hidden && lockPosts === 1);
 
-      // Offline unlock -> reconnect with someone else signed in -> locks on refresh without posting lock.
+      // Offline unlock -> reconnect with someone else signed in -> good offline person stays unlocked.
       offlineRows = [{ staff_id: "s_1", name: "Casey", may_approve: false, salt: "salt-a", hash: hashA }];
       serverSignedIn = null;
       for (const fn of docListeners.get("visibilitychange") ?? []) fn();
@@ -1541,10 +1540,35 @@ describe("till accessibility rules", () => {
       online = true;
       serverSignedIn = { id: "s_2", name: "Robin", may_approve: true };
       for (const fn of docListeners.get("visibilitychange") ?? []) fn();
-      await waitFor(() => !screen.hidden);
-      expect(lockPosts).toBe(0);
+      await flush();
+      expect(screen.hidden).toBe(true);
+      expect(doc.getElementById("staff-name")?.textContent).toBe("Casey (offline)");
+      expect(lockPosts).toBe(1);
 
-      // Offline unlock -> reconnect when removed from offline (deactivated) -> locks on refresh.
+      // (a) Deactivated while a part payment is on the sale -> waits until cleared, then locks and tells the server.
+      const scan = doc.getElementById("scan")!;
+      scan.value = "NL-1001";
+      doc.getElementById("scan-form")!.submit();
+      await waitFor(() => !doc.getElementById("pay")!.disabled);
+      doc.getElementById("pay")!.click();
+      const panel = doc.getElementById("panel")!;
+      await waitFor(() => panel.querySelector("form") !== null);
+      const cashForm = panel.querySelector("form")!;
+      cashForm.querySelector("input")!.value = "10.00";
+      cashForm.submit();
+      await waitFor(() => panel.querySelector(".rows") !== null);
+
+      offlineRows = [];
+      for (const fn of docListeners.get("visibilitychange") ?? []) fn();
+      await flush();
+      expect(screen.hidden).toBe(true);
+      expect(lockPosts).toBe(1);
+
+      doc.getElementById("clear")!.click();
+      await waitFor(() => !screen.hidden && lockPosts === 2);
+      expect(serverSignedIn).toBeNull();
+
+      // Offline unlock -> reconnect when removed from offline (deactivated) -> locks on refresh and tells the server.
       serverSignedIn = null;
       offlineRows = [{ staff_id: "s_1", name: "Casey", may_approve: false, salt: "salt-a", hash: hashA }];
       for (const fn of docListeners.get("visibilitychange") ?? []) fn();
@@ -1555,8 +1579,23 @@ describe("till accessibility rules", () => {
       online = true;
       offlineRows = [];
       for (const fn of docListeners.get("visibilitychange") ?? []) fn();
+      await waitFor(() => !screen.hidden && lockPosts === 3);
+
+      // (b) Lock while offline, reconnect with server still saying signed in -> stays locked and posts /api/till/lock.
+      offlineRows = [{ staff_id: "s_1", name: "Casey", may_approve: false, salt: "salt-a", hash: hashA }];
+      tap("1"); tap("2"); tap("3"); tap("4");
+      await waitFor(() => screen.hidden);
+      expect(serverSignedIn).toMatchObject({ id: "s_1" });
+      online = false;
+      doc.getElementById("lock-button")!.click();
       await waitFor(() => !screen.hidden);
-      expect(lockPosts).toBe(0);
+      expect(lockPosts).toBe(3);
+      online = true;
+      for (const fn of winListeners.get("online") ?? []) fn();
+      await waitFor(() => lockPosts === 4);
+      await flush();
+      expect(screen.hidden).toBe(false);
+      expect(serverSignedIn).toBeNull();
 
       // Auto-lock rereads saved last_activity_at: stale in-memory timestamp must NOT lock when IDB has recent activity.
       offlineRows = [{ staff_id: "s_1", name: "Casey", may_approve: false, salt: "salt-a", hash: hashA }];
@@ -1589,7 +1628,7 @@ describe("till accessibility rules", () => {
       } finally {
         Date.now = origNow;
       }
-      expect(lockPosts).toBe(1);
+      expect(lockPosts).toBe(5);
     } finally {
       vi.stubGlobal("setInterval", origSetInterval);
       for (const c of channels) c.close();
