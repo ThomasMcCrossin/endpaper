@@ -86,12 +86,15 @@ function providerSection(
     }
   });
   const name = `${group}.kind`;
-  return html`<fieldset class="provider" id="${fieldId(name)}" tabindex="-1"><legend>${title}</legend>${form.errors[name] ? html`<p class="field-error">${form.errors[name]}</p>` : ""}
+  const id = fieldId(name);
+  const describedBy = [form.errors[name] ? `${id}-error` : "", kept ? `${id}-hint` : "", refused ? `${id}-refused-error` : ""].filter(Boolean).join(" ");
+  const invalid = Boolean(form.errors[name] || refused);
+  return html`<fieldset class="provider" id="${id}" tabindex="-1"${describedBy ? html` aria-describedby="${describedBy}"` : ""}${invalid ? raw(' aria-invalid="true"') : ""}><legend>${title}</legend>${form.errors[name] ? html`<p class="field-error" id="${id}-error">${form.errors[name]}</p>` : ""}
 <div class="kinds">${options.map(
     (o, i) => html`<label class="check"><input type="radio" class="k${i}" name="${name}" value="${o.kind}"${o.kind === chosen ? raw(" checked") : ""}${usable(o) ? "" : raw(" disabled")}><span>${o.label}${connected(o) ? "" : html`<small>Not connected yet</small>`}</span></label>`,
   )}</div>
-${kept ? html`<p class="hint">The keys you saved for ${kept.label} are kept while it stays selected.</p>` : ""}
-${refused ? html`<p class="field-error">The keys saved for ${kept!.label} are no longer accepted. Choose the practice service instead.</p>` : ""}
+${kept ? html`<p class="hint" id="${id}-hint">The keys you saved for ${kept.label} are kept while it stays selected.</p>` : ""}
+${refused ? html`<p class="field-error" id="${id}-refused-error">The keys saved for ${kept!.label} are no longer accepted. Choose the practice service instead.</p>` : ""}
 ${[...fields].map(([key, { field, kinds, choices }]) => {
     const fieldName = `${group}.${key}`;
     const label = field.required ? field.label : `${field.label} (optional)`;
@@ -138,7 +141,13 @@ function stepBody(state: SetupState, step: SetupStep, form: FormState): SafeHtml
         ], t?.gst_hst_registered === false ? "false" : t?.gst_hst_number ? "true" : ""),
         textField(form, "gst_hst_number", "GST/HST number", { value: t?.gst_hst_number ?? "", hint: "Needed if you are registered. Leave it empty if you are not." }),
         textField(form, "provincial_tax_number", "Provincial tax number", { value: t?.provincial_tax_number ?? "", hint: state.profile?.province === "QC" ? "Your QST number. Without a GST number, QST is charged only while there is one here." : "Only if your province has its own sales tax registration." }),
-        html`<div id="f-confirmed" tabindex="-1">${checkbox("confirmed", "I have checked these taxes and they are right for my store", form.values.confirmed === "true" || (!Object.keys(form.values).length && !!t), "true", raw(" required"))}${form.errors.confirmed ? html`<p class="field-error">${form.errors.confirmed}</p>` : ""}</div>`,
+        html`<div class="field">${checkbox(
+          "confirmed",
+          "I have checked these taxes and they are right for my store",
+          form.values.confirmed === "true" || (!Object.keys(form.values).length && !!t),
+          "true",
+          html` id="${fieldId("confirmed")}" required${form.errors.confirmed ? raw(' aria-invalid="true" aria-describedby="f-confirmed-error"') : ""}`,
+        )}${form.errors.confirmed ? html`<p class="field-error" id="f-confirmed-error">${form.errors.confirmed}</p>` : ""}</div>`,
       ];
     }
     case "brand": {
@@ -168,18 +177,22 @@ function stepBody(state: SetupState, step: SetupStep, form: FormState): SafeHtml
     }
     case "suppliers": {
       const fresh = state.directory.filter((d) => !d.partner_id);
+      const partnersDescribedBy = form.errors.partners ? "f-partners-hint f-partners-error" : "f-partners-hint";
       const row = (n: number, id: string, name: string, san: string | null, listed: boolean): SafeHtml => {
         const at = (f: string) => `partners.${n}.${f}`;
+        const headingId = fieldId(at("heading"));
         return html`<li class="supplier"><input type="hidden" name="${at("distributor_id")}" value="${id}">
 ${listed
-          ? html`<input type="hidden" name="${at("name")}" value="${name}">${checkbox(at("selected"), html`<strong>${name}</strong>`, form.values[at("selected")] === "true")}`
-          : html`${checkbox(at("selected"), html`<strong>A supplier not listed here</strong>`, form.values[at("selected")] === "true")}`}
-<div class="row">${listed ? "" : textField(form, at("name"), "Their name")}${textField(form, at("san"), "Their SAN", { value: san ?? "", hint: listed && !san ? "Not published. Ask the distributor for it." : undefined })}${selectField(form, at("environment"), "Mode", [["sandbox", "Practice"], ["production", "Live"]], { value: "sandbox", wrap: "short" })}</div></li>`;
+          ? html`<input type="hidden" name="${at("name")}" value="${name}">${checkbox(at("selected"), html`<strong id="${headingId}">${name}</strong>`, form.values[at("selected")] === "true")}`
+          : html`${checkbox(at("selected"), html`<strong id="${headingId}">A supplier not listed here</strong>`, form.values[at("selected")] === "true")}`}
+<div class="row" role="group" aria-labelledby="${headingId}">${listed ? "" : textField(form, at("name"), "Their name")}${textField(form, at("san"), "Their SAN", { value: san ?? "", hint: listed && !san ? "Not published. Ask the distributor for it." : undefined })}${selectField(form, at("environment"), "Mode", [["sandbox", "Practice"], ["production", "Live"]], { value: "sandbox", wrap: "short" })}</div></li>`;
       };
       return [
         state.partners.length ? html`<p>${mark("ok", "Already added")} ${state.partners.map((p) => p.name).join(", ")}. <a href="/admin/edi/partners">Manage suppliers</a></p>` : html``,
-        html`<p>Tick the ones you order from. Start in practice mode; switch to live once they confirm your SANs.</p>
-<ul class="suppliers">${fresh.map((d, n) => row(n, d.id, d.name, d.san, true))}${row(fresh.length, "", "", "", false)}</ul>`,
+        html`<fieldset id="f-partners" tabindex="-1" aria-describedby="${partnersDescribedBy}"${form.errors.partners ? raw(' aria-invalid="true"') : ""}><legend>Suppliers to add</legend>
+<p class="hint" id="f-partners-hint">Tick the ones you order from. Start in practice mode; switch to live once they confirm your SANs.</p>
+${form.errors.partners ? html`<p class="field-error" id="f-partners-error">${form.errors.partners}</p>` : ""}
+<ul class="suppliers">${fresh.map((d, n) => row(n, d.id, d.name, d.san, true))}${row(fresh.length, "", "", "", false)}</ul></fieldset>`,
       ];
     }
     case "accounting": {
@@ -232,7 +245,7 @@ export function setupPage(shell: Shell, state: SetupState, step: SetupStep, form
     )}</ol></nav>`,
     pageHead(html`${title}${optional ? html` <span class="optional">optional</span>` : ""}`, INTRO[step]),
     step === "publish"
-      ? html`${publishStep(state, form)}${previous ? html`<p><a href="${url`/admin/setup/${previous}`}">Back</a></p>` : ""}`
+      ? html`${publishStep(state, form)}${previous ? html`<p>${linkButton(url`/admin/setup/${previous}`, "Back")}</p>` : ""}`
       : formBlock(form, url`/admin/setup/${step}`, [
           stepBody(state, step, form),
           html`<div class="actions wizard">${previous ? linkButton(url`/admin/setup/${previous}`, "Back") : ""}<button class="primary">Save and continue</button>${

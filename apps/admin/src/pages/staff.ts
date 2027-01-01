@@ -2,7 +2,7 @@ import { html, url } from "../html.ts";
 import { when } from "../format.ts";
 import { type ApprovalChange, type Permission, PERMISSIONS, ROLES, type Role, type StaffMember, type StaffWithKey } from "../models.ts";
 import {
-  action, checkbox, emptyState, facts, formBlock, layout, linkButton, mark, pageHead, section, selectField, table, textField, type FormState, type Shell,
+  action, checkbox, emptyState, facts, fieldId, formBlock, layout, linkButton, mark, pageHead, section, selectField, table, textField, type FormState, type Shell,
 } from "../ui.ts";
 
 const ROLE_NAMES: Record<Role, string> = { owner: "Owner", manager: "Manager", associate: "Associate" };
@@ -28,27 +28,32 @@ const PERMISSION_LABELS: Record<Permission, string> = { may_refund: "May refund"
 const PERMISSION_KEYS = Object.keys(PERMISSIONS) as Permission[];
 const NAMES: Record<string, string> = { ...AREA_NAMES, may_refund: "May refund", may_approve: "May approve" };
 
-const changeList = (changes: ApprovalChange[]) => (changes.length
-  ? table(
-      "Recent approval changes",
-      [{ label: "When" }, { label: "Who" }, { label: "What" }, { label: "Change" }],
-      changes.map((c) => ({
-        cells: [when(c.at), c.actor_name, c.subject_name ? `${NAMES[c.what] ?? c.what}: ${c.subject_name}` : `Approval: ${NAMES[c.what] ?? c.what}`,
-          c.subject_name ? (c.new_value ? "No to yes" : "Yes to no") : c.new_value ? "Off to on" : "On to off"],
-      })),
-    )
-  : html`<p>No changes yet.</p>`);
+const changeList = (changes: ApprovalChange[]) => [
+  html`<h3>Recent approval changes</h3>`,
+  changes.length
+    ? table(
+        "Recent approval changes",
+        [{ label: "When" }, { label: "Who" }, { label: "What" }, { label: "Change" }],
+        changes.map((c) => ({
+          cells: [when(c.at), c.actor_name, c.subject_name ? `${NAMES[c.what] ?? c.what}: ${c.subject_name}` : `Approval: ${NAMES[c.what] ?? c.what}`,
+            c.subject_name ? (c.new_value ? "No to yes" : "Yes to no") : c.new_value ? "Off to on" : "On to off"],
+        })),
+      )
+    : html`<p>No changes yet.</p>`,
+];
 
 const approvalSection = (changes: ApprovalChange[]) => section("Approvals", [
   html`<p>Asking for approval is off in every area, so each action goes straight through. Choose who may refund and approve on each person's page.</p>`,
   facts(Object.values(AREA_NAMES).map((name): [string, string] => [name, "Off. Not available yet."])),
-  changeList(changes),
+  ...changeList(changes),
 ]);
 
 const permissionSection = (member: StaffMember) => section("Approvals", member.role === "owner"
   ? html`<p>Owners may always refund and approve.</p>`
   : formBlock({ values: {}, errors: {} }, url`/admin/staff/${member.id}/permissions`, [
-      ...PERMISSION_KEYS.map((name) => checkbox(name, PERMISSION_LABELS[name], member[name])),
+      html`<fieldset><legend>Permissions</legend>${PERMISSION_KEYS.map(
+        (name) => checkbox(name, PERMISSION_LABELS[name], member[name], "true", html` id="${fieldId(name)}"`),
+      )}</fieldset>`,
       html`<button class="primary">Save permissions</button>`,
     ]));
 
@@ -60,7 +65,7 @@ export function staffPage(shell: Shell, staff: StaffMember[], changes: ApprovalC
           "Staff",
           [{ label: "Name" }, { label: "Email" }, { label: "Role" }, { label: "Status" }, { label: "Last sign-in" }, { label: "Manage" }],
           staff.map((m) => ({
-            cells: [m.name, m.email, ROLE_NAMES[m.role], statusMark(m), when(m.last_sign_in_at), html`<a href="${url`/admin/staff/${m.id}`}">Manage<span class="sr"> ${m.name}</span></a>`],
+            cells: [m.name, m.email, ROLE_NAMES[m.role], statusMark(m), when(m.last_sign_in_at), html`<a class="staff-manage" href="${url`/admin/staff/${m.id}`}">Manage<span class="sr"> ${m.name}</span></a>`],
           })),
         )
       : emptyState("No staff yet.", "Add each person who works here below."),
@@ -78,10 +83,10 @@ export function staffMemberPage(shell: Shell, member: StaffMember, form: FormSta
     section("Details", formBlock(form, base, [...fields(form, member), html`<button class="primary">Save changes</button>`])),
     member.active
       ? section("Sign-in", [
-          html`<p>A new key stops the old one at once. Use this if the key is lost or someone else may have seen it.</p>${action(`${base}/reset-key`, "Make a new key")}`,
-          html`<p>Deactivating stops them signing in. Records keep their name.</p>${action(`${base}/deactivate`, "Deactivate", { tone: "danger" })}`,
+          html`<p>A new key stops the old one at once. Use this if the key is lost or someone else may have seen it.</p><div class="actions">${action(`${base}/reset-key`, "Make a new key")}</div>`,
+          html`<p>Deactivating stops them signing in. Records keep their name.</p><div class="actions">${action(`${base}/deactivate`, "Deactivate", { tone: "danger" })}</div>`,
         ])
-      : section("Sign-in", html`<p>They cannot sign in. Reactivating does not bring back the old key: they need a new one.</p>${action(`${base}/activate`, "Reactivate")}`),
+      : section("Sign-in", html`<p>They cannot sign in. Reactivating does not bring back the old key: they need a new one.</p><div class="actions">${action(`${base}/activate`, "Reactivate")}</div>`),
     permissionSection(member),
     roleGuide(),
   ]);
