@@ -200,6 +200,32 @@ describe("the order lifecycle", () => {
     expect(listInvoices(ctx).items[0]!.match).toBe("exceptions");
   });
 
+  it("flags a shipping notice item sent against no order of ours", async () => {
+    const ctx = tenant();
+    const { id, bytes } = await order(ctx, await partner(ctx), { "PO-1": [[A, 2], [B, 1]] });
+    const docs = await answers(bytes);
+    await upload(ctx, edit(docs["856"], (t) => t.replace(`*EN*${B}\n`, `*EN*${B}*PO*PO-9\n`)));
+    expect(getOrder(ctx, id).exceptions).toContainEqual(expect.objectContaining({
+      code: "NOT_ORDERED", isbn13: null, message: expect.stringContaining("856"),
+    }));
+    expect(getOrder(ctx, id).lines.map((line) => line.shipped)).toEqual([2, 0]);
+  });
+
+  it("flags an accepted acknowledgement line whose PO is not an order here", async () => {
+    const ctx = tenant();
+    const { id, bytes } = await order(ctx, await partner(ctx), { "PO-1": [[A, 2], [B, 1]] });
+    const docs = await answers(bytes);
+    const answer = edit(docs["855"], (t) => t.replace(
+      `PO1*2*1*UN*20.00*SR*EN*${B}`, `PO1*2*1*UN*20.00*SR*EN*${B}*PO*PO-9`,
+    ));
+    const held = only(ctx, (await upload(ctx, answer)).file_id);
+    expect(held).toMatchObject({ status: "held", hold_reason: expect.stringContaining("PO PO-9") });
+    expect(applyHeld(ctx, held.id)).toMatchObject({ status: "applied" });
+    expect(getOrder(ctx, id).exceptions).toContainEqual(expect.objectContaining({
+      code: "NOT_ORDERED", isbn13: null, message: expect.stringContaining("855"),
+    }));
+  });
+
   it("marks the order rejected by a 997", async () => {
     const { ctx, id, out } = await ordered();
     const reject = render997(

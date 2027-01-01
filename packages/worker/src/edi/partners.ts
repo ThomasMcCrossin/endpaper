@@ -14,6 +14,15 @@ const FINGERPRINT_RE = /^SHA256:[A-Za-z0-9+/]{43}=?$/;
 const PLACEHOLDER_FINGERPRINT = `SHA256:${"A".repeat(43)}`;
 /** Counts the failed checks of one connection in a row, so a new or restarted one begins again. */
 export const downKey = (partner_id: string): string => `edi.poll_down:${partner_id}`;
+export const failedKey = (partner_id: string): string => `edi.poll_failed:${partner_id}`;
+export const skippedKey = (partner_id: string): string => `edi.poll_skipped:${partner_id}`;
+
+/** Clear mailbox warnings from an old connection, so a changed or manual one starts clean. */
+function clearPollWarnings(ctx: TenantContext, partner_id: string): void {
+  deleteSetting(ctx.sql, downKey(partner_id));
+  deleteSetting(ctx.sql, failedKey(partner_id));
+  deleteSetting(ctx.sql, skippedKey(partner_id));
+}
 
 export const credentialName = (partnerId: string): string => `partner:${partnerId}`;
 export const passphraseCredentialName = (partnerId: string): string => `partner:${partnerId}:passphrase`;
@@ -248,7 +257,7 @@ export async function updatePartner(ctx: TenantContext, id: string, input: unkno
   const storePassphrase = data.credential_passphrase === undefined ? null : await sealCredential(ctx, passphraseCredentialName(id), data.credential_passphrase);
   ctx.sql.tx(() => {
     const { row, data: next, mailbox, sanChanged } = planUpdate(ctx, id, input);
-    if (storeCredential || storePassphrase || JSON.stringify(next.transport) !== row.transport) deleteSetting(ctx.sql, downKey(id));
+    if (storeCredential || storePassphrase || JSON.stringify(next.transport) !== row.transport || next.transport.kind === "manual") clearPollWarnings(ctx, id);
     if (storeCredential) {
       storeCredential();
       if (storePassphrase) storePassphrase();
@@ -303,7 +312,7 @@ export function activatePartner(ctx: TenantContext, id: string): Partner {
       "UPDATE partners SET status = 'active', next_poll_at = ?, updated_at = ? WHERE id = ?",
       partner.transport.kind === "manual" || partner.poll_minutes === null ? null : at, at, id,
     );
-    deleteSetting(ctx.sql, downKey(id));
+    clearPollWarnings(ctx, id);
     ctx.sql.run("UPDATE outbound SET next_attempt_at = ? WHERE status = 'queued' AND partner_id = ?", at, id);
   });
   return getPartner(ctx, id);
@@ -336,7 +345,7 @@ export function confirmFingerprint(ctx: TenantContext, id: string, input: unknow
       throw conflict("fingerprint_already_set", "This supplier already has a saved fingerprint. Confirm the change with the supplier, then update both the fingerprint and password or private key in the supplier settings.");
     const next = { ...partner.transport, known_host_fingerprint: normalized };
     ctx.sql.run("UPDATE partners SET transport = ?, last_error = NULL, updated_at = ? WHERE id = ?", JSON.stringify(next), nowIso(ctx), id);
-    deleteSetting(ctx.sql, downKey(id));
+    clearPollWarnings(ctx, id);
   });
   return getPartner(ctx, id);
 }
