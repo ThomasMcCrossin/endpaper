@@ -8,7 +8,7 @@ import { MIGRATIONS, migrate } from "../src/db/migrations.ts";
 import { Sql } from "../src/db/sql.ts";
 import { createStaff } from "../src/staff.ts";
 import { setStaffActive } from "../src/staff.ts";
-import { makePin, setPinByOwner, setTillSettings, trustTill } from "../src/till.ts";
+import { makePin, setPinByOwner, setTillSettings, tillSettings, trustTill } from "../src/till.ts";
 import { type Deployment, deploy, ok, type Reply, ringUp, PROFILE, type Store } from "./support/deployment.ts";
 import { NodeSqlDriver, testTenant } from "./support/tenant.ts";
 
@@ -311,6 +311,15 @@ describe("the store's choices", () => {
 });
 
 describe("a backup", () => {
+  it("does not change the PIN length under PINs already set here", async () => {
+    const from = testTenant();
+    setTillSettings(from, { pin_length: 4 });
+    const here = testTenant();
+    await setPinByOwner(here, "owner", { pin: PIN });
+    await restoreBackup(here, (await exportBackup(from)).chunks, { confirm: "Endpaper" });
+    expect(tillSettings(here).pin_length).toBe(6);
+  });
+
   it("carries no device token, PIN or lookup key, and a restore keeps the ones in place", async () => {
     const ctx = testTenant();
     const made = await createStaff(ctx, { name: "Sam", email: "sam@example.com", role: "manager" });

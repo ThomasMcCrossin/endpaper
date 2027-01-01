@@ -480,6 +480,8 @@ export async function restoreBackup(
 
     sql.run(`DELETE FROM settings WHERE ${EXCLUDED_SETTINGS}`);
     for (const row of settings) put(sql, "settings", row);
+    // Where tills or PINs are already set up here, only this store's till choices fit them.
+    if (tills.some(([, rows]) => rows.length > 0)) sql.run("DELETE FROM settings WHERE key >= 'till.' AND key < 'till/'");
     // Nor loosen an approval choice made here, or drop the record of one.
     for (const row of approvalSettings) put(sql, "settings", row, "ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at");
     for (const row of approvalChanges) put(sql, "approval_changes", row, "ON CONFLICT DO NOTHING");
