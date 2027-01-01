@@ -34,6 +34,7 @@ Requires Node.js 22.19 or newer.
 git clone https://github.com/ThomasMcCrossin/endpaper.git
 cd endpaper
 npm install
+npm run typecheck
 npm test
 npm run edi:demo
 npm run check:oss

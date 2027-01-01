@@ -6,7 +6,7 @@ A bookstore that hosts itself runs the same Worker with one store in it.
 
 ## Run it locally
 
-Needs Node.js 22.19 or newer.
+Needs Node.js 22.19 or newer. Run `npm install` (or `npm ci`) from the repository root first.
 
 ```bash
 cd packages/worker
@@ -17,7 +17,16 @@ EOF
 npm run dev
 ```
 
-Then create a store with the operator API, as below, using `localhost` as its hostname.
+`npm run dev` stays running on `http://localhost:8787`. In a second terminal in `packages/worker`, load the token from `.env` and create a store with `localhost` as its hostname:
+
+```bash
+source .env
+curl http://localhost:8787/platform/tenants \
+  -H "authorization: Bearer $PLATFORM_ADMIN_TOKEN" -H "content-type: application/json" \
+  -d '{"name": "Northern Leaf Books", "hostname": "localhost"}'
+```
+
+Sign in with the returned owner key at `http://localhost:8787/admin`.
 
 ## Deploy
 
@@ -418,7 +427,7 @@ Online orders use the store's email setup to send **order received** and (when s
 
 Public storefront endpoints are rate-limited in the Worker out of the box across English and French (`/checkout` POST at 20/min, `/search` at 60/min, `/sitemap.xml` at 10/min), returning a plain 429 page with `Retry-After: 60` and storing no full visitor IP addresses (visitor keys are one-way SHA-256 hashes of `cf-connecting-ip` scoped per store and endpoint). We chose Cloudflare's native Workers Rate Limiting bindings (`bindings.rateLimit` in `cloudflare.config.ts`) rather than Durable Object counters or WAF rules because the binding is generally available on both the Workers Free and Paid plans at $0 extra charge (counting only as normal Worker invocations), runs at the edge before `BusinessDO` so refused requests never reach `BusinessDO` (finding the store by hostname comes first, and on a cache miss reads the tenant registry), and needs no extra zone or dashboard setup; its per-edge-location counters are approximate rather than globally strict, which is the right trade-off for abuse protection on public browse and checkout routes.
 
-Categories, events, gift cards, shipping, cover images and opening hours are not stored yet, so the shop leaves them out.
+Categories, events, shipping, cover images and opening hours are not stored yet, and gift cards are not yet offered online, so the shop leaves them out.
 
 ## Books
 
