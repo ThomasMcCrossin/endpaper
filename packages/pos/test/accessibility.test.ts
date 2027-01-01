@@ -304,7 +304,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 1000): Promise<void
   }
 }
 
-const flush = () => new Promise<void>((r) => setTimeout(r, 20));
+const flush = () => new Promise<void>((r) => setTimeout(r, 100));
 
 afterEach(async () => {
   await flush();
