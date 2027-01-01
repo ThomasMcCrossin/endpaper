@@ -198,6 +198,17 @@ describe("reconcile", () => {
     ));
   });
 
+  it("completes an order when a substitute of another ordered book is billed and counted under that book's ISBN", () => {
+    const lines = [line(1, A, 1), line(2, B, 1)];
+    const facts = [
+      fact("t1", "855", A, { shipping: 1 }),
+      fact("t1", "855", B, { ordinal: 1, substituted: 1, substitute_isbns: A }),
+      fact("t2", "810", A, { invoiced: 2 }),
+    ];
+    const result = reconcile({ order, lines, facts, received: counted([A, 2]) });
+    expect([codes(result), result.status]).toEqual([["SUBSTITUTED"], "complete"]);
+  });
+
   it("covers as many billed copies, then as many awaited ones, as any way of sharing out the count", () => {
     let seed = 20261231; // fixed, so a failure repeats
     const pick = (n: number): number => {
