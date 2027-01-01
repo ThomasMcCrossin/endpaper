@@ -4,6 +4,8 @@ An open-source, EDI-first bookstore operating system built for independent Canad
 
 Endpaper is designed around the way Canadian book supply actually moves: X12 EDI purchase orders, acknowledgements, shipment notices, invoices, and functional acknowledgements, plus ISBN-13 product identity and ONIX 3.x metadata. It gives independent bookstores a self-hosted, inspectable alternative to closed retail back-office suites.
 
+Running a bookstore? Start with the [Getting started guide for bookstore owners](./docs/shop-owner-guide.md) — it explains in plain words what Endpaper does today, what is not built or connected yet, and how to set up and use a store step by step.
+
 ## Why EDI-first
 
 The Canadian book trade runs on standards, not proprietary APIs. Endpaper treats those standards as the core of the system rather than an afterthought:
