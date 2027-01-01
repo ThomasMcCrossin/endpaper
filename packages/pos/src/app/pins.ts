@@ -613,7 +613,8 @@ export function createPinScreen(options: PinScreenOptions) {
         await refreshState();
         return;
       }
-      if (response.status === 429 && err.code === "pin_wait") {
+      // The answer that starts a wait says so, so the countdown shows at once.
+      if (err.code === "pin_wait" || err.waitSeconds !== undefined) {
         startWait(err.waitSeconds ?? 30);
         return;
       }
@@ -686,12 +687,14 @@ export function createPinScreen(options: PinScreenOptions) {
         // Keep old PIN in memory so the person can just choose a different new PIN.
         setMessage(err.message, true);
         renderPadState();
+        if (err.waitSeconds !== undefined) startWait(err.waitSeconds);
         return;
       }
       pendingOldPin = null;
       pad = { kind: "change", step: "old" };
       setMessage(err.message, true);
       renderPadState();
+      if (err.waitSeconds !== undefined) startWait(err.waitSeconds);
     } catch {
       busy = false;
       busyText = "";
@@ -729,7 +732,7 @@ export function createPinScreen(options: PinScreenOptions) {
       return;
     }
     if (result.pinError) {
-      if (result.pinError.code === "pin_wait") {
+      if (result.pinError.code === "pin_wait" || result.pinError.waitSeconds !== undefined) {
         startWait(result.pinError.waitSeconds ?? 30);
         return;
       }

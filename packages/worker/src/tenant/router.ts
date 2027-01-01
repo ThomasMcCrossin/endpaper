@@ -650,7 +650,12 @@ export async function handleTenant(ctx: TenantContext, request: Request): Promis
 
 function failed(ctx: TenantContext, url: URL, isApi: boolean, error: AppError): Response {
   // The till reads `error` as a code and shows `message` to the cashier.
-  if (url.pathname.startsWith("/api/pos/")) return json({ error: error.code, message: error.message }, error.status);
+  if (url.pathname.startsWith("/api/pos/")) {
+    const response = json({ error: error.code, message: error.message }, error.status);
+    // A wrong approver PIN that starts a wait says how long.
+    if (error.fields.seconds) response.headers.set("retry-after", error.fields.seconds);
+    return response;
+  }
   if (isApi) return errorJson(error);
   return page(errorPage({ status: error.status, title: error.status === 404 ? "Page not found" : "That did not work", message: error.message, store_name: storeName(ctx) }), error.status);
 }

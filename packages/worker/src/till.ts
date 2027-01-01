@@ -324,21 +324,28 @@ function countTry(ctx: TenantContext): () => void {
   };
 }
 
+/** How long the pad now waits, so a till can say so with the answer that caused it. */
+function waiting(ctx: TenantContext): { seconds?: string } {
+  const row = ctx.sql.get<{ wait_until: string | null }>("SELECT wait_until FROM pin_tries WHERE device_id = ?", onTill(ctx).id);
+  const left = row?.wait_until ? Math.ceil((Date.parse(row.wait_until) - ctx.now().getTime()) / 1000) : 0;
+  return left > 0 ? { seconds: String(left) } : {};
+}
+
 /** Every wrong PIN gets this, whatever was wrong with it. */
-const wrong = (): AppError => conflict("pin_wrong", "That PIN is not right.");
+const wrong = (ctx: TenantContext): AppError => new AppError(409, "pin_wrong", "That PIN is not right.", waiting(ctx));
 const typed = z.string({ error: "Enter your PIN." }).max(20);
 
 /** Whose PIN this is, once the slow hash agrees. The caller has counted the try. */
 async function whose(ctx: TenantContext, pin: string): Promise<{ who: Actor; row: PinRow }> {
   const found = holder(ctx, await lookupOf(ctx, pin));
-  if (!found || !sameHash(await derive(pin, found.row.salt), found.row.hash)) throw wrong();
+  if (!found || !sameHash(await derive(pin, found.row.salt), found.row.hash)) throw wrong(ctx);
   return found;
 }
 
 /** The same person, still holding the same PIN. Call after anything was awaited. */
 function unchanged(ctx: TenantContext, found: { row: PinRow }): Actor {
   const now = holder(ctx, found.row.lookup);
-  if (!now || now.row.hash !== found.row.hash) throw wrong();
+  if (!now || now.row.hash !== found.row.hash) throw wrong(ctx);
   return now.who;
 }
 
@@ -376,21 +383,27 @@ export async function changePin(ctx: TenantContext, input: unknown): Promise<{ o
   countTry(ctx);
   const found = await whose(ctx, old_pin);
   const made = await preparePin(ctx, pin);
-  return ctx.sql.tx(() => {
-    assertStillTill(ctx);
-    if (!tillSettings(ctx).pins) throw conflict("pins_off", "This store does not use PINs.");
-    checkLength(ctx, pin);
-    writePin(ctx, unchanged(ctx, found).id, made);
-    return { ok: true as const };
-  });
+  try {
+    return ctx.sql.tx(() => {
+      assertStillTill(ctx);
+      if (!tillSettings(ctx).pins) throw conflict("pins_off", "This store does not use PINs.");
+      checkLength(ctx, pin);
+      writePin(ctx, unchanged(ctx, found).id, made);
+      return { ok: true as const };
+    });
+  } catch (error) {
+    // A taken PIN is a wrong guess at someone else's, so it may start a wait too.
+    if (!(error instanceof AppError) || error.code !== "pin_taken") throw error;
+    throw new AppError(409, "pin_taken", error.message, { ...error.fields, ...waiting(ctx) });
+  }
 }
 
 /** The approver whose PIN came with a request. Only a trusted till gets this far. */
 export async function approverFrom(ctx: TenantContext, pin: string): Promise<() => Actor> {
   const right = countTry(ctx);
-  if (!typed.safeParse(pin).success) throw wrong();
+  if (!typed.safeParse(pin).success) throw wrong(ctx);
   const found = await whose(ctx, pin);
-  if (!mayApprove(ctx, unchanged(ctx, found))) throw wrong();
+  if (!mayApprove(ctx, unchanged(ctx, found))) throw wrong(ctx);
   right();
   return () => unchanged(ctx, found);
 }

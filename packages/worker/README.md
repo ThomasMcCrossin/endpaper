@@ -135,7 +135,7 @@ A refund, stored value or drawer request that needs approval carries an approver
 
 PINs are found by an HMAC under a key of the store's own, then checked against a salted PBKDF2-SHA256 hash. Neither the key nor any PIN row is in a backup; restoring one keeps the tills and PINs in place. No PIN is stored readably or logged.
 
-Wrong PINs are counted per till before they are checked. Every PIN change at a till counts too, refused or not, since each one tells whether someone else has the new PIN. After five in a row the pad waits 30 seconds, and one minute after each further one; a right PIN starts that count again. After 20 in an hour, which a right PIN does not clear, each further wrong one waits a minute. Every wrong PIN gets `409 pin_wrong`; waiting gets `429 pin_wait`. Whoever is signed in carries on.
+Wrong PINs are counted per till before they are checked. Every PIN change at a till counts too, refused or not, since each one tells whether someone else has the new PIN. After five in a row the pad waits 30 seconds, and one minute after each further one; a right PIN starts that count again. After 20 in an hour, which a right PIN does not clear, each further wrong one waits a minute. Every wrong PIN gets `409 pin_wrong`, which says how long the wait is when it starts one; waiting gets `429 pin_wait`. Whoever is signed in carries on.
 
 So that a till can open while offline, `GET /api/till/state` gives it the salt and slow hash of each active PIN. Anyone who can read that browser's storage can work the PINs out by trying them all.
 

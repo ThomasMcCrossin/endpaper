@@ -59,12 +59,12 @@ const approvalSection = (approvals: ApprovalsView) => section("Approvals", [
 
 const pinHint = (tills: TillsView) => `${tills.pin_length} digits. Each person needs a different one.`;
 
-const pinForms = (id: string, label: string, tills: TillsView) => [
+const pinForms = (id: string, label: string, tills: TillsView, make: string) => [
   formBlock(blank, url`/admin/staff/${id}/pin`, [
     textField(blank, "pin", label, { type: "password", inputmode: "numeric", hint: pinHint(tills), required: true, idPrefix: id }),
     html`<button class="primary">Set PIN</button>`,
   ]),
-  html`<div class="actions">${action(url`/admin/staff/${id}/pin/make`, "Make a PIN for me to hand over")}</div>`,
+  html`<div class="actions">${action(url`/admin/staff/${id}/pin/make`, make)}</div>`,
 ];
 
 /** The boxes for how a till asks who is there. The setup step shows them too. */
@@ -99,14 +99,14 @@ const tillSection = (tills: TillsView) => section("Tills", [
 
 const ownerPinSection = (tills: TillsView) => section("Your PIN", [
   html`<p>${tills.has_pin.includes("owner") ? "You have a PIN. Setting a new one replaces it." : "You have no PIN yet. You need one to use a trusted till."}</p>`,
-  pinForms("owner", "Your new PIN", tills),
+  pinForms("owner", "Your new PIN", tills, "Make a PIN for me"),
 ]);
 
 const pinSection = (member: StaffMember, tills: TillsView) => section("Till PIN", [
   html`<p>${tills.has_pin.includes(member.id)
     ? "They have a PIN. They can change it on the till, or you can set another here."
     : "No PIN yet. They cannot use a trusted till until you give them one."}</p>`,
-  pinForms(member.id, "New PIN", tills),
+  pinForms(member.id, "New PIN", tills, "Make a PIN for them"),
   tills.has_pin.includes(member.id) ? html`<div class="actions">${action(url`/admin/staff/${member.id}/pin/reset`, "Remove PIN")}</div>` : "",
 ]);
 
@@ -138,7 +138,7 @@ export function staffPage(shell: Shell, staff: StaffMember[], approvals: Approva
           [{ label: "Name" }, { label: "Email" }, { label: "Role" }, { label: "Status" }, { label: "Last sign-in" }, { label: "Till PIN" }, { label: "Manage" }],
           staff.map((m) => ({
             cells: [m.name, m.email, ROLE_NAMES[m.role], statusMark(m), when(m.last_sign_in_at),
-              tills.has_pin.includes(m.id) ? action(url`/admin/staff/${m.id}/pin/reset`, `Remove PIN for ${m.name}`) : "None", html`<a class="staff-manage" href="${url`/admin/staff/${m.id}`}">Manage<span class="sr"> ${m.name}</span></a>`],
+              tills.has_pin.includes(m.id) ? "Set" : "None", html`<a class="staff-manage" href="${url`/admin/staff/${m.id}`}">Manage<span class="sr"> ${m.name}</span></a>`],
           })),
         )
       : emptyState("No staff yet.", "Add each person who works here below."),

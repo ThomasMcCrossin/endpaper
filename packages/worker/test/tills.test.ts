@@ -208,6 +208,8 @@ describe("PINs", () => {
     ok(await unlock(other, CASHIER_PIN));
     const tries = await Promise.all(Array.from({ length: 12 }, () => unlock(other, NOBODYS)));
     expect(tries.filter((r) => codeOf(r)[1] === "pin_wrong")).toHaveLength(5);
+    // The one that starts the wait says how long, and the ones before it do not.
+    expect(tries.map((r) => r.body.error.fields?.seconds).filter(Boolean)).toEqual(expect.arrayContaining(["30"]));
     expect(tries.filter((r) => r.status === 429)).toHaveLength(7);
     expect(codeOf(await unlock(other, PIN))).toEqual([429, "pin_wait"]);
     expect((await refund(other, approval(PIN))).status).toBe(429);
@@ -224,6 +226,14 @@ describe("PINs", () => {
     await waitedOut();
     ok(await unlock(other, PIN));
     expect(await state()).toEqual([{ fails: 0, wait_until: null }]);
+  });
+
+  it("say how long with the wrong approver PIN that starts the wait", async () => {
+    const other = await newTill("Eighth counter");
+    ok(await unlock(other, CASHIER_PIN));
+    for (let i = 0; i < 4; i += 1) expect((await refund(other, approval(NOBODYS))).headers.get("retry-after")).toBeNull();
+    const fifth = await refund(other, approval(NOBODYS));
+    expect([fifth.status, fifth.headers.get("retry-after")]).toEqual([409, "30"]);
   });
 
   it("also wait after twenty wrong in an hour, which a right PIN does not clear", async () => {
