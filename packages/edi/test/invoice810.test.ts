@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { invoice810Arithmetic, parse810, parseX12, renderX12, type Edi810TaxDecision } from "../src/index.ts";
+import { roundedCents810 } from "../src/invoice810.ts";
 
 const BOOK = "9780000000019";
 const OTHER = "9780000000026";
@@ -77,6 +78,24 @@ describe("810 totals", () => {
     expect(invoice.findings).toEqual([]);
     expect(invoice.lines.map((l) => l.rounded_extension_cents)).toEqual(["3478", "371"]);
     expect(invoice810Arithmetic(invoice).residual_cents).toBe("0");
+  });
+
+  it("rounds negative half-cent amounts away from zero", () => {
+    expect(roundedCents810({ numerator: "-3", denominator: "200" })).toBe("-2");
+  });
+
+  it("agrees when the IT1 net price is list times multiplier rounded half up", () => {
+    // 2.47 x 0.5 = 1.235 -> 1.24 half up.
+    const result = check([...HEAD, ...line("1", "1.24", "2.47", "0.5"), ["TDS", "124"], ["TXI", "GS", "0.00"], ["CTT", "1", "1"]]);
+
+    expect(result).toMatchObject({ ready_for_review: true, findings: [] });
+  });
+
+  it("holds an invoice with a discount multiplier greater than 1", () => {
+    const result = check([...HEAD, ...line("1", "24.00", "20.00", "1.20"), ["TDS", "2400"], ["TXI", "GS", "0.00"], ["CTT", "1", "1"]]);
+
+    expect(result.ready_for_review).toBe(false);
+    expect(codes(result)).toContain("CTP");
   });
 
   it("flags a net price that disagrees with list price times multiplier, but not one rounded to the cent", () => {

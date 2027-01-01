@@ -1,6 +1,10 @@
 import type { OrderStatus } from "@endpaper/admin";
 import { describe, expect, it } from "vitest";
-import { type LineProgress, type OrderFact, reconcile, type ReconcileLine, substitutesToCome } from "../src/edi/reconcile.ts";
+import {
+  type LineProgress, type OrderFact, reconcile, type ReconcileLine, refreshInvoiceMatch, substitutesToCome,
+  supplierCancelledOpen,
+} from "../src/edi/reconcile.ts";
+import { testTenant } from "./support/tenant.ts";
 
 const [A, B, C] = ["9780000000019", "9780000000026", "9780000000033"] as const;
 const order = { status: "sent" as OrderStatus, currency: "CAD", ack_result: null as string | null };
@@ -374,5 +378,78 @@ describe("reconcile", () => {
     expect([codes(over), over.status]).toEqual([["COUNTED_OVER_ORDER"], "sent"]);
     const told = reconcile({ order, lines, facts: [fact("t1", "856", A, { shipped: 3 })], received: counted([A, 3]) });
     expect([codes(told), told.status]).toEqual([["SHIPPED_OVER_ORDER", "COUNTED_OVER_ORDER"], "complete"]);
+  });
+
+  it("subtracts staff-closed copies from supplier-cancelled copies still open", () => {
+    expect(supplierCancelledOpen(5, 0, 0, 1, 2)).toBe(1);
+  });
+
+  it("flags shipments of more copies than the acknowledgement said would come", () => {
+    const facts = [fact("t1", "855", A, { shipping: 1 }), fact("t2", "856", A, { shipped: 2 })];
+    const result = reconcile({ order, lines: [line(1, A, 2)], facts });
+    expect(result.exceptions).toContainEqual(expect.objectContaining({
+      code: "SHIPPED_NOT_ACKNOWLEDGED", isbn13: A,
+    }));
+  });
+
+  it("does not raise PRICE_ABOVE_ORDER when an acknowledgement is in another currency", () => {
+    const facts = [fact("t1", "855", A, {
+      shipping: 1, currency: "USD", list_numerator: "2500", list_denominator: "100",
+    })];
+    const result = reconcile({ order, lines: [line(1, A, 1)], facts });
+    expect(codes(result)).toEqual(["CURRENCY_MISMATCH"]);
+  });
+
+  it("does not raise PRICE_ABOVE_ORDER when an invoice is in another currency", () => {
+    const facts = [
+      fact("t1", "856", A, { shipped: 1 }),
+      fact("t2", "810", A, { invoiced: 1, currency: "USD", list_numerator: "2500", list_denominator: "100" }),
+    ];
+    const result = reconcile({ order, lines: [line(1, A, 1)], facts, received: counted([A, 1]) });
+    expect(codes(result)).toEqual(["CURRENCY_MISMATCH"]);
+  });
+
+  it("does not flag INVOICED_CLOSED when the invoice only covers copies still awaited", () => {
+    const facts = [fact("t1", "810", A, { invoiced: 2 })];
+    const result = reconcile({ order, lines: [line(1, A, 3)], facts, closed: counted([A, 1]) });
+    expect(codes(result)).toEqual(["INVOICED_NOT_SHIPPED"]);
+  });
+
+  it("stops raising NOT_ACKNOWLEDGED once all copies of the omitted line are closed", () => {
+    const lines = [line(1, A, 2), line(2, B, 1)];
+    const facts = [fact("t1", "855", B, { shipping: 1 })];
+    const result = reconcile({ order, lines, facts, closed: counted([A, 2]) });
+    expect(codes(result)).not.toContain("NOT_ACKNOWLEDGED");
+  });
+});
+
+describe("refreshInvoiceMatch", () => {
+  const seed = (invoice: { po_numbers: string[]; residual_cents: number | null; match: string }, order_ids: string[]) => {
+    const ctx = testTenant({ now: "2026-12-21T15:00:00.000Z" });
+    ctx.sql.run(
+      "INSERT INTO invoices (transaction_id, partner_id, invoice_number, invoice_date, currency, po_numbers, total_cents, residual_cents, match, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+      "inv-1", "p-1", "INV-1", "2026-12-21", "CAD", JSON.stringify(invoice.po_numbers), 2000, invoice.residual_cents, invoice.match, "2026-12-21T15:00:00.000Z",
+    );
+    for (const id of order_ids) {
+      ctx.sql.run(
+        "INSERT INTO orders (id, partner_id, po_number, order_date, currency, backorder, status, line_count, unit_count, exceptions, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        id, "p-1", `PO-${id}`, "2026-12-21", "CAD", "O", "invoiced", 1, 1, "[]", "2026-12-21T15:00:00.000Z", "2026-12-21T15:00:00.000Z",
+      );
+      ctx.sql.run("INSERT INTO transaction_orders (order_id, transaction_id) VALUES (?, ?)", id, "inv-1");
+    }
+    refreshInvoiceMatch(ctx, "inv-1");
+    return ctx.sql.get<{ match: string }>("SELECT match FROM invoices WHERE transaction_id = ?", "inv-1")!.match;
+  };
+
+  it("marks an invoice with a non-zero residual as exceptions", () => {
+    expect(seed({ po_numbers: ["PO-o1"], residual_cents: 1, match: "matched" }, ["o1"])).toBe("exceptions");
+  });
+
+  it("marks an invoice naming a missing PO order as exceptions", () => {
+    expect(seed({ po_numbers: ["PO-o1", "PO-missing"], residual_cents: 0, match: "matched" }, ["o1"])).toBe("exceptions");
+  });
+
+  it("leaves a held invoice held", () => {
+    expect(seed({ po_numbers: ["PO-o1"], residual_cents: 0, match: "held" }, ["o1"])).toBe("held");
   });
 });

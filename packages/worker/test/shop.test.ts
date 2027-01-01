@@ -1,7 +1,7 @@
 import type { CatalogueRecord } from "@endpaper/migration";
 import type { OrderSubmission } from "@endpaper/storefront";
 import { describe, expect, it } from "vitest";
-import { addStock, getItem, putItem, putStock, returnStock, setTaxClass, takeStock, toRecord } from "../src/catalogue/items.ts";
+import { addStock, getItem, putItem, putStock, returnStock, setTaxClass, syncHoldShortages, takeStock, toRecord } from "../src/catalogue/items.ts";
 import { buildBackup, restoreBackup } from "../src/backup.ts";
 import { migrate } from "../src/db/migrations.ts";
 import { readSetting, writeSetting } from "../src/db/store.ts";
@@ -295,6 +295,25 @@ describe("online orders", () => {
     expect(getItem(ctx.sql, SHELF)).toMatchObject({ on_hand: 1, held: 1, free: 0 });
   });
 
+  it("refuses a partial in-stock order even without special_order set to false", async () => {
+    const { ctx, post, fill, sent } = shop();
+    ctx.sql.tx(() => putStock(ctx.sql, { item: SHELF, location: "floor", on_hand: 1, unit_cost_cents: null }));
+    const { cookie, fields } = await fill(1);
+    await post("/checkout", fields, cookie);
+    const base = sent(fields.key!);
+    const first = base.lines[0]!;
+    if (first.kind !== "book") throw new Error("expected book line");
+    const { special_order: _omitted, ...line } = first;
+    const partial: OrderSubmission = {
+      ...base,
+      idempotency_key: "partial-without-flag",
+      lines: [{ ...line, quantity: 2, amount_cents: line.unit_price_cents * 2 }],
+    };
+    ctx.sql.tx(() => putStock(ctx.sql, { item: SHELF, location: "floor", on_hand: 2, unit_cost_cents: null }));
+
+    expect(await orderPort(ctx).submit(partial)).toEqual({ status: "rejected", reason: "out_of_stock" });
+  });
+
   it("never blocks the till, flags short online orders, and clears the flag when stock returns or holds close", async () => {
     const { ctx, post, fill, orders } = shop();
     const { cookie, fields } = await fill(1);
@@ -333,6 +352,49 @@ describe("online orders", () => {
     expect(getItem(ctx.sql, SHELF)).toMatchObject({ on_hand: 3, held: 1, free: 2 });
     closeShopOrder(ctx, orderId, "collected");
     expect(getItem(ctx.sql, SHELF)).toMatchObject({ on_hand: 3, held: 0, free: 3 });
+  });
+
+  it("does not mark a hold short when the item's shelf has never been counted", async () => {
+    const { ctx, post, fill, orders } = shop();
+    const { cookie, fields } = await fill(1);
+    await post("/checkout", fields, cookie);
+    const orderId = orders()[0]!.id;
+    ctx.sql.run("UPDATE catalogue_items SET on_hand = NULL WHERE key = ?", SHELF);
+    ctx.sql.run("DELETE FROM inventory WHERE item = ?", SHELF);
+
+    syncHoldShortages(ctx.sql, SHELF, "2026-12-21T17:00:00.000Z");
+
+    const hold = ctx.sql.get<{ short_qty: number }>("SELECT short_qty FROM shop_order_holds WHERE order_id = ? AND item_key = ?", orderId, SHELF);
+    expect(hold!.short_qty).toBe(0);
+    expect(getShopOrder(ctx, orderId).stock_short_at).toBeNull();
+  });
+
+  it("refuses to mark an order ready while its held copy is short", async () => {
+    const { ctx, post, fill, orders } = shop();
+    ctx.sql.tx(() => putStock(ctx.sql, { item: SHELF, location: "floor", on_hand: 1, unit_cost_cents: null }));
+    const { cookie, fields } = await fill(1);
+    await post("/checkout", fields, cookie);
+    const orderId = orders()[0]!.id;
+    ctx.sql.tx(() => takeStock(ctx.sql, SHELF, 1, "2026-12-21T17:00:00.000Z"));
+
+    expect(() => markShopOrderReady(ctx, orderId)).toThrow(expect.objectContaining({ code: "not_in_stock" }));
+  });
+
+  it("clears a newer order's shortage when an older order holding the same book is cancelled", async () => {
+    const { ctx, post, fill, orders } = shop();
+    const first = await fill(1);
+    await post("/checkout", first.fields, first.cookie);
+    ctx.at("2026-12-21T15:05:00.000Z");
+    const second = await fill(1);
+    await post("/checkout", second.fields, second.cookie);
+    const [newer, older] = orders();
+    ctx.sql.tx(() => takeStock(ctx.sql, SHELF, 1, "2026-12-21T16:00:00.000Z"));
+    expect(getShopOrder(ctx, newer!.id).stock_short_at).toBe("2026-12-21T16:00:00.000Z");
+
+    closeShopOrder(ctx, older!.id, "cancelled");
+
+    expect(getShopOrder(ctx, newer!.id).stock_short_at).toBeNull();
+    expect(getShopOrder(ctx, newer!.id).lines[0]).toMatchObject({ held_quantity: 1, short_quantity: 0 });
   });
 
   it("points out active orders still waiting after 7 days without cancelling them", async () => {

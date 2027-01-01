@@ -247,6 +247,29 @@ describe("tax on partial returns", () => {
     expect(attempt(0.5)).toThrow(RangeError);
     expect(attempt(601, 400)).toThrow(RangeError);
   });
+
+  it("rounds a partial return's rebate share half up", () => {
+    const result = computeReturnTax({
+      amount_cents: 100,
+      return_cents: 50,
+      tax_class: "book",
+      rule: taxRuleFor("NS", DATE),
+    });
+
+    // Full: gross 14, rebate 9, collected 5. Kept (50c): rebate 9 * 50 / 100 = 4.5 -> 5, collected 3, gross 8.
+    expect(amounts(result)).toEqual([-6, -4, -2]);
+  });
+
+  it("returns zero tax for a zero-dollar return line", () => {
+    const result = computeReturnTax({
+      amount_cents: 0,
+      return_cents: 0,
+      tax_class: "book",
+      rule: taxRuleFor("NS", DATE),
+    });
+
+    expect(amounts(result)).toEqual([0, 0, 0]);
+  });
 });
 
 describe("where a sale is taxed", () => {
