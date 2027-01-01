@@ -23,7 +23,15 @@ export interface Page<T> {
 export const ROLES = ["owner", "manager", "associate"] as const;
 export type Role = (typeof ROLES)[number];
 
-export interface StaffMember {
+/** What a person may do apart from their role, and the roles that may unless the owner says otherwise. */
+export const PERMISSIONS = {
+  may_refund: ROLES,
+  may_approve: ["owner", "manager"],
+} as const satisfies Record<string, readonly Role[]>;
+export type Permission = keyof typeof PERMISSIONS;
+export type Permissions = Record<Permission, boolean>;
+
+export interface StaffMember extends Permissions {
   id: string;
   name: string;
   email: string;
@@ -33,6 +41,21 @@ export interface StaffMember {
   updated_at: string;
   last_sign_in_at: string | null;
 }
+/** Whether each area asks for approval from those who may not approve. */
+export interface ApprovalSettings { refunds: boolean; stored_value: boolean; drawer: boolean }
+/** One change to a setting (`subject_id` null) or to one person's permission. */
+export interface ApprovalChange {
+  at: string;
+  actor_id: string;
+  actor_name: string;
+  subject_id: string | null;
+  subject_name: string | null;
+  /** An area or a permission. */
+  what: string;
+  old_value: boolean;
+  new_value: boolean;
+}
+export interface ApprovalsView { settings: ApprovalSettings; changes: ApprovalChange[] }
 /** `sign_in_key` is returned once, when it is made. Only its hash is stored. */
 export interface StaffWithKey { staff: StaffMember; sign_in_key: string }
 

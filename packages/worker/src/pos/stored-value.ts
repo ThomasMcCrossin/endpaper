@@ -25,9 +25,10 @@ import {
   type StoredValueSummary,
 } from "@endpaper/pos/stored-value";
 import { z } from "zod";
+import { approvalFor } from "../approvals.ts";
 import { hasRole, requireRole } from "../auth.ts";
 import { noteLateStoredValue } from "../books/late-sales.ts";
-import { nowIso, type TenantContext } from "../context.ts";
+import { type Actor, nowIso, type TenantContext } from "../context.ts";
 import type { Sql } from "../db/sql.ts";
 import { deleteSetting, pageLimit, type PageRequest, readSetting, takeNumbers, writeSetting } from "../db/store.ts";
 import { AppError, conflict, notFound, RateLimitError } from "../errors.ts";
@@ -196,6 +197,8 @@ interface EntryRow {
   flagged: number;
   cash_paid_cents: number | null;
   cash_rounding_cents: number | null;
+  approved_by_id: string | null;
+  approved_by_name: string | null;
 }
 
 const actorNow = (ctx: TenantContext) => (ctx.current ? ctx.current() : ctx.actor);
@@ -266,6 +269,7 @@ function toEntryView(sql: Sql, row: EntryRow, accountNumber?: string): StoredVal
     flagged: row.flagged === 1,
     cash_paid_cents: row.cash_paid_cents,
     cash_rounding_cents: row.cash_rounding_cents,
+    ...(row.approved_by_id !== null && { approved_by: { id: row.approved_by_id, name: row.approved_by_name! } }),
   };
 }
 
@@ -366,6 +370,7 @@ interface AppendEntryInput {
   flagged?: boolean;
   cash_paid_cents?: number | null;
   cash_rounding_cents?: number | null;
+  approved_by?: Actor | null;
 }
 
 /**
@@ -391,14 +396,15 @@ function appendEntry(ctx: TenantContext, input: AppendEntryInput): { entry: Entr
     `INSERT INTO stored_value_entries (
        id, seq, command_id, entry_index, account_id, kind, entry_type, delta_cents, balance_after_cents,
        business_date, created_at, actor_id, actor_name, reason, sale_id, line_id, refund_id, register_id,
-       drawer_id, related_account_id, flagged, cash_paid_cents, cash_rounding_cents
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       drawer_id, related_account_id, flagged, cash_paid_cents, cash_rounding_cents, approved_by_id, approved_by_name
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     entryId, seq, input.command_id, input.entry_index, input.account.id, input.account.kind,
     input.entry_type, input.delta_cents, after, input.business_date, now,
     actor?.id ?? null, actor?.name ?? null, input.reason,
     input.sale_id ?? null, input.line_id ?? null, input.refund_id ?? null,
     input.register_id ?? null, input.drawer_id ?? null, input.related_account_id ?? null,
     flagged, input.cash_paid_cents ?? null, input.cash_rounding_cents ?? null,
+    input.approved_by?.id ?? null, input.approved_by?.name ?? null,
   );
 
   ctx.sql.run(
@@ -669,9 +675,8 @@ export interface ManualIssueResult {
   };
 }
 
-/** Adding value with no sale or refund behind it: manager or owner only, requires a reason, and is flagged. */
+/** Adding value with no sale or refund behind it: requires a reason, is flagged, and may need approval (`stored_value`). */
 export function issueManualStoredValue(ctx: TenantContext, input: unknown): ManualIssueResult {
-  requireManagerTill(ctx, "Only a manager or the owner can add stored value without a sale or refund.");
   const data = parseBody(manualIssueSchema, input);
   const reqStr = JSON.stringify(["manual_issue", data]);
 
@@ -700,6 +705,7 @@ export function issueManualStoredValue(ctx: TenantContext, input: unknown): Manu
       };
     }
 
+    const approved_by = approvalFor(ctx, "stored_value");
     const business_date = storeToday(ctx);
     let accountRow: AccountRow;
     let oneTimeCode: string | undefined;
@@ -720,6 +726,7 @@ export function issueManualStoredValue(ctx: TenantContext, input: unknown): Manu
       business_date,
       reason: data.reason,
       flagged: true,
+      approved_by,
     });
     noteLateStoredValue(ctx, business_date);
     saveCommand(ctx, data.command_id, "manual_issue", reqStr, { account_id: accountRow.id, entry_id: entry.id });
@@ -751,9 +758,8 @@ export interface AdjustResult {
   body: { status: "accepted" | "already_accepted"; account: StoredValueAccount; entry: StoredValueLedgerEntry };
 }
 
-/** Correcting a balance (up or down, never below zero): manager or owner only, requires a reason, and is flagged. */
+/** Correcting a balance (up or down, never below zero): requires a reason, is flagged, and may need approval (`stored_value`). */
 export function adjustStoredValue(ctx: TenantContext, idOrNumber: string, input: unknown): AdjustResult {
-  requireManagerTill(ctx, "Only a manager or the owner can correct a stored-value balance.");
   const data = parseBody(adjustSchema, input);
   const reqStr = JSON.stringify(["adjust", idOrNumber, data]);
 
@@ -777,6 +783,7 @@ export function adjustStoredValue(ctx: TenantContext, idOrNumber: string, input:
     if (row.status === "replaced") {
       throw conflict("card_replaced", "This gift card was replaced and cannot be adjusted.");
     }
+    const approved_by = approvalFor(ctx, "stored_value");
     const business_date = storeToday(ctx);
     const { entry } = appendEntry(ctx, {
       account: row,
@@ -787,6 +794,7 @@ export function adjustStoredValue(ctx: TenantContext, idOrNumber: string, input:
       business_date,
       reason: data.reason,
       flagged: true,
+      approved_by,
     });
     noteLateStoredValue(ctx, business_date);
     saveCommand(ctx, data.command_id, "adjust", reqStr, { account_id: row.id, entry_id: entry.id });
@@ -921,31 +929,10 @@ export interface CashOutResult {
 }
 
 /**
- * True if every amount ever put on `accountId` was a gift card sale or top-up paid purely in cash, whether
- * or not it has been spent from since. Card money, refund credits, corrections and replacement transfers
- * never count as cash, and neither does a card with nothing loaded on it.
- */
-function fundedOnlyByCash(sql: Sql, accountId: string): boolean {
-  const loads = sql.all<{ entry_type: string; sale_id: string | null }>(
-    "SELECT entry_type, sale_id FROM stored_value_entries WHERE account_id = ? AND delta_cents > 0",
-    accountId,
-  );
-  if (loads.length === 0) return false;
-  for (const load of loads) {
-    if ((load.entry_type !== "issue" && load.entry_type !== "top_up") || !load.sale_id) return false;
-    const saleRow = sql.get<{ body: string }>("SELECT body FROM sales WHERE command_id = ?", load.sale_id);
-    if (!saleRow) return false;
-    const doc = JSON.parse(saleRow.body) as SaleDocument;
-    if (doc.tenders.some((t) => t.kind !== "cash")) return false;
-  }
-  return true;
-}
-
-/**
  * Pays out a small remaining gift-card balance in cash where provincial law requires it
  * (Quebec: $5.00 or less under CQLR c P-40.1, s. 187.5 / r. 3, s. 79.5).
- * Requires proof of the card code (`code` or a lookup `code_token`). A manager is required unless
- * `fundedOnlyByCash`, so an associate can never turn card money into cash.
+ * Requires proof of the card code (`code` or a lookup `code_token`). The customer is owed it, so any signed-in
+ * staff member may pay it out, however the card was paid for.
  */
 export function cashOutSmallBalance(ctx: TenantContext, idOrNumber: string, input: unknown): CashOutResult {
   const data = parseBody(cashOutSchema, input);
@@ -1019,13 +1006,6 @@ export function cashOutSmallBalance(ctx: TenantContext, idOrNumber: string, inpu
       throw conflict(
         "balance_above_limit",
         `Only gift cards with a balance of ${fmtCad(limit)} or less can be cashed out in ${province}.`,
-      );
-    }
-
-    if (!hasRole(actorNow(ctx), "manager") && !fundedOnlyByCash(ctx.sql, row.id)) {
-      throw conflict(
-        "cash_needs_manager",
-        "Not all the money put on this gift card was paid in cash. Ask a manager to pay out cash.",
       );
     }
 

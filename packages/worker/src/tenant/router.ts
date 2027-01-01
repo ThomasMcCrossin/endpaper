@@ -5,6 +5,7 @@ import {
   openOrdersPage, orderFormPage, orderPage, ordersPage, outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, receiptPage, receiptsPage, reorderPage,
   type OrderStatus, type Role, SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrderDetailPage, shopOrdersPage, staffMemberPage, staffPage, taxReviewPage,
 } from "@endpaper/admin";
+import { approvalsView, posPermissions } from "../approvals.ts";
 import { assertSameOrigin, authenticate, clearedCookie, requireRole, sessionCookie, sessionToken, signIn, signOut } from "../auth.ts";
 import { backupStatus, exportBackup, getStoredBackup, listStoredBackups, MAX_BACKUP_BYTES, restoreBackup, restoreStoredBackup } from "../backup.ts";
 import { MAX_X12_BYTES, normalizeIsbn } from "@endpaper/edi";
@@ -154,6 +155,7 @@ const READS: readonly Row<Reader>[] = [
   ["/receiving/open/:id", (ctx, { id }) => getOpenOrder(ctx, id!), "associate"],
   ["/receiving/receipts", (ctx, _params, url) => listReceipts(ctx, receiptFilter(url)), "associate"],
   ["/receiving/receipts/:id", (ctx, { id }) => getReceipt(ctx, id!), "associate"],
+  ["/pos/permissions", (ctx) => posPermissions(ctx), "associate"],
   ["/pos/catalogue", (ctx) => posCatalogue(ctx), "associate"],
   ["/pos/sales", (ctx, _params, url) => listSales(ctx, paging(url)), "manager"],
   ["/pos/sales/lookup", (ctx, _params, url) => {
@@ -196,6 +198,7 @@ const READS: readonly Row<Reader>[] = [
   ["/setup", (ctx) => getSetup(ctx)],
   ["/staff", (ctx) => ({ items: listStaff(ctx) })],
   ["/staff/:id", (ctx, { id }) => getStaff(ctx, id!)],
+  ["/approvals", (ctx) => approvalsView(ctx)],
   ["/admin/backup", (ctx) => backupOverview(ctx)],
   ["/admin/backup/export", (ctx) => download(ctx)],
   ["/admin/backup/copies/:id", (ctx, { id }) => downloadCopy(ctx, id!)],
@@ -273,7 +276,7 @@ const SCREENS: readonly Row<Screen>[] = [
   ["/receiving/receipts/:id", (ctx, shell, { id }) => { const receipt = getReceipt(ctx, id!); return receiptPage(shell, receipt, stockImportedSince(ctx, receipt)); }, "associate"],
   ["/shop/orders", (ctx, shell, _params, url) => shopOrdersPage(shell, listShopOrders(ctx, shopFilter(url)), { all: url.searchParams.has("all"), emailConfigured: emailConfigured(ctx) }), "associate"],
   ["/shop/orders/:id", (ctx, shell, { id }) => shopOrderDetailPage(shell, getShopOrder(ctx, id!), { emailConfigured: emailConfigured(ctx) }), "associate"],
-  ["/staff", (ctx, shell, _params, _url, form) => staffPage(shell, listStaff(ctx), form)],
+  ["/staff", (ctx, shell, _params, _url, form) => staffPage(shell, listStaff(ctx), approvalsView(ctx).changes, form)],
   ["/staff/:id", (ctx, shell, { id }, _url, form) => staffMemberPage(shell, getStaff(ctx, id!), form)],
   ["/backups", (ctx, shell, _params, _url, form) => backups(ctx, shell, form)],
   ["/catalogue/tax-review", taxReview, "manager"],

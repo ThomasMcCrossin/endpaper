@@ -7,7 +7,8 @@ import { applyImport } from "../catalogue/import.ts";
 import { setTaxClass } from "../catalogue/items.ts";
 import type { TenantContext } from "../context.ts";
 import { AppError } from "../errors.ts";
-import { createStaff, resetStaffKey, setStaffActive, updateStaff } from "../staff.ts";
+import { createStaff, resetStaffKey, setStaffActive, setStaffPermissions, updateStaff } from "../staff.ts";
+import { setApprovalSettings } from "../approvals.ts";
 import { formRows, type FormTree, type Params } from "../http.ts";
 import { closeOrderShort, reopenOrderShort } from "../edi/close-short.ts";
 import { getSendHold, placeSendHold, releaseRestoreHold, releaseSendHold } from "../edi/holds.ts";
@@ -23,7 +24,7 @@ import { publish, saveStep, unpublish } from "../setup/steps.ts";
 import { emailConfigured } from "../notifications/deliver.ts";
 import { dismissOrderEmail, retryOrderEmail } from "../notifications/order-emails.ts";
 import { closeShopOrder, getShopOrder, markShopOrderReady } from "../shop/orders.ts";
-import { EXTRA_ROWS_FROM, partnerFormPage, type Role, SETUP_STEPS, type SetupStep, type Shell, staffKeyPage, type StaffWithKey } from "@endpaper/admin";
+import { EXTRA_ROWS_FROM, partnerFormPage, type Role, SETUP_STEPS, type SetupStep, type Shell, staffKeyPage, type StaffWithKey, PERMISSIONS } from "@endpaper/admin";
 
 export interface Outcome {
   /** What the API returns. */
@@ -353,6 +354,17 @@ export const ACTIONS: readonly Action[] = [
   { path: "/staff/:id/reset-key", run: async (ctx, { id }) => withKey(await resetStaffKey(ctx, id!), 200) },
   { path: "/staff/:id/deactivate", run: async (ctx, { id }) => { const saved = await setStaffActive(ctx, id!, false); return done(saved, `/admin/staff/${id}`, `${saved.name} is signed out and can no longer sign in.`); } },
   { path: "/staff/:id/activate", run: async (ctx, { id }) => { const saved = await setStaffActive(ctx, id!, true); return done(saved, `/admin/staff/${id}`, `${saved.name} is active again. Issue a new key so they can sign in.`); } },
+
+  {
+    path: "/approvals",
+    form: (tree) => Object.fromEntries(Object.entries(tree).map(([area, value]) => [area, isOn(value)])),
+    run: (ctx, _params, input) => done(setApprovalSettings(ctx, input), "/admin/staff", "Approval settings saved."),
+  },
+  {
+    path: "/staff/:id/permissions",
+    form: (tree) => Object.fromEntries(Object.keys(PERMISSIONS).map((name) => [name, isOn(tree[name])])),
+    run: (ctx, { id }, input) => done(setStaffPermissions(ctx, id!, input), `/admin/staff/${id}`, "Saved."),
+  },
 
   { path: "/edi/partners/new", form: partnerInput, formErrors: partnerErrors, run: async (ctx, _params, input) => { const made = await createPartner(ctx, input); return done(made, `/admin/edi/partners/${made.id}`, `${made.name} is saved. Activate it when you are ready to send.`); } },
   { path: "/edi/partners/:id", form: partnerInput, formErrors: partnerErrors, run: async (ctx, { id }, input) => { const saved = await updatePartner(ctx, id!, input); return done(saved, `/admin/edi/partners/${id}`, "Saved."); } },

@@ -96,8 +96,8 @@ The owner adds people under **Staff** in the admin. Each gets a personal sign-in
 
 | Role | May |
 |---|---|
-| `associate` | Read orders, files, deliveries and supplier settings, never passwords; write draft orders; count deliveries and read past counts; use the till (sales, receipt lookup, refunds, the cash drawer, gift card sales/top-ups/redemptions/lookups, named customer lookup/creation, Quebec small-balance cash-out); close online orders; stop all sending |
-| `manager` | Also prepare, release, retry and cancel files, start sending again, deal with held files and receipts owed, settle tax classes, cancel delivery counts, list till sales, refunds, cash drawers and stored-value accounts/summary/flagged adjustments, see what an open drawer should hold, correct cash drawer counts, issue unbacked stored value, adjust balances, replace lost gift cards, and resolve post-restore stored-value holds |
+| `associate` | Read orders, files, deliveries and supplier settings, never passwords; write draft orders; count deliveries and read past counts; use the till (sales, receipt lookup, refunds, the cash drawer and count corrections, gift card sales/top-ups/redemptions/lookups, manual stored value and balance corrections ([subject to approval](#approval) when turned on), named customer lookup/creation, Quebec small-balance cash-out); close online orders; stop all sending |
+| `manager` | Also prepare, release, retry and cancel files, start sending again, deal with held files and receipts owed, settle tax classes, cancel delivery counts, list till sales, refunds, cash drawers and stored-value accounts/summary/flagged adjustments, see what an open drawer should hold, replace lost gift cards, and resolve post-restore stored-value holds |
 | `owner` | Also staff, adding and changing suppliers, setup, imports, bookkeeping, backups, releasing the hold after a restore, and acknowledging a stored-value restore warning |
 
 A request beyond someone's role answers 403. A route that names no role is the owner's alone. The key from the operator API always works as an owner, and issuing a new one signs everyone out.
@@ -108,10 +108,20 @@ A request beyond someone's role answers 403. A route that names no role is the o
 | `GET /api/staff`, `POST /api/staff` | List people, or add one with `name`, `email` and `role`. Adding returns `sign_in_key`. |
 | `POST /api/staff/:id` | Change a name, email or role |
 | `POST /api/staff/:id/{reset-key,deactivate,activate}` | Issue a new key, or end and restore access. Someone reactivated needs a new key. |
+| `POST /api/staff/:id/permissions` | Set `may_refund` or `may_approve` (true or false) |
+| `GET /api/approvals`, `POST /api/approvals` | Read the approval settings and recent changes, or turn `refunds`, `stored_value`, `drawer` off |
 
 A role change or deactivation applies to the person's next request. People are deactivated, never deleted.
 
 Every purchase order, delivery count, till sale and refund stores `actor_id` and `actor_name`: who made it, with their name at the time. They are returned with orders, count receipts, `GET /api/pos/sales`, and refunds. They are null on records from before staff sign-in. A till sale carries whoever was signed in when it reached the server, so on a shared till that was offline this can be someone other than the cashier.
+
+### Approvals
+
+Each area (refunds, gift cards and store credit, cash drawer) has one store setting, off by default, so its actions go straight through. Approval is not available yet: turning a setting on answers `409 approval_unavailable`.
+
+Apart from their role, each person may or may not refund and approve. Unless the owner says otherwise, everyone may refund, and owners and managers may approve. Owners always may do both. Only the owner changes settings and permissions, and each change is kept with who made it. Restoring a backup does not replace the permissions of people already in the store, or approval choices made there.
+
+`GET /api/pos/permissions` tells any signed-in person `may_refund`, `may_approve` and, for each area, `areas.<area>.needs_approval`. The type is `PosPermissions` in `@endpaper/pos`.
 
 ## Backups
 
@@ -325,7 +335,8 @@ Refunds are online only and always reference a stored sale. Any signed-in staff 
 - Each refund gets a monotonic store-wide number (`R-1`, `R-2`, …) that never repeats across a backup restore, and records the original sale's receipt number, who processed it, when, and why.
 - Amounts come from what was actually paid on that sale (with its discount and that day's tax rates, not today's prices or rates). Returning a sale in pieces always adds up to the exact original total.
 - Cash refunds apply 5-cent rounding only to the non-card remainder; card refunds record the terminal approval reference and can never exceed what that card paid on the original sale.
-- Card money goes back to the card. Across all refunds on a sale, cash cannot exceed the part of the sale not paid by card, compared in exact cents before rounding. A signed-in manager or owner can give more, for a lost or cancelled card; the refund then records `card_money_as_cash_cents`. Anyone else gets `409 cash_needs_manager`. The role comes from the sign-in, never from the request.
+- The till guides card money back to the card, but cash is allowed, for a lost or cancelled card. The refund records how much in `card_money_as_cash_cents` (and `stored_value_as_cash_cents` for stored value).
+- Refunding needs the `may_refund` or `may_approve` permission, else `409 refund_not_allowed`. While the refunds approval setting is off (the default) nothing else is asked. While it is on, someone who may not approve gets `409 approval_needed`, and the refund records `approved_by_id` and `approved_by_name`.
 - Returned copies go back on the fullest shelf only for `restock_quantity`; damaged copies stay off the shelf. Uncounted items remain uncounted.
 - Validation and insertion run in one SQLite transaction: replaying the same `Idempotency-Key` returns `200 already_accepted`, while two tills racing on the last copy let one succeed (`201`) and return `409` with a clear message to the other. A mistaken sale is undone by refunding all copies.
 
@@ -342,7 +353,7 @@ Expected cash is the starting cash, plus cash kept from sales (after change, 5-c
 | `POST /api/pos/drawers` | `command_id`, `register_id`, `at`, `opening_cents`, `note?` | staff |
 | `POST /api/pos/drawers/:id/movements` | `command_id`, `kind` (`in` or `out`), `amount_cents`, `reason` | staff |
 | `POST /api/pos/drawers/:id/close` | `command_id`, `at`, `counted_cents`, `left_cents`, `note?` | staff |
-| `POST /api/pos/drawers/:id/corrections` | `command_id`, `counted_cents`, `left_cents`, `opening_cents?`, `reason` | manager, owner |
+| `POST /api/pos/drawers/:id/corrections` | `command_id`, `counted_cents`, `left_cents`, `opening_cents?`, `reason` | staff (approval when on) |
 | `GET /api/pos/drawers/current?register_id=` | the open drawer, or what the last close left | staff |
 | `GET /api/pos/drawers/:id` | one drawer | staff |
 | `GET /api/pos/drawers` | drawers, newest first | manager, owner |
@@ -352,7 +363,7 @@ Expected cash is the starting cash, plus cash kept from sales (after change, 5-c
 - A sale belongs to the drawer of its till that was open when it was rung up. A sale the server received before the drawer was opened is never in it, even if it is dated later; so the till sends an open as soon as it is made, ahead of any sale rung after it. One that reaches the server after the close keeps the count, changes the difference and flags the drawer `late_sales`. A sale the server already holds at the close is in that drawer, even if the close is dated before it, unless the sale is dated more than an hour ahead of the server or was received before the drawer was opened. So a close is sent when the cash is counted: one that failed and is sent later takes in the sales received since, and the drawer should be counted again.
 - A refund comes out of the drawer open on its `register_id` when the server records it. Refunds from before tills were named are listed as uncounted, with `till_not_recorded`.
 - While a drawer is open, an associate is not told what it should hold. The close answers with `expected_cents` and `difference_cents` (counted less expected).
-- A correction keeps the first count and flags the drawer `corrected`. Only a manager or the owner can correct a count; associates get `409 count_locked` (not 403, because the till reads 403 as signed out).
+- A correction keeps the first count and flags the drawer `corrected`. Any signed-in staff member can correct a count. With the `drawer` approval setting on, it needs someone who may approve (`409 approval_needed`), and the count records `approved_by`.
 - Repeating a `command_id` answers `200 already_accepted`. A second close of one drawer gets `409 drawer_closed`, naming who closed it.
 - `flags` says why a manager should look: `difference`, `late_sales`, `opening_difference` (starting cash is not what was left), `clock_off` (more than 10 minutes from the server), `refund_of_uncounted_sale` and `corrected`.
 
@@ -368,8 +379,8 @@ One append-only ledger holds both gift cards (`GC-N`) and named customer store c
 | `GET /api/pos/stored-value/accounts/:id` | one account and its ledger history (associates: store credit only; managers: any account) | staff / manager |
 | `GET /api/pos/customers`, `GET /api/pos/customers/:id` | search (`?q=`) or read a customer and their store credit | staff |
 | `POST /api/pos/customers` | `command_id?`, `name`, `email?`, `phone?`, … | staff |
-| `POST /api/pos/stored-value/issue` | `command_id`, `kind`, `amount_cents`, `reason`, `customer_id?` (flagged) | manager, owner |
-| `POST /api/pos/stored-value/:id/adjust` | `command_id`, `delta_cents`, `reason` (flagged) | manager, owner |
+| `POST /api/pos/stored-value/issue` | `command_id`, `kind`, `amount_cents`, `reason`, `customer_id?` (flagged) | staff (approval when on) |
+| `POST /api/pos/stored-value/:id/adjust` | `command_id`, `delta_cents`, `reason` (flagged) | staff (approval when on) |
 | `POST /api/pos/stored-value/:id/replace` | `command_id`, `reason` | manager, owner |
 | `POST /api/pos/stored-value/:id/cash-out` | `command_id`, `register_id`, `code` or `code_token`, `reason?` (Quebec `<= $5.00` only) | staff |
 | `POST /api/pos/stored-value/:id/resolve-restore` | `command_id`, `delta_cents?`, `reason` (flagged active accounts only) | manager, owner |
@@ -379,10 +390,11 @@ One append-only ledger holds both gift cards (`GC-N`) and named customer store c
 | `POST /api/stored-value/restore-warning/acknowledge` | `{}` (once no accounts remain restore-flagged) | owner |
 
 - **Selling and topping up:** a sale line with `stored_value: {action: "issue" | "top_up", account_id?}` carries `tax_class: "zero"`, quantity 1, at least `$1.00`, no discount, no expiry, and no fees, and cannot be paid with stored value (`409 stored_value_cannot_buy_gift_card`). `POST /api/pos/sales` mints an 80-bit Crockford Base32 card code (`XXXX-XXXX-XXXX-XXXX`), stores only its SHA-256 hash and last 4 characters, and returns the full code once in `issued_cards` for the card's own slip (`giftCardSlipModel`). Full codes never appear in lists, logs, errors, backups, or sale/refund receipts.
+- **Manual value and corrections:** adding value with no sale and correcting a balance need a reason and are flagged. With the `stored_value` approval setting on, they need someone who may approve (`409 approval_needed`), and the ledger entry records `approved_by`.
 - **Spending:** `stored_value` tenders work alongside cash and card in exact cents (5-cent rounding stays for cash only) and require a connection. Spending a gift card requires the single-use, actor-bound `code_token` minted by `POST /api/pos/stored-value/lookup` (`409 card_code_required`). Two tills racing on the same balance are serialized in one SQLite transaction: one gets `201` and the other gets `409 insufficient_balance`.
-- **Refunds and no cash-out loopholes:** stored value paid on a sale returns to stored value first (card refunds cannot displace it: `409 stored_value_first`; cash requires a manager: `409 cash_needs_manager`). Returning an unused gift card goes back the way it was paid for and never for more than is left on it (`409 gift_card_used` once spent). Any customer may choose store credit in place of cash or card.
+- **Refunds and no cash-out loopholes:** stored value paid on a sale returns to stored value first (card refunds cannot displace it: `409 stored_value_first`; cash is allowed and recorded as `stored_value_as_cash_cents`). Returning an unused gift card goes back the way it was paid for and never for more than is left on it (`409 gift_card_used` once spent). Any customer may choose store credit in place of cash or card.
 - **Lost cards and wrong guesses:** wrong card code lookups are limited (5 per staff member / 20 store-wide in 15 minutes -> `429 too_many_attempts` with `Retry-After`). Replacing a lost card moves the exact balance to a fresh code and stops the old code (`409 card_replaced`).
-- **Quebec small-balance rule:** under Quebec's *Consumer Protection Act* (CQLR c P-40.1, s. 187.5; Regulation r. 3, s. 79.5), a Quebec store may cash out a gift card with a remaining balance of $5.00 or less upon request (`POST /api/pos/stored-value/:id/cash-out`, requiring the card code or lookup token). A manager or owner is required unless every amount ever put on the card was a gift card sale or top-up paid only in cash, even if the card has been spent from since; refunds to the card, corrections and replacement transfers do not count as cash. Other Canadian provinces and territories have no statutory small-balance cash-out mandate and refuse this route (`409 cash_out_not_allowed`).
+- **Quebec small-balance rule:** under Quebec's *Consumer Protection Act* (CQLR c P-40.1, s. 187.5; Regulation r. 3, s. 79.5), a Quebec store may cash out a gift card with a remaining balance of $5.00 or less upon request (`POST /api/pos/stored-value/:id/cash-out`, requiring the card code or lookup token). Any signed-in staff member may do it, however the card was paid for, with no approval, because the customer is owed it. Other Canadian provinces and territories have no statutory small-balance cash-out mandate and refuse this route (`409 cash_out_not_allowed`).
 - **Customers and migration:** store credit reuses the existing `customers` table and requires a non-empty customer name. Store credit imported through `@endpaper/migration` writes into the same ledger.
 
 A till screen needs: online-only checks for stored-value sales and lookups, the card lookup modal (POST body, never query string), the printable gift card slip (`giftCardSlipHtml`) shown once on issue/replace, customer picker/quick-create for store credit returns, and the Quebec ≤ $5 cash-out button when `store.province === "QC"`. An admin screen needs: the liability summary, account list and ledger history, flagged adjustments review queue, manual issue/adjust/replace forms, and the post-restore warning banner with per-account resolution.

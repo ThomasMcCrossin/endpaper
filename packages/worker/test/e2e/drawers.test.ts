@@ -33,8 +33,8 @@ describe("drawer routes", () => {
     expect((await robin("/uncounted?date=2026-12-21")).status).toBe(403);
     expect((await robin("/o1/close", { command_id: "c1", at: at(), counted_cents: 10_503, left_cents: 0 })).status).toBe(422);
     expect((await robin("/o1/close", { command_id: "c1", at: at(), counted_cents: 10_400, left_cents: 10_000 })).body.drawer.difference_cents).toBe(-100);
-    expect(await robin("/o1/corrections", { command_id: "f1", counted_cents: 10_500, left_cents: 0, reason: "r" })).toMatchObject({ status: 409, body: { error: "count_locked" } });
-    expect((await sam("/o1/corrections", { command_id: "f1", counted_cents: 10_500, left_cents: 0, reason: "r" })).body.drawer).toMatchObject({ difference_cents: 0, flags: ["corrected"] });
+    expect(await robin("/o1/corrections", { command_id: "f1", counted_cents: 10_500, left_cents: 0, reason: "r" })).toMatchObject({ status: 201, body: { status: "accepted" } });
+    expect((await sam("/o1/corrections", { command_id: "f2", counted_cents: 10_500, left_cents: 0, reason: "r" })).body.drawer).toMatchObject({ difference_cents: 0, flags: ["corrected"] });
     expect((await sam("")).body.items).toHaveLength(1);
     expect((await sam("/nothing")).status).toBe(404);
   });

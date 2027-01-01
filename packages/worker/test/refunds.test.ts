@@ -16,6 +16,7 @@ import { fileJournal, journalDay, listRevisions } from "../src/books/filing.ts";
 import { buildJournal } from "../src/books/journal.ts";
 import { getItem, putItem, putStock } from "../src/catalogue/items.ts";
 import { writeSetting } from "../src/db/store.ts";
+import { createStaff, setStaffPermissions } from "../src/staff.ts";
 import { attention } from "../src/edi/attention.ts";
 import { posCatalogue } from "../src/pos/catalogue.ts";
 import { getRefund, listRefunds, lookupSaleForRefund, recordRefund } from "../src/pos/refunds.ts";
@@ -595,40 +596,73 @@ describe("cash rounding and card caps", () => {
   });
 });
 
-describe("card money goes back to the card", () => {
-  it("lets staff take out a mixed sale's cash part and no more, across several refunds", () => {
+describe("card money and who may refund", () => {
+  async function counter() {
     const ctx = makeStore();
-    const staff = { ...ctx, actor: { id: "staff_1", name: "Robin Example", role: "associate" as const } };
-    const tote = posCatalogue(ctx).items.find((i) => i.sku === TOTE_SKU)!;
-    const cart = sale.addItem(
-      sale.emptyCart(),
-      { sku: tote.sku, isbn: null, barcode: null, title: tote.title, unit_cents: tote.price_cents, tax_class: tote.tax_class },
-      3,
-    );
-    const sold = postSale(ctx, buildDoc(ctx, cart, (c, total) =>
-      sale.addCashTender(sale.addStandaloneCardTender(c, 2000, "MIX"), cashRound(total - 2000))));
-    const cashPart = sold.totals.total_cents - 2000;
-    const copy = [{ line_id: "L1", quantity: 1, restock_quantity: 1 }];
-    const refund = (tenders: RefundTenderInput[]) => postRefund(staff, makeRefundRequest(sold, copy, tenders));
-    const refused = expect.objectContaining({
-      status: 409,
-      code: "cash_needs_manager",
-      message: "This was paid by card. Refund it to the card, or ask a manager to refund cash.",
-    });
+    const add = async (name: string, role: "manager" | "associate") => {
+      const made = await createStaff(ctx, { name, email: `${name.toLowerCase()}@example.com`, role });
+      const actor = { id: made.staff.id, name, role };
+      return { id: made.staff.id, actor, till: { ...ctx, actor } as TestTenant };
+    };
+    const manager = await add("Sam", "manager");
+    const clerk = await add("Kit", "associate");
+    const sold = postSale(ctx, buildDoc(ctx, defaultCart(ctx), (c, total) => sale.addStandaloneCardTender(c, total, "SALE-CARD")));
+    const line = (line_id: string) => [{ line_id, quantity: 1, restock_quantity: 1 }];
+    const bookCash = () => makeRefundRequest(sold, line("L1"), [cash(2100)]);
+    return { ctx, manager, clerk, sold, bookCash, line };
+  }
+  const turnOn = (ctx: TestTenant) => writeSetting(ctx, "approvals.refunds", true);
+  const refused = (code: string) => expect.objectContaining({ status: 409, code });
+  const NOT_RECORDED = { items: [] };
 
-    // Each tote is a third of the sale: one fits in the cash part, two do not.
-    const first = sold.totals.total_cents / 3;
-    expect(Number.isInteger(first) && first < cashPart && 2 * first > cashPart).toBe(true);
-    expect(refund([cash(cashRound(first))]).status).toBe(201);
-    expect(() => refund([cash(cashRound(2 * first) - cashRound(first))])).toThrow(refused);
-    const cashLeft = cashRound(cashPart) - cashRound(first);
-    expect(refund([card(first - (cashPart - first), "C2"), cash(cashLeft)]).status).toBe(201);
-    expect(() => refund([cash(cashRound(sold.totals.total_cents) - cashRound(cashPart))])).toThrow(refused);
-    expect(refund([card(first, "C3")]).status).toBe(201);
-    expect(foundLookup(ctx, sold.receipt_number).refundable).toMatchObject({
-      remaining_total_cents: 0,
-      cash_refunded_exact_cents: cashPart,
-    });
+  it("lets anyone who may refund give card money back as cash while the setting is off", async () => {
+    const { ctx, clerk, bookCash } = await counter();
+    const made = postRefund(clerk.till, bookCash());
+    expect(made.status).toBe(201);
+    expect(made.body.refund).toMatchObject({ card_money_as_cash_cents: 2100, actor_name: "Kit" });
+    expect(made.body.refund).not.toHaveProperty("approved_by_id");
+    expect(made.body.refund).not.toHaveProperty("approved_by_name");
+    expect(listRefunds(ctx).items[0]!.approved_by_name).toBeNull();
+  });
+
+  it("asks someone who may not approve for approval once the setting is on", async () => {
+    const { ctx, manager, clerk, bookCash, line, sold } = await counter();
+    turnOn(ctx);
+    expect(() => postRefund(clerk.till, bookCash())).toThrow(refused("approval_needed"));
+    expect(listRefunds(ctx)).toMatchObject(NOT_RECORDED);
+
+    const own = postRefund(manager.till, bookCash()).body.refund;
+    expect(own).toMatchObject({ approved_by_id: manager.id, approved_by_name: "Sam", card_money_as_cash_cents: 2100 });
+
+    const toteCard = makeRefundRequest(sold, line("L2"), [card(1141)]);
+    const approved = postRefund({ ...clerk.till, approver: () => manager.actor }, toteCard).body.refund;
+    expect(approved).toMatchObject({ actor_id: clerk.id, approved_by_id: manager.id, approved_by_name: "Sam" });
+    expect(listRefunds(ctx).items.map((r) => r.approved_by_name)).toEqual(["Sam", "Sam"]);
+  });
+
+  it("records a cashier who was granted may_approve as the approver", async () => {
+    const { ctx, clerk, bookCash } = await counter();
+    turnOn(ctx);
+    setStaffPermissions(ctx, clerk.id, { may_approve: true });
+    expect(postRefund(clerk.till, bookCash()).body.refund).toMatchObject({ approved_by_id: clerk.id, approved_by_name: "Kit" });
+  });
+
+  it.each([false, true])("refuses someone who may not refund, even after they looked the sale up (setting on: %s)", async (on) => {
+    const { ctx, clerk, sold, bookCash } = await counter();
+    if (on) turnOn(ctx);
+    foundLookup(clerk.till, sold.receipt_number);
+    setStaffPermissions(ctx, clerk.id, { may_refund: false });
+    expect(() => postRefund(clerk.till, bookCash())).toThrow(refused("refund_not_allowed"));
+    expect(listRefunds(ctx)).toMatchObject(NOT_RECORDED);
+  });
+
+  it("answers a replay already_accepted without asking again", async () => {
+    const { ctx, clerk, bookCash } = await counter();
+    const request = bookCash();
+    postRefund(clerk.till, request);
+    turnOn(ctx);
+    setStaffPermissions(ctx, clerk.id, { may_refund: false });
+    expect(postRefund(clerk.till, request)).toMatchObject({ status: 200, body: { status: "already_accepted" } });
   });
 });
 

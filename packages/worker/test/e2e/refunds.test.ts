@@ -181,7 +181,7 @@ describe("till refunds end to end", () => {
     expect(lookedUp.rowsRead).toBeLessThan(30);
   });
 
-  it("refunds a card sale in cash only for a signed-in manager, whatever the till claims, and records it", async () => {
+  it("refunds a card sale in cash for anyone who may refund, records how much, and takes nothing from the till about roles", async () => {
     const catalogue = parseCatalogue(ok(await as("Robin").get("/pos/catalogue")));
     const sold = sellCopies(catalogue, 1, "R1-300", true);
     ok(await as("Robin").post("/pos/sales", sold, { "idempotency-key": sold.sale_id }));
@@ -197,14 +197,10 @@ describe("till refunds end to end", () => {
     };
     const headers = { "idempotency-key": request.refund_id };
 
-    const refused = await as("Robin").post("/pos/refunds", request, headers);
-    expect([refused.status, refused.body.error]).toEqual([409, "cash_needs_manager"]);
-    const claimed = await as("Robin").post("/pos/refunds?manager=true", request, { ...headers, "x-role": "manager" });
-    expect([claimed.status, claimed.body.error]).toEqual([409, "cash_needs_manager"]);
     expect((await as("Robin").post("/pos/refunds", { ...request, manager: true }, headers)).status).toBe(422);
 
-    const accepted = ok(await as("Sam").post("/pos/refunds", request, headers));
-    const record = { actor_name: "Sam Example", card_money_as_cash_cents: sold.totals.total_cents };
+    const accepted = ok(await as("Robin").post("/pos/refunds", request, headers));
+    const record = { actor_name: "Robin Example", card_money_as_cash_cents: sold.totals.total_cents };
     expect(accepted.refund).toMatchObject(record);
     expect(ok(await as("Robin").get(`/pos/refunds/${accepted.refund.refund_number}`))).toMatchObject(record);
   });

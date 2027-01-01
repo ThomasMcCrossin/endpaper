@@ -8,7 +8,7 @@ import {
 import { as, AT, file, formFor, noForm, order, outbound, overview, partner, posts, receipt, setup, shell, toCount, view } from "./fixtures.ts";
 
 const EVIL = `"'><script>alert(1)</script><img src=x onerror=alert(2)>`;
-const member: StaffMember = { id: "st1", name: "Robin Example", email: "robin@example.com", role: "associate", active: true, created_at: AT, updated_at: AT, last_sign_in_at: null };
+const member: StaffMember = { id: "st1", name: "Robin Example", email: "robin@example.com", role: "associate", active: true, created_at: AT, updated_at: AT, last_sign_in_at: null, may_refund: true, may_approve: false };
 const shipment: ShipmentDetail = {
   transaction_id: "t2", partner_id: "p1", partner_name: "Maple", environment: "sandbox", shipment_id: "SHP-1", ship_date: null, carton_count: 1,
   unit_count: 3, received_at: AT, packs: [],
@@ -111,7 +111,7 @@ describe("outside strings", () => {
         id: 1, key: EVIL, isbn13: EVIL, sku: null, title: EVIL, contributors: null, publisher: null, format: EVIL, product_type: null,
         price_cents: 1, tax_class: "needs_review", publication_date: null, on_hand: 1,
       }] }, { values: { key: EVIL }, errors: { [EVIL]: EVIL }, message: EVIL }),
-      staffPage(s, [person], form),
+      staffPage(s, [person], [{ at: EVIL, actor_id: EVIL, actor_name: EVIL, subject_id: EVIL, subject_name: EVIL, what: EVIL, old_value: false, new_value: true }], form),
       staffMemberPage(s, person, form),
       staffKeyPage(s, { staff: person, sign_in_key: EVIL }),
       backupsPage(s, {

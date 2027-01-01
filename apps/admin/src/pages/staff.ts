@@ -1,8 +1,8 @@
 import { html, url } from "../html.ts";
 import { when } from "../format.ts";
-import { ROLES, type Role, type StaffMember, type StaffWithKey } from "../models.ts";
+import { type ApprovalChange, type Permission, PERMISSIONS, ROLES, type Role, type StaffMember, type StaffWithKey } from "../models.ts";
 import {
-  action, emptyState, facts, formBlock, layout, linkButton, mark, pageHead, section, selectField, table, textField, type FormState, type Shell,
+  action, checkbox, emptyState, facts, formBlock, layout, linkButton, mark, pageHead, section, selectField, table, textField, type FormState, type Shell,
 } from "../ui.ts";
 
 const ROLE_NAMES: Record<Role, string> = { owner: "Owner", manager: "Manager", associate: "Associate" };
@@ -23,7 +23,36 @@ const fields = (form: FormState, member?: StaffMember) => [
   selectField(form, "role", "Role", RISING.map((role): [string, string] => [role, ROLE_NAMES[role]]), { value: member?.role ?? "associate" }),
 ];
 
-export function staffPage(shell: Shell, staff: StaffMember[], form: FormState): string {
+const AREA_NAMES = { refunds: "Refunds", stored_value: "Gift cards and store credit", drawer: "Cash drawer" } as const;
+const PERMISSION_LABELS: Record<Permission, string> = { may_refund: "May refund", may_approve: "May approve, and is never asked for approval" };
+const PERMISSION_KEYS = Object.keys(PERMISSIONS) as Permission[];
+const NAMES: Record<string, string> = { ...AREA_NAMES, may_refund: "May refund", may_approve: "May approve" };
+
+const changeList = (changes: ApprovalChange[]) => (changes.length
+  ? table(
+      "Recent approval changes",
+      [{ label: "When" }, { label: "Who" }, { label: "What" }, { label: "Change" }],
+      changes.map((c) => ({
+        cells: [when(c.at), c.actor_name, c.subject_name ? `${NAMES[c.what] ?? c.what}: ${c.subject_name}` : `Approval: ${NAMES[c.what] ?? c.what}`,
+          c.subject_name ? (c.new_value ? "No to yes" : "Yes to no") : c.new_value ? "Off to on" : "On to off"],
+      })),
+    )
+  : html`<p>No changes yet.</p>`);
+
+const approvalSection = (changes: ApprovalChange[]) => section("Approvals", [
+  html`<p>Asking for approval is off in every area, so each action goes straight through. Choose who may refund and approve on each person's page.</p>`,
+  facts(Object.values(AREA_NAMES).map((name): [string, string] => [name, "Off. Not available yet."])),
+  changeList(changes),
+]);
+
+const permissionSection = (member: StaffMember) => section("Approvals", member.role === "owner"
+  ? html`<p>Owners may always refund and approve.</p>`
+  : formBlock({ values: {}, errors: {} }, url`/admin/staff/${member.id}/permissions`, [
+      ...PERMISSION_KEYS.map((name) => checkbox(name, PERMISSION_LABELS[name], member[name])),
+      html`<button class="primary">Save permissions</button>`,
+    ]));
+
+export function staffPage(shell: Shell, staff: StaffMember[], changes: ApprovalChange[], form: FormState): string {
   return layout(shell, "Staff", [
     pageHead("Staff", "Each person signs in with their own key, so records show who did what."),
     staff.length
@@ -36,6 +65,7 @@ export function staffPage(shell: Shell, staff: StaffMember[], form: FormState): 
         )
       : emptyState("No staff yet.", "Add each person who works here below."),
     roleGuide(),
+    approvalSection(changes),
     section("Add someone", formBlock(form, "/admin/staff", [...fields(form), html`<button class="primary">Add and make their key</button>`])),
   ]);
 }
@@ -52,6 +82,7 @@ export function staffMemberPage(shell: Shell, member: StaffMember, form: FormSta
           html`<p>Deactivating stops them signing in. Records keep their name.</p>${action(`${base}/deactivate`, "Deactivate", { tone: "danger" })}`,
         ])
       : section("Sign-in", html`<p>They cannot sign in. Reactivating does not bring back the old key: they need a new one.</p>${action(`${base}/activate`, "Reactivate")}`),
+    permissionSection(member),
     roleGuide(),
   ]);
 }
