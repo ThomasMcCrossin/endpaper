@@ -91,10 +91,7 @@ export function createPinScreen(options: PinScreenOptions) {
     padAbort.abort();
     padAbort = null;
   }
-  function stopWait(): void {
-    clearWaitTimer();
-    waitLeft = 0;
-  }
+  function stopWait(): void { clearWaitTimer(); waitLeft = 0; }
   function idle(): void {
     busy = false;
     busyText = "";
@@ -297,7 +294,7 @@ export function createPinScreen(options: PinScreenOptions) {
         (!tillState || (next.pin_length === tillState.pin_length && (!tillState.till_id || next.till_id === tillState.till_id)));
       if (!valid) { lockAndReload(next.seq); return; }
       tillState = next;
-      await store.saveTillState(next).catch(() => {});
+      await store.saveTillState({ ...next, signed_in: null }).catch(() => {});
       if (dead) return;
       plain();
       options.onChange();
@@ -314,7 +311,7 @@ export function createPinScreen(options: PinScreenOptions) {
     }
     if (next.pins && wasReady && (mode === "pins_off" || mode === "legacy")) { lockAndReload(next.seq); return; }
     tillState = next;
-    await store.saveTillState(next).catch(() => {});
+    await store.saveTillState({ ...next, signed_in: null }).catch(() => {});
     if (dead) return;
     ready = true;
     plain();
@@ -486,7 +483,7 @@ export function createPinScreen(options: PinScreenOptions) {
         mode = "pins_off";
         ready = true;
         pad = null;
-        await store.saveTillState(parsed).catch(() => {});
+        await store.saveTillState({ ...parsed, signed_in: null }).catch(() => {});
         if (dead) return;
         refreshUi();
         options.onClosePad();
@@ -496,7 +493,7 @@ export function createPinScreen(options: PinScreenOptions) {
       pad = null;
       stopWait();
       buffer.reset();
-      await store.saveTillState(parsed).catch(() => {});
+      await store.saveTillState({ ...parsed, signed_in: null }).catch(() => {});
       if (dead) return;
       recordActivity(true);
       refreshUi();
@@ -506,6 +503,7 @@ export function createPinScreen(options: PinScreenOptions) {
     }
     const err = parseTillError(response.status, body, response.headers.get("Retry-After"));
     buffer.reset();
+    if (response.status === 403 && err.code === "not_a_till") { await confirmUnauthorized(); return; }
     if (err.code === "pins_off") { await refreshState(); return; }
     if (err.code === "pin_wait" || err.waitSeconds !== undefined) { startWait(err.waitSeconds ?? 30); return; }
     setMessage(err.message, true);
@@ -542,6 +540,7 @@ export function createPinScreen(options: PinScreenOptions) {
       return;
     }
     const err = parseTillError(response.status, body, response.headers.get("Retry-After"));
+    if (response.status === 403 && err.code === "not_a_till") { changeStep("old"); await confirmUnauthorized(); return; }
     if (response.status === 429 && err.code === "pin_wait") { changeStep("old"); startWait(err.waitSeconds ?? 30); return; }
     if (err.code === "pin_taken" || err.code === "invalid") changeStep("new", err.message);
     else changeStep("old", err.message);
