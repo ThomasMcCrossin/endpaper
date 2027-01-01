@@ -330,8 +330,9 @@ export function reconcile({ order, lines, facts, received = new Map(), closed = 
       say("COUNTED_OVER_ORDER", `${arrived} copies have been counted but ${book.due} ${book.due === 1 ? "is" : "are"} due. If that was a typing mistake, cancel the count and enter it again. If the extra copies are really there, cancel it, count what was ordered, and record the rest as a delivery without an order.`);
     }
 
-    // What was counted toward this book's bill, substitutes included.
-    const have = arrived - book.lent + book.stoodIn;
+    // What was counted toward this book's bill: either copies not lent to another billed line, or copies not given
+    // away plus substitutes received, so one line never counts both a copy it gave away and a replacement it received.
+    const have = Math.max(arrived - book.lent, arrived - book.used + book.stoodIn);
 
     for (const fact of sorted) {
       if (fact.st01 !== "810" || fact.isbn13 !== isbn) continue;
