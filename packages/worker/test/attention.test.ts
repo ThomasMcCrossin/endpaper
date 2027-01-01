@@ -125,6 +125,23 @@ describe("what needs a person", () => {
     expect(attention(ctx).items.find((item) => item.kind === "mailbox_failing")?.title).not.toContain("could not be collected");
   });
 
+  it("never claims a rejected file whose move failed was stored", async () => {
+    const { ctx, partner, out } = await setup();
+    ctx.sql.run("UPDATE outbound SET status = 'cancelled' WHERE id = ?", out);
+    ctx.sql.run(`UPDATE partners SET transport = '{"kind":"virtual"}' WHERE id = ?`, partner);
+    writeSetting(ctx, `edi.poll_failed:${partner}`, [{
+      id: "in:empty.edi", filename: "empty.edi", byte_length: 0, received_at: "2026-12-21T14:00:00.000Z",
+      tries: 3, failures: 3, error: "Archive folder unavailable.", since: "2026-12-21T13:30:00.000Z", stage: "reject",
+    }]);
+    const item = attention(ctx).items.find((entry) => entry.kind === "mailbox_failing");
+    expect(item).toMatchObject({
+      ref_id: partner,
+      title: "empty.edi was rejected but could not be moved after 3 checks",
+    });
+    expect(item?.detail).toContain("Its contents were not stored.");
+    expect(item?.detail).not.toContain("does not need sending again");
+  });
+
   it("shows one mailbox warning instead of repeating it per file when the mailbox is down", async () => {
     const { ctx, partner, out } = await setup();
     ctx.sql.run("UPDATE outbound SET status = 'cancelled' WHERE id = ?", out);

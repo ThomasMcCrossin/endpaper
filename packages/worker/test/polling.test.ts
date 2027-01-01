@@ -177,7 +177,7 @@ describe("files collected from a mailbox", () => {
     }));
   });
 
-  it("marks a stored file whose move fails as a settle failure", async () => {
+  it("marks a stored file whose move fails as a settle failure and keeps it across retries", async () => {
     const { ctx, p } = await setup();
     const box = mailbox([{ name: "text.edi", bytes: text("hello") }]);
     box.transport.settle.mockRejectedValueOnce(new Error("Archive folder unavailable."));
@@ -186,6 +186,24 @@ describe("files collected from a mailbox", () => {
     expect(listFiles(ctx).items).toMatchObject([{ filename: "text.edi", partner_id: p.id }]);
     expect(failedFiles(ctx, p.id)).toContainEqual(expect.objectContaining({
       id: "text.edi", filename: "text.edi", failures: 1, stage: "settle", error: "Archive folder unavailable.",
+    }));
+
+    box.transport.get.mockRejectedValueOnce(new Error("Temporary read failure."));
+    await pollPartner(ctx, p.id);
+    expect(failedFiles(ctx, p.id)).toContainEqual(expect.objectContaining({
+      id: "text.edi", filename: "text.edi", failures: 2, stage: "settle", error: "Temporary read failure.",
+    }));
+  });
+
+  it("marks a rejected file whose move fails as a reject failure", async () => {
+    const { ctx, p } = await setup();
+    const box = mailbox([{ name: "empty.edi", bytes: new Uint8Array() }]);
+    box.transport.settle.mockRejectedValueOnce(new Error("Archive folder unavailable."));
+    await pollPartner(ctx, p.id);
+    await pollPartner(ctx, p.id);
+    await pollPartner(ctx, p.id);
+    expect(failedFiles(ctx, p.id)).toContainEqual(expect.objectContaining({
+      id: "empty.edi", filename: "empty.edi", tries: 3, failures: 3, stage: "reject", error: "Archive folder unavailable.",
     }));
   });
 

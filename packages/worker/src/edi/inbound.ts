@@ -374,8 +374,8 @@ export interface FailedFile {
   filename?: string;
   error?: string;
   since?: string;
-  /** Where the last attempt failed. Older records have no stage and failed at "collect". */
-  stage?: "collect" | "settle";
+  /** Where the last attempt failed. "settle" = stored; "reject" = set aside unread. Older records have no stage and failed at "collect". */
+  stage?: "collect" | "settle" | "reject";
 }
 export const failedFiles = (ctx: TenantContext, partner_id: string): FailedFile[] => readSetting<FailedFile[]>(ctx.sql, failedKey(partner_id)) ?? [];
 
@@ -462,14 +462,14 @@ export async function pollPartner(ctx: TenantContext, partner_id: string): Promi
       let failures = previous?.failures ?? 0;
       let since = previous?.since;
       let lastError = previous?.error;
-      // Where this attempt is: reading from the mailbox, or settling a file already stored.
-      let stage: NonNullable<FailedFile["stage"]> = "collect";
+      // Keep "settle" once a file is stored so a later failed retry never asks the supplier to resend it.
+      let stage: NonNullable<FailedFile["stage"]> = previous?.stage === "settle" ? "settle" : "collect";
       const forget = () => { failed = failed.filter((f) => f.id !== object.id); };
       const note = () => {
         forget();
         failed.push({
           id: object.id, byte_length: object.byte_length, received_at: object.received_at, tries, failures, filename: object.filename,
-          ...(since ? { since } : {}), ...(lastError ? { error: lastError } : {}), ...(stage === "settle" ? { stage } : {}),
+          ...(since ? { since } : {}), ...(lastError ? { error: lastError } : {}), ...(stage !== "collect" ? { stage } : {}),
         });
         save();
       };
@@ -483,7 +483,7 @@ export async function pollPartner(ctx: TenantContext, partner_id: string): Promi
           // Recorded before it is moved away, so it is never gone without a trace.
           if (recordSetAside(ctx, partner_id, object, bytes?.length ?? object.byte_length, why)) out.held += 1;
           taken += 1;
-          stage = "settle";
+          stage = "reject";
           await call(() => transport.settle(object.id, { outcome: "rejected", note: why }));
           out.errors.push(`${object.filename}: ${why} It was set aside as rejected after ${tries} checks. Ask the supplier to send it again.`);
         } else {
