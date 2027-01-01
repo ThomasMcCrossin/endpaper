@@ -22,6 +22,7 @@ const INTRO: Record<SetupStep, string> = {
   providers: "The services that take payments, send email and ship parcels. Practice versions let you try everything without an account.",
   suppliers: "The distributors you order from.",
   accounting: "Whether sales and purchases are exported to your bookkeeping.",
+  pins: "How the till knows who is selling.",
   publish: "Check everything, then open your online store.",
 };
 
@@ -209,6 +210,16 @@ ${form.errors.partners ? html`<p class="field-error" id="f-partners-error">${for
         ]}</div>`,
       ];
     }
+    case "pins":
+      return [
+        html`<p>On a trusted till, each person taps their name. With PINs on, the till asks for that person's PIN when the person changes, not on every sale.</p>`,
+        textField(form, "pin", "Your own PIN", {
+          type: "password", inputmode: "numeric",
+          hint: `6 digits recommended; 4 to 8 are accepted.${state.pins.owner_has_pin ? " Leave blank to keep the one you have." : ""}`,
+        }),
+        html`<p>Staff who only use the till choose their own PIN the first time they tap their name.</p>`,
+        checkbox("pin_to_pick", "Ask for a PIN when the person at the till changes", state.pins.pin_to_pick),
+      ];
     case "publish":
       return html``;
   }

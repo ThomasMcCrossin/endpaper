@@ -878,7 +878,7 @@ export interface ReorderView {
 
 // --- Setup wizard ------------------------------------------------------------------------------
 
-export const SETUP_STEPS = ["profile", "tax", "brand", "catalogue", "providers", "suppliers", "accounting", "publish"] as const;
+export const SETUP_STEPS = ["profile", "tax", "brand", "catalogue", "providers", "suppliers", "accounting", "pins", "publish"] as const;
 export type SetupStep = (typeof SETUP_STEPS)[number];
 
 export interface StoreProfile {
@@ -944,6 +944,8 @@ export interface SetupState {
   catalogue: CatalogueSettings | null;
   providers: ProviderSettings | null;
   accounting: AccountingSettings | null;
+  /** Whether the till asks for a PIN when the person changes, and whether the owner has one. */
+  pins: { pin_to_pick: boolean; owner_has_pin: boolean };
   directory: DirectoryEntry[];
   partners: Partner[];
   /** What each provider kind needs, from the contracts package. */

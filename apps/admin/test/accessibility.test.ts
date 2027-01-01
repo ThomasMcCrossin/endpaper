@@ -300,7 +300,7 @@ describe("admin accessibility rules", () => {
 
   it("setup publish back action renders as a button link", () => {
     const page = setupPage(shell, setup(), "publish", noForm);
-    expect(page).toContain('<a class="button " href="/admin/setup/accounting">Back</a>');
+    expect(page).toContain('<a class="button " href="/admin/setup/pins">Back</a>');
   });
 
   it("setup wizard and checklist links meet desktop and touch target sizes", () => {

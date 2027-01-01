@@ -4,10 +4,12 @@ import { cashRound } from "@endpaper/domain";
 import type { SaleDocument } from "@endpaper/pos/sale";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { exportBackup, restoreBackup } from "../src/backup.ts";
+import { MIGRATIONS, migrate } from "../src/db/migrations.ts";
+import { Sql } from "../src/db/sql.ts";
 import { createStaff, updateStaff } from "../src/staff.ts";
 import { approversWithoutPin, setPinByOwner, trustTill } from "../src/till.ts";
 import { type Deployment, deploy, ok, type Reply, ringUp, PROFILE, type Store } from "./support/deployment.ts";
-import { testTenant } from "./support/tenant.ts";
+import { NodeSqlDriver, testTenant } from "./support/tenant.ts";
 
 const ORIGIN = "https://northern-leaf.test";
 const ISBN = "9780000001009";
@@ -73,6 +75,8 @@ beforeAll(async () => {
   manager = await add("Sam", "manager");
   second = await add("Alex", "manager");
   cashier = await add("Kit", "associate");
+  // Most of these are about a store that asks no PIN when the person changes; a new store asks.
+  ok(await store.post("/till-settings", { pin_to_pick: false }));
   till = await newTill("Front counter");
   sale = ringUp(ok(await till.get("/api/pos/catalogue")), ISBN);
 }, 60_000);
@@ -201,6 +205,47 @@ describe("PINs", () => {
     for (const { name } of tables) {
       expect(JSON.stringify(await app.sql(store, `SELECT * FROM "${name}"`)), String(name)).not.toContain(PIN);
     }
+  });
+});
+
+describe("a store that asks for a PIN when the person changes", () => {
+  it("is every new store, while one that already exists is left as it was", async () => {
+    const fresh = await app.store("Southern Leaf Books", "southern-leaf.test");
+    expect(ok(await fresh.get("/setup")).pins).toEqual({ pin_to_pick: true, owner_has_pin: false });
+    const sql = new Sql(new NodeSqlDriver());
+    for (const statement of MIGRATIONS.slice(0, 15).flat()) sql.run(statement);
+    sql.run("CREATE TABLE schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");
+    sql.run("INSERT INTO schema_version (id, version) VALUES (1, 15)");
+    sql.run("INSERT INTO settings (key, value, updated_at) VALUES ('tenant', '{}', '2026-12-01T00:00:00.000Z')");
+    migrate(sql);
+    expect(sql.get("SELECT value FROM settings WHERE key = 'till.pin_to_pick'")).toEqual({ value: "false" });
+  });
+
+  it("asks when the person changes, and not again of the one picked", async () => {
+    ok(await store.post("/till-settings", { pin_to_pick: true }));
+    const on = await newTill("Fourth counter");
+    // Alex may approve and has no PIN yet, so is not held up.
+    ok(await on.post("/api/till/pick", { staff_id: second.id }));
+    const add = ok(await store.post("/staff", { name: "Noor", email: "noor@example.com", role: "associate" }));
+    expect(codeOf(await on.post("/api/till/pick", { staff_id: add.staff.id }))[1]).toBe("pin_not_set");
+    ok(await on.post("/api/till/pin", { staff_id: add.staff.id, pin: "4821" }));
+    expect(codeOf(await on.post("/api/till/pin", { staff_id: add.staff.id, pin: "123456789", old_pin: "4821" }))[0]).toBe(422);
+    expect(codeOf(await on.post("/api/till/pick", { staff_id: add.staff.id }))[1]).toBe("pin_needed");
+    ok(await on.post("/api/till/pick", { staff_id: add.staff.id, pin: "4821" }));
+    const again = ok(await on.post("/api/till/pick", { staff_id: add.staff.id }));
+    expect(again.picked).toBe(add.staff.id);
+    ok(await store.post("/till-settings", { pin_to_pick: false }));
+  });
+
+  it("marks a sale rung under a name picked offline, and records nothing else under the person before", async () => {
+    ok(await till.post("/api/till/pick", { staff_id: cashier.id }));
+    // The till switched to Alex while it was offline; the server still holds Kit.
+    const offline = ringUp(ok(await till.get("/api/pos/catalogue")), ISBN);
+    const id = crypto.randomUUID();
+    ok(await till.post("/api/pos/sales", { ...offline, sale_id: id, receipt_number: "R1-2" },
+      { "idempotency-key": id, "x-till-staff": second.id, "x-till-without-pin": "1" }));
+    expect(await app.sql(store, "SELECT actor_name, without_pin FROM sales WHERE command_id = ?", id)).toEqual([{ actor_name: "Alex", without_pin: 1 }]);
+    expect(codeOf(await refund(till, { "x-till-staff": second.id }))).toEqual([409, "pick_name"]);
   });
 });
 

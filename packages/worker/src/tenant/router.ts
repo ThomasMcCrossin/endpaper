@@ -383,9 +383,14 @@ const API_UPLOADS = ["/edi/inbound", "/pos/sales", "/pos/refunds", "/admin/backu
 /** Posts with a route of their own below. */
 const TILL_POSTS = ["/till/pick", "/till/pin"];
 
-/** Money and stock need a person, not just a till. */
-function requirePicked(ctx: TenantContext): void {
-  if (requireRole(ctx, "associate").unpicked) throw conflict("pick_name", "Tap your name on the till first.");
+/**
+ * Money and stock need a person, not just a till. A till also says whose name it shows: after a switch made
+ * offline the server still holds the person before, and nothing may be recorded under them.
+ */
+function requirePicked(ctx: TenantContext, request: Request): void {
+  const actor = requireRole(ctx, "associate");
+  const shown = ctx.device ? request.headers.get("x-till-staff") : null;
+  if (actor.unpicked || (shown !== null && shown !== actor.id)) throw conflict("pick_name", "Tap your name on the till first.");
 }
 
 /**
@@ -404,7 +409,7 @@ async function makeTill(ctx: TenantContext, request: Request, who: Authenticated
 async function withApprover(ctx: TenantContext, request: Request): Promise<TenantContext> {
   const id = request.headers.get("x-approver"), pin = request.headers.get("x-approver-pin");
   if (!ctx.device || id === null || pin === null) return ctx;
-  requirePicked(ctx);
+  requirePicked(ctx, request);
   return { ...ctx, approver: await approverFrom(ctx, id, pin) };
 }
 
@@ -435,19 +440,19 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
     // A till may send a sale later, under another name: it says who rang it.
     const named = ctx.device ? request.headers.get("x-till-staff") : null;
     const rung = named === null ? null : rungUnder(ctx, named);
-    const { status, body } = await recordSale(rung ? { ...ctx, actor: rung } : ctx, request.headers.get("idempotency-key"), bytes);
+    const { status, body } = await recordSale(rung ? { ...ctx, actor: rung, withoutPin: request.headers.get("x-till-without-pin") === "1" } : ctx, request.headers.get("idempotency-key"), bytes);
     return json(body, status);
   }
   if (path === "/pos/refunds") {
     const bytes = await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES));
-    requirePicked(ctx);
+    requirePicked(ctx, request);
     const acting = await withApprover(ctx, request);
     const { status, body } = await recordRefund(acting, request.headers.get("idempotency-key"), bytes);
     return json(body, status);
   }
   if (posWrite) {
     const input = await allowed(ctx, posWrite.access, () => readJson(request));
-    requirePicked(ctx);
+    requirePicked(ctx, request);
     const { status, body } = posWrite.value(await withApprover(ctx, request), posWrite.params.id ?? "", input);
     return json(body, status);
   }
@@ -521,7 +526,7 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
   const form = await allowed(ctx, found.access, () => readForm(request));
   let values = formValues(form), tree = formTree(form);
   // Secret fields must never be written back into an HTML form when re-rendering after an error.
-  for (const secretField of ["credential", "credential_key", "credential_passphrase", "secret"]) delete values[secretField];
+  for (const secretField of ["pin", "credential", "credential_key", "credential_passphrase", "secret"]) delete values[secretField];
   // An action with a screen at its own route is a form: it can be shown again with what was typed.
   const own = SCREENS.find(([pattern]) => pattern === found.value.path);
   const screen = own && find([own], path);

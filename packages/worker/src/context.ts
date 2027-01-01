@@ -38,6 +38,8 @@ export interface TenantContext {
   readonly current?: () => Actor | null;
   /** Someone approving this request with their PIN on a trusted till, looked up when called. */
   readonly approver?: () => Actor;
+  /** A sale rung under a name picked while the till could not check its PIN. */
+  readonly withoutPin?: boolean;
   /** Set when the request came from a trusted till. */
   readonly device?: { readonly id: string; readonly name: string };
   readonly sql: Sql;

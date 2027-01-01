@@ -58,7 +58,7 @@ const approvalSection = (approvals: ApprovalsView) => section("Approvals", [
 ]);
 
 const pinForm = (id: string, label: string) => formBlock(blank, url`/admin/staff/${id}/pin`, [
-  textField(blank, "pin", label, { type: "password", inputmode: "numeric", hint: "4 digits or more.", required: true, idPrefix: id }),
+  textField(blank, "pin", label, { type: "password", inputmode: "numeric", hint: "6 digits recommended; 4 to 8 are accepted.", required: true, idPrefix: id }),
   html`<button class="primary">Set PIN</button>`,
 ]);
 
@@ -77,7 +77,7 @@ const tillSection = (tills: TillsView) => section("Tills", [
     html`<button class="primary">Use this computer as a till</button>`,
   ]),
   formBlock(blank, "/admin/till-settings", [
-    checkbox("pin_to_pick", "Ask for a PIN when someone picks their name", tills.pin_to_pick),
+    checkbox("pin_to_pick", "Ask for a PIN when the person at the till changes", tills.pin_to_pick),
     html`<button class="primary">Save till settings</button>`,
   ]),
 ]);
@@ -94,13 +94,13 @@ const pinSection = (member: StaffMember, tills: TillsView) => section("Till PIN"
       ? "No PIN yet, so they cannot approve. Set one here, or they can set their own while signed in."
       : "No PIN. They can choose one on the till when it asks."}</p>`,
   pinForm(member.id, "New PIN"),
-  tills.has_pin.includes(member.id) ? html`<div class="actions">${action(url`/admin/staff/${member.id}/pin/reset`, "Remove PIN")}</div>` : "",
+  tills.has_pin.includes(member.id) ? html`<div class="actions">${action(url`/admin/staff/${member.id}/pin/reset`, "Reset PIN")}</div>` : "",
 ]);
 
 /** For anyone signed in, so an approver can set a PIN without the owner. */
 export function myPinPage(shell: Shell): string {
   return layout(shell, "Your PIN", [
-    pageHead("Your PIN", "A PIN of 4 digits or more, for the till."),
+    pageHead("Your PIN", "For the till. 6 digits recommended; 4 to 8 are accepted."),
     section("Set your PIN", formBlock(blank, "/admin/my-pin", [
       textField(blank, "pin", "New PIN", { type: "password", inputmode: "numeric", required: true }),
       html`<button class="primary">Set PIN</button>`,
@@ -123,9 +123,10 @@ export function staffPage(shell: Shell, staff: StaffMember[], approvals: Approva
     staff.length
       ? table(
           "Staff",
-          [{ label: "Name" }, { label: "Email" }, { label: "Role" }, { label: "Status" }, { label: "Last sign-in" }, { label: "Manage" }],
+          [{ label: "Name" }, { label: "Email" }, { label: "Role" }, { label: "Status" }, { label: "Last sign-in" }, { label: "Till PIN" }, { label: "Manage" }],
           staff.map((m) => ({
-            cells: [m.name, m.email, ROLE_NAMES[m.role], statusMark(m), when(m.last_sign_in_at), html`<a class="staff-manage" href="${url`/admin/staff/${m.id}`}">Manage<span class="sr"> ${m.name}</span></a>`],
+            cells: [m.name, m.email, ROLE_NAMES[m.role], statusMark(m), when(m.last_sign_in_at),
+              tills.has_pin.includes(m.id) ? action(url`/admin/staff/${m.id}/pin/reset`, `Reset PIN for ${m.name}`) : "None", html`<a class="staff-manage" href="${url`/admin/staff/${m.id}`}">Manage<span class="sr"> ${m.name}</span></a>`],
           })),
         )
       : emptyState("No staff yet.", "Add each person who works here below."),

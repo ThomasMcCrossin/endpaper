@@ -17,10 +17,10 @@ export const PIN_WAIT_MS = 60_000;
 const ITERATIONS = 100_000;
 const PIN_TO_PICK = "till.pin_to_pick";
 
-const pinText = z.string({ error: "Enter a PIN of 4 digits or more." }).regex(/^\d{4,12}$/, "Enter a PIN of 4 digits or more.");
+const pinText = z.string({ error: "Use 4 to 8 digits." }).regex(/^\d{4,8}$/, "Use 4 to 8 digits.");
 const idText = z.string({ error: "Choose a name." }).min(1).max(80);
 
-export const pinToPick = (ctx: TenantContext): boolean => readSetting<boolean>(ctx.sql, PIN_TO_PICK) === true;
+export const pinToPick = (ctx: TenantContext): boolean => readSetting<boolean>(ctx.sql, PIN_TO_PICK) !== false;
 const approvalOn = (ctx: TenantContext): boolean =>
   (["refunds", "stored_value", "drawer"] as const).some((area) => readSetting<boolean>(ctx.sql, `approvals.${area}`) === true);
 const mayApprove = (ctx: TenantContext, who: Actor): boolean => permissionsOf(ctx, who).may_approve;
@@ -132,13 +132,21 @@ function onTill(ctx: TenantContext): { id: string; name: string } {
   return ctx.device;
 }
 
+function heldPick(ctx: TenantContext, deviceId: string): { staff_id: string | null; proven: boolean } {
+  const row = ctx.sql.get<{ staff_id: string | null; staff_proven: number }>("SELECT staff_id, staff_proven FROM till_devices WHERE id = ?", deviceId)!;
+  return { staff_id: row.staff_id, proven: row.staff_proven === 1 };
+}
+
 /** Names to tap, and who is picked. */
 export function tillNames(ctx: TenantContext): TillNames {
   const till = onTill(ctx);
-  const { staff_id } = ctx.sql.get<{ staff_id: string | null }>("SELECT staff_id FROM till_devices WHERE id = ?", till.id)!;
+  const held = heldPick(ctx, till.id);
+  const { staff_id } = held;
   const people = everyone(ctx).map((who): TillPerson => {
     const has_pin = pinOf(ctx, who) !== null, may_approve = mayApprove(ctx, who);
-    return { id: who.id, name: who.name, has_pin, may_approve, needs_pin: asksPin(ctx, who) };
+    // A PIN is asked when the person changes, not of the one already proved here.
+    const needs_pin = asksPin(ctx, who) && !(held.staff_id === who.id && held.proven);
+    return { id: who.id, name: who.name, has_pin, may_approve, needs_pin };
   });
   return { till: till.name, picked: people.find((p) => p.id === staff_id)?.id ?? null, people };
 }
@@ -180,6 +188,8 @@ export async function pick(ctx: TenantContext, input: unknown): Promise<TillName
   const till = onTill(ctx);
   const { staff_id, pin } = parseInput(z.strictObject({ staff_id: idText, pin: pinText.optional() }), input);
   const who = named(ctx, staff_id);
+  const held = heldPick(ctx, till.id);
+  if (pin === undefined && held.staff_id === who.id && held.proven) return tillNames(ctx);
   if (pin === undefined && asksPin(ctx, who)) {
     if (!pinOf(ctx, who)) throw conflict("pin_not_set", "This name has no PIN yet.");
     throw conflict("pin_needed", "Enter your PIN.");
@@ -189,7 +199,8 @@ export async function pick(ctx: TenantContext, input: unknown): Promise<TillName
     // The till, the person or the settings may have changed while the PIN was being checked.
     requireRole(ctx, "associate");
     const still = named(ctx, staff_id);
-    if (pin === undefined && asksPin(ctx, still)) throw conflict("pin_needed", "Enter your PIN.");
+    const now = heldPick(ctx, till.id);
+    if (pin === undefined && asksPin(ctx, still) && !(now.staff_id === still.id && now.proven)) throw conflict("pin_needed", "Enter your PIN.");
     ctx.sql.run("UPDATE till_devices SET staff_id = ?, staff_proven = ? WHERE id = ?", still.id, Number(pin !== undefined), till.id);
   });
   return tillNames(ctx);
@@ -280,4 +291,15 @@ export function setTillSettings(ctx: TenantContext, input: unknown): { pin_to_pi
     writeSetting(ctx, PIN_TO_PICK, pin_to_pick);
     return { pin_to_pick };
   });
+}
+
+export const pinState = (ctx: TenantContext): { pin_to_pick: boolean; owner_has_pin: boolean } =>
+  ({ pin_to_pick: pinToPick(ctx), owner_has_pin: pinOf(ctx, OWNER) !== null });
+
+/** The setup step: the owner's own PIN, and whether the till asks. A blank PIN leaves the one there is. */
+export async function savePinStep(ctx: TenantContext, input: unknown): Promise<void> {
+  requireRole(ctx, "owner");
+  const { pin, pin_to_pick } = parseInput(z.strictObject({ pin: pinText.optional(), pin_to_pick: z.boolean({ error: "Choose on or off." }).optional() }), input);
+  if (pin !== undefined) await setPinByOwner(ctx, OWNER.id, { pin });
+  if (pin_to_pick !== undefined) setTillSettings(ctx, { pin_to_pick });
 }

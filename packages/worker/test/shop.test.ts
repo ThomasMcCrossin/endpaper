@@ -82,6 +82,7 @@ function upgradeFromV11(ctx: TestTenant) {
     "ALTER TABLE order_facts DROP COLUMN substitute_isbns",
     "DROP TABLE reorder_run_drafts", "DROP TABLE reorder_run_lines", "DROP TABLE reorder_runs", "DROP TABLE reorder_rules",
     "DROP INDEX receipts_received", "ALTER TABLE partners DROP COLUMN min_order_cents", "ALTER TABLE catalogue_items DROP COLUMN created_at",
+    "ALTER TABLE sales DROP COLUMN without_pin",
     "DROP TABLE till_devices", "DROP TABLE staff_pins", "DROP TABLE pin_tries",
     "DROP TABLE staff_permissions", "DROP TABLE approval_changes",
     "ALTER TABLE stored_value_entries DROP COLUMN approved_by_id", "ALTER TABLE stored_value_entries DROP COLUMN approved_by_name",

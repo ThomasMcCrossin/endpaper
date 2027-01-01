@@ -178,7 +178,7 @@ describe("restore", () => {
     ];
     const lines = batches(textOf((await exportBackup(ctx)).chunks)).filter(([name]) => !newer.includes(name)).map(([name, columns, rows]) => {
       const keep = columns.map((column) =>
-        !/^(actor_id|actor_name|flag|voided_.*|held|ready_at|stock_short_at|min_order_cents|substitute_isbns)$/.test(column)
+        !/^(actor_id|actor_name|flag|voided_.*|held|ready_at|stock_short_at|min_order_cents|substitute_isbns|without_pin)$/.test(column)
         && !(name === "catalogue_items" && column === "created_at"));
       return JSON.stringify([name, columns.filter((_, i) => keep[i]), rows.map((row) => row.filter((_, i) => keep[i]))]);
     });
@@ -204,7 +204,7 @@ describe("restore", () => {
     // A file from before approvals has neither table, and no approver columns.
     const lines = batches(textOf(backup.chunks)).filter(([name]) => name !== "approval_changes" && name !== "staff_permissions")
       .map(([name, columns, rows]) => {
-        const keep = columns.flatMap((column, i) => (column.startsWith("approved_by_") ? [] : [i]));
+        const keep = columns.flatMap((column, i) => (column.startsWith("approved_by_") || column === "without_pin" ? [] : [i]));
         const kept = rows.filter((row) => !(name === "settings" && String(row[0]).startsWith("approvals.")));
         return JSON.stringify([name, keep.map((i) => columns[i]), kept.map((row) => keep.map((i) => row[i]))]);
       });

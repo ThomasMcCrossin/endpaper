@@ -186,6 +186,7 @@ export function setupInput(step: SetupStep, tree: FormTree): Input {
     const chosen = tree.gst_hst_registered;
     return { ...tree, ...(chosen === "true" || chosen === "false" ? { gst_hst_registered: chosen === "true" } : {}), confirmed: isOn(tree.confirmed) };
   }
+  if (step === "pins") return { ...tree, pin_to_pick: isOn(tree.pin_to_pick) };
   if (step === "suppliers") {
     return { partners: chosenSuppliers(tree).map(({ row }) => {
       const { selected: _selected, ...partner } = row;
