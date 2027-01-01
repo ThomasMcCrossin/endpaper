@@ -55,17 +55,30 @@ export function setTillSettings(ctx: TenantContext, input: unknown): TillSetting
 /** Call inside the transaction that writes. */
 function applyTillSettings(ctx: TenantContext, { confirm_new_pins, ...changes }: z.infer<typeof settingsSchema>): TillSettings {
   const before = tillSettings(ctx);
-  if (changes.pin_length !== undefined && changes.pin_length !== before.pin_length && anyPin(ctx)) {
+  const changed = (["pins", "pin_length", "lock_minutes"] as const).some((key) => changes[key] !== undefined && changes[key] !== before[key]);
+  const lengthChanged = changes.pin_length !== undefined && changes.pin_length !== before.pin_length;
+  const clearAll = (lengthChanged && anyPin(ctx)) || (changes.pins !== undefined && changes.pins !== before.pins);
+  if (lengthChanged && anyPin(ctx)) {
     if (!confirm_new_pins) {
       const message = "Changing the PIN length removes every PIN, so everyone needs a new one. Tick the box to go ahead.";
       throw new AppError(409, "new_pins_needed", message, { confirm_new_pins: message });
     }
     ctx.sql.run("DELETE FROM staff_pins /* every row */");
-    ctx.sql.run("UPDATE till_devices SET staff_id = NULL /* every row */");
   }
-  if (changes.pins !== undefined && changes.pins !== before.pins) ctx.sql.run("UPDATE till_devices SET staff_id = NULL /* every row */");
   for (const [key, value] of Object.entries(changes)) if (value !== undefined) writeSetting(ctx, `till.${key}`, value);
+  if (clearAll) ctx.sql.run("UPDATE till_devices SET staff_id = NULL, seq = seq + 1 /* every row */");
+  else if (changed) bumpAllTills(ctx);
   return tillSettings(ctx);
+}
+
+/** Advances every till's change number so tills refresh after a store-wide change. */
+export function bumpAllTills(ctx: TenantContext): void {
+  ctx.sql.run("UPDATE till_devices SET seq = seq + 1 /* every row */");
+}
+
+/** Signs one person out of every till and advances every till's change number. */
+export function clearStaffAndBumpTills(ctx: TenantContext, staffId: string): void {
+  ctx.sql.run("UPDATE till_devices SET staff_id = CASE WHEN staff_id = ? THEN NULL ELSE staff_id END, seq = seq + 1 /* every row */", staffId);
 }
 
 // --- People and their PINs -------------------------------------------------------------------------
@@ -159,7 +172,7 @@ export async function setPinByOwner(ctx: TenantContext, staffId: string, input: 
     named(ctx, staffId);
     checkLength(ctx, pin);
     writePin(ctx, staffId, made);
-    ctx.sql.run("UPDATE till_devices SET staff_id = NULL WHERE staff_id = ?", staffId);
+    clearStaffAndBumpTills(ctx, staffId);
     return { ok: true as const };
   });
 }
@@ -188,7 +201,7 @@ export function resetPin(ctx: TenantContext, staffId: string): { ok: true } {
     requireRole(ctx, "owner");
     named(ctx, staffId);
     ctx.sql.run("DELETE FROM staff_pins WHERE staff_id = ?", staffId);
-    ctx.sql.run("UPDATE till_devices SET staff_id = NULL WHERE staff_id = ?", staffId);
+    clearStaffAndBumpTills(ctx, staffId);
     return { ok: true as const };
   });
 }
@@ -219,7 +232,7 @@ export function removeTill(ctx: TenantContext, id: string): { ok: true } {
   return ctx.sql.tx(() => {
     requireRole(ctx, "owner");
     if (!ctx.sql.get("SELECT id FROM till_devices WHERE id = ? AND removed_at IS NULL", id)) throw notFound("That till");
-    ctx.sql.run("UPDATE till_devices SET removed_at = ?, staff_id = NULL WHERE id = ?", nowIso(ctx), id);
+    ctx.sql.run("UPDATE till_devices SET removed_at = ?, staff_id = NULL, seq = seq + 1 WHERE id = ?", nowIso(ctx), id);
     return { ok: true as const };
   });
 }
@@ -273,16 +286,25 @@ function onTill(ctx: TenantContext): { id: string; name: string } {
   return ctx.device;
 }
 
-export function tillState(ctx: TenantContext): TillState {
+export interface ServerTillState extends TillState {
+  readonly till_id: string;
+  readonly seq: number;
+}
+
+export function tillSeq(ctx: TenantContext, id: string): number | null {
+  return ctx.sql.get<{ seq: number }>("SELECT seq FROM till_devices WHERE id = ?", id)?.seq ?? null;
+}
+
+export function tillState(ctx: TenantContext): ServerTillState {
   const till = onTill(ctx);
   const settings = tillSettings(ctx);
-  const held = ctx.sql.get<{ staff_id: string | null }>("SELECT staff_id FROM till_devices WHERE id = ?", till.id)!.staff_id;
-  const who = settings.pins && held !== null ? person(ctx, held) : null;
-  const offline = !settings.pins ? [] : pinRows(ctx).flatMap((row) => {
-    const holds = person(ctx, row.staff_id);
-    return holds ? [{ staff_id: holds.id, name: holds.name, may_approve: mayApprove(ctx, holds), salt: row.salt, hash: row.hash }] : [];
+  const row = ctx.sql.get<{ staff_id: string | null; seq: number }>("SELECT staff_id, seq FROM till_devices WHERE id = ?", till.id)!;
+  const who = settings.pins && row.staff_id !== null ? person(ctx, row.staff_id) : null;
+  const offline = !settings.pins ? [] : pinRows(ctx).flatMap((pinRow) => {
+    const holds = person(ctx, pinRow.staff_id);
+    return holds ? [{ staff_id: holds.id, name: holds.name, may_approve: mayApprove(ctx, holds), salt: pinRow.salt, hash: pinRow.hash }] : [];
   });
-  return { till: till.name, ...settings, signed_in: who ? asPerson(ctx, who) : null, offline, iterations: ITERATIONS };
+  return { till_id: till.id, till: till.name, seq: row.seq, ...settings, signed_in: who ? asPerson(ctx, who) : null, offline, iterations: ITERATIONS };
 }
 
 // --- The number pad --------------------------------------------------------------------------------
@@ -349,26 +371,33 @@ function unchanged(ctx: TenantContext, found: { row: PinRow }): Actor {
   return now.who;
 }
 
-export async function unlock(ctx: TenantContext, input: unknown): Promise<TillState> {
+export async function unlock(ctx: TenantContext, input: unknown): Promise<ServerTillState> {
   const till = onTill(ctx);
   const { pin } = parseInput(z.strictObject({ pin: typed }), input);
   if (!tillSettings(ctx).pins) throw conflict("pins_off", "This store does not use PINs.");
   const right = countTry(ctx);
   const found = await whose(ctx, pin);
-  ctx.sql.tx(() => {
+  return ctx.sql.tx(() => {
     // The till, the person or the settings may have changed while the PIN was being checked.
     assertStillTill(ctx);
     if (!tillSettings(ctx).pins) throw conflict("pins_off", "This store does not use PINs.");
-    ctx.sql.run("UPDATE till_devices SET staff_id = ? WHERE id = ?", unchanged(ctx, found).id, till.id);
+    ctx.sql.run("UPDATE till_devices SET staff_id = ?, seq = seq + 1, unlock_seq = seq + 1 WHERE id = ?", unchanged(ctx, found).id, till.id);
     right();
+    return tillState(ctx);
   });
-  return tillState(ctx);
 }
 
-export function lock(ctx: TenantContext): TillState {
+export function lock(ctx: TenantContext, input?: unknown): ServerTillState {
   const till = onTill(ctx);
-  ctx.sql.run("UPDATE till_devices SET staff_id = NULL WHERE id = ?", till.id);
-  return tillState(ctx);
+  const raw = typeof input === "object" && input !== null && !Array.isArray(input) ? (input as { seq?: unknown }).seq : undefined;
+  // A missing or non-integer seq locks (the safe side).
+  const seen = typeof raw === "number" && Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+  return ctx.sql.tx(() => {
+    const row = ctx.sql.get<{ unlock_seq: number }>("SELECT unlock_seq FROM till_devices WHERE id = ?", till.id)!;
+    if (seen !== null && row.unlock_seq > seen) return tillState(ctx);
+    ctx.sql.run("UPDATE till_devices SET staff_id = NULL, seq = seq + 1 WHERE id = ?", till.id);
+    return tillState(ctx);
+  });
 }
 
 /**
@@ -389,6 +418,7 @@ export async function changePin(ctx: TenantContext, input: unknown): Promise<{ o
       if (!tillSettings(ctx).pins) throw conflict("pins_off", "This store does not use PINs.");
       checkLength(ctx, pin);
       writePin(ctx, unchanged(ctx, found).id, made);
+      bumpAllTills(ctx);
       return { ok: true as const };
     });
   } catch (error) {
@@ -423,6 +453,6 @@ export async function savePinStep(ctx: TenantContext, input: unknown): Promise<v
     if (!made) return;
     checkLength(ctx, pin!);
     writePin(ctx, OWNER.id, made);
-    ctx.sql.run("UPDATE till_devices SET staff_id = NULL WHERE staff_id = ?", OWNER.id);
+    clearStaffAndBumpTills(ctx, OWNER.id);
   });
 }

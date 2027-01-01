@@ -7,9 +7,8 @@ import { hashKey, setOwnerKeyHash } from "../src/auth.ts";
 import { exportBackup, restoreBackup } from "../src/backup.ts";
 import { MIGRATIONS, migrate } from "../src/db/migrations.ts";
 import { Sql } from "../src/db/sql.ts";
-import { createStaff } from "../src/staff.ts";
-import { setStaffActive } from "../src/staff.ts";
-import { lock, makePin, savePinStep, setPinByOwner, setTillSettings, tillSession, tillSettings, trustTill, unlock as unlockTill } from "../src/till.ts";
+import { createStaff, setStaffActive, setStaffPermissions, updateStaff } from "../src/staff.ts";
+import { lock, makePin, removeTill, resetPin, savePinStep, setPinByOwner, setTillSettings, tillSession, tillSettings, trustTill, unlock as unlockTill } from "../src/till.ts";
 import { type Deployment, deploy, ok, type Reply, ringUp, PROFILE, type Store } from "./support/deployment.ts";
 import { NodeSqlDriver, testTenant } from "./support/tenant.ts";
 
@@ -527,5 +526,275 @@ describe("the office pages", () => {
     const page = (await call("/admin/staff", session)).text;
     for (const text of ["Use this computer as a till", "Save approval settings", "You have a PIN.", "I know everyone will need a new PIN"]) expect(page).toContain(text);
     expect(page).not.toContain(OTHER_PIN);
+  });
+});
+
+describe("till change numbers (seq)", () => {
+  const rowOf = async (id: string) =>
+    (await app.sql(store, "SELECT seq, unlock_seq, staff_id FROM till_devices WHERE id = ?", id))[0] as { seq: number; unlock_seq: number; staff_id: string | null };
+
+  it("includes till_id and seq in state and stamps x-till-id and x-till-seq on every /api response to a till, errors included", async () => {
+    const t = await newTill("Header counter");
+    const state = await t.get("/api/till/state");
+    expect(state.status).toBe(200);
+    const id = state.body.till_id as string;
+    const seq = state.body.seq as number;
+    expect(id).toMatch(/^till_/);
+    expect(Number.isInteger(seq)).toBe(true);
+    expect(state.headers.get("x-till-id")).toBe(id);
+    expect(state.headers.get("x-till-seq")).toBe(String(seq));
+
+    const checkHeaders = (reply: Reply, expectedSeq: number) => {
+      expect(reply.headers.get("x-till-id")).toBe(id);
+      expect(reply.headers.get("x-till-seq")).toBe(String(expectedSeq));
+    };
+
+    // 200 non-state /api/pos/* read
+    checkHeaders(await t.get("/api/pos/catalogue"), seq);
+    // 409 locked
+    const lockedRead = await t.get("/api/pos/customers");
+    expect(codeOf(lockedRead)).toEqual([409, "locked"]);
+    checkHeaders(lockedRead, seq);
+    // 409 wrong PIN
+    const badPin = await unlock(t, NOBODYS);
+    expect(codeOf(badPin)[0]).toBe(409);
+    checkHeaders(badPin, seq);
+    // 403 cross_origin
+    const crossed = await t.post("/api/till/unlock", { pin: PIN }, { origin: "https://elsewhere.test" });
+    expect(codeOf(crossed)).toEqual([403, "cross_origin"]);
+    checkHeaders(crossed, seq);
+    // 405 method not allowed on /api/till/lock
+    const wrongMethod = await t.get("/api/till/lock");
+    expect(wrongMethod.status).toBe(405);
+    checkHeaders(wrongMethod, seq);
+    // 403 forbidden on /api/tills (outside till cookie paths, so not authenticated as a till)
+    const make = await t.post("/api/tills", { name: "Nope" });
+    expect(codeOf(make)).toEqual([403, "forbidden"]);
+    expect(make.headers.get("x-till-id")).toBeNull();
+    expect(make.headers.get("x-till-seq")).toBeNull();
+    // 404 unknown /api/pos/* route
+    const missing = await t.get("/api/pos/no-such-route");
+    expect(missing.status).toBe(404);
+    checkHeaders(missing, seq);
+
+    // Non-till API responses do not carry till headers.
+    const adminRes = await store.get("/tills");
+    expect(adminRes.headers.get("x-till-id")).toBeNull();
+    expect(adminRes.headers.get("x-till-seq")).toBeNull();
+
+    // Unlock and lock responses match headers and body.
+    const unlocked = await unlock(t, PIN);
+    expect(unlocked.status).toBe(200);
+    expect(unlocked.body.till_id).toBe(id);
+    expect(unlocked.body.seq).toBe(seq + 1);
+    checkHeaders(unlocked, seq + 1);
+
+    // Late lock leaves state and seq unchanged and stamps current headers.
+    const staleLock = await t.post("/api/till/lock", { seq });
+    expect(staleLock.status).toBe(200);
+    expect(staleLock.body.signed_in.id).toBe(manager.id);
+    expect(staleLock.body.seq).toBe(seq + 1);
+    checkHeaders(staleLock, seq + 1);
+
+    // Applied lock bumps seq and stamps updated headers.
+    const appliedLock = await t.post("/api/till/lock", { seq: seq + 1 });
+    expect(appliedLock.status).toBe(200);
+    expect(appliedLock.body.signed_in).toBeNull();
+    expect(appliedLock.body.seq).toBe(seq + 2);
+    checkHeaders(appliedLock, seq + 2);
+
+    // Removing the till mid-upload returns 401 with till headers still attached.
+    const doomed = await newTill("Header removed mid-upload");
+    const doomedState = ok(await doomed.get("/api/till/state"));
+    const doomedId = doomedState.till_id as string;
+    const doomedSeq = doomedState.seq as number;
+    const doomedSale = {
+      ...ringUp(ok(await doomed.get("/api/pos/catalogue")), ISBN),
+      sale_id: crypto.randomUUID(),
+      receipt_number: "H1-1",
+    };
+    const encoded = new TextEncoder().encode(JSON.stringify(doomedSale));
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    let started!: () => void;
+    const readingStarted = new Promise<void>((resolve) => { started = resolve; });
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        controller = c;
+        c.enqueue(encoded.subarray(0, 20));
+      },
+      pull() {
+        started();
+      },
+    });
+    const pending = app.fetch(`${ORIGIN}/api/pos/sales`, {
+      method: "POST",
+      headers: {
+        cookie: doomed.cookie,
+        origin: ORIGIN,
+        "content-type": "application/json",
+        "idempotency-key": doomedSale.sale_id,
+      },
+      body,
+      duplex: "half",
+    } as RequestInit);
+    await readingStarted;
+    ok(await store.post(`/tills/${doomedId}/remove`, {}));
+    controller.enqueue(encoded.subarray(20));
+    controller.close();
+    const removedReply = await pending;
+    expect(removedReply.status).toBe(401);
+    expect(removedReply.headers.get("x-till-id")).toBe(doomedId);
+    expect(removedReply.headers.get("x-till-seq")).toBe(String(doomedSeq + 1));
+  });
+
+  it("ignores a late lock when unlock_seq > seq, and locks for matching, newer, missing, or non-integer seq", async () => {
+    const t = await newTill("Lock race counter");
+    const initial = ok(await t.get("/api/till/state"));
+    const id = initial.till_id as string;
+    expect(await rowOf(id)).toEqual({ seq: 0, unlock_seq: 0, staff_id: null });
+
+    // Unlock sets both seq and unlock_seq to 1.
+    const u1 = ok(await unlock(t, PIN));
+    expect(u1).toMatchObject({ till_id: id, seq: 1, signed_in: { id: manager.id } });
+    expect(await rowOf(id)).toEqual({ seq: 1, unlock_seq: 1, staff_id: manager.id });
+
+    // Late lock with seq=0 is ignored.
+    const late0 = ok(await t.post("/api/till/lock", { seq: 0 }));
+    expect(late0).toMatchObject({ till_id: id, seq: 1, signed_in: { id: manager.id } });
+    expect(await rowOf(id)).toEqual({ seq: 1, unlock_seq: 1, staff_id: manager.id });
+
+    // Person change bumps both seq and unlock_seq to 2.
+    const u2 = ok(await unlock(t, CASHIER_PIN));
+    expect(u2).toMatchObject({ till_id: id, seq: 2, signed_in: { id: cashier.id } });
+    expect(await rowOf(id)).toEqual({ seq: 2, unlock_seq: 2, staff_id: cashier.id });
+
+    // A store-wide bump advances seq to 3 while unlock_seq remains 2.
+    ok(await store.post("/till-settings", { lock_minutes: 15 }));
+    expect(await rowOf(id)).toEqual({ seq: 3, unlock_seq: 2, staff_id: cashier.id });
+
+    // Lock with seq=1 (< unlock_seq=2) is still ignored.
+    const late1 = ok(await t.post("/api/till/lock", { seq: 1 }));
+    expect(late1).toMatchObject({ till_id: id, seq: 3, signed_in: { id: cashier.id } });
+
+    // Lock with seq=2 (== unlock_seq=2) applies and bumps seq to 4.
+    const applied2 = ok(await t.post("/api/till/lock", { seq: 2 }));
+    expect(applied2).toMatchObject({ till_id: id, seq: 4, signed_in: null });
+    expect(await rowOf(id)).toEqual({ seq: 4, unlock_seq: 2, staff_id: null });
+
+    // Unlock again (seq=5, unlock_seq=5) then lock with newer seq=99 applies.
+    ok(await unlock(t, PIN));
+    expect(await rowOf(id)).toEqual({ seq: 5, unlock_seq: 5, staff_id: manager.id });
+    const appliedNewer = ok(await t.post("/api/till/lock", { seq: 99 }));
+    expect(appliedNewer).toMatchObject({ till_id: id, seq: 6, signed_in: null });
+
+    // Missing or non-integer/negative seq values all lock (safe side).
+    const unsafeValues: unknown[] = [undefined, null, "1", 1.5, -1, true, {}];
+    let expectedSeq = 6;
+    for (const seqValue of unsafeValues) {
+      ok(await unlock(t, PIN));
+      expectedSeq += 1;
+      const body = seqValue === undefined ? {} : { seq: seqValue };
+      const locked = ok(await t.post("/api/till/lock", body));
+      expectedSeq += 1;
+      expect(locked).toMatchObject({ till_id: id, seq: expectedSeq, signed_in: null });
+    }
+
+    // Restore lock_minutes default for cleanliness.
+    ok(await store.post("/till-settings", { lock_minutes: 30 }));
+  });
+
+  it("bumps seq on every required per-till and all-till change", async () => {
+    const ctx = testTenant();
+    const a = await trustTill(ctx, { name: "Till A" });
+    const b = await trustTill(ctx, { name: "Till B" });
+    const seqs = () => [a.id, b.id].map((id) => ctx.sql.get<{ seq: number; unlock_seq: number }>("SELECT seq, unlock_seq FROM till_devices WHERE id = ?", id)!);
+    const expectBumpBoth = (before: { seq: number; unlock_seq: number }[], fn: () => unknown) =>
+      Promise.resolve(fn()).then(() => {
+        const after = seqs();
+        expect(after[0]!.seq).toBeGreaterThan(before[0]!.seq);
+        expect(after[1]!.seq).toBeGreaterThan(before[1]!.seq);
+        return after;
+      });
+    const expectUnchanged = (before: { seq: number; unlock_seq: number }[]) => {
+      expect(seqs()).toEqual(before);
+    };
+
+    const staff1 = (await createStaff(ctx, { name: "Pat", email: "pat@example.com", role: "associate" })).staff.id;
+    const staff2 = (await createStaff(ctx, { name: "Lee", email: "lee@example.com", role: "manager" })).staff.id;
+    const hashA = await hashKey(a.token);
+    const asA = () => ({ ...ctx, device: a, actor: tillSession(ctx, hashA)!.actor });
+
+    let cur = seqs();
+    expect(cur).toEqual([{ seq: 0, unlock_seq: 0 }, { seq: 0, unlock_seq: 0 }]);
+
+    // setPinByOwner bumps both tills.
+    cur = await expectBumpBoth(cur, () => setPinByOwner(ctx, staff1, { pin: PIN }));
+    // makePin bumps both tills.
+    const madePin = (await makePin(ctx, staff2)).pin;
+    expect(seqs()[0]!.seq).toBeGreaterThan(cur[0]!.seq);
+    expect(seqs()[1]!.seq).toBeGreaterThan(cur[1]!.seq);
+    cur = seqs();
+
+    // unlock bumps only till A and sets unlock_seq = seq.
+    const unlocked = await unlockTill(asA(), { pin: PIN });
+    expect(unlocked.till_id).toBe(a.id);
+    expect(unlocked.seq).toBe(cur[0]!.seq + 1);
+    expect(seqs()).toEqual([{ seq: cur[0]!.seq + 1, unlock_seq: cur[0]!.seq + 1 }, cur[1]!]);
+    cur = seqs();
+
+    // person change via unlock bumps only till A and updates unlock_seq.
+    await unlockTill(asA(), { pin: madePin });
+    expect(seqs()).toEqual([{ seq: cur[0]!.seq + 1, unlock_seq: cur[0]!.seq + 1 }, cur[1]!]);
+    cur = seqs();
+
+    // lock bumps only till A and leaves unlock_seq unchanged.
+    lock(asA(), { seq: cur[0]!.seq });
+    expect(seqs()).toEqual([{ seq: cur[0]!.seq + 1, unlock_seq: cur[0]!.unlock_seq }, cur[1]!]);
+    cur = seqs();
+
+    // changePin at till bumps both tills.
+    const { changePin } = await import("../src/till.ts");
+    cur = await expectBumpBoth(cur, () => changePin(asA(), { old_pin: PIN, pin: OTHER_PIN }));
+
+    // resetPin bumps both tills.
+    cur = await expectBumpBoth(cur, () => resetPin(ctx, staff1));
+
+    // Till settings change (lock_minutes) bumps both tills; unchanged value does not.
+    cur = await expectBumpBoth(cur, () => { setTillSettings(ctx, { lock_minutes: 10 }); });
+    setTillSettings(ctx, { lock_minutes: 10 });
+    expectUnchanged(cur);
+
+    // Till settings change (pins on/off) bumps both tills.
+    cur = await expectBumpBoth(cur, () => { setTillSettings(ctx, { pins: false }); });
+    cur = await expectBumpBoth(cur, () => { setTillSettings(ctx, { pins: true }); });
+
+    // Till settings change (pin_length) bumps both tills.
+    cur = await expectBumpBoth(cur, () => { setTillSettings(ctx, { pin_length: 4, confirm_new_pins: true }); });
+    cur = await expectBumpBoth(cur, () => { setTillSettings(ctx, { pin_length: 6, confirm_new_pins: true }); });
+
+    // savePinStep with owner PIN bumps both tills.
+    cur = await expectBumpBoth(cur, () => savePinStep(ctx, { pin: CASHIER_PIN }));
+
+    // Staff email-only update does not bump; name change bumps both; role change bumps both.
+    updateStaff(ctx, staff1, { email: "pat2@example.com" });
+    expectUnchanged(cur);
+    cur = await expectBumpBoth(cur, () => { updateStaff(ctx, staff1, { name: "Patty" }); });
+    cur = await expectBumpBoth(cur, () => { updateStaff(ctx, staff1, { role: "manager" }); });
+
+    // Staff permission change bumps both; unchanged permission does not.
+    cur = await expectBumpBoth(cur, () => { setStaffPermissions(ctx, staff1, { may_approve: false }); });
+    setStaffPermissions(ctx, staff1, { may_approve: false });
+    expectUnchanged(cur);
+
+    // Staff deactivation and reactivation both bump both tills.
+    cur = await expectBumpBoth(cur, () => setStaffActive(ctx, staff1, false));
+    cur = await expectBumpBoth(cur, () => setStaffActive(ctx, staff1, true));
+
+    // Owner key change bumps both tills.
+    cur = await expectBumpBoth(cur, () => { setOwnerKeyHash(ctx, "new-owner-key-hash"); });
+
+    // Removing till A bumps only till A.
+    removeTill(ctx, a.id);
+    expect(seqs()).toEqual([{ seq: cur[0]!.seq + 1, unlock_seq: cur[0]!.unlock_seq }, cur[1]!]);
   });
 });

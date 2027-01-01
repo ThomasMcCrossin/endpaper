@@ -30,7 +30,7 @@ export function setOwnerKeyHash(ctx: TenantContext, hash: string): void {
   ctx.sql.tx(() => {
     writeSetting(ctx, "owner_key_hash", hash);
     ctx.sql.run("DELETE FROM sessions");
-    ctx.sql.run("UPDATE till_devices SET staff_id = NULL /* every row */");
+    ctx.sql.run("UPDATE till_devices SET staff_id = NULL, seq = seq + 1 /* every row */");
   });
 }
 

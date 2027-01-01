@@ -129,6 +129,8 @@ A trusted till is a browser the owner made one. It holds an `HttpOnly` device co
 
 Staff type a PIN on the till and nothing else; each PIN belongs to one active person, the owner included. The server holds who is signed in until the till is locked. A locked till can still send sales and read the catalogue and permissions; other till reads, and anything else that moves money or stock, answer `409 locked`. A request is refused if the till locks or changes hands while it is arriving. A sale sent later carries the id of the person it was rung under in `X-Till-Staff`.
 
+Each till has a change number (`seq`, starting at `0`) and remembers the `seq` of its last successful unlock (`unlock_seq`). `seq` goes up on lock, unlock, and removal for that till, and on all tills when till settings change, a PIN is set, changed, or removed, someone is deactivated or reactivated, someone's name, role, or permissions change, or the owner key changes. Till state answers (`GET /api/till/state`, `POST /api/till/unlock`, `POST /api/till/lock`) include `till_id` and `seq`, and every `/api/*` response authenticated as a trusted till (errors included) carries `x-till-id` and `x-till-seq`. `POST /api/till/lock` takes `{seq}`: if `unlock_seq > seq`, the server leaves the till unchanged and answers with the current state; if `seq` is missing or not a non-negative integer, it locks.
+
 PINs are on in a new store and off in one that existed before them. The store picks 6 digits or 4 for everyone; changing the length removes every PIN. With PINs off a till sells with nobody signed in, under the till's own name. The till locks itself after `lock_minutes` quiet minutes; the till screen keeps that time.
 
 A refund, stored value or drawer request that needs approval carries an approver's PIN in `X-Approver-PIN`. It counts only from a trusted till.
@@ -145,7 +147,7 @@ So that a till can open while offline, `GET /api/till/state` gives it the salt a
 | `GET /api/tills`, `POST /api/tills/:id/remove` | Owner: list and remove tills |
 | `GET /api/till/state` | Till: its settings, who is signed in, and the offline hashes |
 | `POST /api/till/unlock` `{pin}` | Till: sign in |
-| `POST /api/till/lock` | Till: lock |
+| `POST /api/till/lock` `{seq?}` | Till: lock (ignored if a newer unlock happened since `seq`) |
 | `POST /api/till/pin` `{old_pin, pin}` | Till: change your own PIN |
 | `POST /api/till-settings` `{pins?, pin_length?, lock_minutes?, confirm_new_pins?}` | Owner |
 | `POST /api/staff/:id/pin` `{pin}`, `.../pin/make`, `.../pin/reset` | Owner: set, make (returned once) or remove a PIN (`:id` is `owner` for the owner) |

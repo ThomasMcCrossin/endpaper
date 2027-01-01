@@ -7,7 +7,7 @@ import {
 } from "@endpaper/admin";
 import { approvalsView, posPermissions } from "../approvals.ts";
 import { assertSameOrigin, type Authenticated, authenticate, clearedCookie, renewedTillCookie, requireRole, sessionCookie, sessionToken, signIn, signOut, tillCookie } from "../auth.ts";
-import { approverFrom, changePin, listTills, lock, rungUnder, stillTill, tillSettings, tillsView, tillState, trustTill, unlock } from "../till.ts";
+import { approverFrom, changePin, listTills, lock, rungUnder, stillTill, tillSeq, tillSettings, tillsView, tillState, trustTill, unlock } from "../till.ts";
 import { backupStatus, exportBackup, getStoredBackup, listStoredBackups, MAX_BACKUP_BYTES, restoreBackup, restoreStoredBackup } from "../backup.ts";
 import { MAX_X12_BYTES, normalizeIsbn } from "@endpaper/edi";
 import { journalDay, journalResponse, revisionsResponse } from "../books/filing.ts";
@@ -434,7 +434,7 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
   }
   if (TILL_POSTS.includes(path)) {
     const input = await allowed(ctx, "associate", () => readJson(request));
-    return json(await (path === "/till/unlock" ? unlock(ctx, input) : path === "/till/pin" ? changePin(ctx, input) : lock(ctx)));
+    return json(await (path === "/till/unlock" ? unlock(ctx, input) : path === "/till/pin" ? changePin(ctx, input) : lock(ctx, input)));
   }
   if (path === "/edi/inbound") {
     const result = await receive(ctx, await allowed(ctx, "manager", () => readBody(request, MAX_X12_BYTES)), url.searchParams.get("filename"));
@@ -622,6 +622,14 @@ function shop(ctx: TenantContext, request: Request, url: URL): Response | Promis
 export async function handleTenant(ctx: TenantContext, request: Request): Promise<Response> {
   const url = new URL(request.url);
   const isApi = url.pathname.startsWith("/api/");
+  let tillId: string | null = null;
+  const stamp = (response: Response): Response => {
+    if (!isApi || !tillId) return response;
+    response.headers.set("x-till-id", tillId);
+    const seq = tillSeq(ctx, tillId);
+    if (seq !== null) response.headers.set("x-till-seq", String(seq));
+    return response;
+  };
   try {
     if (url.pathname === "/admin/app.css" || url.pathname === "/admin/app.js") only(request, "GET", "HEAD");
     if (url.pathname === "/admin/app.css") return asset(`${ADMIN_CSS}\n${brandCss(readSetting<{ accent: string }>(ctx.sql, "setup.brand")?.accent ?? "#1f4b3f")}`, "text/css");
@@ -631,16 +639,17 @@ export async function handleTenant(ctx: TenantContext, request: Request): Promis
       return await shop(ctx, request, url);
 
     const who = await authenticate(ctx, request);
+    tillId = who?.device?.id ?? null;
     if (who?.via !== "key") assertSameOrigin(request);
     if ((url.pathname === "/api/tills" || url.pathname === "/admin/tills") && request.method === "POST") {
       const form = url.pathname === "/admin/tills";
       const { made, cookies } = await makeTill(ctx, request, who, async () => (form ? Object.fromEntries(await readForm(request)) : readJson(request)));
       const response = form ? seeOther("/pos/") : json({ id: made.id, name: made.name }, 201);
       for (const cookie of cookies) response.headers.append("set-cookie", cookie);
-      return response;
+      return stamp(response);
     }
     if (url.pathname === "/admin/login") { only(request, "GET", "HEAD", "POST"); return await login(ctx, request, who !== null); }
-    if (url.pathname === "/api/auth/sign-in") { only(request, "POST"); return await signInWithJson(ctx, request); }
+    if (url.pathname === "/api/auth/sign-in") { only(request, "POST"); return stamp(await signInWithJson(ctx, request)); }
     if (!who) {
       if (isApi) throw new AppError(401, "unauthorized", "Sign in, or send a sign-in key as a bearer token.");
       return seeOther("/admin/login");
@@ -653,13 +662,13 @@ export async function handleTenant(ctx: TenantContext, request: Request): Promis
       return response;
     }
     const acting: TenantContext = { ...ctx, actor: who.actor, current: who.current, ...(who.device ? { device: who.device } : {}) };
-    return await (isApi ? api(acting, request, url) : admin(acting, request, url));
+    return stamp(await (isApi ? api(acting, request, url) : admin(acting, request, url)));
   } catch (error) {
     if (!(error instanceof AppError)) throw error;
     const response = failed(ctx, url, isApi, error);
     if (error instanceof MethodError) response.headers.set("allow", error.allow);
     if (error instanceof RateLimitError) response.headers.set("retry-after", String(error.retryAfterSeconds));
-    return response;
+    return stamp(response);
   }
 }
 

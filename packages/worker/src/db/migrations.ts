@@ -675,7 +675,9 @@ const V16 = [
     created_at TEXT NOT NULL,
     created_by TEXT NOT NULL,
     removed_at TEXT,
-    staff_id TEXT
+    staff_id TEXT,
+    seq INTEGER NOT NULL DEFAULT 0,
+    unlock_seq INTEGER NOT NULL DEFAULT 0
   ) WITHOUT ROWID`,
   `CREATE UNIQUE INDEX till_devices_token ON till_devices (token_hash)`,
   // staff_id is 'owner' for the owner. lookup is a keyed hash that finds the person a PIN belongs to.
