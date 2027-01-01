@@ -6,6 +6,7 @@ import {
   createPinKeyBuffer,
   derivePinHash,
   isAutoLockDue,
+  matchOfflinePin,
   nextOfflineTries,
   parseTillError,
   parseTillState,
@@ -83,6 +84,10 @@ describe("offline PBKDF2 verification and wrong-try waits", () => {
 
     expect(await checkOfflinePin("246810", state)).toEqual({ id: "s_1", name: "Casey", may_approve: false });
     expect(await checkOfflinePin("135790", state)).toEqual({ id: "s_2", name: "Robin", may_approve: true });
+    expect(await matchOfflinePin("246810", state)).toEqual({
+      person: { id: "s_1", name: "Casey", may_approve: false },
+      hash: state.offline[0]!.hash,
+    });
     expect(await checkOfflinePin("999999", state)).toBeNull();
     expect(await checkOfflinePin("2468", state)).toBeNull();
   });
@@ -508,5 +513,38 @@ describe("emptyRefundDraft compatibility", () => {
     const draft = emptyRefundDraft({ sale_id: "s1", receipt_number: "R-1" });
     expect(Object.keys(draft)).not.toContain("pin");
     expect(Object.keys(draft)).not.toContain("approver_pin");
+  });
+
+  it("drops an old refusal on leave and re-asks permissions when reopening", async () => {
+    const idb = new IDBFactory();
+    const store = await openStore({ factory: idb });
+    let mayRefund = false;
+    let permissionCalls = 0;
+    const desk = createRefundDesk({
+      store,
+      money: (c) => `$${(c / 100).toFixed(2)}`,
+      online: () => true,
+      fetch: async (input) => {
+        if (String(input).startsWith("/api/pos/permissions")) {
+          permissionCalls += 1;
+          return new Response(
+            JSON.stringify({ may_refund: mayRefund, may_approve: false, areas: { refunds: { needs_approval: false } } }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("{}", { status: 404 });
+      },
+    });
+    await desk.start();
+    expect(permissionCalls).toBe(1);
+    expect(desk.refusal).toBe("You may not make refunds. Ask someone who may.");
+
+    desk.leave();
+    expect(desk.refusal).toBeNull();
+
+    mayRefund = true;
+    await desk.start();
+    expect(permissionCalls).toBe(2);
+    expect(desk.refusal).toBeNull();
   });
 });

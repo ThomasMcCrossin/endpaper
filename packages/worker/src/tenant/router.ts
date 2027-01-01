@@ -441,12 +441,27 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
     return json(result, result.duplicate ? 200 : 201);
   }
   if (path === "/pos/sales") {
-    const bytes = await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES));
+    const requireTill = () => {
+      if (!stillTill(ctx)) throw new AppError(401, "unauthorized", "This computer is no longer a till.");
+    };
+    const bytes = ctx.device
+      ? await (async () => {
+          requireTill();
+          const body = await readBody(request, MAX_FORM_BYTES);
+          requireTill();
+          return body;
+        })()
+      : await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES));
     // A till may send a sale later, after someone else unlocked it: it says who rang it.
     const named = ctx.device && tillSettings(ctx).pins ? request.headers.get("x-till-staff") : null;
     const rung = named === null ? null : rungUnder(ctx, named);
+    const acting = rung ?? (ctx.device ? ctx.actor : null);
     // Everything the sale writes goes under that one person, whoever is signed in by now.
-    const { status, body } = await recordSale(rung ? { ...ctx, actor: rung, current: () => (stillTill(ctx) ? rung : null) } : ctx, request.headers.get("idempotency-key"), bytes);
+    const { status, body } = await recordSale(
+      acting ? { ...ctx, actor: acting, current: () => (stillTill(ctx) ? acting : null) } : ctx,
+      request.headers.get("idempotency-key"),
+      bytes,
+    );
     return json(body, status);
   }
   if (path === "/pos/refunds") {

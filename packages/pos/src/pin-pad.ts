@@ -174,17 +174,28 @@ export async function derivePinHash(pin: string, salt: string, iterations: numbe
   return toHex(bits);
 }
 
-/** Checks a PIN against `state.offline` hashes. Returns the matching person, or null. */
-export async function checkOfflinePin(pin: string, state: TillState): Promise<TillPerson | null> {
+/** Checks a PIN against `state.offline` hashes. Returns the matching person and hash, or null. */
+export async function matchOfflinePin(
+  pin: string,
+  state: TillState,
+): Promise<{ person: TillPerson; hash: string } | null> {
   if (!state.pins || !/^\d+$/.test(pin) || pin.length !== state.pin_length) return null;
-  let matched: TillPerson | null = null;
+  let matched: { person: TillPerson; hash: string } | null = null;
   for (const row of state.offline) {
     const derived = await derivePinHash(pin, row.salt, state.iterations);
     if (sameHex(derived, row.hash.toLowerCase()) && matched === null) {
-      matched = { id: row.staff_id, name: row.name, may_approve: row.may_approve };
+      matched = {
+        person: { id: row.staff_id, name: row.name, may_approve: row.may_approve },
+        hash: row.hash,
+      };
     }
   }
   return matched;
+}
+
+/** Checks a PIN against `state.offline` hashes. Returns the matching person, or null. */
+export async function checkOfflinePin(pin: string, state: TillState): Promise<TillPerson | null> {
+  return (await matchOfflinePin(pin, state))?.person ?? null;
 }
 
 // --- Offline wrong-try tracking ----------------------------------------------------------------

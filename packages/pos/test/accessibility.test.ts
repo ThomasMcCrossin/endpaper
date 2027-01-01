@@ -242,7 +242,7 @@ class FakeDocument {
       }
       return node;
     };
-    const app = el("div", "app");
+    const app = el("div", "app", { hidden: "" });
     const header = el("header", undefined, { class: "bar" });
     header.append(el("h1", "store-name"), el("p", "status", { role: "status" }));
     const actions = el("div", undefined, { class: "bar-actions" });
@@ -1058,7 +1058,7 @@ describe("till accessibility rules", () => {
       expect(screen.querySelectorAll(".pin-key").every((b) => b.disabled)).toBe(true);
       await waitFor(() => screen.querySelectorAll(".pin-key").every((b) => !b.disabled), 2500);
 
-      // Unlock and change PIN: old PIN then new PIN.
+      // Unlock and change PIN: old PIN, new PIN twice (mismatch rejected first, then matching).
       tap("1"); tap("2"); tap("3"); tap("4");
       await waitFor(() => screen.hidden);
       doc.getElementById("change-pin-button")!.click();
@@ -1067,9 +1067,532 @@ describe("till accessibility rules", () => {
       tap("1"); tap("2"); tap("3"); tap("4");
       await waitFor(() => screen.querySelector("#pin-note")?.textContent === "Enter your new PIN.");
       tap("5"); tap("6"); tap("7"); tap("8");
+      await waitFor(() => screen.querySelector("#pin-note")?.textContent === "Enter your new PIN again.");
+      tap("5"); tap("6"); tap("7"); tap("9");
+      await waitFor(() => screen.querySelector("#pin-error")?.textContent === "Those were different. Choose your new PIN again.");
+      expect(screen.querySelector("#pin-note")?.textContent).toBe("Enter your new PIN.");
+      expect(pinChangePayload).toBeNull();
+      tap("5"); tap("6"); tap("7"); tap("8");
+      await waitFor(() => screen.querySelector("#pin-note")?.textContent === "Enter your new PIN again.");
+      tap("5"); tap("6"); tap("7"); tap("8");
       await waitFor(() => screen.hidden);
       expect(pinChangePayload).toEqual({ old_pin: "1234", pin: "5678" });
       expect(doc.getElementById("announce")?.textContent).toBe("Your PIN is changed.");
+    }
+  });
+
+  it("handles boot visibility, complete() lock guard, 403 not_a_till cleanup, print clearing, and pin_length changes", async () => {
+    expect(INDEX_HTML).toContain('<div id="app" hidden>');
+    const bootSrc = readFileSync(path.join(APP_DIR, "boot.ts"), "utf8");
+    expect(bootSrc).toContain("app.hidden = false");
+
+    // 1a. No saved state: #app becomes visible immediately without waiting for /api/till/state.
+    {
+      const doc = new FakeDocument();
+      const idb = new IDBFactory();
+      const never = new Promise<Response>(() => {});
+      const fetchMock = vi.fn((input: string | URL) => {
+        if (String(input) === "/api/till/state") return never;
+        return Promise.resolve(new Response(JSON.stringify({ ...syntheticCatalogue(), generated_at: new Date().toISOString() }), { status: 200 }));
+      });
+      vi.stubGlobal("BroadcastChannel", undefined);
+      vi.stubGlobal("document", doc);
+      vi.stubGlobal("window", { addEventListener: () => {}, scrollTo: () => {}, print: () => {} });
+      vi.stubGlobal("navigator", { onLine: true, storage: undefined });
+      vi.stubGlobal("indexedDB", idb);
+      vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+      vi.stubGlobal("fetch", fetchMock);
+      vi.stubGlobal("HTMLInputElement", FakeElement);
+      vi.stubGlobal("HTMLTextAreaElement", class FakeTextArea {});
+      vi.stubGlobal("Event", FakeEvent);
+      const origSetInterval = globalThis.setInterval;
+      vi.stubGlobal("setInterval", () => 0);
+      try {
+        await start();
+      } finally {
+        vi.stubGlobal("setInterval", origSetInterval);
+      }
+      expect(doc.getElementById("app")!.hidden).toBe(false);
+      expect(doc.getElementById("pin-screen")!.hidden).toBe(true);
+    }
+
+    // 1b. Saved pins:true opens lock pad immediately before network answers; 1c. server unlocks once answered.
+    {
+      const doc = new FakeDocument();
+      const idb = new IDBFactory();
+      const seed = await openStore({ factory: idb });
+      await seed.saveTillState({
+        till: "Front counter",
+        pins: true,
+        pin_length: 4,
+        lock_minutes: 15,
+        signed_in: null,
+        offline: [],
+        iterations: 1000,
+      });
+      await seed.saveLastActivity(Date.now());
+      seed.close();
+
+      let resolveState!: (res: Response) => void;
+      const statePromise = new Promise<Response>((r) => { resolveState = r; });
+      const fetchMock = vi.fn((input: string | URL) => {
+        if (String(input) === "/api/till/state") return statePromise;
+        return Promise.resolve(new Response(JSON.stringify({ ...syntheticCatalogue(), generated_at: new Date().toISOString() }), { status: 200 }));
+      });
+      vi.stubGlobal("BroadcastChannel", undefined);
+      vi.stubGlobal("document", doc);
+      vi.stubGlobal("window", { addEventListener: () => {}, scrollTo: () => {}, print: () => {} });
+      vi.stubGlobal("navigator", { onLine: true, storage: undefined });
+      vi.stubGlobal("indexedDB", idb);
+      vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+      vi.stubGlobal("fetch", fetchMock);
+      vi.stubGlobal("HTMLInputElement", FakeElement);
+      vi.stubGlobal("HTMLTextAreaElement", class FakeTextArea {});
+      vi.stubGlobal("Event", FakeEvent);
+      const origSetInterval = globalThis.setInterval;
+      vi.stubGlobal("setInterval", () => 0);
+      let bootDone = false;
+      try {
+        const startPromise = start().then(() => { bootDone = true; });
+        await waitFor(() => !doc.getElementById("pin-screen")!.hidden);
+        expect(doc.getElementById("app")!.hidden).toBe(true);
+        expect(bootDone).toBe(false);
+        resolveState(new Response(JSON.stringify({
+          till: "Front counter",
+          pins: true,
+          pin_length: 4,
+          lock_minutes: 15,
+          signed_in: { id: "s_1", name: "Casey", may_approve: false },
+          offline: [],
+          iterations: 1000,
+        }), { status: 200 }));
+        await startPromise;
+      } finally {
+        vi.stubGlobal("setInterval", origSetInterval);
+      }
+      expect(doc.getElementById("pin-screen")!.hidden).toBe(true);
+      expect(doc.getElementById("app")!.hidden).toBe(false);
+    }
+
+    // 1d. 403 not_a_till with saved state deletes saved state and PIN hashes and reveals #app.
+    {
+      const doc = new FakeDocument();
+      const idb = new IDBFactory();
+      const seed = await openStore({ factory: idb });
+      await seed.saveTillState({
+        till: "Old till",
+        pins: true,
+        pin_length: 4,
+        lock_minutes: 15,
+        signed_in: null,
+        offline: [{ staff_id: "s_1", name: "Casey", may_approve: false, salt: "s", hash: "ab" }],
+        iterations: 1000,
+      });
+      await seed.saveOfflinePinTries({ fails: 2, wait_until: null, recent: [] });
+      await seed.saveLastActivity(Date.now());
+      seed.close();
+
+      const fetchMock = vi.fn(async (input: string | URL) => {
+        if (String(input) === "/api/till/state") {
+          return new Response(JSON.stringify({ error: { code: "not_a_till", message: "Not a till." } }), { status: 403 });
+        }
+        return new Response(JSON.stringify({ ...syntheticCatalogue(), generated_at: new Date().toISOString() }), { status: 200 });
+      });
+      vi.stubGlobal("BroadcastChannel", undefined);
+      vi.stubGlobal("document", doc);
+      vi.stubGlobal("window", { addEventListener: () => {}, scrollTo: () => {}, print: () => {} });
+      vi.stubGlobal("navigator", { onLine: true, storage: undefined });
+      vi.stubGlobal("indexedDB", idb);
+      vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+      vi.stubGlobal("fetch", fetchMock);
+      vi.stubGlobal("HTMLInputElement", FakeElement);
+      vi.stubGlobal("HTMLTextAreaElement", class FakeTextArea {});
+      vi.stubGlobal("Event", FakeEvent);
+      const origSetInterval = globalThis.setInterval;
+      vi.stubGlobal("setInterval", () => 0);
+      try {
+        await start();
+      } finally {
+        vi.stubGlobal("setInterval", origSetInterval);
+      }
+      expect(doc.getElementById("app")!.hidden).toBe(false);
+      expect(doc.getElementById("pin-screen")!.hidden).toBe(true);
+      const check = await openStore({ factory: idb });
+      expect(await check.loadTillState()).toBeUndefined();
+      expect(await check.loadOfflinePinTries()).toBeUndefined();
+      expect(await check.loadLastActivity()).toBeUndefined();
+      check.close();
+    }
+
+    // 3. pin_length change 6->4 and 4->6 while sitting on the pad resets the key buffer.
+    // 7. Locking empties #print and blocks printing while locked.
+    {
+      const doc = new FakeDocument();
+      const idb = new IDBFactory();
+      const catalogue = { ...syntheticCatalogue(), generated_at: new Date().toISOString() };
+      let pinLength: 4 | 6 = 6;
+      let signedIn: { id: string; name: string; may_approve: boolean } | null = null;
+      const unlockPins: string[] = [];
+      let printCalls = 0;
+      const tillReply = () => ({
+        till: "Front counter",
+        pins: true,
+        pin_length: pinLength,
+        lock_minutes: 15,
+        signed_in: signedIn,
+        offline: [],
+        iterations: 1000,
+      });
+      const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "/api/till/state") return new Response(JSON.stringify(tillReply()), { status: 200 });
+        if (url === "/api/till/unlock") {
+          const { pin } = JSON.parse(String(init?.body ?? "{}")) as { pin: string };
+          unlockPins.push(pin);
+          if (pin === "1234" || pin === "123456") {
+            signedIn = { id: "s_1", name: "Casey", may_approve: false };
+            return new Response(JSON.stringify(tillReply()), { status: 200 });
+          }
+          return new Response(JSON.stringify({ error: { code: "pin_wrong", message: "Wrong." } }), { status: 409 });
+        }
+        if (url === "/api/till/lock") {
+          signedIn = null;
+          return new Response(JSON.stringify(tillReply()), { status: 200 });
+        }
+        if (url.startsWith("/api/pos/catalogue")) return new Response(JSON.stringify(catalogue), { status: 200 });
+        if (url.startsWith("/api/pos/sales")) return new Response(JSON.stringify({ sale_id: "x", status: "accepted" }), { status: 201 });
+        return new Response("{}", { status: 404 });
+      });
+
+      const docListeners = new Map<string, ((ev: FakeEvent) => void)[]>();
+      const origAdd = doc.addEventListener.bind(doc);
+      doc.addEventListener = (type: string, fn: (ev: FakeEvent) => void) => {
+        docListeners.set(type, [...(docListeners.get(type) ?? []), fn]);
+        origAdd(type, fn);
+      };
+
+      vi.stubGlobal("BroadcastChannel", undefined);
+      vi.stubGlobal("document", doc);
+      vi.stubGlobal("window", { addEventListener: () => {}, scrollTo: () => {}, print: () => { printCalls += 1; } });
+      vi.stubGlobal("navigator", { onLine: true, storage: undefined });
+      vi.stubGlobal("indexedDB", idb);
+      vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+      vi.stubGlobal("fetch", fetchMock);
+      vi.stubGlobal("confirm", () => true);
+      vi.stubGlobal("HTMLInputElement", FakeElement);
+      vi.stubGlobal("HTMLTextAreaElement", class FakeTextArea {});
+      vi.stubGlobal("Event", FakeEvent);
+      const origSetInterval = globalThis.setInterval;
+      vi.stubGlobal("setInterval", () => 0);
+      try {
+        await start();
+        const screen = doc.getElementById("pin-screen")!;
+        await waitFor(() => !screen.hidden);
+        expect(screen.querySelector("#pin-dot-count")?.textContent).toBe("Enter 6 digits");
+
+        // Switch 6 -> 4 while sitting on the pad with partial digits typed.
+        const tap = (label: string) => screen.querySelectorAll("button").find((b) => b.textContent === label)!.click();
+        tap("9"); tap("9");
+        pinLength = 4;
+        for (const fn of docListeners.get("visibilitychange") ?? []) fn(new FakeEvent("visibilitychange"));
+        await waitFor(() => screen.querySelector("#pin-dot-count")?.textContent === "Enter 4 digits");
+        tap("1"); tap("2"); tap("3"); tap("4");
+        await waitFor(() => screen.hidden);
+        expect(unlockPins).toEqual(["1234"]);
+
+        // Make a sale and print it so #print is populated, then lock and verify #print is emptied.
+        const scan = doc.getElementById("scan")!;
+        scan.value = "NL-1001";
+        doc.getElementById("scan-form")!.submit();
+        await waitFor(() => !doc.getElementById("pay")!.disabled);
+        doc.getElementById("pay")!.click();
+        await waitFor(() => doc.getElementById("panel")!.querySelectorAll("button").some((b) => b.textContent.startsWith("Exact")));
+        doc.getElementById("panel")!.querySelectorAll("button").find((b) => b.textContent.startsWith("Exact"))!.click();
+        await waitFor(() => doc.getElementById("panel")!.dataset.kind === "done");
+        await waitFor(() => doc.getElementById("panel")!.querySelectorAll("button").some((b) => b.textContent === "Print receipt"));
+        const printBtn = doc.getElementById("panel")!.querySelectorAll("button").find((b) => b.textContent === "Print receipt")!;
+        printBtn.click();
+        await waitFor(() => printCalls === 1);
+        expect(doc.getElementById("print")!.innerHTML.length).toBeGreaterThan(0);
+
+        // Lock: #print must be empty, and triggering printBtn while locked does nothing.
+        doc.getElementById("lock-button")!.click();
+        await waitFor(() => !screen.hidden);
+        expect(doc.getElementById("print")!.innerHTML).toBe("");
+        expect(doc.getElementById("print")!.children).toHaveLength(0);
+        printBtn.click();
+        await flush();
+        expect(printCalls).toBe(1);
+        expect(doc.getElementById("print")!.innerHTML).toBe("");
+
+        // Verify complete() does nothing while locked (cart is not turned into a sale).
+        const sCheck = await openStore({ factory: idb });
+        const salesBefore = (await sCheck.recentSales(20)).length;
+        sCheck.close();
+        tap("1"); tap("2"); tap("3"); tap("4");
+        await waitFor(() => screen.hidden);
+        scan.value = "NL-1001";
+        doc.getElementById("scan-form")!.submit();
+        await waitFor(() => !doc.getElementById("pay")!.disabled);
+        doc.getElementById("pay")!.click();
+        await waitFor(() => doc.getElementById("panel")!.querySelectorAll("button").some((b) => b.textContent.startsWith("Exact")));
+        const exactBtn = doc.getElementById("panel")!.querySelectorAll("button").find((b) => b.textContent.startsWith("Exact"))!;
+        doc.getElementById("lock-button")!.click();
+        await waitFor(() => !screen.hidden);
+        exactBtn.click();
+        await flush();
+        const sAfter = await openStore({ factory: idb });
+        expect((await sAfter.recentSales(20)).length).toBe(salesBefore);
+        sAfter.close();
+
+        // Switch 4 -> 6 while sitting on the pad: 4 digits must NOT submit; 6 digits submit.
+        const pinsBeforeSwitch = [...unlockPins];
+        pinLength = 6;
+        for (const fn of docListeners.get("visibilitychange") ?? []) fn(new FakeEvent("visibilitychange"));
+        await waitFor(() => screen.querySelector("#pin-dot-count")?.textContent === "Enter 6 digits");
+        tap("1"); tap("2"); tap("3"); tap("4");
+        expect(unlockPins).toEqual(pinsBeforeSwitch);
+        tap("5"); tap("6");
+        await waitFor(() => screen.hidden);
+        expect(unlockPins).toEqual([...pinsBeforeSwitch, "123456"]);
+      } finally {
+        vi.stubGlobal("setInterval", origSetInterval);
+      }
+    }
+  });
+
+  it("syncs lock/sign-in across tabs without echoing or posting lock, rereads activity before auto-lock, validates offline sessions on reconnect, and leaves refund panel on lock", async () => {
+    // Shared fake BroadcastChannel bus.
+    const channels = new Set<FakeBC>();
+    class FakeBC {
+      name: string;
+      onmessage: ((event: { data: unknown }) => void) | null = null;
+      sent: unknown[] = [];
+      constructor(name: string) {
+        this.name = name;
+        channels.add(this);
+      }
+      postMessage(data: unknown): void {
+        this.sent.push(data);
+        for (const other of channels) {
+          if (other !== this && other.name === this.name) {
+            queueMicrotask(() => other.onmessage?.({ data }));
+          }
+        }
+      }
+      close(): void { channels.delete(this); }
+    }
+
+    const doc = new FakeDocument();
+    const idb = new IDBFactory();
+    const catalogue = { ...syntheticCatalogue(), generated_at: new Date().toISOString() };
+    const { derivePinHash } = await import("../src/pin-pad.ts");
+    const hashA = await derivePinHash("1234", "salt-a", 100);
+    let serverSignedIn: { id: string; name: string; may_approve: boolean } | null = { id: "s_1", name: "Casey", may_approve: false };
+    let offlineRows = [{ staff_id: "s_1", name: "Casey", may_approve: false, salt: "salt-a", hash: hashA }];
+    let online = true;
+    let lockPosts = 0;
+    let permissionsCalls = 0;
+    let mayRefund = true;
+
+    const tillReply = () => ({
+      till: "Front counter",
+      pins: true,
+      pin_length: 4 as const,
+      lock_minutes: 15,
+      signed_in: serverSignedIn,
+      offline: offlineRows,
+      iterations: 100,
+    });
+
+    const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
+      const url = String(input);
+      const reply = (status: number, body: unknown) =>
+        new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+      if (url === "/api/till/state") return reply(200, tillReply());
+      if (url === "/api/till/lock") {
+        lockPosts += 1;
+        serverSignedIn = null;
+        return reply(200, tillReply());
+      }
+      if (url === "/api/till/unlock") {
+        const { pin } = JSON.parse(String(init?.body ?? "{}")) as { pin: string };
+        if (pin === "1234") {
+          serverSignedIn = { id: "s_1", name: "Casey", may_approve: false };
+          return reply(200, tillReply());
+        }
+        if (pin === "5678") {
+          serverSignedIn = { id: "s_2", name: "Robin", may_approve: true };
+          return reply(200, tillReply());
+        }
+        return reply(409, { error: { code: "pin_wrong", message: "Wrong." } });
+      }
+      if (url.startsWith("/api/pos/permissions")) {
+        permissionsCalls += 1;
+        return reply(200, { may_refund: mayRefund, may_approve: false, areas: { refunds: { needs_approval: false } } });
+      }
+      if (url.startsWith("/api/pos/catalogue")) return reply(200, catalogue);
+      return reply(404, {});
+    });
+
+    const seed = await openStore({ factory: idb });
+    await seed.saveTillState(tillReply());
+    await seed.saveLastActivity(Date.now());
+    seed.close();
+
+    const winListeners = new Map<string, (() => void)[]>();
+    const docListeners = new Map<string, (() => void)[]>();
+    const origAdd = doc.addEventListener.bind(doc);
+    doc.addEventListener = (type: string, fn: (ev: FakeEvent) => void) => {
+      docListeners.set(type, [...(docListeners.get(type) ?? []), () => fn(new FakeEvent(type))]);
+      origAdd(type, fn);
+    };
+
+    vi.stubGlobal("BroadcastChannel", FakeBC);
+    vi.stubGlobal("document", doc);
+    vi.stubGlobal("window", {
+      addEventListener: (type: string, fn: () => void) => {
+        winListeners.set(type, [...(winListeners.get(type) ?? []), fn]);
+      },
+      scrollTo: () => {},
+      print: () => {},
+    });
+    vi.stubGlobal("navigator", { get onLine() { return online; }, storage: undefined });
+    vi.stubGlobal("indexedDB", idb);
+    vi.stubGlobal("IDBKeyRange", IDBKeyRange);
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("confirm", () => true);
+    vi.stubGlobal("HTMLInputElement", FakeElement);
+    vi.stubGlobal("HTMLTextAreaElement", class FakeTextArea {});
+    vi.stubGlobal("Event", FakeEvent);
+
+    const origSetInterval = globalThis.setInterval;
+    const intervals: (() => void)[] = [];
+    vi.stubGlobal("setInterval", (fn: () => void) => {
+      intervals.push(fn);
+      return 0;
+    });
+    try {
+      await start();
+      const screen = doc.getElementById("pin-screen")!;
+      await waitFor(() => screen.hidden);
+      expect(doc.getElementById("staff-name")?.textContent).toBe("Casey");
+
+      // Open the refund panel as Casey (mayRefund = true).
+      doc.getElementById("refund-button")!.click();
+      await waitFor(() => doc.getElementById("panel")!.dataset.kind === "refund");
+      await waitFor(() => permissionsCalls === 1);
+
+      // Tab B broadcasts till_lock -> Tab A locks WITHOUT posting /api/till/lock or echoing, and leaves refund panel.
+      const peer = new FakeBC("endpaper-pos");
+      peer.sent.length = 0;
+      const appChannel = [...channels].find((c) => c !== peer)!;
+      const sentBefore = appChannel.sent.length;
+      serverSignedIn = null;
+      peer.postMessage({ type: "till_lock" });
+      await waitFor(() => !screen.hidden);
+      expect(lockPosts).toBe(0);
+      expect(appChannel.sent.slice(sentBefore)).toEqual([]);
+      expect(doc.getElementById("panel")!.dataset.kind).toBe("find");
+
+      // Unlock as Robin (mayRefund = false) and re-open refund panel -> re-asks permissions and shows refusal.
+      mayRefund = false;
+      const tap = (label: string) => screen.querySelectorAll("button").find((b) => b.textContent === label)!.click();
+      tap("5"); tap("6"); tap("7"); tap("8");
+      await waitFor(() => screen.hidden);
+      expect(doc.getElementById("staff-name")?.textContent).toBe("Robin");
+      doc.getElementById("refund-button")!.click();
+      await waitFor(() => doc.getElementById("panel")!.textContent.includes("You may not make refunds."));
+      expect(permissionsCalls).toBe(2);
+
+      // Another tab sends till_sign_in for s_1 -> Tab A (Robin) locks without posting /api/till/lock or echoing.
+      const sentBeforeSignIn = appChannel.sent.length;
+      serverSignedIn = null; // keep server locked so refreshState keeps Tab A locked.
+      peer.postMessage({ type: "till_sign_in", staff_id: "s_1" });
+      await waitFor(() => !screen.hidden);
+      expect(lockPosts).toBe(0);
+      expect(appChannel.sent.slice(sentBeforeSignIn)).toEqual([]);
+
+      // Offline unlock -> reconnect with same hash & null signed_in stays unlocked; changed hash locks.
+      online = false;
+      tap("1"); tap("2"); tap("3"); tap("4");
+      await waitFor(() => screen.hidden);
+      expect(doc.getElementById("staff-name")?.textContent).toBe("Casey (offline)");
+
+      online = true;
+      for (const fn of winListeners.get("online") ?? []) fn();
+      await flush();
+      expect(screen.hidden).toBe(true);
+
+      // Server now shows changed hash for s_1 -> locks on refresh.
+      offlineRows = [{ staff_id: "s_1", name: "Casey", may_approve: false, salt: "salt-new", hash: await derivePinHash("9999", "salt-new", 100) }];
+      for (const fn of docListeners.get("visibilitychange") ?? []) fn();
+      await waitFor(() => !screen.hidden);
+      expect(lockPosts).toBe(0);
+
+      // Offline unlock -> reconnect with someone else signed in -> locks on refresh without posting lock.
+      offlineRows = [{ staff_id: "s_1", name: "Casey", may_approve: false, salt: "salt-a", hash: hashA }];
+      serverSignedIn = null;
+      for (const fn of docListeners.get("visibilitychange") ?? []) fn();
+      await flush();
+      online = false;
+      tap("1"); tap("2"); tap("3"); tap("4");
+      await waitFor(() => screen.hidden);
+      online = true;
+      serverSignedIn = { id: "s_2", name: "Robin", may_approve: true };
+      for (const fn of docListeners.get("visibilitychange") ?? []) fn();
+      await waitFor(() => !screen.hidden);
+      expect(lockPosts).toBe(0);
+
+      // Offline unlock -> reconnect when removed from offline (deactivated) -> locks on refresh.
+      serverSignedIn = null;
+      offlineRows = [{ staff_id: "s_1", name: "Casey", may_approve: false, salt: "salt-a", hash: hashA }];
+      for (const fn of docListeners.get("visibilitychange") ?? []) fn();
+      await flush();
+      online = false;
+      tap("1"); tap("2"); tap("3"); tap("4");
+      await waitFor(() => screen.hidden);
+      online = true;
+      offlineRows = [];
+      for (const fn of docListeners.get("visibilitychange") ?? []) fn();
+      await waitFor(() => !screen.hidden);
+      expect(lockPosts).toBe(0);
+
+      // Auto-lock rereads saved last_activity_at: stale in-memory timestamp must NOT lock when IDB has recent activity.
+      offlineRows = [{ staff_id: "s_1", name: "Casey", may_approve: false, salt: "salt-a", hash: hashA }];
+      tap("1"); tap("2"); tap("3"); tap("4");
+      await waitFor(() => screen.hidden);
+      const now = Date.now();
+      const s = await openStore({ factory: idb });
+      // Another tab recorded activity 10 minutes after this tab unlocked.
+      await s.saveLastActivity(now + 10 * 60_000);
+      s.close();
+      const origNow = Date.now;
+      // This tab's in-memory lastActivityAt is 16m old (due), while IDB is only 6m old (not due).
+      Date.now = () => now + 16 * 60_000;
+      try {
+        for (const fn of intervals) fn();
+        await flush();
+        expect(screen.hidden).toBe(true);
+      } finally {
+        Date.now = origNow;
+      }
+
+      // Now verify when IDB truly IS expired (16m ago), auto-lock fires.
+      const s2 = await openStore({ factory: idb });
+      await s2.saveLastActivity(now);
+      s2.close();
+      Date.now = () => now + 30 * 60_000;
+      try {
+        for (const fn of intervals) fn();
+        await waitFor(() => !screen.hidden);
+      } finally {
+        Date.now = origNow;
+      }
+      expect(lockPosts).toBe(1);
+    } finally {
+      vi.stubGlobal("setInterval", origSetInterval);
+      for (const c of channels) c.close();
     }
   });
 });

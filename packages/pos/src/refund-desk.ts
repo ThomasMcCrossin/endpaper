@@ -528,6 +528,10 @@ export function createRefundDesk(options: RefundDeskOptions) {
     start: () =>
       act(async () => {
         if (step === "done") return null;
+        refusal = null;
+        needsApproval = false;
+        lastPinError = null;
+        approvalNeededNow = false;
         if (!open) adopt(await store.loadRefund());
         const gated = offlinePinGate();
         if (gated) return gated;
@@ -751,6 +755,10 @@ export function createRefundDesk(options: RefundDeskOptions) {
         adopt(undefined);
       }
       candidates = [];
+      refusal = null;
+      needsApproval = false;
+      lastPinError = null;
+      approvalNeededNow = false;
       version += 1;
     },
   };

@@ -130,6 +130,89 @@ describe("a trusted till", () => {
     expect(codeOf(await refund(till, { "x-till-staff": cashier.id }))).toEqual([409, "locked"]);
   });
 
+  it("still accepts a sale when the till locks while the sale body is uploading, keeping the arriving actor", async () => {
+    const uploading = await newTill("Upload counter");
+    ok(await unlock(uploading, PIN));
+    const midSale = {
+      ...ringUp(ok(await uploading.get("/api/pos/catalogue")), ISBN),
+      sale_id: crypto.randomUUID(),
+      receipt_number: "U1-1",
+    };
+    const encoded = new TextEncoder().encode(JSON.stringify(midSale));
+    let streamController!: ReadableStreamDefaultController<Uint8Array>;
+    let bodyReading!: () => void;
+    const readingStarted = new Promise<void>((r) => { bodyReading = r; });
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller;
+        controller.enqueue(encoded.subarray(0, 20));
+      },
+      pull() {
+        bodyReading();
+      },
+    });
+    const salePromise = app.fetch(`${ORIGIN}/api/pos/sales`, {
+      method: "POST",
+      headers: {
+        cookie: uploading.cookie,
+        origin: ORIGIN,
+        "content-type": "application/json",
+        "idempotency-key": midSale.sale_id,
+      },
+      body,
+      duplex: "half",
+    } as RequestInit);
+    // Wait until the server has authenticated the request and begun reading the body.
+    await readingStarted;
+    ok(await uploading.post("/api/till/lock", {}));
+    streamController.enqueue(encoded.subarray(20));
+    streamController.close();
+    const res = await salePromise;
+    expect(res.status).toBe(201);
+    expect(await app.sql(store, "SELECT actor_id, actor_name FROM sales WHERE command_id = ?", midSale.sale_id))
+      .toEqual([{ actor_id: manager.id, actor_name: "Sam" }]);
+
+    // Removing the till mid-upload still fails with 401.
+    const doomed = await newTill("Removed mid-upload");
+    const { items } = ok(await store.get("/tills"));
+    const doomedId = items.find((t: { name: string }) => t.name === "Removed mid-upload").id;
+    const doomedSale = {
+      ...ringUp(ok(await doomed.get("/api/pos/catalogue")), ISBN),
+      sale_id: crypto.randomUUID(),
+      receipt_number: "U1-2",
+    };
+    const doomedEncoded = new TextEncoder().encode(JSON.stringify(doomedSale));
+    let doomedController!: ReadableStreamDefaultController<Uint8Array>;
+    let doomedReading!: () => void;
+    const doomedReadingStarted = new Promise<void>((r) => { doomedReading = r; });
+    const doomedBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        doomedController = controller;
+        controller.enqueue(doomedEncoded.subarray(0, 20));
+      },
+      pull() {
+        doomedReading();
+      },
+    });
+    const doomedPromise = app.fetch(`${ORIGIN}/api/pos/sales`, {
+      method: "POST",
+      headers: {
+        cookie: doomed.cookie,
+        origin: ORIGIN,
+        "content-type": "application/json",
+        "idempotency-key": doomedSale.sale_id,
+      },
+      body: doomedBody,
+      duplex: "half",
+    } as RequestInit);
+    await doomedReadingStarted;
+    ok(await store.post(`/tills/${doomedId}/remove`, {}));
+    doomedController.enqueue(doomedEncoded.subarray(20));
+    doomedController.close();
+    const removedRes = await doomedPromise;
+    expect(removedRes.status).toBe(401);
+  });
+
   it("stops working when the owner removes it", async () => {
     const gone = await newTill("Stall");
     const { items } = ok(await store.get("/tills"));

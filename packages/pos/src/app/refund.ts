@@ -25,6 +25,7 @@ export interface RefundScreenOptions {
   onUnauthorized?: () => void;
   onLocked?: (message: string) => void;
   onNeedsReauth?: () => void;
+  isLocked?: () => boolean;
   requestApproval?: (submit: (pin: string) => Promise<ApprovalSubmitResult>) => Promise<boolean>;
 }
 
@@ -368,6 +369,7 @@ export function createRefundScreen(options: RefundScreenOptions) {
   }
 
   function print(refund: RefundDocument): void {
+    if (options.isLocked?.()) return;
     byId("print").innerHTML = refundReceiptHtml(refundReceiptModel(refund, options.locale()));
     window.print();
   }

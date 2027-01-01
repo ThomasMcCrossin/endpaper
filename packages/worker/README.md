@@ -117,7 +117,7 @@ Every purchase order, delivery count, till sale and refund stores `actor_id` and
 
 ### Approvals
 
-Each area (refunds, gift cards and store credit, cash drawer) has one store setting, off by default, so its actions go straight through. Approval is a name and that person's PIN, so a setting can be turned on only once someone who may approve has a PIN (`409 pin_needed`). See [Trusted tills, names and PINs](#trusted-tills-names-and-pins).
+Each area (refunds, gift cards and store credit, cash drawer) has one store setting, off by default, so its actions go straight through. Approval is an approver's PIN, so a setting can be turned on only once someone who may approve has a PIN (`409 pin_needed`). See [Trusted tills and PINs](#trusted-tills-and-pins).
 
 Apart from their role, each person may or may not refund and approve. Unless the owner says otherwise, everyone may refund, and owners and managers may approve. Owners always may do both. Only the owner changes settings and permissions, and each change is kept with who made it. Restoring a backup does not replace the permissions of people already in the store, or approval choices made there.
 

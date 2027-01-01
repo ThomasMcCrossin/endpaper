@@ -112,6 +112,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
     if (editing === null) editor = null;
   }
 
+  let lastStaffId: string | null = null;
   const pins = createPinScreen({
     store,
     hasOpenSale: () => !sale.isEmptyCart(open.cart),
@@ -125,6 +126,16 @@ export async function start(options: AppOptions = {}): Promise<void> {
     announce,
     alertUser,
     onChange: () => {
+      const nextStaffId = pins.staffId();
+      if (pins.locked) {
+        const printEl = byId("print");
+        printEl.innerHTML = "";
+        printEl.replaceChildren();
+      }
+      if (pins.locked || (lastStaffId !== null && lastStaffId !== nextStaffId)) {
+        if (panel.kind === "refund") show({ kind: "find" });
+      }
+      lastStaffId = nextStaffId;
       void renderStatus();
     },
     onTillRemoved: () => {
@@ -134,6 +145,9 @@ export async function start(options: AppOptions = {}): Promise<void> {
     onClosePad: () => {
       if (panel.kind === "find") scanInput.focus({ preventScroll: true });
       else byId("panel").querySelector<HTMLElement>("h2")?.focus();
+    },
+    onBroadcast: (message) => {
+      channel?.postMessage(message);
     },
   });
 
@@ -175,8 +189,9 @@ export async function start(options: AppOptions = {}): Promise<void> {
     render();
     // Stacked on a phone, the panel is above the sale.
     window.scrollTo(0, 0);
-    if (next.kind === "find") scanInput.focus({ preventScroll: true });
-    else byId("panel").querySelector<HTMLElement>("h2")?.focus();
+    if (next.kind === "find") {
+      if (!pins.padOpen) scanInput.focus({ preventScroll: true });
+    } else byId("panel").querySelector<HTMLElement>("h2")?.focus();
   }
 
   function addCatalogueItem(item: CatalogueItem): void {
@@ -466,7 +481,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   }
 
   async function complete(): Promise<void> {
-    if (saving) return;
+    if (saving || pins.locked) return;
     saving = true;
     const result = await store.completeSale({
       rev: open.rev,
@@ -651,7 +666,9 @@ export async function start(options: AppOptions = {}): Promise<void> {
   }
 
   async function printReceipt(sale_id: string): Promise<void> {
+    if (pins.locked) return;
     const stored = await store.getSale(sale_id);
+    if (pins.locked) return;
     if (!stored) return alertUser("That sale is no longer on this device.");
     byId("print").innerHTML = receiptHtml(receiptModel(JSON.parse(stored.body), stored.state === "synced", till.receiptLocale(profile, pickedLocale)));
     window.print();
@@ -744,6 +761,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
     onUnauthorized: () => void pins.confirmUnauthorized(),
     onLocked: (msg) => pins.onServerLocked(msg),
     onNeedsReauth: () => pins.onNeedsReauth(),
+    isLocked: () => pins.locked,
     requestApproval: (submit) => pins.requestApproval(submit),
     onSaved: () => {
       channel?.postMessage("changed");
@@ -1000,18 +1018,19 @@ export async function start(options: AppOptions = {}): Promise<void> {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;
     checkClock();
-    pins.checkAutoLock();
+    void pins.checkAutoLock();
     void pins.refreshState();
     void drain();
     refreshIfDue("visible");
   });
   setInterval(() => {
     checkClock();
-    pins.checkAutoLock();
+    void pins.checkAutoLock();
     refreshIfDue("tick");
   }, 15_000);
   if (channel) {
-    channel.onmessage = async () => {
+    channel.onmessage = async (event: MessageEvent) => {
+      if (pins.handleBroadcast(event.data)) return;
       open = await store.loadCart();
       profile = await store.profile();
       catalogueAt = await store.catalogueAt();
