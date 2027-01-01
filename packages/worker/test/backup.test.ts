@@ -106,7 +106,7 @@ describe("backup file", () => {
       .map((row) => row.name).filter((name) => !included.has(name) && !name.startsWith("sqlite_")).sort();
     expect(left).toEqual([
       "catalogue_search_config", "catalogue_search_content", "catalogue_search_data", "catalogue_search_docsize",
-      "catalogue_search_idx", "credentials", "schema_version", "sessions",
+      "catalogue_search_idx", "credentials", "pin_tries", "schema_version", "sessions", "staff_pins", "till_devices",
     ]);
   });
 
@@ -197,7 +197,8 @@ describe("restore", () => {
     const backup = await exportBackup(ctx);
     const other = testTenant();
     await restoreBackup(other, backup.chunks, BLANK);
-    expect(approvalsView(other)).toEqual(approvalsView(ctx));
+    // A restore leaves people from the file switched off, so only the owner is listed as lacking a PIN.
+    expect(approvalsView(other)).toEqual({ ...approvalsView(ctx), without_pin: ["Owner"] });
     expect(other.sql.all("SELECT * FROM staff_permissions /* every row */")).toEqual([{ staff_id: "staff_a", permission: "may_approve", allowed: 1 }]);
 
     // A file from before approvals has neither table, and no approver columns.
@@ -210,7 +211,7 @@ describe("restore", () => {
     const old = resign(`{"format":"endpaper-backup/1","schema_version":14,"tables":[\n${lines.join(",\n")}\n],"sha256":""}\n`);
     const fresh = testTenant();
     await restoreBackup(fresh, old, { confirm: "Endpaper from this store" });
-    expect(approvalsView(fresh)).toEqual({ settings: { refunds: false, stored_value: false, drawer: false }, changes: [] });
+    expect(approvalsView(fresh)).toEqual({ settings: { refunds: false, stored_value: false, drawer: false }, changes: [], without_pin: ["Owner"] });
   });
 
   it("does not loosen approvals or permissions when an older backup is restored", async () => {

@@ -1,7 +1,7 @@
 // Trusted tills, the name picked on each, and PINs. A till's device token lets it do till work and nothing
 // else; a PIN only counts when it arrives with one.
 import type { Role } from "@endpaper/admin";
-import type { TillNames, TillPerson } from "@endpaper/pos/till";
+import type { TillNames, TillPerson } from "@endpaper/pos/till-names";
 import { z } from "zod";
 import { permissionsOf } from "./approvals.ts";
 import { hashKey, person, randomText, requireRole, sameHash } from "./auth.ts";

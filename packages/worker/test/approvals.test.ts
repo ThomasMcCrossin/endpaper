@@ -96,10 +96,10 @@ describe("permissions and settings", () => {
     ]) expect(change).toThrow("Only the owner");
   });
 
-  it("cannot turn an area on yet", async () => {
+  it("turns no area on until someone who may approve has a PIN", async () => {
     const { ctx } = await people();
     expect(() => setApprovalSettings(ctx, { refunds: false, drawer: true }))
-      .toThrow(expect.objectContaining({ status: 409, code: "approval_unavailable", message: "Approval is not available yet." }));
+      .toThrow(expect.objectContaining({ status: 409, code: "pin_needed", message: "Set a PIN for someone who may approve first." }));
     expect(setApprovalSettings(ctx, { drawer: false })).toEqual({ refunds: false, stored_value: false, drawer: false });
   });
 
@@ -143,7 +143,7 @@ describe("over HTTP", () => {
         await as(`/api/staff/${made.staff.id}/permissions`, "POST", { may_approve: true }),
         await as("/admin/approvals", "POST"), await as(`/admin/staff/${made.staff.id}/permissions`, "POST"),
       ]) expect(reply.status).toBe(403);
-      expect((await store.post("/approvals", { refunds: true })).body.error.code).toBe("approval_unavailable");
+      expect((await store.post("/approvals", { refunds: true })).body.error.code).toBe("pin_needed");
       expect((await store.post("/approvals", { refunds: "yes" })).status).toBe(422);
       expect(ok(await store.post(`/staff/${made.staff.id}/permissions`, { may_approve: true }))).toMatchObject({ may_approve: true });
       expect((await as("/api/pos/permissions")).body).toMatchObject({ may_approve: true, areas: { refunds: { needs_approval: false } } });

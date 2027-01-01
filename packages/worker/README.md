@@ -117,11 +117,36 @@ Every purchase order, delivery count, till sale and refund stores `actor_id` and
 
 ### Approvals
 
-Each area (refunds, gift cards and store credit, cash drawer) has one store setting, off by default, so its actions go straight through. Approval is not available yet: turning a setting on answers `409 approval_unavailable`.
+Each area (refunds, gift cards and store credit, cash drawer) has one store setting, off by default, so its actions go straight through. Approval is a name and that person's PIN, so a setting can be turned on only once someone who may approve has a PIN (`409 pin_needed`). See [Trusted tills, names and PINs](#trusted-tills-names-and-pins).
 
 Apart from their role, each person may or may not refund and approve. Unless the owner says otherwise, everyone may refund, and owners and managers may approve. Owners always may do both. Only the owner changes settings and permissions, and each change is kept with who made it. Restoring a backup does not replace the permissions of people already in the store, or approval choices made there.
 
 `GET /api/pos/permissions` tells any signed-in person `may_refund`, `may_approve` and, for each area, `areas.<area>.needs_approval`. The type is `PosPermissions` in `@endpaper/pos`.
+
+## Trusted tills, names and PINs
+
+A trusted till is a browser the owner made one. It holds an `HttpOnly` device cookie that works only on `/api/pos/*` and `/api/till/*`, never admin, until the owner removes the till. Requests made with it must come from the store's own address.
+
+On the till, staff pick their name, which stays until another is picked. The server holds the pick. Sales can be sent with no name picked; anything else that moves money or stock answers `409 pick_name`. A sale sent later carries the id of the name it was rung under in `X-Till-Staff`.
+
+PINs are 4 digits or more and are off by default. With `till.pin_to_pick` on, picking a name asks for its PIN. While any approval setting is on, picking someone who may approve asks too. Someone who may approve and has no PIN yet can still be picked, and is treated as someone who may not approve.
+
+Someone who only works the till may choose their first PIN there. For anyone who may approve, the owner sets it, or that person does while signed in; one chosen at a till stops counting if they are later allowed to approve.
+
+A refund, stored value or drawer request that needs approval carries the approver's id and PIN in `X-Approver` and `X-Approver-PIN`. They count only from a trusted till, and the PIN is not stored or logged. PINs are kept as salted PBKDF2-SHA256 hashes. Five wrong tries make that name wait one minute on that till (`429 pin_wait`).
+
+Backups hold no device tokens or PINs. Restoring one keeps the tills and PINs in place.
+
+| Route | What it does |
+|---|---|
+| `POST /api/tills` `{name}` | Owner, signed in on that computer: make it a till and sign out there |
+| `GET /api/tills`, `POST /api/tills/:id/remove` | Owner: list and remove tills |
+| `GET /api/till/names` | Till: the names, and who is picked |
+| `POST /api/till/pick` `{staff_id, pin?}` | Till: pick a name |
+| `POST /api/till/pin` `{staff_id, pin, old_pin?}` | Till: change a PIN, or choose a first one |
+| `POST /api/till-settings` `{pin_to_pick}` | Owner: ask for a PIN when a name is picked |
+| `POST /api/staff/:id/pin` `{pin}`, `POST /api/staff/:id/pin/reset` | Owner: set or remove a PIN (`:id` is `owner` for the owner) |
+| `POST /api/my-pin` `{pin}` | Anyone signed in: set their own PIN |
 
 ## Backups
 
