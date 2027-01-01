@@ -26,7 +26,7 @@ All examples in this guide use made-up store, supplier, and book details (such a
 
 Endpaper is still being built. The items below are **not built or not connected yet**:
 
-- **No refund, cash drawer, gift card, or store credit screens exist today.** Neither the till nor the admin has screens for processing refunds, opening/closing/counting a cash drawer, or selling, redeeming, or managing gift cards or store credit.
+- **No cash drawer, gift card, or store credit screens exist today.** Neither the till nor the admin has screens for opening/closing/counting a cash drawer, or selling, redeeming, or managing gift cards or store credit. Refunds are made on the till (see [Refunding a sale](#refunding-a-sale)); the admin has no refund screen.
   - **Who may refund is set per person.** On the **Staff** page the owner gives or takes **may refund** and **may approve**. Everyone may refund to start with; owners and managers may approve.
 - **Online payments are not connected yet.** In **Store setup**, **Stripe** and **Stripe Connect** show as **Not connected yet**. Online orders hold books for pickup and are paid at the shop; no money is taken online.
 - **Card terminals are not connected to the till yet.** Take card payments on your standalone terminal and type the approval code into the till.
@@ -328,7 +328,21 @@ Endpaper shows the count receipt (`Counted for order …`) listing **Added**, **
 - Click **Sales** in the top bar to open **Sales on this till**, where you can see whether each sale is **Sent**, **Waiting to send**, or **Needs attention**, click **Send now**, **Print** an earlier receipt, or click **Save a copy** / **Save all that need attention** if a sale is parked.
 - Keep your device's clock accurate (if it is more than an hour behind the catalogue time, **Pay** is blocked until the clock is fixed), and **do not clear browser site data** while sales are waiting to send.
 
-**Not on the till yet:** No screens exist today for refunds, cash drawer counts, gift cards, or store credit.
+### Refunding a sale
+
+1. Click **Refund** in the top bar of the till.
+2. Find the sale: type or scan the receipt number, or pick it from **Latest sales on this till**. Finding a sale needs a connection to your store.
+3. Choose what is coming back, or scan it. Mark any damaged copies so they do not go back on the shelf, and give a reason.
+4. Check the amount, including tax, and click **Continue**.
+5. Give the money back:
+   - **Card:** Refund the card on your card terminal **first**, then type the approval code it shows and click **Card refunded on terminal**.
+   - **Gift card or store credit:** What was paid that way usually goes back the same way first.
+   - **Cash:** Click **Record refund**. Cash is rounded to 5 cents.
+6. **Give the cash only after the screen says the refund is recorded.** Then print the refund receipt.
+
+If the till says **Not confirmed yet**, do not give cash or refund the card again. Click **Check again**; the refund is recorded only once.
+
+**Not on the till yet:** No screens exist today for cash drawer counts, gift cards, or store credit.
 
 ### Handling an online pickup order (`Online orders`)
 

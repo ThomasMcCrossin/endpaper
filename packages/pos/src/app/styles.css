@@ -145,7 +145,7 @@ main {
   .sale .scroll { flex: 1; min-block-size: 4rem; }
 }
 
-#lines > li {
+#lines > li, .refund-lines > li {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 0.375rem 0.75rem;
@@ -181,8 +181,8 @@ main {
   border-block-start: 1px solid var(--line);
 }
 
-#sums { display: grid; grid-template-columns: 1fr auto; gap: 0 1rem; color: var(--muted); }
-#sums dd { text-align: end; font-variant-numeric: tabular-nums; }
+#sums, .sums { display: grid; grid-template-columns: 1fr auto; gap: 0 1rem; color: var(--muted); }
+#sums dd, .sums dd { text-align: end; font-variant-numeric: tabular-nums; }
 
 .total {
   display: flex;
@@ -227,7 +227,7 @@ main {
 #announce:empty { margin-block-start: -0.75rem; }
 #find[hidden] ~ #announce { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
 
-.rows > li, #results > li {
+.rows > li, #results > li, .picks > li {
   display: flex;
   align-items: center;
   gap: 0.75rem;
@@ -235,13 +235,37 @@ main {
   padding-block: 0.5rem;
 }
 
-.rows .grow, #results .grow { flex: 1; }
-#results button { flex: 1; display: flex; justify-content: space-between; gap: 0.75rem; text-align: start; }
+.rows .grow, #results .grow, .picks .grow { flex: 1; }
+#results button, .picks button { flex: 1; display: flex; justify-content: space-between; gap: 0.75rem; text-align: start; }
 
 .due { font-size: 1.75rem; font-weight: 700; font-variant-numeric: tabular-nums; }
 .quick { display: grid; gap: 0.5rem; grid-template-columns: repeat(auto-fit, minmax(8.5rem, 1fr)); }
 .quick > button { padding-inline: 0.5rem; overflow-wrap: normal; min-block-size: 4rem; font-size: 1.25rem; font-variant-numeric: tabular-nums; }
+.big { min-block-size: 4rem; font-size: 1.25rem; }
+.stack { display: grid; gap: 0.25rem; }
+.refund-find { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 0.5rem; }
+.refund-find > label { display: grid; gap: 0.25rem; }
+.refund-find input { min-block-size: 3.5rem; font-size: 1.25rem; }
+.refund-find button { min-block-size: 3.5rem; }
+.refund-lines .spent { color: var(--muted); }
+/* The amount to hand over is the loudest thing on the screen, so an open refund quiets the sale's total. */
+#app:has(#panel[data-kind="refund"]:not([hidden])) .total { font-size: 1.25rem; }
+#app:has(#panel[data-kind="refund"]:not([hidden])) .total > span { font-size: 1em; }
+.give { font-size: clamp(2.25rem, 1.5rem + 3vw, 3.5rem); line-height: 1.1; }
+.cash-warning { border-inline-start: 4px solid var(--danger); padding-inline-start: 0.75rem; font-size: 1.25rem; font-weight: 700; }
+.refund-sum { border-block-start: 3px solid var(--ink); padding-block-start: 0.5rem; }
+.refund-total { display: flex; justify-content: space-between; gap: 1rem; }
+/* Only a slow answer dims the panel, not every tap. */
+#panel[aria-busy="true"] { opacity: 0.6; transition: opacity 120ms 250ms; }
 .notice { border-inline-start: 4px solid var(--danger); padding-inline-start: 0.75rem; }
+
+/* A receipt on screen is paper, in dark mode too. */
+.paper { padding: 0.75rem; background: white; color: black; border: 1px solid var(--muted); border-radius: 0.375rem; }
+.receipt { max-inline-size: 24rem; margin-inline: auto; font: 0.9375rem/1.4 ui-monospace, monospace; }
+.receipt header { text-align: center; }
+.receipt .r-row { display: flex; justify-content: space-between; gap: 2mm; }
+.receipt .r-row > span:last-child { flex: none; }
+.receipt .r-total { font-size: 1.125rem; font-weight: 700; }
 
 #print { display: none; }
 
@@ -251,10 +275,7 @@ main {
   body { background: none; color: black; }
   #app { display: none; }
   #print { display: block; }
-  .receipt { inline-size: 72mm; margin-inline: auto; padding-block: 3mm; font: 11px/1.35 ui-monospace, monospace; }
-  .receipt header { text-align: center; }
-  .receipt .r-row { display: flex; justify-content: space-between; gap: 2mm; }
-  .receipt .r-row > span:last-child { flex: none; }
+  .receipt { inline-size: 72mm; max-inline-size: none; padding-block: 3mm; font: 11px/1.35 ui-monospace, monospace; }
   .receipt .r-total { font-size: 15px; font-weight: 700; }
   .receipt .r-offline { border: 1px solid black; padding: 1mm; }
 }

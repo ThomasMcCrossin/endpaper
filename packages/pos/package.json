@@ -22,6 +22,7 @@
     "./catalogue": "./src/catalogue.ts",
     "./drawer": "./src/drawer.ts",
     "./refund": "./src/refund.ts",
+    "./refund-desk": "./src/refund-desk.ts",
     "./sale": "./src/sale.ts",
     "./scan": "./src/scan.ts",
     "./stored-value": "./src/stored-value.ts"
