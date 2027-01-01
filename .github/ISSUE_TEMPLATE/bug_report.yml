@@ -1,0 +1,71 @@
+name: Bug report
+description: Report a bug in Endpaper using made-up data only.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug.
+
+        - **Security vulnerabilities:** do not open a public issue. Use GitHub's [private vulnerability reporting](https://github.com/ThomasMcCrossin/endpaper/security/advisories/new) instead (see `SECURITY.md`).
+        - **Made-up data only:** Endpaper is a public repository. Use synthetic bookstores (for example, "Northern Leaf Books"), synthetic distributors (for example, "Maple Book Distribution"), and synthetic mod-11 SANs, SSCC-18s, and ISBN-13s. Never include real bookstore data, real customer PII, real supplier pricing tables, live credentials, real hostnames, or private config.
+
+  - type: dropdown
+    id: package
+    attributes:
+      label: Area or package
+      options:
+        - Root / tooling / CI
+        - "@endpaper/domain"
+        - "@endpaper/contracts"
+        - "@endpaper/edi"
+        - "@endpaper/worker"
+        - "@endpaper/admin"
+        - "@endpaper/playground"
+        - "@endpaper/storefront"
+        - "@endpaper/pos"
+        - "@endpaper/migration"
+        - Documentation
+        - Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Commands, synthetic inputs, or EDI sample lines that show the problem.
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Node.js version (requires 22.19 or newer), OS, and commit or branch.
+      placeholder: Node 22.24.0, Linux, main
+
+  - type: input
+    id: edi-source
+    attributes:
+      label: Public source (for EDI rules)
+      description: If this is about an EDI rule, name the public guide or standard it relates to.
+      placeholder: BookNet Canada 4010 850 guide, PubNet, ANSI/NISO Z39.43, GS1, ...
+
+  - type: checkboxes
+    id: rules
+    attributes:
+      label: Before submitting
+      options:
+        - label: This report uses made-up data only (no real bookstore data, customer PII, supplier pricing tables, live credentials, real hostnames, or private config).
+          required: true
+        - label: This is not a security vulnerability.
+          required: true
