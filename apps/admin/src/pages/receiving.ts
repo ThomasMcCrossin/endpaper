@@ -88,8 +88,10 @@ export function countPage(shell: Shell, data: { order: OpenOrder | null; command
   };
   const from = order ? EXTRA_ROWS_FROM : 0;
   const rows = Math.max(order ? EXTRA_ROWS : BLANK_ROWS, ...typed.filter(([n]) => n >= from).map(([n]) => n - from + 1));
-  const blanks = html`<fieldset id="f-lines" tabindex="-1" class="lines"><legend>${order ? "Books that are not on the order" : "Books"}</legend>
-<p class="hint">Title, tax and selling price are needed only for books that are new to your catalogue.</p>
+  const linesDescribedBy = form.errors.lines ? "f-lines-hint f-lines-error" : "f-lines-hint";
+  const blanks = html`<fieldset id="f-lines" tabindex="-1" class="lines" aria-describedby="${linesDescribedBy}"${form.errors.lines ? raw(' aria-invalid="true"') : ""}><legend>${order ? "Books that are not on the order" : "Books"}</legend>
+<p class="hint" id="f-lines-hint">Title, tax and selling price are needed only for books that are new to your catalogue.</p>
+${form.errors.lines ? html`<p class="field-error" id="f-lines-error">${form.errors.lines}</p>` : ""}
 <div class="line line-head" aria-hidden="true"><span>ISBN</span><span>Title</span><span>Copies</span><span>Sales tax</span><span>Selling price</span></div>
 <div${order ? "" : raw(" data-lines")}>${Array.from({ length: rows }, (_, i) => blank(from + i, i + 1))}</div></fieldset>`;
 
@@ -283,10 +285,13 @@ export function invoicesPage(shell: Shell, page: Page<Invoice>): string {
               i.file_id ? html`<a href="${url`/admin/edi/files/${i.file_id}`}">${i.invoice_number}</a>` : i.invoice_number,
               html`${i.partner_name} ${environmentMark(i.environment)}`,
               formatDate(i.invoice_date),
-              i.po_numbers.map((po, idx) => {
-                const ord = i.orders?.find((x) => x.po_number === po);
-                return html`${idx ? ", " : ""}${ord ? orderLink(ord.id, ord.po_number) : po}`;
-              }),
+              (() => {
+                const pos = i.po_numbers.map((po, idx) => {
+                  const ord = i.orders?.find((x) => x.po_number === po);
+                  return html`${idx ? ", " : ""}${ord ? orderLink(ord.id, ord.po_number) : po}`;
+                });
+                return i.po_numbers.length > 1 ? html`<span>${pos}</span>` : pos;
+              })(),
               money(i.total_cents, i.currency),
               i.residual_cents === null ? "Cannot check" : money(i.residual_cents),
               matchStatusMark(i.match),

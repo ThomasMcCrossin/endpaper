@@ -53,9 +53,9 @@ function currentNav(path: string): string {
   return NAV.slice(1).find(([href]) => clean === href || clean.startsWith(`${href}/`))?.[0] ?? "/admin/edi";
 }
 
-export function documentFrame(title: string, body: SafeHtml, bodyClass = ""): string {
+export function documentFrame(title: string, body: SafeHtml, bodyClass = "", lang = "en-CA"): string {
   return String(html`<!doctype html>
-<html lang="en-CA">
+<html lang="${lang}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -171,7 +171,10 @@ export const orderLink = (id: string, label: string): SafeHtml => html`<a href="
 
 // --- Fields ------------------------------------------------------------------------------------
 
-export const fieldId = (name: string): string => `f-${name.replace(/[^A-Za-z0-9_-]/g, "-")}`;
+const cleanId = (value: string): string => value.replace(/[^A-Za-z0-9_-]/g, "-");
+
+export const fieldId = (name: string, prefix?: string): string =>
+  prefix ? `f-${cleanId(prefix)}-${cleanId(name)}` : `f-${cleanId(name)}`;
 
 export interface FieldOptions {
   value?: string;
@@ -184,10 +187,12 @@ export interface FieldOptions {
   wrap?: string;
   /** Visually hide the label, for cells in a line-item grid. */
   compact?: boolean;
+  /** Keeps field ids unique when several forms on a page share a field name. */
+  idPrefix?: string;
 }
 
-function describe(form: FormState, name: string, hint: Child): { attrs: SafeHtml; after: SafeHtml } {
-  const id = fieldId(name);
+function describe(form: FormState, name: string, hint: Child, idPrefix?: string): { attrs: SafeHtml; after: SafeHtml } {
+  const id = fieldId(name, idPrefix);
   const error = form.errors[name];
   const ids = [hint ? `${id}-hint` : "", error ? `${id}-error` : ""].filter(Boolean).join(" ");
   return {
@@ -196,32 +201,35 @@ function describe(form: FormState, name: string, hint: Child): { attrs: SafeHtml
   };
 }
 
-const labelFor = (name: string, label: string, compact?: boolean): SafeHtml =>
-  html`<label for="${fieldId(name)}" class="${compact ? "compact" : ""}">${label}</label>`;
+const labelFor = (name: string, label: string, compact?: boolean, idPrefix?: string): SafeHtml =>
+  html`<label for="${fieldId(name, idPrefix)}" class="${compact ? "compact" : ""}">${label}</label>`;
 
 export function textField(form: FormState, name: string, label: string, options: FieldOptions = {}): SafeHtml {
   const type = options.type ?? "text";
   // Secrets are never written back into a page.
   const value = type === "password" ? "" : (form.values[name] ?? options.value ?? "");
-  const { attrs, after } = describe(form, name, options.hint);
-  return html`<div class="field ${options.wrap ?? ""}">${labelFor(name, label, options.compact)}<input id="${fieldId(name)}" name="${name}" type="${type}" value="${value}" autocomplete="${options.autocomplete ?? (type === "password" ? "new-password" : "off")}"${
+  const id = fieldId(name, options.idPrefix);
+  const { attrs, after } = describe(form, name, options.hint, options.idPrefix);
+  return html`<div class="field ${options.wrap ?? ""}">${labelFor(name, label, options.compact, options.idPrefix)}<input id="${id}" name="${name}" type="${type}" value="${value}" autocomplete="${options.autocomplete ?? (type === "password" ? "new-password" : "off")}"${
     options.inputmode ? html` inputmode="${options.inputmode}"` : ""
   }${options.required ? raw(" required") : ""}${attrs}>${after}</div>`;
 }
 
-export function textArea(form: FormState, name: string, label: string, options: { hint?: Child; rows?: number; secret?: boolean } = {}): SafeHtml {
-  const { attrs, after } = describe(form, name, options.hint);
+export function textArea(form: FormState, name: string, label: string, options: { hint?: Child; rows?: number; secret?: boolean; idPrefix?: string } = {}): SafeHtml {
+  const id = fieldId(name, options.idPrefix);
+  const { attrs, after } = describe(form, name, options.hint, options.idPrefix);
   // Secrets are never written back into a page.
   const value = options.secret ? "" : (form.values[name] ?? "");
   // A browser drops the first newline inside a textarea, so one is added for it to drop.
-  return html`<div class="field">${labelFor(name, label)}<textarea id="${fieldId(name)}" name="${name}" rows="${options.rows ?? 5}" autocomplete="off" spellcheck="false"${attrs}>
+  return html`<div class="field">${labelFor(name, label, false, options.idPrefix)}<textarea id="${id}" name="${name}" rows="${options.rows ?? 5}" autocomplete="off" spellcheck="false"${attrs}>
 ${value}</textarea>${after}</div>`;
 }
 
 export function selectField(form: FormState, name: string, label: string, choices: [string, string][], options: FieldOptions = {}): SafeHtml {
   const value = form.values[name] ?? options.value ?? "";
-  const { attrs, after } = describe(form, name, options.hint);
-  return html`<div class="field ${options.wrap ?? ""}">${labelFor(name, label, options.compact)}<select id="${fieldId(name)}" name="${name}"${attrs}>${choices.map(
+  const id = fieldId(name, options.idPrefix);
+  const { attrs, after } = describe(form, name, options.hint, options.idPrefix);
+  return html`<div class="field ${options.wrap ?? ""}">${labelFor(name, label, options.compact, options.idPrefix)}<select id="${id}" name="${name}"${attrs}>${choices.map(
     ([v, text]) => html`<option value="${v}"${v === value ? raw(" selected") : ""}>${text}</option>`,
   )}</select>${after}</div>`;
 }
@@ -250,16 +258,17 @@ export function radios(form: FormState, name: string, legend: string, choices: [
 }
 
 /** Wraps a form with its error summary; summary entries link to the fields actually on the page. */
-export function formBlock(form: FormState, target: string, body: Child, options: { guard?: boolean; unsaved?: boolean; multipart?: boolean; className?: string; validate?: boolean } = {}): SafeHtml {
+export function formBlock(form: FormState, target: string, body: Child, options: { guard?: boolean; unsaved?: boolean; multipart?: boolean; className?: string; validate?: boolean; idPrefix?: string } = {}): SafeHtml {
   const content = html`${body}`;
   const markup = content.toString();
   const errors = Object.entries(form.errors);
   const summary = errors.length || form.message
     ? html`<div class="error-summary" role="alert" tabindex="-1" data-focus><h2>${form.message ?? "Please fix the following"}</h2>${
         errors.length
-          ? html`<ul>${errors.map(([name, text]) =>
-              markup.includes(`id="${fieldId(name)}"`) ? html`<li><a href="#${fieldId(name)}">${text}</a></li>` : html`<li>${text}</li>`,
-            )}</ul>`
+          ? html`<ul>${errors.map(([name, text]) => {
+              const id = fieldId(name, options.idPrefix);
+              return markup.includes(`id="${id}"`) ? html`<li><a href="#${id}">${text}</a></li>` : html`<li>${text}</li>`;
+            })}</ul>`
           : ""
       }</div>`
     : "";

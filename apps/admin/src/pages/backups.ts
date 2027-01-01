@@ -1,4 +1,4 @@
-import { html, url, type SafeHtml } from "../html.ts";
+import { html, raw, url, type SafeHtml } from "../html.ts";
 import { byteSize, when } from "../format.ts";
 import type { BackupStatus, SendHold, StoredBackup } from "../models.ts";
 import { emptyState, facts, formBlock, layout, linkButton, mark, pageHead, section, table, textField, type FormState, type Shell } from "../ui.ts";
@@ -31,9 +31,10 @@ function storedCopiesSection(
   return table(
     "Stored copies",
     [{ label: "When" }, { label: "Size" }, { label: "SHA-256" }, { label: "Actions" }],
-    copies.map((copy) => {
+    copies.map((copy, index) => {
       const active = form.values.copy_id === copy.id;
       const copyForm: FormState = active ? form : { values: {}, errors: {} };
+      const idPrefix = `copy-${index}`;
       return {
         cells: [
           when(copy.created_at),
@@ -42,9 +43,9 @@ function storedCopiesSection(
           html`<div class="actions">${linkButton(url`/api/admin/backup/copies/${copy.id}`, "Download")}</div>
 <details${active ? html` open` : ""}><summary>Restore this copy</summary>
 <div class="real"><p><strong>Restoring replaces everything in the store.</strong> Sending to suppliers stops until the owner releases it on the overview.</p>${formBlock(copyForm, url`/admin/backups/copies/${copy.id}/restore`, [
-            textField(copyForm, "confirm", "Store name", { hint: `Type ${store_name} exactly to confirm.`, required: true }),
+            textField(copyForm, "confirm", "Store name", { hint: `Type ${store_name} exactly to confirm.`, required: true, idPrefix }),
             html`<button class="danger">Replace everything with this copy</button>`,
-          ])}</div></details>`,
+          ], { idPrefix })}</div></details>`,
         ],
       };
     }),
@@ -78,7 +79,7 @@ export function backupsPage(
       "Restore from a backup",
       html`<div class="real"><p><strong>Restoring replaces everything in the store.</strong> Anything added since the backup was made is lost, so download a backup first.</p>
 <p>Sending to suppliers stops until the owner releases it on the overview. Restores through this page take files up to 20 MB.</p>${formBlock(uploadForm, "/admin/backups/restore", [
-        html`<div class="field"><label for="f-file">Backup file</label><input id="f-file" name="file" type="file" required>${uploadForm.errors.file ? html`<p class="field-error">${uploadForm.errors.file}</p>` : ""}</div>`,
+        html`<div class="field"><label for="f-file">Backup file</label><input id="f-file" name="file" type="file" required${uploadForm.errors.file ? raw(' aria-invalid="true" aria-describedby="f-file-error"') : ""}>${uploadForm.errors.file ? html`<p class="field-error" id="f-file-error">${uploadForm.errors.file}</p>` : ""}</div>`,
         textField(uploadForm, "confirm", "Store name", { hint: `Type ${store_name} exactly to confirm.`, required: true }),
         html`<button class="danger">Replace everything with this backup</button>`,
       ], { multipart: true })}</div>`,

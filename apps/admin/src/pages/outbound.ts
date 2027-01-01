@@ -71,8 +71,8 @@ function controls(o: OutboundInterchange, manages: boolean): SafeHtml | "" {
       return html`<div class="real"><p><strong>Ask ${o.partner_name} before doing anything.</strong> Sending a second copy can mean a double order, shipped and billed twice.</p>
 <p>Quote interchange control number <code>${o.isa13}</code>${o.kind === "850" && o.references.length ? html` and PO ${o.references.join(", ")}` : ""}.</p>
 <div class="choices">
-<form method="post" action="${base}/resolve"><h3>They have it</h3><input type="hidden" name="outcome" value="delivered"><button class="primary">Mark as delivered</button></form>
-<form method="post" action="${base}/resolve"><h3>They do not have it</h3><input type="hidden" name="outcome" value="resend"><label class="check"><input type="checkbox" name="confirm_not_received" value="true" required><span>${o.partner_name} told me they did not receive ${o.kind === "850" ? "it, or these orders in any other file" : "it"}</span></label><button class="danger">Send it again</button></form>
+<form method="post" action="${base}/resolve"><h2>They have it</h2><input type="hidden" name="outcome" value="delivered"><button class="primary">Mark as delivered</button></form>
+<form method="post" action="${base}/resolve"><h2>They do not have it</h2><input type="hidden" name="outcome" value="resend"><label class="check"><input type="checkbox" name="confirm_not_received" value="true" required><span>${o.partner_name} told me they did not receive ${o.kind === "850" ? "it, or these orders in any other file" : "it"}</span></label><button class="danger">Send it again</button></form>
 </div></div>`;
     case "sending":
     case "sent":

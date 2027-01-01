@@ -1,4 +1,4 @@
-import { html, url, type SafeHtml } from "../html.ts";
+import { html, raw, url, type SafeHtml } from "../html.ts";
 import { formatDate, money, plural, when } from "../format.ts";
 import type { BooksView, JournalDay, JournalRevision } from "../models.ts";
 import {
@@ -94,7 +94,13 @@ function filingForm(day: JournalDay, date: string, commandId: string, form: Form
 ${day.listed_to_file_again && !day.changed_since_filed ? html`<p>This day is listed to be filed again, but its amounts match what was filed. Filing checks that and takes it off the list.</p>` : ""}`,
     textField(form, "reason", "Reason", correction ? {} : { value: "End of day" }),
     day.provisional
-      ? checkbox("confirm_provisional", "The day is not over. File it anyway.", form.values.confirm_provisional === "true", "true", html` id="${fieldId("confirm_provisional")}"`)
+      ? html`${checkbox(
+          "confirm_provisional",
+          "The day is not over. File it anyway.",
+          form.values.confirm_provisional === "true",
+          "true",
+          html` id="${fieldId("confirm_provisional")}"${form.errors.confirm_provisional ? raw(' aria-invalid="true" aria-describedby="f-confirm_provisional-error"') : ""}`,
+        )}${form.errors.confirm_provisional ? html`<p class="field-error" id="f-confirm_provisional-error">${form.errors.confirm_provisional}</p>` : ""}`
       : "",
     html`<p class="actions"><button class="primary">${correction ? "File corrected revision" : "File this day"}</button></p>`,
   ]));
@@ -142,7 +148,7 @@ export function booksPage(shell: Shell, view: BooksView, ids: { command_id: stri
   const stray = canFile ? [] : [errors.filing.message, ...Object.values(errors.filing.errors)].filter(Boolean);
   return layout(shell, "Books", [
     pageHead("Books", "A day's till sales and refunds as one balanced entry for BorealBooks."),
-    stray.length ? html`<div class="error-summary" role="alert">${stray.map((text) => html`<p>${text}</p>`)}</div>` : "",
+    stray.length ? html`<div class="error-summary" role="alert" tabindex="-1" data-focus>${stray.map((text) => html`<p>${text}</p>`)}</div>` : "",
     html`<form method="get" action="/admin/books" class="form">${textField(emptyForm(), "date", "Day", { type: "date", value: date })}<p class="actions"><button>Show day</button></p></form>`,
     day === null
       ? emptyState(view.problem ?? "There is no journal for this day.", html`<a href="/admin/setup/accounting">Check your bookkeeping setup</a>`)
