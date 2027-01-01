@@ -14,6 +14,18 @@ import { importStoreCreditBalance } from "../pos/stored-value.ts";
 import { allItems, getItem, putItem, putStock, STOCK_IMPORTED, toRecord } from "./items.ts";
 
 const PAGE = 2_000;
+/** Stay under SQLite / Durable Object's 100-parameter binding limit per statement. */
+const IN_CHUNK = 90;
+
+function* chunks<T>(values: Iterable<T>, size = IN_CHUNK): Generator<T[]> {
+  let batch: T[] = [];
+  for (const value of values) {
+    batch.push(value);
+    if (batch.length >= size) { yield batch; batch = []; }
+  }
+  if (batch.length) yield batch;
+}
+const placeholders = (n: number): string => Array(n).fill("?").join(", ");
 // A Durable Object has 128 MB for everything it is doing, and planning holds every record several times over,
 // so both the upload and its rows are bounded. Measure with a capped heap before raising either.
 export const MAX_IMPORT_BYTES = 4_000_000;
@@ -39,7 +51,8 @@ function pages<T>(next: (last: T | null) => T[], keep: (row: T) => boolean): T[]
 
 /**
  * With `wanted`, only the records those identifiers can match, so memory follows the files and not the size of
- * the store. Every table is still walked a page at a time, so a record that has come to match since is seen.
+ * the store. Inventory, customers and store credit use their existing indexes; catalogue items are still walked
+ * because `catalogue_items` has no index on `sku` or `isbn13`.
  */
 function snapshot(sql: Sql, wanted?: Wanted): Snapshot {
   const match = wanted && wantedMatcher(wanted);
@@ -49,14 +62,38 @@ function snapshot(sql: Sql, wanted?: Wanted): Snapshot {
     catalogue.push(toRecord(item));
     items.add(item.key);
   }
-  const inventory = pages<InventoryEntry>((last) =>
-    sql.all<InventoryEntry>(`${INVENTORY} WHERE (item, location) > (?, ?) ORDER BY item, location LIMIT ?`, last?.item ?? "", last?.location ?? "", PAGE),
-  (row) => !match || items.has(row.item));
-  const customers = pages<CustomerRow>((last) => sql.all<CustomerRow>(`${CUSTOMERS} WHERE source_id > ? ORDER BY source_id LIMIT ?`, last?.source_id ?? "", PAGE),
-    (row) => !match || match.customer(row)).map(toCustomer);
-  const people = new Set(customers.map((c) => c.source_id));
-  const store_credit = pages<CreditEntry>((last) => sql.all<CreditEntry>(`${CREDIT} AND customer_id > ? ORDER BY customer_id LIMIT ?`, last?.customer ?? "", PAGE),
-    (row) => !match || people.has(row.customer) || match.named(row.customer));
+  if (!match || !wanted) {
+    const inventory = pages<InventoryEntry>((last) =>
+      sql.all<InventoryEntry>(`${INVENTORY} WHERE (item, location) > (?, ?) ORDER BY item, location LIMIT ?`, last?.item ?? "", last?.location ?? "", PAGE),
+    () => true);
+    const customers = pages<CustomerRow>((last) => sql.all<CustomerRow>(`${CUSTOMERS} WHERE source_id > ? ORDER BY source_id LIMIT ?`, last?.source_id ?? "", PAGE),
+      () => true).map(toCustomer);
+    const store_credit = pages<CreditEntry>((last) => sql.all<CreditEntry>(`${CREDIT} AND customer_id > ? ORDER BY customer_id LIMIT ?`, last?.customer ?? "", PAGE),
+      () => true);
+    return { catalogue, inventory, customers, store_credit };
+  }
+
+  const inventory: InventoryEntry[] = [];
+  for (const batch of chunks(items)) {
+    inventory.push(...sql.all<InventoryEntry>(`${INVENTORY} WHERE item IN (${placeholders(batch.length)})`, ...batch));
+  }
+  const customerMap = new Map<string, CustomerRecord>();
+  for (const batch of chunks(new Set(wanted.customers))) {
+    for (const row of sql.all<CustomerRow>(`${CUSTOMERS} WHERE source_id IN (${placeholders(batch.length)})`, ...batch)) {
+      customerMap.set(row.source_id, toCustomer(row));
+    }
+  }
+  for (const batch of chunks(new Set(wanted.cards))) {
+    for (const row of sql.all<CustomerRow>(`${CUSTOMERS} WHERE card_code IS NOT NULL AND card_code IN (${placeholders(batch.length)})`, ...batch)) {
+      customerMap.set(row.source_id, toCustomer(row));
+    }
+  }
+  const customers = [...customerMap.values()];
+  const creditIds = new Set<string>([...customerMap.keys(), ...wanted.customers]);
+  const store_credit: CreditEntry[] = [];
+  for (const batch of chunks(creditIds)) {
+    store_credit.push(...sql.all<CreditEntry>(`${CREDIT} AND customer_id IN (${placeholders(batch.length)})`, ...batch));
+  }
   return { catalogue, inventory, customers, store_credit };
 }
 
