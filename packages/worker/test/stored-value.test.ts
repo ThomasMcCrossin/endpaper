@@ -301,7 +301,7 @@ describe("stored-value rules (one test per rule)", () => {
     expect(getAccount(ctx, slip.account_id).balance_cents).toBe(457);
   });
 
-  it("Rule 4: allows any staff to sell/take/look up, restricts manual adds/corrections to managers, and flags them", () => {
+  it("Rule 4: allows any staff to sell/take/look up, and flags manual adds and corrections", () => {
     const ctx = makeStore();
     const robin = as(ctx, ROBIN);
     const sam = as(ctx, SAM);
@@ -311,17 +311,13 @@ describe("stored-value rules (one test per rule)", () => {
     expect(lookupStoredValue(robin, { code: slip.code! }).account.balance_cents).toBe(2000);
     const pat = createCustomer(robin, { name: "Pat Example" }).body.customer;
 
-    // Associate cannot issue unbacked value, adjust a balance, replace a card, or read admin lists.
-    expect(() => issueManualStoredValue(robin, { command_id: "m1", kind: "gift_card", amount_cents: 1000, reason: "Promo" }))
-      .toThrow(expect.objectContaining({ status: 409, code: "manager_required" }));
-    expect(() => adjustStoredValue(robin, slip.account_id, { command_id: "a1", delta_cents: 500, reason: "Fix" }))
-      .toThrow(expect.objectContaining({ status: 409, code: "manager_required" }));
+    // Associate cannot replace a card or read admin lists.
     expect(() => replaceGiftCard(robin, slip.account_id, { command_id: "r1", reason: "Lost" }))
       .toThrow(expect.objectContaining({ status: 409, code: "manager_required" }));
     expect(() => listAccounts(robin)).toThrow(expect.objectContaining({ status: 403 }));
     expect(() => listFlaggedEntries(robin)).toThrow(expect.objectContaining({ status: 403 }));
 
-    // Manager can add unbacked value and correct balances with a reason; both are flagged and visible.
+    // Unbacked value and balance corrections need a reason; both are flagged and visible.
     const promo = issueManualStoredValue(sam, {
       command_id: "m1", kind: "store_credit", customer_id: pat.source_id, amount_cents: 1500, reason: "Reading club prize",
     });
@@ -363,10 +359,12 @@ describe("stored-value rules (one test per rule)", () => {
     mixed = sale.addCashTender(mixed, 600);
     const { doc: mixedSale } = finishSale(robin, mixed);
 
-    // Associate trying to give $21.00 all in cash is blocked (stored value must return first).
+    // With refund approval on, an associate may not give $21.00 all in cash unapproved.
+    writeSetting(ctx, "approvals.refunds", true);
     expect(() =>
       postRefund(robin, mixedSale, [{ line_id: "L1", quantity: 1, restock_quantity: 1 }], [{ kind: "cash", amount_cents: 2100 }]),
-    ).toThrow(expect.objectContaining({ status: 409, code: "cash_needs_manager" }));
+    ).toThrow(expect.objectContaining({ status: 409, code: "approval_needed" }));
+    writeSetting(ctx, "approvals.refunds", false);
 
     // Associate returning $15.00 to GC + $6.00 cash succeeds.
     const mixedRefund = postRefund(
@@ -393,11 +391,13 @@ describe("stored-value rules (one test per rule)", () => {
     expect(gcCashReturn.status).toBe(201);
     expect(getAccount(ctx, gcCash.account_id).balance_cents).toBe(0);
 
-    // 3. Unused gift card bought by card returns to card (never cash for associate).
+    // 3. Unused gift card bought by card returns to card (cash needs approval while the setting is on).
     const { doc: gcCardSale, slip: gcCard } = sellGiftCard(robin, 4000, "card");
+    writeSetting(ctx, "approvals.refunds", true);
     expect(() =>
       postRefund(robin, gcCardSale, [{ line_id: "L1", quantity: 1, restock_quantity: 0 }], [{ kind: "cash", amount_cents: 4000 }]),
-    ).toThrow(expect.objectContaining({ status: 409, code: "cash_needs_manager" }));
+    ).toThrow(expect.objectContaining({ status: 409, code: "approval_needed" }));
+    writeSetting(ctx, "approvals.refunds", false);
     expect(
       postRefund(
         robin,
@@ -748,8 +748,7 @@ describe("stored-value rules (one test per rule)", () => {
     expect(() => cashOutSmallBalance(ns, nsGc.account_id, { command_id: "ns-1", register_id: "T1", code: nsGc.code! }))
       .toThrow(expect.objectContaining({ status: 409, code: "cash_out_not_allowed" }));
 
-    // Quebec store: $5.01 refused; $3.47 left on a cash-bought card after a spend is allowed for any staff (5-cent rounded),
-    // while a never-used credit-card-bought $5.00 card requires a manager.
+    // Quebec store: $5.01 refused; any staff may pay out $5.00 or less (5-cent rounded), however the card was paid for.
     const qc = makeStore("QC");
     const qcRobin = as(qc, ROBIN);
     const { slip: over } = sellGiftCard(qcRobin, 501, "card", "QC");
@@ -757,8 +756,8 @@ describe("stored-value rules (one test per rule)", () => {
       .toThrow(expect.objectContaining({ status: 409, code: "balance_above_limit" }));
 
     const { slip: unusedCard } = sellGiftCard(qcRobin, 500, "card", "QC");
-    expect(() => cashOutSmallBalance(qcRobin, unusedCard.account_id, { command_id: "qc-unused", register_id: "T1", code: unusedCard.code! }))
-      .toThrow(expect.objectContaining({ status: 409, code: "cash_needs_manager" }));
+    expect(cashOutSmallBalance(qcRobin, unusedCard.account_id, { command_id: "qc-unused", register_id: "T1", code: unusedCard.code! }).body.cash_paid_cents)
+      .toBe(500);
 
     // Buy a $25.00 card with cash, spend $21.53 on a book (leaving $3.47), then cash out $3.47 -> $3.45.
     const { slip: small } = sellGiftCard(qcRobin, 2500, "cash", "QC");
@@ -780,48 +779,81 @@ describe("stored-value rules (one test per rule)", () => {
   });
 });
 
+describe("stored value approval", () => {
+  const needed = expect.objectContaining({ status: 409, code: "approval_needed" });
+  const grant = (ctx: TestTenant, allowed: 0 | 1) => ctx.sql.run(
+    "INSERT INTO staff_permissions (staff_id, permission, allowed) VALUES (?, 'may_approve', ?) ON CONFLICT (staff_id, permission) DO UPDATE SET allowed = excluded.allowed",
+    ROBIN.id, allowed,
+  );
+  const add = (ctx: TestTenant, id: string) =>
+    issueManualStoredValue(ctx, { command_id: id, kind: "gift_card", amount_cents: 1000, reason: "Promo" }).body;
+  const fix = (ctx: TestTenant, account: string, id: string) =>
+    adjustStoredValue(ctx, account, { command_id: id, delta_cents: -100, reason: "Fix" }).body;
+  const by = ({ id, name }: Actor) => ({ id, name });
+  const store = (on: boolean) => {
+    const ctx = makeStore();
+    if (on) writeSetting(ctx, "approvals.stored_value", true);
+    return { ctx, robin: as(ctx, ROBIN), sam: as(ctx, SAM) };
+  };
+
+  it("lets any cashier add and correct value while the setting is off, and records no approver", () => {
+    const { ctx, robin } = store(false);
+    const added = add(robin, "i1");
+    expect(added.entry).toMatchObject({ actor_id: ROBIN.id, flagged: true });
+    expect(added.entry).not.toHaveProperty("approved_by");
+    const fixed = fix({ ...robin, approver: () => SAM }, added.account.id, "a1");
+    expect(fixed.account.balance_cents).toBe(900);
+    expect(fixed.entry).not.toHaveProperty("approved_by");
+    expect(getAccount(ctx, added.account.id).entries.map((e) => e.approved_by)).toEqual([undefined, undefined]);
+  });
+
+  it("asks for approval once the setting is on, and records who gave it", () => {
+    const { ctx, robin, sam } = store(true);
+    expect(() => add(robin, "i1")).toThrow(needed);
+    expect(storedValueSummary(ctx).total_owed_cents).toBe(0);
+    const own = add(sam, "i2");
+    expect(own.entry.approved_by).toEqual(by(SAM));
+    expect(() => fix(robin, own.account.id, "a1")).toThrow(needed);
+    expect(fix(sam, own.account.id, "a2").entry.approved_by).toEqual(by(SAM));
+
+    const held = { ...robin, approver: () => SAM };
+    expect(add(held, "i3").entry).toMatchObject({ actor_id: ROBIN.id, approved_by: by(SAM) });
+    const fixed = fix(held, own.account.id, "a3");
+    expect(fixed.entry).toMatchObject({ actor_id: ROBIN.id, approved_by: by(SAM) });
+    // A repeat answers from the record, with the approver it was stored with.
+    expect(fix(robin, own.account.id, "a3").entry.approved_by).toEqual(by(SAM));
+  });
+
+  it("reads a cashier's permission when it writes", () => {
+    const { ctx, robin } = store(true);
+    grant(ctx, 1);
+    const added = add(robin, "i1");
+    expect(added.entry.approved_by).toEqual(by(ROBIN));
+    expect(fix(robin, added.account.id, "a1").entry.approved_by).toEqual(by(ROBIN));
+    grant(ctx, 0);
+    expect(() => add(robin, "i2")).toThrow(needed);
+    expect(() => fix(robin, added.account.id, "a2")).toThrow(needed);
+    expect(getAccount(ctx, added.account.id).balance_cents).toBe(900);
+  });
+});
+
 describe("till-level attacks", () => {
-  it("Quebec cash-out needs a manager for any card that ever received card money, even after spending", () => {
+  it("Quebec cash-out owes the balance to any cashier, card money included and with drawer approval on", () => {
     const qc = makeStore("QC");
+    writeSetting(qc, "approvals.stored_value", true);
+    writeSetting(qc, "approvals.drawer", true);
     const robin = as(qc, ROBIN);
-    const cashOut = (ctx: TestTenant, card: { account_id: string; code?: string }) =>
-      cashOutSmallBalance(ctx, card.account_id, { command_id: next("co"), register_id: "T1", code: card.code! });
-    const refused = expect.objectContaining({ status: 409, code: "cash_needs_manager" });
-    const bookmark = (cents: number) => sale.addItem(sale.emptyCart(), {
-      sku: null, isbn: null, barcode: null, title: "Bookmark", unit_cents: cents, tax_class: "zero",
-    });
+    const cashOut = (card: { account_id: string; code?: string }) =>
+      cashOutSmallBalance(robin, card.account_id, { command_id: next("co"), register_id: "T1", code: card.code! });
 
-    // A cash-only card that has been part spent stays cashable by an associate.
-    const { slip: cashOnly } = sellGiftCard(robin, 500, "cash", "QC");
-    finishSale(robin, sale.addStoredValueTender(bookmark(1), cardTender(robin, cashOnly.code!, 1)), { province: "QC" });
-    expect(cashOut(robin, cashOnly).status).toBe(201);
+    const { slip: used } = sellGiftCard(robin, 500, "card", "QC");
+    expect(cashOut(used).body).toMatchObject({ status: "accepted", exact_cents: 500 });
 
-    // Top up by credit card, spend one cent, cash out.
-    const { slip: oneCent } = sellGiftCard(robin, 100, "cash", "QC");
-    const byCard = sale.addGiftCardLine(sale.emptyCart(), 400, { account_id: oneCent.account_id });
-    finishSale(robin, sale.addStandaloneCardTender(byCard, 400, "GC-CENT"), { province: "QC" });
-    finishSale(robin, sale.addStoredValueTender(bookmark(1), cardTender(robin, oneCent.code!, 1)), { province: "QC" });
-    expect(() => cashOut(robin, oneCent)).toThrow(refused);
-
-    // Top-up by credit card after a redemption.
-    const { slip: used } = sellGiftCard(robin, 100, "card", "QC");
-    finishSale(robin, sale.addStoredValueTender(bookmark(100), cardTender(robin, used.code!, 100)), { province: "QC" });
-    const topUp = sale.addGiftCardLine(sale.emptyCart(), 500, { account_id: used.account_id });
-    finishSale(robin, sale.addStandaloneCardTender(topUp, 500, "GC-TOP"), { province: "QC" });
-    expect(() => cashOut(robin, used)).toThrow(refused);
-    expect(cashOut(as(qc, SAM), used).status).toBe(201);
-
-    // A card purchase refunded onto a used card.
-    const { doc } = finishSale(robin, sale.addStandaloneCardTender(bookmark(500), 500, "BM-1"), { province: "QC" });
-    postRefund(robin, doc, [{ line_id: "L1", quantity: 1, restock_quantity: 0 }], [
-      { kind: "stored_value", amount_cents: 500, account_id: used.account_id },
-    ]);
-    expect(() => cashOut(robin, used)).toThrow(refused);
-
-    // A replacement card does not turn card money into cash-funded value.
+    // A replacement of a card-bought card is paid out too, but only against its own code.
     const { slip: lost } = sellGiftCard(robin, 500, "card", "QC");
     const fresh = replaceGiftCard(as(qc, SAM), lost.account_id, { command_id: next("rep"), reason: "Lost card" }).body;
-    expect(() => cashOut(robin, fresh.slip)).toThrow(refused);
+    expect(() => cashOut({ account_id: fresh.slip.account_id, code: lost.code! })).toThrow(expect.objectContaining({ code: "card_code_required" }));
+    expect(cashOut(fresh.slip).status).toBe(201);
   });
 
   it("counts wrong card codes on the cash-out route towards the rate limit", () => {
@@ -904,10 +936,12 @@ describe("till-level attacks", () => {
     // Buy a $50.00 gift card by credit card.
     const { doc: buySale, slip: gc1 } = sellGiftCard(robin, 5000, "card", "NS");
 
-    // Path A: directly return the unused gift card for cash -> blocked.
+    // Path A: directly return the unused gift card for cash -> blocked while refund approval is on.
+    writeSetting(ctx, "approvals.refunds", true);
     expect(() =>
       postRefund(robin, buySale, [{ line_id: "L1", quantity: 1, restock_quantity: 0 }], [{ kind: "cash", amount_cents: 5000 }]),
-    ).toThrow(expect.objectContaining({ status: 409, code: "cash_needs_manager" }));
+    ).toThrow(expect.objectContaining({ status: 409, code: "approval_needed" }));
+    writeSetting(ctx, "approvals.refunds", false);
 
     // Path B: try small-balance cash-out -> blocked.
     expect(() => cashOutSmallBalance(robin, gc1.account_id, { command_id: "att-co", register_id: "T1", code: gc1.code! }))
@@ -920,15 +954,17 @@ describe("till-level attacks", () => {
       sale.buildSale(buyGc2, { sale_id: "att-gc2", register_id: "T1", receipt_number: "att-gc2", sold_at: ctx.now(), store: profileFor("NS") }),
     ).toEqual({ ok: false, error: { kind: "stored_value_cannot_buy_gift_card" } });
 
-    // Path D: buy a $20 book ($21.00) with GC-1, then try to return the book for cash -> blocked.
+    // Path D: buy a $20 book ($21.00) with GC-1, then try to return the book for cash -> blocked while refund approval is on.
     let bookCart = sale.addItem(sale.emptyCart(), {
       sku: "ITEM.1", isbn: BOOK_ISBN, barcode: null, title: "A Quiet Harbour", unit_cents: 2000, tax_class: "book",
     });
     bookCart = sale.addStoredValueTender(bookCart, cardTender(robin, gc1.code!, 2100));
     const { doc: bookSale } = finishSale(robin, bookCart);
+    writeSetting(ctx, "approvals.refunds", true);
     expect(() =>
       postRefund(robin, bookSale, [{ line_id: "L1", quantity: 1, restock_quantity: 1 }], [{ kind: "cash", amount_cents: 2100 }]),
-    ).toThrow(expect.objectContaining({ status: 409, code: "cash_needs_manager" }));
+    ).toThrow(expect.objectContaining({ status: 409, code: "approval_needed" }));
+    writeSetting(ctx, "approvals.refunds", false);
 
     // Path E: try to return GC-1 itself now that it has been spent -> blocked.
     expect(() =>
@@ -943,8 +979,8 @@ describe("till-level attacks", () => {
     // Zero cash ever left the store!
     expect(uncountedCash(ctx, DAY).total_cents).toBe(0);
 
-    // Quebec variant: buying a $100 card by credit card cannot be split into $5 cards, and a never-used
-    // $5 card bought by credit card cannot be cashed out by an associate.
+    // Quebec variant: buying a $100 card by credit card cannot be split into $5 cards. A $5 card bought by
+    // credit card is still owed in cash on request, so an associate may pay it out.
     const qc = makeStore("QC");
     const qcRobin = as(qc, ROBIN);
     const { slip: qcBig } = sellGiftCard(qcRobin, 10_000, "card", "QC");
@@ -953,8 +989,7 @@ describe("till-level attacks", () => {
       sale.buildSale(splitCart, { sale_id: "qc-split", register_id: "T1", receipt_number: "qc-split", sold_at: qc.now(), store: profileFor("QC") }),
     ).toEqual({ ok: false, error: { kind: "stored_value_cannot_buy_gift_card" } });
     const { slip: qcSmall } = sellGiftCard(qcRobin, 500, "card", "QC");
-    expect(() => cashOutSmallBalance(qcRobin, qcSmall.account_id, { command_id: "qc-att", register_id: "T1", code: qcSmall.code! }))
-      .toThrow(expect.objectContaining({ status: 409, code: "cash_needs_manager" }));
+    expect(cashOutSmallBalance(qcRobin, qcSmall.account_id, { command_id: "qc-att", register_id: "T1", code: qcSmall.code! }).status).toBe(201);
   });
 
   it("blocks adversarial review edge cases: code-less spend, multi-restore revival, zero-balance re-import, dead-card resolve, and indexed plans", async () => {

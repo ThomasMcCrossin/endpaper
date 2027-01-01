@@ -1,6 +1,7 @@
 // Staff accounts, managed by the owner. Nobody is deleted, so a record's actor can always be looked up.
-import { ROLES, type Role, type StaffMember, type StaffWithKey } from "@endpaper/admin";
+import { type Permission, PERMISSIONS, type Permissions, ROLES, type Role, type StaffMember, type StaffWithKey } from "@endpaper/admin";
 import { z } from "zod";
+import { permissionsOf, recordApprovalChange, roleDefaults } from "./approvals.ts";
 import { hashKey, newStaffKey, requireRole } from "./auth.ts";
 import { type TenantContext, nowIso } from "./context.ts";
 import { invalid, parseInput } from "./edi/partners.ts";
@@ -16,12 +17,12 @@ const staffSchema = z.object({
 });
 
 interface StaffRow { id: string; name: string; email: string; role: Role; active: number; created_at: string; updated_at: string; last_sign_in_at: string | null }
-const mapStaff = (row: StaffRow): StaffMember => ({ ...row, active: row.active === 1 });
+const mapStaff = (ctx: TenantContext, row: StaffRow): StaffMember => ({ ...row, active: row.active === 1, ...permissionsOf(ctx, row) });
 
 function readStaff(ctx: TenantContext, id: string): StaffMember {
   const row = ctx.sql.get<StaffRow>(`SELECT ${COLUMNS} FROM staff WHERE id = ?`, id);
   if (!row) throw notFound("That person");
-  return mapStaff(row);
+  return mapStaff(ctx, row);
 }
 
 function assertEmailFree(ctx: TenantContext, email: string, id: string | null): void {
@@ -36,11 +37,48 @@ function assertNotSelf(ctx: TenantContext, id: string): void {
 
 export function listStaff(ctx: TenantContext): StaffMember[] {
   requireRole(ctx, "owner");
-  return ctx.sql.all<StaffRow>(`SELECT ${COLUMNS} FROM staff ORDER BY active DESC, name COLLATE NOCASE, id`).map(mapStaff);
+  return ctx.sql.all<StaffRow>(`SELECT ${COLUMNS} FROM staff ORDER BY active DESC, name COLLATE NOCASE, id`).map((row) => mapStaff(ctx, row));
 }
 
 export function getStaff(ctx: TenantContext, id: string): StaffMember {
   requireRole(ctx, "owner");
+  return readStaff(ctx, id);
+}
+
+const PERMISSION_NAMES = Object.keys(PERMISSIONS) as Permission[];
+
+/** Stores only what differs from the role's default, and records what the person may now do that changed. */
+function savePermissions(ctx: TenantContext, before: StaffMember, role: Role, wanted: Partial<Permissions>): void {
+  const usual = roleDefaults(role);
+  if (role === "owner") ctx.sql.run("DELETE FROM staff_permissions WHERE staff_id = ?", before.id);
+  for (const name of role === "owner" ? [] : PERMISSION_NAMES) {
+    const value = wanted[name];
+    if (value === undefined) continue;
+    if (value === usual[name]) ctx.sql.run("DELETE FROM staff_permissions WHERE staff_id = ? AND permission = ?", before.id, name);
+    else ctx.sql.run(
+      "INSERT INTO staff_permissions (staff_id, permission, allowed) VALUES (?, ?, ?) ON CONFLICT (staff_id, permission) DO UPDATE SET allowed = excluded.allowed",
+      before.id, name, Number(value),
+    );
+  }
+  const after = readStaff(ctx, before.id);
+  for (const name of PERMISSION_NAMES) recordApprovalChange(ctx, before, name, before[name], after[name]);
+}
+
+const permissionSchema = z.strictObject(Object.fromEntries(
+  PERMISSION_NAMES.map((name) => [name, z.boolean({ error: "Choose yes or no." }).optional()]),
+));
+
+export function setStaffPermissions(ctx: TenantContext, id: string, input: unknown): StaffMember {
+  requireRole(ctx, "owner");
+  const wanted = parseInput(permissionSchema, input) as Partial<Permissions>;
+  ctx.sql.tx(() => {
+    requireRole(ctx, "owner");
+    const current = readStaff(ctx, id);
+    if (current.role === "owner" && Object.values(wanted).includes(false))
+      throw conflict("owner_permissions", "Owners may always refund and approve.");
+    savePermissions(ctx, current, current.role, wanted);
+    ctx.sql.run("UPDATE staff SET updated_at = ? WHERE id = ?", nowIso(ctx), id);
+  });
   return readStaff(ctx, id);
 }
 
@@ -71,6 +109,10 @@ export function updateStaff(ctx: TenantContext, id: string, input: unknown): Sta
     if (next.role !== current.role) assertNotSelf(ctx, id);
     assertEmailFree(ctx, next.email, id);
     ctx.sql.run("UPDATE staff SET name = ?, email = ?, role = ?, updated_at = ? WHERE id = ?", next.name, next.email, next.role, nowIso(ctx), id);
+    if (next.role === current.role) return;
+    // Their own overrides stay. One that matches the new role's default is no longer an override.
+    const own = ctx.sql.all<{ permission: Permission; allowed: number }>("SELECT permission, allowed FROM staff_permissions WHERE staff_id = ?", id);
+    savePermissions(ctx, current, next.role, Object.fromEntries(own.map((row) => [row.permission, row.allowed === 1])));
   });
   return readStaff(ctx, id);
 }

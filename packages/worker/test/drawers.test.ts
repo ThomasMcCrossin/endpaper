@@ -306,25 +306,47 @@ describe("the cash drawer", () => {
     });
   });
 
-  it("lets only a manager or the owner correct a count, keeping the first and flagging the drawer", () => {
+  it("lets any cashier correct a count while approval is off, keeping the first and flagging the drawer", () => {
     const ctx = makeStore();
     const drawer = open(as(ctx, ROBIN), 10_000);
     close(as(ctx, ROBIN), drawer, 9000);
     const fix = (actor: Actor, counted_cents: number, opening_cents?: number) => correctCount(as(ctx, actor), drawer.id, {
       command_id: next("fix"), counted_cents, left_cents: 0, reason: "Missed a roll", ...(opening_cents !== undefined && { opening_cents }),
     }).body.drawer;
-    for (const associate of [ROBIN, ALEX]) {
-      expect(() => fix(associate, 10_000)).toThrow(expect.objectContaining({
-        status: 409, code: "count_locked", message: "Only a manager or the owner can correct a count.",
-      }));
-    }
-    const partial = fix(SAM, 9500);
+    const partial = fix(ALEX, 9500);
+    expect(partial.counts.at(-1)).not.toHaveProperty("approved_by");
     expect(partial).toMatchObject({ difference_cents: -500, flags: ["difference", "corrected"] });
     const fixed = fix(SAM, 9800, 9800);
     expect(fixed).toMatchObject({ counted_cents: 9800, opening_cents: 9800, difference_cents: 0, flags: ["corrected"] });
     expect(fixed.counts.map((c) => [c.kind, c.counted_cents, c.opening_cents, c.actor_name])).toEqual([
-      ["close", 9000, null, ROBIN.name], ["correct", 9500, null, SAM.name], ["correct", 9800, 9800, SAM.name],
+      ["close", 9000, null, ROBIN.name], ["correct", 9500, null, ALEX.name], ["correct", 9800, 9800, SAM.name],
     ]);
+  });
+
+  it("asks for approval to correct a count once the setting is on, and records who gave it", async () => {
+    const ctx = makeStore();
+    writeSetting(ctx, "approvals.drawer", true);
+    const drawer = open(as(ctx, ROBIN), 10_000);
+    close(as(ctx, ROBIN), drawer, 9000);
+    const fix = (till: TestTenant, id: string) =>
+      correctCount(till, drawer.id, { command_id: id, counted_cents: 9500, left_cents: 0, reason: "Missed a roll" }).body.drawer.counts.at(-1)!;
+    const grant = (allowed: 0 | 1) => ctx.sql.run(
+      "INSERT INTO staff_permissions (staff_id, permission, allowed) VALUES (?, 'may_approve', ?) ON CONFLICT (staff_id, permission) DO UPDATE SET allowed = excluded.allowed",
+      ROBIN.id, allowed,
+    );
+    const needed = expect.objectContaining({ status: 409, code: "approval_needed" });
+    expect(() => fix(as(ctx, ROBIN), "f1")).toThrow(needed);
+    expect(getDrawer(ctx, drawer.id).counted_cents).toBe(9000);
+    expect(fix(as(ctx, SAM), "f2").approved_by).toEqual({ id: SAM.id, name: SAM.name });
+    expect(fix({ ...as(ctx, ROBIN), approver: () => SAM }, "f3")).toMatchObject({ actor_id: ROBIN.id, approved_by: { id: SAM.id, name: SAM.name } });
+    grant(1);
+    expect(fix(as(ctx, ROBIN), "f4").approved_by).toEqual({ id: ROBIN.id, name: ROBIN.name });
+    grant(0);
+    expect(() => fix(as(ctx, ROBIN), "f5")).toThrow(needed);
+
+    const copy = testTenant();
+    await restoreBackup(copy, (await exportBackup(ctx)).chunks, { confirm: "Endpaper" });
+    expect(getDrawer(copy, drawer.id).counts).toEqual(getDrawer(ctx, drawer.id).counts);
   });
 
   it("puts over, short, cash in and cash out in the day's journal, balanced", async () => {

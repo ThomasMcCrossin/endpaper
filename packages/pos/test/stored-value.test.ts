@@ -305,7 +305,7 @@ describe("refund settlement rules with stored value (Rule 5)", () => {
     return built.sale;
   };
 
-  it("returns stored value first, blocks card or associate cash from displacing it, and allows customer-chosen store credit", () => {
+  it("returns stored value first, blocks card refunds from displacing it, and allows customer-chosen store credit", () => {
     const sale = makeMixedSale();
     const state = refundableState(sale, []);
     expect(state.cash_part_cents).toBe(650);
@@ -322,18 +322,13 @@ describe("refund settlement rules with stored value (Rule 5)", () => {
         ],
         state.cards,
         saleCash(state),
-        true, // even a manager cannot turn stored value into card money
+        // stored value never turns into card money
       ),
     ).toMatchObject({ ok: false, error: { kind: "stored_value_first" } });
 
-    // Associate trying cash for the $10.50 return is refused (cash_needs_manager).
+    // Cash instead is allowed and records stored_value_as_cash_cents.
     expect(
-      settleRefund(1050, [{ kind: "cash", amount_cents: 1050 }], state.cards, saleCash(state), false),
-    ).toMatchObject({ ok: false, error: { kind: "cash_needs_manager" } });
-
-    // Manager override records stored_value_as_cash_cents.
-    expect(
-      settleRefund(1050, [{ kind: "cash", amount_cents: 1050 }], state.cards, saleCash(state), true),
+      settleRefund(1050, [{ kind: "cash", amount_cents: 1050 }], state.cards, saleCash(state)),
     ).toMatchObject({ ok: true, settlement: { stored_value_as_cash_cents: 1050 } });
 
     // Returning to stored value first succeeds for an associate.
@@ -343,7 +338,6 @@ describe("refund settlement rules with stored value (Rule 5)", () => {
         [{ kind: "stored_value", amount_cents: 1050, original_tender_index: 2 }],
         state.cards,
         saleCash(state),
-        false,
       ),
     ).toMatchObject({ ok: true, settlement: { stored_value_cents: 1050, cash_cents: 0 } });
 
@@ -358,7 +352,6 @@ describe("refund settlement rules with stored value (Rule 5)", () => {
         ],
         state.cards,
         saleCash(state),
-        false,
       ),
     ).toMatchObject({ ok: true, settlement: { stored_value_cents: 1500, card_cents: 1000, cash_cents: 650 } });
 
@@ -379,7 +372,7 @@ describe("refund settlement rules with stored value (Rule 5)", () => {
       ],
       reason: "Customer preferred store credit",
     };
-    const req = buildRefundRequest(draft, sale, [], "ref-sc", "T1", false);
+    const req = buildRefundRequest(draft, sale, [], "ref-sc", "T1");
     expect(req.ok).toBe(true);
   });
 });

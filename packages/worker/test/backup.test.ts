@@ -17,6 +17,8 @@ import { cancelOutbound, flushOutbound, freezeOrders, getOutbound, releaseOutbou
 import { activatePartner, createPartner } from "../src/edi/partners.ts";
 import { createCustomer } from "../src/pos/customers.ts";
 import { openDrawer } from "../src/pos/drawers.ts";
+import { approvalsView, setApprovalSettings } from "../src/approvals.ts";
+import { getStaff, setStaffPermissions } from "../src/staff.ts";
 import { issueManualStoredValue } from "../src/pos/stored-value.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
 
@@ -172,7 +174,7 @@ describe("restore", () => {
       "staff", "journal_filings", "journal_notices", "order_commands", "refunds", "drawers", "drawer_events",
       "stored_value_accounts", "stored_value_entries", "stored_value_commands", "stored_value_summary",
       "order_closures", "order_closed", "shop_order_holds", "shop_order_emails",
-      "reorder_rules", "reorder_runs", "reorder_run_lines", "reorder_run_drafts",
+      "reorder_rules", "reorder_runs", "reorder_run_lines", "reorder_run_drafts", "approval_changes", "staff_permissions",
     ];
     const lines = batches(textOf((await exportBackup(ctx)).chunks)).filter(([name]) => !newer.includes(name)).map(([name, columns, rows]) => {
       const keep = columns.map((column) =>
@@ -185,6 +187,54 @@ describe("restore", () => {
     await restoreBackup(other, old, { confirm: "Endpaper from this store" });
     expect(getOrder(other, order.id)).toMatchObject({ po_number: "PO-1", actor_id: null });
     expect(other.sql.get("SELECT version FROM schema_version WHERE id = 1")).toEqual({ version: MIGRATIONS.length });
+  });
+
+  it("carries approval settings, permissions and their record, and takes a file made before them", async () => {
+    const ctx = testTenant();
+    addStaff(ctx, "staff_a", "a@example.com");
+    writeSetting(ctx, "approvals.refunds", true);
+    setStaffPermissions(ctx, "staff_a", { may_approve: true });
+    const backup = await exportBackup(ctx);
+    const other = testTenant();
+    await restoreBackup(other, backup.chunks, BLANK);
+    expect(approvalsView(other)).toEqual(approvalsView(ctx));
+    expect(other.sql.all("SELECT * FROM staff_permissions /* every row */")).toEqual([{ staff_id: "staff_a", permission: "may_approve", allowed: 1 }]);
+
+    // A file from before approvals has neither table, and no approver columns.
+    const lines = batches(textOf(backup.chunks)).filter(([name]) => name !== "approval_changes" && name !== "staff_permissions")
+      .map(([name, columns, rows]) => {
+        const keep = columns.flatMap((column, i) => (column.startsWith("approved_by_") ? [] : [i]));
+        const kept = rows.filter((row) => !(name === "settings" && String(row[0]).startsWith("approvals.")));
+        return JSON.stringify([name, keep.map((i) => columns[i]), kept.map((row) => keep.map((i) => row[i]))]);
+      });
+    const old = resign(`{"format":"endpaper-backup/1","schema_version":14,"tables":[\n${lines.join(",\n")}\n],"sha256":""}\n`);
+    const fresh = testTenant();
+    await restoreBackup(fresh, old, { confirm: "Endpaper from this store" });
+    expect(approvalsView(fresh)).toEqual({ settings: { refunds: false, stored_value: false, drawer: false }, changes: [] });
+  });
+
+  it("does not loosen approvals or permissions when an older backup is restored", async () => {
+    const ctx = testTenant();
+    addStaff(ctx, "staff_a", "a@example.com");
+    const backup = await exportBackup(ctx);
+    setApprovalSettings(ctx, { drawer: false });
+    setStaffPermissions(ctx, "staff_a", { may_refund: false });
+    const before = approvalsView(ctx);
+    await restoreBackup(ctx, backup.chunks, BLANK);
+    expect(approvalsView(ctx)).toEqual(before);
+    expect(getStaff(ctx, "staff_a")).toMatchObject({ may_refund: false });
+  });
+
+  it("leaves no permission behind for a person a restore could not add", async () => {
+    const source = testTenant();
+    addStaff(source, "staff_b", "kit@example.com");
+    setStaffPermissions(source, "staff_b", { may_approve: true });
+    const backup = await exportBackup(source);
+    const ctx = testTenant();
+    addStaff(ctx, "staff_a", "kit@example.com");
+    const permissions = () => ctx.sql.all("SELECT staff_id FROM staff_permissions /* every row */");
+    await restoreBackup(ctx, backup.chunks, { confirm: "Endpaper" });
+    expect(permissions()).toEqual([]);
   });
 
   it("rolls everything back when it fails part way", async () => {

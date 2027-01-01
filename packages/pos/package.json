@@ -18,6 +18,7 @@
   },
   "exports": {
     ".": "./src/index.ts",
+    "./approvals": "./src/approvals.ts",
     "./catalogue": "./src/catalogue.ts",
     "./drawer": "./src/drawer.ts",
     "./refund": "./src/refund.ts",

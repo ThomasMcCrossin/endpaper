@@ -29,7 +29,6 @@ import type { ReceiptRow } from "./receipt.ts";
 export const REFUND_SCHEMA = "endpaper.pos_refund/1";
 export const REFUND_REQUEST_SCHEMA = "endpaper.pos_refund_request/1";
 export const MAX_REFUND_REASON = 500;
-
 const CARD_NUMBER = /^\s*\d(?:[ -]?\d){11,18}\s*$/;
 
 export interface RefundLineSelection {
@@ -136,10 +135,13 @@ export interface RefundDocument {
   lines: RefundLine[];
   totals: RefundTotals;
   tenders: RefundTender[];
-  /** Present when a manager or owner gave card money back as cash: how much, in exact cents. */
+  /** Present when card money was given back as cash: how much, in exact cents. */
   card_money_as_cash_cents?: number;
-  /** Present when a manager or owner gave stored value back as cash: how much, in exact cents. */
+  /** Present when stored value was given back as cash: how much, in exact cents. */
   stored_value_as_cash_cents?: number;
+  /** Who approved, when approval was needed. The refund is still the actor's. */
+  approved_by_id?: string;
+  approved_by_name?: string;
 }
 
 export interface RefundRequest {
@@ -168,6 +170,8 @@ export interface RefundSummary {
   received_at: string;
   actor_id: string | null;
   actor_name: string | null;
+  /** In the managers' list only. */
+  approved_by_name?: string | null;
 }
 
 export interface RefundableLine {
@@ -712,9 +716,9 @@ export interface RefundSettlement {
   cash_rounding_cents: number;
   remaining_cents: number;
   tenders: RefundTender[];
-  /** Present when a manager or owner gave card money back as cash: how much, in exact cents. */
+  /** Present when card money was given back as cash: how much, in exact cents. */
   card_money_as_cash_cents?: number;
-  /** Present when a manager or owner gave stored value back as cash: how much, in exact cents. */
+  /** Present when stored value was given back as cash: how much, in exact cents. */
   stored_value_as_cash_cents?: number;
 }
 
@@ -729,8 +733,7 @@ export type RefundTenderError =
   | { kind: "stored_value_first"; message: string }
   | { kind: "insufficient"; remaining_cents: number }
   | { kind: "cash_exceeds_due"; excess_cents: number }
-  | { kind: "tenders_mismatch"; message: string }
-  | { kind: "cash_needs_manager"; message: string };
+  | { kind: "tenders_mismatch"; message: string };
 
 /** Checks an approval reference for standalone or integrated card refunds, refusing card numbers. */
 export function assertRefundApprovalRef(ref: string, terminal: "standalone" | "integrated"): string {
@@ -762,10 +765,6 @@ export interface SaleCash extends PriorCashRefunds {
 
 const NO_PRIOR_CASH: PriorCashRefunds = { exact_cents: 0, paid_cents: 0 };
 
-export const CASH_NEEDS_MANAGER = "This was paid by card. Refund it to the card, or ask a manager to refund cash.";
-export const STORED_VALUE_CASH_NEEDS_MANAGER =
-  "This was paid with stored value. Refund it to stored value first, or ask a manager to refund cash.";
-
 export function saleCash(state: RefundableState): SaleCash {
   return {
     exact_cents: state.cash_refunded_exact_cents,
@@ -778,7 +777,7 @@ export function saleCash(state: RefundableState): SaleCash {
 
 /**
  * How many cents of card or stored-value money would leave as cash if `rest_cents` (exact, before 5-cent
- * rounding) were refunded in cash. Above zero, only a manager or owner may give it.
+ * rounding) were refunded in cash. Above zero, a till should guide the money back to the card.
  */
 export function cardMoneyAsCash(cash: SaleCash, rest_cents: number): number {
   const over = (cents: number) => Math.max(cents - cash.part_cents, 0);
@@ -787,10 +786,9 @@ export function cardMoneyAsCash(cash: SaleCash, rest_cents: number): number {
 
 /**
  * Validates and settles refund tenders against `total_cents`, each original card's remaining
- * refundable balance, and the stored-value-first / no-cash-out rules:
- * - Stored value from the original sale returns to stored value first; giving it as cash needs a manager,
- *   and card refunds may never displace stored value.
- * - Card money goes back to the card; giving it as cash needs a manager.
+ * refundable balance, and the stored-value-first rule:
+ * - Card refunds may never displace stored value from the original sale.
+ * - Card or stored-value money given as cash is allowed, and the settlement records how much.
  * - Any customer may choose store credit in place of cash or card.
  * - 5-cent cash rounding applies cumulatively only to the cash remainder.
  */
@@ -799,7 +797,6 @@ export function settleRefund(
   tenders: readonly RefundTenderInput[],
   refundableCards: readonly RefundableCard[],
   sale_cash?: SaleCash,
-  manager = false,
 ): { ok: true; settlement: RefundSettlement } | { ok: false; error: RefundTenderError } {
   assertCents(total_cents, "total_cents");
   const priorCash = sale_cash ?? { ...NO_PRIOR_CASH, part_cents: refundableCards.length > 0 ? 0 : Number.MAX_SAFE_INTEGER };
@@ -957,15 +954,6 @@ export function settleRefund(
   }
   const svShortfall = Math.max(svRequired - stored_value_cents, 0);
   const excessCash = cardMoneyAsCash(priorCash, rest);
-  if ((svShortfall > 0 || excessCash > 0) && !manager) {
-    return {
-      ok: false,
-      error: {
-        kind: "cash_needs_manager",
-        message: svShortfall > 0 ? STORED_VALUE_CASH_NEEDS_MANAGER : CASH_NEEDS_MANAGER,
-      },
-    };
-  }
   if (cash_due_cents > 0 && hasZeroCash) {
     return { ok: false, error: { kind: "bad_cash", index: resolved.findIndex((t) => t.kind === "cash" && t.amount_cents === 0), message: "Cash refund amount must be more than zero." } };
   }
@@ -1197,6 +1185,21 @@ export type BuildRefundRequestError =
   | { kind: "card_unresolved" }
   | { kind: "missing_reason" };
 
+/**
+ * The server refuses an account's number, kind and holder in a request: it looks them up itself. A stored-value
+ * tender goes out as its amount and the one thing that says where it goes back. `settled` keeps `asked`'s order.
+ */
+function wireTenders(asked: readonly RefundTenderInput[], settled: readonly RefundTender[]): RefundTenderInput[] {
+  const stored = asked.filter((t) => t.kind === "stored_value");
+  let next = 0;
+  return settled.map((tender) => {
+    if (tender.kind !== "stored_value") return tender;
+    const { kind, amount_cents, original_tender_index, customer_id, account_id } = stored[next++]!;
+    if (original_tender_index !== undefined) return { kind, amount_cents, original_tender_index };
+    return customer_id ? { kind, amount_cents, customer_id } : { kind, amount_cents, account_id: account_id! };
+  });
+}
+
 /** Validates a completed refund draft against the sale and prior refunds and builds the wire request. */
 export function buildRefundRequest(
   draft: RefundDraft,
@@ -1205,15 +1208,13 @@ export function buildRefundRequest(
   refund_id: string,
   /** The till doing the refund. */
   register_id: string,
-  /** Whether a manager or owner is signed in, so the till does not warn them. The server decides for itself. */
-  manager = false,
 ): { ok: true; request: RefundRequest; computed: ComputedRefund; settlement: RefundSettlement } | { ok: false; error: BuildRefundRequestError } {
   if (draft.card !== null) return { ok: false, error: { kind: "card_unresolved" } };
   const reason = draft.reason.trim();
   if (!reason || reason.length > MAX_REFUND_REASON) return { ok: false, error: { kind: "missing_reason" } };
   const calc = computeRefund(sale, priorRefunds, draft.lines);
   if (!calc.ok) return calc;
-  const settled = settleRefund(calc.computed.total_cents, draft.tenders, calc.state.cards, saleCash(calc.state), manager);
+  const settled = settleRefund(calc.computed.total_cents, draft.tenders, calc.state.cards, saleCash(calc.state));
   if (!settled.ok) return settled;
   return {
     ok: true,
@@ -1226,7 +1227,7 @@ export function buildRefundRequest(
       sale_id: sale.sale_id,
       receipt_number: sale.receipt_number,
       lines: draft.lines.map((l) => ({ ...l })),
-      tenders: settled.settlement.tenders,
+      tenders: wireTenders(draft.tenders, settled.settlement.tenders),
       reason,
       expected_total_cents: calc.computed.total_cents,
     },
@@ -1240,6 +1241,7 @@ const REFUND_WORDS = {
     title: "Refund",
     original: "Original receipt",
     staff: "Processed by",
+    approver: "Approved by: ",
     reason: "Reason",
     registration: "GST/HST No.",
     qstRegistration: "QST No.",
@@ -1259,6 +1261,7 @@ const REFUND_WORDS = {
     title: "Remboursement",
     original: "Reçu d’origine",
     staff: "Traité par",
+    approver: "Approuvé par : ",
     reason: "Motif",
     registration: "N° TPS/TVH",
     qstRegistration: "N° TVQ",
@@ -1283,6 +1286,7 @@ export interface RefundReceipt {
   original: string;
   date: string;
   staff: string | null;
+  approver: string | null;
   reason: string;
   lines: { title: string; detail: string; amount: string; note: string | null }[];
   subtotal: ReceiptRow;
@@ -1330,6 +1334,7 @@ export function refundReceiptModel(refund: RefundDocument, locale: MoneyLocale =
       timeZone: refund.store.time_zone,
     }).format(new Date(refund.refunded_at)),
     staff: refund.actor_name ? `${words.staff}: ${refund.actor_name}` : null,
+    approver: refund.approved_by_name ? `${words.approver}${refund.approved_by_name}` : null,
     reason: `${words.reason}: ${refund.reason}`,
     lines: refund.lines.map((line) => {
       const damaged = line.quantity - line.restock_quantity;
@@ -1337,7 +1342,8 @@ export function refundReceiptModel(refund: RefundDocument, locale: MoneyLocale =
         title: line.title,
         detail: `${line.quantity} × ${money(line.unit_cents)}`,
         amount: money(neg(line.net_cents)),
-        note: damaged > 0 ? `${damaged} ${words.damaged}` : null,
+        // A gift card is never stock, so its line says nothing about damage or restocking.
+        note: !line.stored_value && damaged > 0 ? `${damaged} ${words.damaged}` : null,
       };
     }),
     subtotal: row(words.subtotal, neg(refund.totals.subtotal_cents)),
@@ -1370,6 +1376,7 @@ export function refundReceiptHtml(receipt: RefundReceipt): string {
     `<div>${escapeHtml(receipt.original)}</div>`,
     `<div>${escapeHtml(receipt.date)}</div>`,
     receipt.staff ? `<div>${escapeHtml(receipt.staff)}</div>` : "",
+    receipt.approver ? `<div>${escapeHtml(receipt.approver)}</div>` : "",
     `<div>${escapeHtml(receipt.reason)}</div><hr>`,
     ...receipt.lines.map(
       (line) =>

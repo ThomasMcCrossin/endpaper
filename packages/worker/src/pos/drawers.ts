@@ -14,9 +14,10 @@ import {
 import type { RefundDocument } from "@endpaper/pos/refund";
 import { storeDate, type SaleDocument } from "@endpaper/pos/sale";
 import { z } from "zod";
+import { approvalFor } from "../approvals.ts";
 import { hasRole, requireRole } from "../auth.ts";
 import { noteLateDrawer } from "../books/late-sales.ts";
-import { nowIso, type TenantContext } from "../context.ts";
+import { type Actor, nowIso, type TenantContext } from "../context.ts";
 import { type PageRequest, pageLimit, readSetting, takeNumbers } from "../db/store.ts";
 import { IsoDate } from "@endpaper/contracts";
 import { AppError, conflict, notFound } from "../errors.ts";
@@ -57,6 +58,7 @@ interface Row {
 interface Event {
   kind: "open" | "in" | "out" | "close" | "correct"; cents: number; left_cents: number | null; opening_cents: number | null;
   reason: string; received_at: string; actor_id: string | null; actor_name: string | null;
+  approved_by_id: string | null; approved_by_name: string | null;
 }
 export interface DrawerResult { status: 200 | 201; body: { status: "accepted" | "already_accepted"; drawer: Drawer } }
 
@@ -91,7 +93,7 @@ function cashOf(ctx: TenantContext, row: Row) {
   const refunds = ctx.sql.all<{ body: string }>("SELECT body FROM refunds WHERE drawer_id = ?", row.id)
     .map((r) => JSON.parse(r.body) as RefundDocument);
   const events = ctx.sql.all<Event>(
-    "SELECT kind, cents, left_cents, opening_cents, reason, received_at, actor_id, actor_name FROM drawer_events WHERE drawer_id = ? ORDER BY rowid",
+    "SELECT kind, cents, left_cents, opening_cents, reason, received_at, actor_id, actor_name, approved_by_id, approved_by_name FROM drawer_events WHERE drawer_id = ? ORDER BY rowid",
     row.id,
   );
   const moved = (kind: "in" | "out") => events.filter((e) => e.kind === kind).reduce((sum, e) => sum + e.cents, 0);
@@ -122,6 +124,7 @@ function view(ctx: TenantContext, row: Row, manager: boolean): Drawer {
     .map((e): DrawerMovement => ({ kind: e.kind as "in" | "out", amount_cents: e.cents, reason: e.reason, ...who(e) }));
   const counts = events.filter((e) => e.kind === "close" || e.kind === "correct").map((e): DrawerCount => ({
     kind: e.kind as "close" | "correct", counted_cents: e.cents, left_cents: e.left_cents!, opening_cents: e.opening_cents, reason: e.reason, ...who(e),
+    ...(e.approved_by_id !== null && { approved_by: { id: e.approved_by_id, name: e.approved_by_name! } }),
   }));
   const previous = row.previous_id ? rowById(ctx, row.previous_id) : null;
   const opening_difference_cents = previous ? row.opening_cents - previous.left_cents! : 0;
@@ -171,16 +174,17 @@ function once(ctx: TenantContext, command: { command_id: string }, what: string,
 
 interface NewEvent {
   command_id: string; drawer_id: string; kind: Event["kind"]; cents: number; left_cents?: number; opening_cents?: number | null;
-  reason: string; request: string; business_date?: string;
+  reason: string; request: string; business_date?: string; approved_by?: Actor | null;
 }
 
 function record(ctx: TenantContext, event: NewEvent): void {
   const actor = actorNow(ctx);
   ctx.sql.run(
-    `INSERT INTO drawer_events (command_id, drawer_id, kind, cents, left_cents, opening_cents, reason, business_date, received_at, actor_id, actor_name, request)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO drawer_events (command_id, drawer_id, kind, cents, left_cents, opening_cents, reason, business_date, received_at, actor_id, actor_name, request, approved_by_id, approved_by_name)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     event.command_id, event.drawer_id, event.kind, event.cents, event.left_cents ?? null, event.opening_cents ?? null,
     event.reason, event.business_date ?? today(ctx), nowIso(ctx), actor?.id ?? null, actor?.name ?? null, event.request,
+    event.approved_by?.id ?? null, event.approved_by?.name ?? null,
   );
 }
 
@@ -268,22 +272,19 @@ export function closeDrawer(ctx: TenantContext, id: string, input: unknown): Dra
 }
 
 export function correctCount(ctx: TenantContext, id: string, input: unknown): DrawerResult {
-  // 409, not 403: the till reads 403 as being signed out.
-  if (!hasRole(actorNow(ctx), "manager")) {
-    throw conflict("count_locked", "Only a manager or the owner can correct a count.");
-  }
   const command = parse(correctionSchema, input);
   requireLeft(command.counted_cents, command.left_cents);
   return once(ctx, command, `correct ${id}`, (request) => {
     const row = rowById(ctx, id);
     if (!row) throw notFound("That drawer");
     if (row.ends_at === null) throw conflict("drawer_open", "This drawer has not been counted yet. Close it with the count instead.");
+    const approved_by = approvalFor(ctx, "drawer");
     const opening = command.opening_cents ?? row.opening_cents;
     const before = row.counted_cents! - cashOf(ctx, row).expected_cents;
     ctx.sql.run("UPDATE drawers SET opening_cents = ?, counted_cents = ?, left_cents = ? WHERE id = ?", opening, command.counted_cents, command.left_cents, id);
     record(ctx, {
       command_id: command.command_id, drawer_id: id, kind: "correct", cents: command.counted_cents, left_cents: command.left_cents,
-      opening_cents: opening === row.opening_cents ? null : opening, reason: command.reason, request,
+      opening_cents: opening === row.opening_cents ? null : opening, reason: command.reason, request, approved_by,
     });
     if (command.counted_cents - cashOf(ctx, rowById(ctx, id)!).expected_cents !== before) noteLateDrawer(ctx, row.business_date!);
     return id;

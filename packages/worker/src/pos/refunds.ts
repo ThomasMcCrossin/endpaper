@@ -8,10 +8,10 @@ import {
 import { MAX_QUANTITY, MAX_UNIT_CENTS, storeDate, type SaleDocument } from "@endpaper/pos/sale";
 import { z } from "zod";
 import { noteLateRefund } from "../books/late-sales.ts";
+import { approvalFor, assertMayRefund } from "../approvals.ts";
 import { returnStock } from "../catalogue/items.ts";
 import { nowIso, type TenantContext } from "../context.ts";
 import { type PageRequest, pageLimit, readSetting, takeNumbers } from "../db/store.ts";
-import { hasRole } from "../auth.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { resolveLine } from "./catalogue.ts";
 import { openDrawerId } from "./drawers.ts";
@@ -211,6 +211,10 @@ export function recordRefund(
     const raced = replay();
     if (raced) return raced;
 
+    // Read here: permissions and the setting may have changed while the request was arriving.
+    assertMayRefund(ctx);
+    const approver = approvalFor(ctx, "refunds");
+
     const saleRow = ctx.sql.get<{ command_id: string; receipt_number: string; body: string }>(
       "SELECT command_id, receipt_number, body FROM sales WHERE command_id = ?",
       request.sale_id,
@@ -255,9 +259,7 @@ export function recordRefund(
     // Resolve stored-value refund tenders (returning to original stored value / replacement, or named customer store credit).
     const resolvedTenders = resolveRefundStoredValueTenders(ctx, sale, request.tenders);
 
-    // Read the role again here: it may have changed while the request was arriving.
-    const manager = hasRole(ctx.current ? ctx.current() : ctx.actor, "manager");
-    const settled = settleRefund(computed.total_cents, resolvedTenders, state.cards, saleCash(state), manager);
+    const settled = settleRefund(computed.total_cents, resolvedTenders, state.cards, saleCash(state));
     if (!settled.ok) {
       const err = settled.error;
       if (err.kind === "card_exceeds_paid") {
@@ -277,8 +279,6 @@ export function recordRefund(
       if (err.kind === "stored_value_first") {
         throw conflict("stored_value_first", err.message);
       }
-      // 409, not 403: the till reads 403 as being signed out.
-      if (err.kind === "cash_needs_manager") throw conflict("cash_needs_manager", err.message);
       if (err.kind === "card_ambiguous") {
         throw badRefund("Choose which card payment on the sale to refund to.");
       }
@@ -310,6 +310,7 @@ export function recordRefund(
       reason: request.reason,
       actor_id,
       actor_name,
+      ...(approver && { approved_by_id: approver.id, approved_by_name: approver.name }),
       store: sale.store,
       lines: computed.lines,
       totals: {
@@ -369,13 +370,14 @@ export function listRefunds(ctx: TenantContext, page: PageRequest & { sale_id?: 
     throw new AppError(400, "bad_cursor", "This page of refunds could not be found. Start again from the first page.");
   }
   const before = page.cursor ? Number(page.cursor) : Number.MAX_SAFE_INTEGER;
+  const columns = `rowid AS seq, ${REFUND_SUMMARY_COLS}, json_extract(body, '$.approved_by_name') AS approved_by_name`;
   const rows = page.sale_id
     ? ctx.sql.all<RefundSummary & { seq: number }>(
-      `SELECT rowid AS seq, ${REFUND_SUMMARY_COLS} FROM refunds WHERE sale_id = ? AND rowid < ? ORDER BY rowid DESC LIMIT ?`,
+      `SELECT ${columns} FROM refunds WHERE sale_id = ? AND rowid < ? ORDER BY rowid DESC LIMIT ?`,
       page.sale_id, before, limit + 1,
     )
     : ctx.sql.all<RefundSummary & { seq: number }>(
-      `SELECT rowid AS seq, ${REFUND_SUMMARY_COLS} FROM refunds WHERE rowid < ? ORDER BY rowid DESC LIMIT ?`,
+      `SELECT ${columns} FROM refunds WHERE rowid < ? ORDER BY rowid DESC LIMIT ?`,
       before, limit + 1,
     );
   const items = rows.slice(0, limit);
