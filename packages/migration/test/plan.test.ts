@@ -3,6 +3,7 @@ import {
   applyPlan,
   emptySnapshot,
   parseSnapshot,
+  planId,
   planImport,
   type Snapshot,
   type Wanted,
@@ -70,6 +71,41 @@ describe("planning an import", () => {
     expect(await later("Paperback", "book", "Paperback", "Calendar")).toEqual(["book", "tax_class_kept"]);
     expect(await later("Paperback", "zero", "Calendar")).toEqual(["zero", "tax_class_kept"]);
     expect(await later("Paperback", "book", "Calendar")).toEqual(["standard", "tax_class_changed"]);
+  });
+
+  it("warns to re-check a staff tax class when the item changes to a different needs_review reason", async () => {
+    const file = (format: string) => ({
+      catalogue: `ISBN,Title,Price,Format\n${BOOK_A},A,10.00,${format}\n`,
+    });
+    const store = await storeWith(file("Comic"));
+    store.snapshot.catalogue[0]!.tax_class = "book";
+    const p = await plan(file("Atlas"), store.snapshot);
+    expect(p.updates[0]!.after).toMatchObject({ tax_class: "book" });
+    expect(p.findings.map((f) => f.code)).toContain("tax_class_kept");
+  });
+
+  it("replaces a stored needs_review tax class once the new facts classify the item", async () => {
+    const file = (format: string) => ({
+      catalogue: `ISBN,Title,Price,Format\n${BOOK_A},A,10.00,${format}\n`,
+    });
+    const store = await storeWith(file(""));
+    expect(store.snapshot.catalogue[0]!.tax_class).toBe("needs_review");
+    const p = await plan(file("Paperback"), store.snapshot);
+    expect(p.updates[0]!.after).toMatchObject({ tax_class: "book" });
+  });
+
+  it("warns and does not add an ISBN when matching an existing SKU-only item", async () => {
+    const store = await storeWith({ catalogue: "SKU,Title,Price,Format\nS-1,A,10.00,Paperback\n" });
+    const p = await plan({ catalogue: `ISBN,SKU,Title,Price,Format\nISBN ${BOOK_A},S-1,A,12.00,Paperback\n` }, store.snapshot);
+    expect(p.findings.map((f) => f.code)).toContain("isbn_not_added");
+    expect(p.updates[0]!.after).toMatchObject({ isbn13: null, sku: "S-1" });
+  });
+
+  it("blocks a new customer from taking an existing customer's card code", async () => {
+    const store = await storeWith({ customers: CUSTOMERS });
+    const p = await plan({ customers: "ID,Card Code,Name\nC-2,CARD-1,Robin Madeup\n" }, store.snapshot);
+    expect(errorCodes(p)).toEqual(["card_code_conflict"]);
+    expect(p.operations).toEqual([]);
   });
 
   it("never puts a book on another item that shares its SKU", async () => {
@@ -231,6 +267,27 @@ describe("planning an import", () => {
     expect(await id([`${BOOK_A},A,1.01`, ...rows.slice(1)])).not.toBe(await id(rows));
   });
 
+  it("changes the plan id when blocked rows change", async () => {
+    const base = await plan({ catalogue: CATALOGUE });
+    const changed = { ...base, blocked: [{ entity: "catalogue" as const, key: "", line: 2, codes: ["price_missing"], raw: [] }] };
+    expect(await planId(changed)).not.toBe(await planId(base));
+  });
+
+  it("changes the plan id when totals change", async () => {
+    const base = await plan({ catalogue: CATALOGUE });
+    const changed = { ...base, totals: { ...base.totals, store_credit_cents: 100 } };
+    expect(await planId(changed)).not.toBe(await planId(base));
+  });
+
+  it("changes the plan id when fatal findings change", async () => {
+    const base = await plan({ catalogue: CATALOGUE });
+    const changed = {
+      ...base,
+      findings: [{ severity: "error" as const, code: "missing_column", message: "m", fix: "f", file: "catalogue" as const, fatal: true }],
+    };
+    expect(await planId(changed)).not.toBe(await planId(base));
+  });
+
   it("never assumes consent, and withdraws it on a blank cell but not when the column is absent", async () => {
     const store = await storeWith({ customers: "ID,Name,Newsletter\nC-1,A B,yes\n" });
     const absent = await plan({ customers: "ID,Name\nC-1,A B\nC-2,C D\n" }, store.snapshot);
@@ -354,5 +411,12 @@ describe("applying a plan", () => {
     expect(await apply(p, store, true)).toMatchObject({ operations_written: 1 });
     const fatal = await plan({ catalogue: `${CATALOGUE}"${BOOK_B},B,1.00,\n` });
     await expect(apply(fatal, new MemoryStore(), true)).rejects.toMatchObject(refused("file_errors"));
+  });
+
+  it("refuses a plan with error_count above zero even when blocked is empty", async () => {
+    const base = await plan({ catalogue: CATALOGUE });
+    const withErrors = { ...base, error_count: 1 };
+    withErrors.plan_id = await planId(withErrors);
+    await expect(apply(withErrors, new MemoryStore())).rejects.toMatchObject(refused("row_errors"));
   });
 });

@@ -163,6 +163,28 @@ describe("daily journal", () => {
     expect(after.batch.totals.balanced).toBe(true);
   });
 
+  it("posts a returned unused gift card as a stored_value_issue debit, not revenue", async () => {
+    const ctx = await store();
+    const doc = {
+      business_date: DATE,
+      lines: [{ tax_class: "zero", net_cents: 2500, stored_value: { kind: "gift_card" } }],
+      tenders: [{ kind: "cash", amount_cents: 2500 }],
+      totals: { cash_rounding_cents: 0, tax_breakdown: [] },
+    };
+    ctx.sql.run(
+      `INSERT INTO refunds (command_id, refund_number, sale_id, receipt_number, refunded_at, business_date, tax_cents, total_cents, reason, request_body, body, received_at)
+       VALUES ('rf_1', 'R-1', 's_1', '1', ?, ?, 0, 2500, 'mistake', '{}', ?, ?)`,
+      NOW, DATE, JSON.stringify(doc), NOW,
+    );
+
+    const { batch } = await buildJournal(ctx, DATE, true);
+
+    expect(rows(batch)).toEqual([
+      "stored_value_issue debit 25.00 gift_card",
+      "till_cash credit 25.00 -",
+    ]);
+  });
+
   it("refuses a day that has not happened or is before the export starts", async () => {
     const ctx = await store();
     await expect(buildJournal(ctx, "2026-12-23", true)).rejects.toMatchObject({ code: "future_day" });
@@ -223,6 +245,26 @@ describe("filing", () => {
     await file(ctx, "file-1");
     record(ctx, bc());
     expect(attention(ctx).items).toMatchObject([{ kind: "books_changed", ref_id: DATE }]);
+  });
+
+  it("ignores a restored late-sale mark from an earlier filing revision", async () => {
+    const ctx = await store();
+    record(ctx, bc());
+    await file(ctx, "file-1");
+    record(ctx, bc());
+    await file(ctx, "file-2");
+    writeSetting(ctx, "books.late_sales", { [DATE]: { revision: 1, since: NOW, sales: true } });
+
+    expect(attention(ctx).items).toEqual([]);
+  });
+
+  it("leaves today's provisional filing out of the late-sales attention list", async () => {
+    const ctx = await store({ now: "2026-12-21T23:00:00.000Z" });
+    record(ctx, bc());
+    await file(ctx, "file-today", { confirm_provisional: true });
+    record(ctx, bc());
+
+    expect(attention(ctx).items).toEqual([]);
   });
 
   it("files nothing when a sale arrives while the journal is being built", async () => {

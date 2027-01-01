@@ -656,4 +656,28 @@ describe("close short and reopen", () => {
     expect(html).toContain('name="mode" value="supplier_cancelled"');
     expect(html).not.toContain(`value="sc-${order.id}"`);
   });
+
+  it("refuses to close more copies than are open", async () => {
+    const { ctx, order } = await sentOrder([{ isbn13: A, qty: 5, unit_price_cents: 2495, description: "Small Harbours" }]);
+
+    expect(() => closeOrderShort(ctx, order.id, {
+      command_id: "cl-over",
+      reason: "cancelled_by_us",
+      lines: [{ isbn13: A, quantity: 6 }],
+    })).toThrow(expect.objectContaining({ code: "quantity_changed" }));
+  });
+
+  it("refuses to reopen more copies than are closed", async () => {
+    const { ctx, order } = await sentOrder([{ isbn13: A, qty: 5, unit_price_cents: 2495, description: "Small Harbours" }]);
+    closeOrderShort(ctx, order.id, {
+      command_id: "cl-part",
+      reason: "cancelled_by_us",
+      lines: [{ isbn13: A, quantity: 2 }],
+    });
+
+    expect(() => reopenOrderShort(ctx, order.id, {
+      command_id: "re-over",
+      lines: [{ isbn13: A, quantity: 3 }],
+    })).toThrow(expect.objectContaining({ code: "quantity_changed" }));
+  });
 });

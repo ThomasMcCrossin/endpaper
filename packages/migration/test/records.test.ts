@@ -58,6 +58,10 @@ describe("reading records", () => {
     expect(read(parseQuantity("1,000"))).toBe("ambiguous_number");
   });
 
+  it("accepts trailing zeros beyond two decimals on a whole quantity", () => {
+    expect(read(parseQuantity("3.000"))).toBe(3);
+  });
+
   it("reads ISBNs in their usual forms and keeps other codes as SKUs", () => {
     const book = { isbn13: BOOK_A, sku: null };
     const forms = ["0000000019", `ISBN ${BOOK_A}`, `ISBN-13: ${BOOK_A}`, `="${BOOK_A}"`, "978\u20130000000019"];
@@ -148,5 +152,33 @@ describe("reading records", () => {
       store_credit_cents: 0,
       rows_not_counted: 2,
     });
+  });
+
+  it("keeps store credit from a row rejected for another reason in the total", () => {
+    const file = parse("store_credit", "Customer ID,Balance\n,15.00\nC-1,10.00\n");
+    expect(file.rejected).toHaveLength(1);
+    expect(file.totals.store_credit_cents).toBe(2500);
+  });
+
+  it("leaves an overflowing store credit sum out of the total", () => {
+    const file = parse("store_credit", "Customer ID,Balance\nC-1,90071992547409.90\nC-2,1.00\n");
+    expect(file.totals.store_credit_cents).toBe(9007199254740990);
+  });
+
+  it("counts store credit rows whose balance cannot be added", () => {
+    const file = parse("store_credit", "Customer ID,Balance\nC-1,not-money\nC-2,5.00\n");
+    expect(file.totals).toMatchObject({ store_credit_cents: 500, rows_not_counted: 1 });
+  });
+
+  it("rejects a store credit row with neither customer id nor card code", () => {
+    const file = parse("store_credit", "Customer ID,Card Code,Balance\n,,10.00\n");
+    expect(file.rows).toEqual([]);
+    expect(file.rejected[0]!.codes).toEqual(["customer_missing"]);
+  });
+
+  it("accepts a store credit row with a zero balance", () => {
+    const file = parse("store_credit", "Customer ID,Balance\nC-1,0.00\n");
+    expect(file.rows.map((row) => row.record.balance_cents)).toEqual([0]);
+    expect(file.rejected).toEqual([]);
   });
 });

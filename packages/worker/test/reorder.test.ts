@@ -995,4 +995,17 @@ describe("Friday Reorder never orders twice or at another supplier's price", () 
 
     expect(getReorderView(ctx).run.suppliers[0]!.lines[0]!.flags.map((f) => f.kind)).toContain("in_draft_order");
   });
+
+  it("rounds an 810 invoice net cost half up to the cent", async () => {
+    const { ctx, maple } = await soldOut();
+    const billed = order(ctx, maple.id, "NL-HALF-CENT");
+    ctx.sql.run("UPDATE orders SET status = 'complete', counted = 1 WHERE id = ?", billed.id);
+    ctx.sql.run(
+      `INSERT INTO order_facts (order_id, transaction_id, ordinal, st01, isbn13, invoiced, net_numerator, net_denominator, currency)
+       VALUES (?, 'tx_half', 0, '810', ?, 1, '201', '200', 'CAD')`,
+      billed.id, ISBN_A,
+    );
+
+    expect(getReorderView(ctx).run.suppliers[0]!.lines[0]!.unit_cost_cents).toBe(101);
+  });
 });
