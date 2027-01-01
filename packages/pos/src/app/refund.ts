@@ -20,7 +20,7 @@ export interface RefundScreenOptions {
   locale: () => MoneyLocale;
   printControls: (print: () => void, onLanguage?: () => void) => HTMLElement;
   staffId?: () => string | null;
-  isTrustedWithPins?: () => boolean;
+  isTrustedTill?: () => boolean;
   isOfflinePin?: () => boolean;
   onUnauthorized?: () => void;
   onLocked?: (message: string) => void;
@@ -39,7 +39,7 @@ export function createRefundScreen(options: RefundScreenOptions) {
     money,
     online: () => navigator.onLine,
     ...(options.staffId ? { staffId: options.staffId } : {}),
-    ...(options.isTrustedWithPins ? { isTrustedWithPins: options.isTrustedWithPins } : {}),
+    ...(options.isTrustedTill ? { isTrustedTill: options.isTrustedTill } : {}),
     ...(options.isOfflinePin ? { isOfflinePin: options.isOfflinePin } : {}),
     ...(options.onUnauthorized ? { onUnauthorized: options.onUnauthorized } : {}),
     ...(options.onLocked ? { onLocked: options.onLocked } : {}),

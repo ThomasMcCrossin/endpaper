@@ -174,8 +174,8 @@ export interface RefundDeskOptions {
   timeoutMs?: number;
   /** Current signed-in person on a trusted till, sent as `X-Till-Staff` on live requests. */
   staffId?: () => string | null;
-  /** True on a trusted till with PINs enabled, where approver PINs can authorize refunds. */
-  isTrustedWithPins?: () => boolean;
+  /** True on a trusted till, the only place an approver PIN counts. */
+  isTrustedTill?: () => boolean;
   /** True when the current person unlocked using an offline PIN. */
   isOfflinePin?: () => boolean;
   /** Called on 401 so a trusted till confirms with `/api/till/state` before clearing saved state. */
@@ -189,7 +189,7 @@ export interface RefundDeskOptions {
 const NO_SERVER = "The server could not be reached. Refunds need a connection to the server.";
 const SIGN_IN = "Sign in to look up sales and process refunds.";
 export const NOT_ALLOWED = "You may not make refunds. Ask someone who may.";
-export const NEEDS_APPROVAL = "Approving refunds needs a trusted till with PINs turned on.";
+export const NEEDS_APPROVAL = "Approving refunds needs a trusted till.";
 /** The server's answers that turn the person away, and what the till says for each. */
 const REFUSALS: Record<string, string> = { refund_not_allowed: NOT_ALLOWED, approval_needed: NEEDS_APPROVAL };
 /** Answers that mean the sale changed since it was looked up. */
@@ -359,7 +359,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
       return refusal;
     }
     if (may.areas.refunds.needs_approval) {
-      if (options.isTrustedWithPins?.()) {
+      if (options.isTrustedTill?.()) {
         needsApproval = true;
         refusal = null;
         return null;
@@ -448,7 +448,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
       step = sale ? "pay" : "resume";
       return outcome.message;
     }
-    if (outcome.kind === "conflict" && outcome.code === "approval_needed" && options.isTrustedWithPins?.()) {
+    if (outcome.kind === "conflict" && outcome.code === "approval_needed" && options.isTrustedTill?.()) {
       needsApproval = true;
       approvalNeededNow = true;
       refusal = null;

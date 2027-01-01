@@ -739,7 +739,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
     printControls,
     locale: () => till.receiptLocale(profile, pickedLocale),
     staffId: () => pins.staffId(),
-    isTrustedWithPins: () => pins.isTrustedWithPins(),
+    isTrustedTill: () => pins.isTrustedTill(),
     isOfflinePin: () => pins.isOfflinePin(),
     onUnauthorized: () => void pins.confirmUnauthorized(),
     onLocked: (msg) => pins.onServerLocked(msg),

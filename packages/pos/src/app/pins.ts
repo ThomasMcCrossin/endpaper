@@ -777,8 +777,9 @@ export function createPinScreen(options: PinScreenOptions) {
   }
 
   function requestApproval(submit: (pin: string) => Promise<ApprovalSubmitResult>): Promise<boolean> {
-    if (mode !== "trusted" || !session) return Promise.resolve(false);
-    if (session.offline) {
+    // With PINs off a trusted till has nobody signed in, and an approver still types theirs.
+    if (mode !== "pins_off" && (mode !== "trusted" || !session)) return Promise.resolve(false);
+    if (session?.offline) {
       alertUser("You signed in offline. Reconnect and enter your PIN again before approvals.");
       lock();
       return Promise.resolve(false);
@@ -845,7 +846,7 @@ export function createPinScreen(options: PinScreenOptions) {
     get padOpen() { return pad !== null; },
     /** The signed-in person's id when on a trusted till with PINs on, else null. */
     staffId: (): string | null => (mode === "trusted" && session ? session.staff.id : null),
-    isTrustedWithPins: (): boolean => mode === "trusted",
+    isTrustedTill: (): boolean => mode === "trusted" || mode === "pins_off",
     isOfflinePin: (): boolean => mode === "trusted" && session?.offline === true,
 
     async boot(): Promise<void> {

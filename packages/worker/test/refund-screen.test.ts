@@ -290,7 +290,7 @@ it("blocks a person who needs approval, and records a manager as approver, while
   await desk.toPay("Changed mind");
   // Test data: the setting cannot be turned on yet.
   writeSetting(ctx, "approvals.refunds", true);
-  const needs = "This refund needs approval, and approval is not available yet.";
+  const needs = "Approving refunds needs a trusted till.";
   expect(await desk.record()).toBe(`${needs} Nothing was recorded.`);
   expect([desk.refusal, refunds(ctx)]).toEqual([needs, 0]);
   expect(await desk.cancel()).toBeNull();
