@@ -474,7 +474,7 @@ export function createPinScreen(options: PinScreenOptions) {
       else renderPadState();
       renderTopBar();
       options.onChange();
-      await postLock();
+      void postLock();
       return;
     }
     if (canAutoLock(options.canLockNow()) && (await isStillAutoLockDue(next.lock_minutes)) && canAutoLock(options.canLockNow())) {
@@ -1030,7 +1030,8 @@ export function createPinScreen(options: PinScreenOptions) {
       if (saved?.pins) {
         if (!navigator.onLine) await store.saveLockUnsent(true).catch(() => {});
         await applyTillState(saved, false);
-        if (navigator.onLine) await fetchState();
+        // A server that cannot be reached is the same as no connection: the PIN is needed again.
+        if (navigator.onLine && (await fetchState()) === "offline") await store.saveLockUnsent(true).catch(() => {});
         return;
       }
       if (saved) {
