@@ -184,6 +184,20 @@ describe("reconcile", () => {
     expect([codes(result), result.counted]).toEqual([["SUBSTITUTED", "SUBSTITUTED"], false]);
   });
 
+  it("flags an invoice for more copies than were ordered when two lines name each other's replacements and one is unbilled", () => {
+    const lines = [line(1, A, 1), line(2, B, 1)];
+    const facts = [
+      fact("t1", "855", A, { substituted: 1, substitute_isbns: C }),
+      fact("t1", "855", B, { ordinal: 1, substituted: 1, substitute_isbns: A }),
+      fact("t2", "810", A, { invoiced: 2 }),
+    ];
+    const result = reconcile({ order, lines, facts, received: counted([A, 1], [C, 1]) });
+    expect(result.status).toBe("invoiced");
+    expect(result.exceptions).toContainEqual(expect.objectContaining(
+      { code: "INVOICED_OVER_SHIPPED", transaction_id: "t2", isbn13: A },
+    ));
+  });
+
   it("covers as many billed copies, then as many awaited ones, as any way of sharing out the count", () => {
     let seed = 20261231; // fixed, so a failure repeats
     const pick = (n: number): number => {

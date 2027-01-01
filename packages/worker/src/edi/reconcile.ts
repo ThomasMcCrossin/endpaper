@@ -135,7 +135,7 @@ function standIns(
       // Closures beyond the open copies of the book itself are of its substitutes.
       closedSubs: Math.min(sub, Math.max(0, (closed.get(isbn13) ?? 0) - Math.max(0, due - arrived))),
       taken: new Map<string, number>(), // the copies standing in for this book, by the ISBN counted
-      own: 0, open: 0, stoodIn: 0, lent: 0, used: 0,
+      own: 0, open: 0, stoodIn: 0, used: 0,
     }];
   }));
   type Book = typeof books extends Map<string, infer B> ? B : never;
@@ -202,17 +202,10 @@ function standIns(
     book.own = book.taken.get(book.isbn13) ?? 0;
     book.stoodIn = total(book) - book.own;
     book.open = Math.max(0, book.sub - book.own - book.closedSubs);
-    // Copies of other ordered books covering this one's bill no longer cover their own. Its own copies and books not
-    // on the order count toward the bill first.
-    let borrowed = Math.min(total(book), book.billedSubs) - book.own;
-    for (const [isbn13, count] of book.taken) if (!books.has(isbn13)) borrowed -= count;
+    // Copies of other ordered books standing in for this one no longer count toward their own line.
     for (const [isbn13, count] of book.taken) {
       const source = books.get(isbn13);
-      if (!source || source === book) continue;
-      source.used += count;
-      const lent = Math.max(0, Math.min(borrowed, count));
-      source.lent += lent;
-      borrowed -= lent;
+      if (source && source !== book) source.used += count;
     }
   }
   return books;
@@ -330,8 +323,8 @@ export function reconcile({ order, lines, facts, received = new Map(), closed = 
       say("COUNTED_OVER_ORDER", `${arrived} copies have been counted but ${book.due} ${book.due === 1 ? "is" : "are"} due. If that was a typing mistake, cancel the count and enter it again. If the extra copies are really there, cancel it, count what was ordered, and record the rest as a delivery without an order.`);
     }
 
-    // What was counted toward this book's bill, substitutes included.
-    const have = arrived - book.lent + book.stoodIn;
+    // What was counted toward this book's bill, substitutes included, less copies standing in for other lines.
+    const have = arrived - book.used + book.stoodIn;
 
     for (const fact of sorted) {
       if (fact.st01 !== "810" || fact.isbn13 !== isbn) continue;
