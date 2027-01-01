@@ -1,6 +1,6 @@
 import { html, url } from "../html.ts";
 import { when } from "../format.ts";
-import { type ApprovalChange, type Permission, PERMISSIONS, ROLES, type Role, type StaffMember, type StaffWithKey } from "../models.ts";
+import { type ApprovalsView, type ApprovalChange, type Permission, PERMISSIONS, ROLES, type Role, type StaffMember, type StaffWithKey, type TillsView } from "../models.ts";
 import {
   action, checkbox, emptyState, facts, fieldId, formBlock, layout, linkButton, mark, pageHead, section, selectField, table, textField, type FormState, type Shell,
 } from "../ui.ts";
@@ -42,11 +42,71 @@ const changeList = (changes: ApprovalChange[]) => [
     : html`<p>No changes yet.</p>`,
 ];
 
-const approvalSection = (changes: ApprovalChange[]) => section("Approvals", [
-  html`<p>Asking for approval is off in every area, so each action goes straight through. Choose who may refund and approve on each person's page.</p>`,
-  facts(Object.values(AREA_NAMES).map((name): [string, string] => [name, "Off. Not available yet."])),
-  ...changeList(changes),
+const AREAS = Object.keys(AREA_NAMES) as (keyof typeof AREA_NAMES)[];
+const blank = { values: {}, errors: {} };
+
+const approvalSection = (approvals: ApprovalsView) => section("Approvals", [
+  html`<p>When an area is switched on, someone who may not approve needs a second person: they pick that person's name on the till and type that person's PIN. Choose who may refund and approve on each person's page.</p>`,
+  approvals.without_pin.length
+    ? html`<p>No PIN yet: ${approvals.without_pin.join(", ")}. Until they have one they cannot approve. Approval can be switched on once one person who may approve has a PIN.</p>`
+    : "",
+  formBlock(blank, "/admin/approvals", [
+    html`<fieldset><legend>Ask for approval for</legend>${AREAS.map((area) => checkbox(area, AREA_NAMES[area], approvals.settings[area]))}</fieldset>`,
+    html`<button class="primary">Save approval settings</button>`,
+  ]),
+  ...changeList(approvals.changes),
 ]);
+
+const pinForm = (id: string, label: string) => formBlock(blank, url`/admin/staff/${id}/pin`, [
+  textField(blank, "pin", label, { type: "password", inputmode: "numeric", hint: "4 digits or more.", required: true, idPrefix: id }),
+  html`<button class="primary">Set PIN</button>`,
+]);
+
+const tillSection = (tills: TillsView) => section("Tills", [
+  html`<p>A trusted till can sell and refund without anyone's sign-in key: staff tap their name on it. It can never open these office pages.</p>`,
+  tills.tills.length
+    ? table(
+        "Trusted tills",
+        [{ label: "Till" }, { label: "Trusted by" }, { label: "Since" }, { label: "Remove" }],
+        tills.tills.map((till) => ({ cells: [till.name, till.created_by, when(till.created_at), action(url`/admin/tills/${till.id}/remove`, `Remove ${till.name}`, { tone: "danger" })] })),
+      )
+    : html`<p>No trusted tills yet.</p>`,
+  html`<p>To set one up, sign in on the till computer itself and use the button below. You will be signed out of the office pages there.</p>`,
+  formBlock(blank, "/admin/tills", [
+    textField(blank, "name", "Name for this till", { required: true, idPrefix: "till" }),
+    html`<button class="primary">Use this computer as a till</button>`,
+  ]),
+  formBlock(blank, "/admin/till-settings", [
+    checkbox("pin_to_pick", "Ask for a PIN when someone picks their name", tills.pin_to_pick),
+    html`<button class="primary">Save till settings</button>`,
+  ]),
+]);
+
+const ownerPinSection = (tills: TillsView) => section("Your PIN", [
+  html`<p>${tills.has_pin.includes("owner") ? "You have a PIN. Setting a new one replaces it." : "You have no PIN yet. You need one to approve on a till."}</p>`,
+  pinForm("owner", "Your new PIN"),
+]);
+
+const pinSection = (member: StaffMember, tills: TillsView) => section("Till PIN", [
+  html`<p>${tills.has_pin.includes(member.id)
+    ? "They have a PIN."
+    : member.may_approve
+      ? "No PIN yet, so they cannot approve. Set one here, or they can set their own while signed in."
+      : "No PIN. They can choose one on the till when it asks."}</p>`,
+  pinForm(member.id, "New PIN"),
+  tills.has_pin.includes(member.id) ? html`<div class="actions">${action(url`/admin/staff/${member.id}/pin/reset`, "Remove PIN")}</div>` : "",
+]);
+
+/** For anyone signed in, so an approver can set a PIN without the owner. */
+export function myPinPage(shell: Shell): string {
+  return layout(shell, "Your PIN", [
+    pageHead("Your PIN", "A PIN of 4 digits or more, for the till."),
+    section("Set your PIN", formBlock(blank, "/admin/my-pin", [
+      textField(blank, "pin", "New PIN", { type: "password", inputmode: "numeric", required: true }),
+      html`<button class="primary">Set PIN</button>`,
+    ])),
+  ]);
+}
 
 const permissionSection = (member: StaffMember) => section("Approvals", member.role === "owner"
   ? html`<p>Owners may always refund and approve.</p>`
@@ -57,7 +117,7 @@ const permissionSection = (member: StaffMember) => section("Approvals", member.r
       html`<button class="primary">Save permissions</button>`,
     ]));
 
-export function staffPage(shell: Shell, staff: StaffMember[], changes: ApprovalChange[], form: FormState): string {
+export function staffPage(shell: Shell, staff: StaffMember[], approvals: ApprovalsView, tills: TillsView, form: FormState): string {
   return layout(shell, "Staff", [
     pageHead("Staff", "Each person signs in with their own key, so records show who did what."),
     staff.length
@@ -70,12 +130,14 @@ export function staffPage(shell: Shell, staff: StaffMember[], changes: ApprovalC
         )
       : emptyState("No staff yet.", "Add each person who works here below."),
     roleGuide(),
-    approvalSection(changes),
+    tillSection(tills),
+    approvalSection(approvals),
+    ownerPinSection(tills),
     section("Add someone", formBlock(form, "/admin/staff", [...fields(form), html`<button class="primary">Add and make their key</button>`])),
   ]);
 }
 
-export function staffMemberPage(shell: Shell, member: StaffMember, form: FormState): string {
+export function staffMemberPage(shell: Shell, member: StaffMember, tills: TillsView, form: FormState): string {
   const base = url`/admin/staff/${member.id}`;
   return layout(shell, member.name, [
     pageHead(member.name, statusMark(member), linkButton("/admin/staff", "All staff")),
@@ -88,6 +150,7 @@ export function staffMemberPage(shell: Shell, member: StaffMember, form: FormSta
         ])
       : section("Sign-in", html`<p>They cannot sign in. Reactivating does not bring back the old key: they need a new one.</p><div class="actions">${action(`${base}/activate`, "Reactivate")}</div>`),
     permissionSection(member),
+    member.active ? pinSection(member, tills) : "",
     roleGuide(),
   ]);
 }

@@ -231,3 +231,31 @@ describe("a backup", () => {
     expect({ pins: pins(), tills: tills() }).toEqual(before);
   });
 });
+
+describe("the office pages", () => {
+  const form = (path: string, cookie: string, fields: Record<string, string>) =>
+    app.fetch(`${ORIGIN}${path}`, { method: "POST", headers: { cookie, origin: ORIGIN, "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams(fields).toString() });
+
+  it("make this computer a till, signed out of the office", async () => {
+    const session = await signIn(store.owner_key);
+    const made = await form("/admin/tills", session, { name: "Window" });
+    expect([made.status, made.headers.get("location")]).toEqual([303, "/pos/"]);
+    const cookie = cookieNamed(made, "__Host-endpaper-till");
+    expect((await call("/api/till/names", cookie)).body.till).toBe("Window");
+    expect((await call("/admin/staff", session)).status).toBe(303);
+  });
+
+  it("set PINs and switch approval off and on", async () => {
+    const session = await signIn(store.owner_key);
+    ok(await store.post(`/staff/${manager.id}/pin`, { pin: PIN }));
+    expect((await form("/admin/staff/owner/pin", session, { pin: "12" })).headers.get("location")).toBe("/admin/staff");
+    expect((await form("/admin/staff/owner/pin", session, { pin: OTHER_PIN })).status).toBe(303);
+    // Every box unticked switches every area off.
+    expect((await form("/admin/approvals", session, {})).status).toBe(303);
+    expect(ok(await store.get("/approvals")).settings).toEqual({ refunds: false, stored_value: false, drawer: false });
+    const page = (await call("/admin/staff", session)).text;
+    for (const text of ["Use this computer as a till", "Save approval settings", "You have a PIN."]) expect(page).toContain(text);
+    expect(page).not.toContain(OTHER_PIN);
+    expect((await call("/admin/my-pin", await signIn(cashier.key))).status).toBe(200);
+  });
+});

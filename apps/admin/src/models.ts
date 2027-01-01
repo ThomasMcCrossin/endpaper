@@ -56,6 +56,12 @@ export interface ApprovalChange {
   new_value: boolean;
 }
 export interface ApprovalsView { settings: ApprovalSettings; changes: ApprovalChange[]; without_pin: string[] }
+/** Trusted tills and who has a PIN that counts. Ids are staff ids, or `owner`. */
+export interface TillsView {
+  tills: { id: string; name: string; created_at: string; created_by: string }[];
+  pin_to_pick: boolean;
+  has_pin: string[];
+}
 /** `sign_in_key` is returned once, when it is made. Only its hash is stored. */
 export interface StaffWithKey { staff: StaffMember; sign_in_key: string }
 

@@ -3,11 +3,11 @@
 import {
   ADMIN_CSS, ADMIN_JS, backupsPage, booksPage, type BooksView, brandCss, closedStorePage, countPage, errorPage, filePage, type FormState, inboundPage, invoicesPage, loginPage,
   openOrdersPage, orderFormPage, orderPage, ordersPage, outboundDetailPage, outboundPage, overviewPage, partnerFormPage, partnersPage, receiptPage, receiptsPage, reorderPage,
-  type OrderStatus, type Role, SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrderDetailPage, shopOrdersPage, staffMemberPage, staffPage, taxReviewPage,
+  type OrderStatus, type Role, SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrderDetailPage, shopOrdersPage, myPinPage, staffMemberPage, staffPage, taxReviewPage,
 } from "@endpaper/admin";
 import { approvalsView, posPermissions } from "../approvals.ts";
-import { assertSameOrigin, authenticate, clearedCookie, renewedTillCookie, requireRole, sessionCookie, sessionToken, signIn, signOut, tillCookie } from "../auth.ts";
-import { approverFrom, listTills, pick, rungUnder, setPinAtTill, tillNames, trustTill } from "../till.ts";
+import { assertSameOrigin, type Authenticated, authenticate, clearedCookie, renewedTillCookie, requireRole, sessionCookie, sessionToken, signIn, signOut, tillCookie } from "../auth.ts";
+import { approverFrom, listTills, pick, rungUnder, setPinAtTill, tillNames, trustTill, tillsView } from "../till.ts";
 import { backupStatus, exportBackup, getStoredBackup, listStoredBackups, MAX_BACKUP_BYTES, restoreBackup, restoreStoredBackup } from "../backup.ts";
 import { MAX_X12_BYTES, normalizeIsbn } from "@endpaper/edi";
 import { journalDay, journalResponse, revisionsResponse } from "../books/filing.ts";
@@ -279,8 +279,9 @@ const SCREENS: readonly Row<Screen>[] = [
   ["/receiving/receipts/:id", (ctx, shell, { id }) => { const receipt = getReceipt(ctx, id!); return receiptPage(shell, receipt, stockImportedSince(ctx, receipt)); }, "associate"],
   ["/shop/orders", (ctx, shell, _params, url) => shopOrdersPage(shell, listShopOrders(ctx, shopFilter(url)), { all: url.searchParams.has("all"), emailConfigured: emailConfigured(ctx) }), "associate"],
   ["/shop/orders/:id", (ctx, shell, { id }) => shopOrderDetailPage(shell, getShopOrder(ctx, id!), { emailConfigured: emailConfigured(ctx) }), "associate"],
-  ["/staff", (ctx, shell, _params, _url, form) => staffPage(shell, listStaff(ctx), approvalsView(ctx).changes, form)],
-  ["/staff/:id", (ctx, shell, { id }, _url, form) => staffMemberPage(shell, getStaff(ctx, id!), form)],
+  ["/staff", (ctx, shell, _params, _url, form) => staffPage(shell, listStaff(ctx), approvalsView(ctx), tillsView(ctx), form)],
+  ["/my-pin", (_ctx, shell) => myPinPage(shell), "associate"],
+  ["/staff/:id", (ctx, shell, { id }, _url, form) => staffMemberPage(shell, getStaff(ctx, id!), tillsView(ctx), form)],
   ["/backups", (ctx, shell, _params, _url, form) => backups(ctx, shell, form)],
   ["/catalogue/tax-review", taxReview, "manager"],
   // The tax class forms post here, so a refused one is shown again.
@@ -385,6 +386,18 @@ const TILL_POSTS = ["/till/pick", "/till/pin"];
 /** Money and stock need a person, not just a till. */
 function requirePicked(ctx: TenantContext): void {
   if (requireRole(ctx, "associate").unpicked) throw conflict("pick_name", "Tap your name on the till first.");
+}
+
+/**
+ * Only the owner, signed in on the computer that is to be the till. It signs them out there, which is the
+ * point: the till that results can never reach the office pages.
+ */
+async function makeTill(ctx: TenantContext, request: Request, who: Authenticated | null, read: () => Promise<unknown>) {
+  if (who?.via !== "session") throw new AppError(403, "forbidden", "Sign in to admin on the computer that is to be a till.");
+  const owner = { ...ctx, actor: who.actor, current: who.current };
+  const made = await trustTill(owner, await allowed(owner, "owner", read));
+  await signOut(ctx, sessionToken(request) ?? "");
+  return { made, cookies: [tillCookie(made.token), clearedCookie()] };
 }
 
 /** Adds the approver a till named, once their PIN is right. Nobody else can name one. */
@@ -536,7 +549,7 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
     if (!(error instanceof AppError)) throw error;
     if (error.status === 409 && found.value.onConflict) return redirect(found.value.onConflict, "error", error.message);
     // Actions without a form of their own are buttons.
-    if (!screen || (error.status === 404 && path !== "/catalogue/tax-class")) return redirect(path.startsWith("/setup") ? "/admin/setup/publish" : backTo(path), "error", error.message);
+    if (!screen || found.params.id === "owner" || path === "/my-pin" || (error.status === 404 && path !== "/catalogue/tax-class")) return redirect(path.startsWith("/setup") ? "/admin/setup/publish" : backTo(path), "error", error.message);
     const errors = found.value.formErrors?.(tree, error.fields, found.params) ?? error.fields;
     return show({ values, errors: { ...errors, ...prepared?.errors }, message: error.message, ...(prepared ? { notes: prepared.notes } : {}) }, error.status);
   }
@@ -546,6 +559,8 @@ function backTo(path: string): string {
   const reorderRun = matchPath("/edi/reorder/runs/:id/lines", path) ?? matchPath("/edi/reorder/runs/:id/drafts", path);
   if (reorderRun) return `/admin/edi/reorder?run=${reorderRun.id}`;
   if (path.startsWith("/edi/reorder")) return "/admin/edi/reorder";
+  if (path === "/my-pin") return "/admin/my-pin";
+  if (path === "/approvals" || path === "/till-settings" || path.startsWith("/tills") || path.startsWith("/staff/owner/")) return "/admin/staff";
   const parent = path.split("/").slice(0, -1).join("/");
   return find(SCREENS, parent) ? `/admin${parent}` : parent.startsWith("/shop/orders") ? "/admin/shop/orders" : parent.startsWith("/books") ? "/admin/books" : parent.startsWith("/edi/orders") ? "/admin/edi/orders" : parent.startsWith("/edi/transactions") ? "/admin/edi/inbound" : "/admin/edi";
 }
@@ -592,15 +607,11 @@ export async function handleTenant(ctx: TenantContext, request: Request): Promis
 
     const who = await authenticate(ctx, request);
     if (who?.via !== "key") assertSameOrigin(request);
-    if (url.pathname === "/api/tills" && request.method === "POST") {
-      // Only the owner, signed in on the computer that is to be the till. Signing out there is the point.
-      if (who?.via !== "session") throw new AppError(403, "forbidden", "Sign in to admin on the computer that is to be a till.");
-      const owner = { ...ctx, actor: who.actor, current: who.current };
-      const made = await trustTill(owner, await allowed(owner, "owner", () => readJson(request)));
-      await signOut(ctx, sessionToken(request) ?? "");
-      const response = json({ id: made.id, name: made.name }, 201);
-      response.headers.append("set-cookie", tillCookie(made.token));
-      response.headers.append("set-cookie", clearedCookie());
+    if ((url.pathname === "/api/tills" || url.pathname === "/admin/tills") && request.method === "POST") {
+      const form = url.pathname === "/admin/tills";
+      const { made, cookies } = await makeTill(ctx, request, who, async () => (form ? Object.fromEntries(await readForm(request)) : readJson(request)));
+      const response = form ? seeOther("/pos/") : json({ id: made.id, name: made.name }, 201);
+      for (const cookie of cookies) response.headers.append("set-cookie", cookie);
       return response;
     }
     if (url.pathname === "/admin/login") { only(request, "GET", "HEAD", "POST"); return await login(ctx, request, who !== null); }

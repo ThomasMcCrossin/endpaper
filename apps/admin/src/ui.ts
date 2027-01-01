@@ -39,6 +39,7 @@ const NAV: [string, string, Role?][] = [
   ["/admin/receiving", "Receive stock"],
   ["/admin/edi/partners", "Suppliers", "owner"],
   ["/pos/", "Till"],
+  ["/admin/my-pin", "Your PIN"],
   ["/admin/shop/orders", "Online orders"],
   ["/admin/books", "Books", "owner"],
   ["/admin/staff", "Staff", "owner"],

@@ -1,6 +1,6 @@
 // Trusted tills, the name picked on each, and PINs. A till's device token lets it do till work and nothing
 // else; a PIN only counts when it arrives with one.
-import type { Role } from "@endpaper/admin";
+import type { Role, TillsView } from "@endpaper/admin";
 import type { TillNames, TillPerson } from "@endpaper/pos/till-names";
 import { z } from "zod";
 import { permissionsOf } from "./approvals.ts";
@@ -90,6 +90,15 @@ export function removeTill(ctx: TenantContext, id: string): { ok: true } {
     ctx.sql.run("UPDATE till_devices SET removed_at = ?, staff_id = NULL, staff_proven = 0 WHERE id = ?", nowIso(ctx), id);
     return { ok: true as const };
   });
+}
+
+/** What the office pages show about tills and PINs. */
+export function tillsView(ctx: TenantContext): TillsView {
+  requireRole(ctx, "owner");
+  return {
+    tills: listTills(ctx).items, pin_to_pick: pinToPick(ctx),
+    has_pin: everyone(ctx).filter((who) => pinOf(ctx, who) !== null).map((who) => who.id),
+  };
 }
 
 interface DeviceRow { id: string; name: string; staff_id: string | null; staff_proven: number }

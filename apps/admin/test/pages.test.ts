@@ -111,8 +111,8 @@ describe("outside strings", () => {
         id: 1, key: EVIL, isbn13: EVIL, sku: null, title: EVIL, contributors: null, publisher: null, format: EVIL, product_type: null,
         price_cents: 1, tax_class: "needs_review", publication_date: null, on_hand: 1,
       }] }, { values: { key: EVIL }, errors: { [EVIL]: EVIL }, message: EVIL }),
-      staffPage(s, [person], [{ at: EVIL, actor_id: EVIL, actor_name: EVIL, subject_id: EVIL, subject_name: EVIL, what: EVIL, old_value: false, new_value: true }], form),
-      staffMemberPage(s, person, form),
+      staffPage(s, [person], { settings: { refunds: false, stored_value: false, drawer: false }, without_pin: [EVIL], changes: [{ at: EVIL, actor_id: EVIL, actor_name: EVIL, subject_id: EVIL, subject_name: EVIL, what: EVIL, old_value: false, new_value: true }] }, { tills: [{ id: EVIL, name: EVIL, created_at: EVIL, created_by: EVIL }], pin_to_pick: false, has_pin: [] }, form),
+      staffMemberPage(s, person, { tills: [{ id: EVIL, name: EVIL, created_at: EVIL, created_by: EVIL }], pin_to_pick: false, has_pin: [] }, form),
       staffKeyPage(s, { staff: person, sign_in_key: EVIL }),
       backupsPage(s, {
         status: { scheduled: true, destination: EVIL, last_at: EVIL, last_size_bytes: 2048, last_sha256: EVIL, last_error: EVIL, next_at: EVIL },

@@ -364,7 +364,8 @@ export const ACTIONS: readonly Action[] = [
 
   {
     path: "/approvals",
-    form: (tree) => Object.fromEntries(Object.entries(tree).map(([area, value]) => [area, isOn(value)])),
+    // A box left unticked is not sent, so each area is read.
+    form: (tree) => Object.fromEntries(["refunds", "stored_value", "drawer"].map((area) => [area, isOn(tree[area])])),
     run: (ctx, _params, input) => done(setApprovalSettings(ctx, input), "/admin/staff", "Approval settings saved."),
   },
   {
