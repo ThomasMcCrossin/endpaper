@@ -157,6 +157,8 @@ export interface StoredValueLedgerEntry {
   flagged: boolean;
   cash_paid_cents: number | null;
   cash_rounding_cents: number | null;
+  /** Present when the entry needed approval: who gave it. */
+  approved_by?: { id: string; name: string };
 }
 
 export interface StoredValueAccountDetail extends StoredValueAccount {

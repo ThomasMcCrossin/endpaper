@@ -56,6 +56,8 @@ export interface DrawerCount extends DrawerActor {
   /** Set on a correction that changed the starting cash. */
   opening_cents: number | null;
   reason: string;
+  /** Present on a correction that needed approval: who gave it. */
+  approved_by?: { id: string; name: string };
 }
 
 /**

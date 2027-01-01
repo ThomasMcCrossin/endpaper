@@ -430,6 +430,9 @@ export async function restoreBackup(
     const filings = sql.all("SELECT * FROM journal_filings /* every row */");
     const notices = sql.all("SELECT * FROM journal_notices /* every row */");
     const staff = sql.all("SELECT * FROM staff");
+    const approvalSettings = sql.all(`SELECT * FROM settings WHERE key >= 'approvals.' AND key < 'approvals/'`);
+    const permissions = sql.all<SqlRow>("SELECT * FROM staff_permissions /* every row */");
+    const approvalChanges = sql.all("SELECT * FROM approval_changes /* every row */");
     const counters = sql.all<{ name: string; value: number }>("SELECT name, value FROM counters").filter((row) => isKeptCounter(row.name));
 
     // Virtual tables first; their shadow tables go with them.
@@ -440,6 +443,9 @@ export async function restoreBackup(
 
     sql.run(`DELETE FROM settings WHERE ${EXCLUDED_SETTINGS}`);
     for (const row of settings) put(sql, "settings", row);
+    // Nor loosen an approval choice made here, or drop the record of one.
+    for (const row of approvalSettings) put(sql, "settings", row, "ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at");
+    for (const row of approvalChanges) put(sql, "approval_changes", row, "ON CONFLICT DO NOTHING");
     // The records are now the file's. A file from elsewhere that does not say whose gets an id no store has:
     // none is made with a dot in it.
     const nowId = storeId ?? (own ? null : `file.${hash}`);
@@ -452,6 +458,11 @@ export async function restoreBackup(
     sql.run("DELETE FROM staff");
     for (const row of staff) put(sql, "staff", row);
     for (const row of restored) put(sql, "staff", { ...row, active: 0, key_hash: null }, "ON CONFLICT DO NOTHING");
+    // The people here now keep what they may do now.
+    for (const row of staff) sql.run("DELETE FROM staff_permissions WHERE staff_id = ?", row.id!);
+    for (const row of permissions) put(sql, "staff_permissions", row);
+    // Nor is one left for a person the file had who could not be added.
+    sql.run("DELETE FROM staff_permissions /* every row */ WHERE staff_id NOT IN (SELECT id FROM staff)");
     for (const { name: counter, value } of counters) raiseCounter(sql, counter, value);
 
     // Suppliers may have seen every PO number used since the backup, so none is offered again.

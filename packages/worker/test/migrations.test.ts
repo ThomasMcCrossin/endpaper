@@ -170,6 +170,17 @@ describe("upgrade to named replacements", () => {
   });
 });
 
+describe("upgrade to approvals", () => {
+  it("keeps staff on their role's permissions, every area off and no changes recorded", () => {
+    const sql = databaseAt(14);
+    sql.run("INSERT INTO staff (id, name, email, role, active, created_at, updated_at) VALUES ('s1', 'Robin', 'robin@example.com', 'associate', 1, 'x', 'x')");
+    migrate(sql);
+    expect(sql.all("SELECT staff_id FROM staff_permissions /* every row */")).toEqual([]);
+    expect(sql.all("SELECT key FROM settings WHERE key >= 'approvals.' AND key < 'approvals/'")).toEqual([]);
+    expect(sql.all("SELECT id FROM approval_changes /* every row */")).toEqual([]);
+  });
+});
+
 describe("tenant storage", () => {
   it("hands out each control number once and never goes back", () => {
     const { sql } = testTenant();

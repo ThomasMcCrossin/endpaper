@@ -160,13 +160,13 @@ describe("stored value end to end", () => {
     expect((await as("Robin").get(`/pos/stored-value/accounts/${accountId}`)).status).toBe(403);
     expect((await as("Robin").get("/pos/stored-value/accounts/GC-1")).status).toBe(403);
 
-    // Associate cannot access manager-only lists or manual adjustments/replacements.
+    // Associate cannot access manager-only lists or replacements.
     expect((await as("Robin").get("/stored-value/accounts")).status).toBe(403);
     expect((await as("Robin").get("/stored-value/summary")).status).toBe(403);
     expect((await as("Robin").get("/stored-value/flagged")).status).toBe(403);
-    expect((await as("Robin").post(`/pos/stored-value/${accountId}/adjust`, { command_id: "a1", delta_cents: 100, reason: "Try" })).status).toBe(409);
+    expect((await as("Robin").post(`/pos/stored-value/${accountId}/replace`, { command_id: "r1", reason: "Try" })).status).toBe(409);
 
-    // Attempt cash refund of the credit-card-bought gift card as associate (with spoofed manager hints) -> refused!
+    // A cash refund of the credit-card-bought gift card is allowed and records how much was card money.
     const cashRefundReq: RefundRequest = {
       schema: REFUND_REQUEST_SCHEMA,
       refund_id: "e2e-att-cash",
@@ -177,11 +177,8 @@ describe("stored value end to end", () => {
       tenders: [{ kind: "cash", amount_cents: 5000 }],
       reason: "Want cash",
     };
-    const refused = await as("Robin").post("/pos/refunds?manager=true", cashRefundReq, {
-      "idempotency-key": cashRefundReq.refund_id,
-      "x-role": "manager",
-    });
-    expect([refused.status, refused.body.error]).toEqual([409, "cash_needs_manager"]);
+    const refunded = ok(await as("Robin").post("/pos/refunds", cashRefundReq, { "idempotency-key": cashRefundReq.refund_id }));
+    expect(refunded.refund.card_money_as_cash_cents).toBe(5000);
 
     // Rate limit wrong card code guesses -> 5 x 404, 6th -> 429 with Retry-After.
     for (let i = 0; i < 5; i += 1) {

@@ -639,7 +639,34 @@ const V14 = [
   `ALTER TABLE order_facts ADD COLUMN substitute_isbns TEXT`,
 ];
 
-export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14];
+const V15 = [
+  // One row where the owner overrode a person's role default. A new permission name needs no migration.
+  `CREATE TABLE staff_permissions (
+    staff_id TEXT NOT NULL,
+    permission TEXT NOT NULL,
+    allowed INTEGER NOT NULL CHECK (allowed IN (0, 1)),
+    PRIMARY KEY (staff_id, permission)
+  ) WITHOUT ROWID`,
+  // Append-only: who changed an approval setting or someone's permission. subject_id is null for a store setting.
+  `CREATE TABLE approval_changes (
+    id TEXT PRIMARY KEY,
+    at TEXT NOT NULL,
+    actor_id TEXT NOT NULL,
+    actor_name TEXT NOT NULL,
+    subject_id TEXT,
+    subject_name TEXT,
+    what TEXT NOT NULL,
+    old_value INTEGER NOT NULL,
+    new_value INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  // Who approved a manual stored-value entry or a count correction; null where nobody had to.
+  `ALTER TABLE stored_value_entries ADD COLUMN approved_by_id TEXT`,
+  `ALTER TABLE stored_value_entries ADD COLUMN approved_by_name TEXT`,
+  `ALTER TABLE drawer_events ADD COLUMN approved_by_id TEXT`,
+  `ALTER TABLE drawer_events ADD COLUMN approved_by_name TEXT`,
+];
+
+export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15];
 
 export function migrate(sql: Sql): void {
   sql.run("CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");

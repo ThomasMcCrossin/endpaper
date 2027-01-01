@@ -76,7 +76,6 @@ function applyRefund(
   selections: refund.RefundLineSelection[],
   index: number,
   tendersForTotal?: (totalCents: number, state: refund.RefundableState) => refund.RefundTenderInput[],
-  manager: boolean | (() => boolean) = false,
 ): { doc: refund.RefundDocument; computed: refund.ComputedRefund; settlement: refund.RefundSettlement } {
   const calc = refund.computeRefund(saleDoc, prior, selections);
   if (!calc.ok) throw new Error(`computeRefund failed: ${JSON.stringify(calc.error)}`);
@@ -86,7 +85,7 @@ function applyRefund(
     : calc.computed.total_cents === 0
       ? []
       : [{ kind: "cash" as const, amount_cents: refund.refundCashDue(calc.computed.total_cents, 0, priorCash).cash_due_cents }];
-  const settled = refund.settleRefund(calc.computed.total_cents, tenders, calc.state.cards, priorCash, typeof manager === "function" ? manager() : manager);
+  const settled = refund.settleRefund(calc.computed.total_cents, tenders, calc.state.cards, priorCash);
   if (!settled.ok) throw new Error(`settleRefund failed: ${JSON.stringify(settled.error)}`);
   return {
     doc: makeRefundDoc(saleDoc, calc.computed, settled.settlement, index),
@@ -470,7 +469,7 @@ it("conserves quantities, net, tax, totals, and every tax component across 78 ra
 
       const prior: refund.RefundDocument[] = [];
       let step = 0;
-      let managerUsed = false;
+      let cashChosen = false;
       let cardMoneyAsCash = 0;
       while (true) {
         const state = refund.refundableState(sold, prior);
@@ -488,7 +487,6 @@ it("conserves quantities, net, tax, totals, and every tax component across 78 ra
 
         // Sometimes ask for the whole refund in cash, whatever paid for the sale.
         const wantsCash = rng() < 0.4;
-        let manager = false;
         const { settlement, doc } = applyRefund(sold, prior, selections, step, (refundTotal, st) => {
           if (refundTotal === 0) return [];
           const tenders: refund.RefundTenderInput[] = [];
@@ -497,13 +495,9 @@ it("conserves quantities, net, tax, totals, and every tax component across 78 ra
             const cashOnly: refund.RefundTenderInput[] = [
               { kind: "cash", amount_cents: refund.refundCashDue(refundTotal, 0, refund.saleCash(st)).cash_due_cents },
             ];
-            const asStaff = refund.settleRefund(refundTotal, cashOnly, st.cards, refund.saleCash(st));
-            const overCashPart = st.cash_refunded_exact_cents + refundTotal > st.cash_part_cents;
-            expect(asStaff.ok ? "ok" : asStaff.error.kind).toBe(overCashPart ? "cash_needs_manager" : "ok");
-            manager = overCashPart;
             return cashOnly;
           }
-          // After a manager's cash, less than the card paid is left to put back on it.
+          // After cash for card money, less than the card paid is left to put back on it.
           for (const card of st.cards) {
             if (remainingToCover <= 0) break;
             if (card.remaining_cents <= 0) continue;
@@ -522,13 +516,13 @@ it("conserves quantities, net, tax, totals, and every tax component across 78 ra
             tenders.push({ kind: "cash", amount_cents: due.cash_due_cents });
           }
           return tenders;
-        }, () => manager);
+        });
         // No part of any one refund is negative, so no receipt or journal shows a reversed tax or rebate.
         for (const c of [...doc.totals.tax_components, ...doc.totals.tax_breakdown]) {
           expect(Math.min(c.base_cents, c.gross_cents, c.rebate_cents, c.collected_cents)).toBeGreaterThanOrEqual(0);
         }
         prior.push(doc);
-        managerUsed ||= manager;
+        cashChosen ||= wantsCash;
         cardMoneyAsCash += settlement.card_money_as_cash_cents ?? 0;
 
         const after = refund.refundableState(sold, prior);
@@ -542,8 +536,8 @@ it("conserves quantities, net, tax, totals, and every tax component across 78 ra
         for (const card of after.cards) {
           expect(card.remaining_cents).toBeGreaterThanOrEqual(0);
         }
-        // Staff alone never take out more cash than the sale's cash part.
-        if (!managerUsed) expect(after.cash_refunded_exact_cents).toBeLessThanOrEqual(after.cash_part_cents);
+        // Putting money back on the card never takes out more cash than the sale's cash part.
+        if (!cashChosen) expect(after.cash_refunded_exact_cents).toBeLessThanOrEqual(after.cash_part_cents);
         expect(cardMoneyAsCash).toBe(Math.max(after.cash_refunded_exact_cents - after.cash_part_cents, 0));
       }
 
@@ -601,7 +595,7 @@ it("refunds a rebated book one tiny copy at a time without ever showing a negati
     }
     const prior: refund.RefundDocument[] = [];
     for (let step = 1; step <= 10; step += 1) {
-      prior.push(applyRefund(sold, prior, [{ line_id: "L1", quantity: 1, restock_quantity: 1 }], step, undefined, true).doc);
+      prior.push(applyRefund(sold, prior, [{ line_id: "L1", quantity: 1, restock_quantity: 1 }], step).doc);
     }
     const rows = prior.flatMap((r) => refund.refundReceiptModel(r).taxes);
     expect(rows.filter((row) => row.label.startsWith("Book rebate") && row.amount.startsWith("-"))).toEqual([]);
@@ -732,8 +726,7 @@ it("applies 5-cent cash rounding only to the non-card remainder and refuses bad 
   const twentySold = buildSaleDoc(twentyCart);
   const twentyPrior: refund.RefundDocument[] = [];
   for (let i = 1; i <= 20; i += 1) {
-    // A card sale refunded in cash takes a manager.
-    twentyPrior.push(applyRefund(twentySold, twentyPrior, [{ line_id: "L1", quantity: 1, restock_quantity: 1 }], i, undefined, true).doc);
+    twentyPrior.push(applyRefund(twentySold, twentyPrior, [{ line_id: "L1", quantity: 1, restock_quantity: 1 }], i).doc);
   }
   const twentyPaidOut = twentyPrior.reduce((sum, r) => sum + r.tenders.reduce((s, t) => s + t.amount_cents, 0), 0);
   expect(twentyPaidOut).toBe(60);
@@ -759,7 +752,7 @@ it("enforces card refund caps per original tender, refuses ambiguity, and reject
   const firstRef = applyRefund(singleCardSale, [], [{ line_id: "L1", quantity: 1, restock_quantity: 1 }], 1, (total, st) => [
     { kind: "card", amount_cents: 400, approval_ref: "R-1", terminal: "standalone", original_tender_index: st.cards[0]!.tender_index },
     { kind: "cash", amount_cents: total - 400 },
-  ], true); // more cash than the cash part takes a manager
+  ]);
   const afterFirst = refund.refundableState(singleCardSale, [firstRef.doc]);
   expect(afterFirst.cards[0]!.remaining_cents).toBe(200);
   expect(
@@ -972,6 +965,13 @@ it("renders bilingual EN/FR refund receipts with registration numbers, damaged n
     ["Arrondissement comptant", "0,01 $"],
   ]);
 
+  expect(en.approver).toBeNull();
+  const approved = { ...refundDoc, approved_by_id: "staff_2", approved_by_name: "Sam <Example>" };
+  expect(refund.refundReceiptModel(approved, "fr-CA").approver).toBe("Approuvé par : Sam <Example>");
+  expect(refund.refundReceiptHtml(refund.refundReceiptModel(approved))).toContain(
+    "<div>Processed by: Maren &#60;Admin&#62;</div><div>Approved by: Sam &#60;Example&#62;</div>",
+  );
+
   const html = refund.refundReceiptHtml(en);
   expect(html).not.toContain("<Books");
   expect(html).not.toContain("<Admin>");
@@ -1111,5 +1111,42 @@ describe("createRefundClient", () => {
         jsonRes({ status: "accepted", refund_id: "wrong-id", refund: { refund_id: "wrong-id" } }, 200),
     });
     expect(await deceptive.submit(sampleRequest)).toMatchObject({ kind: "error", retry_same_id: true });
+  });
+});
+
+it("sends only what the server accepts for a refund to a gift card", () => {
+  const cart = sale.addStoredValueTender(sale.addItem(sale.emptyCart(), item(1000), 1), {
+    account_id: "sv_1", account_number: "GC-1", stored_value_kind: "gift_card", code_last4: "1234", customer_name: null, amount_cents: 1130,
+  });
+  const saleDoc = buildSaleDoc(cart);
+  const draft: refund.RefundDraft = {
+    ...refund.emptyRefundDraft(saleDoc),
+    reason: "Changed mind",
+    lines: [{ line_id: "L1", quantity: 1, restock_quantity: 1 }],
+    tenders: [{ kind: "stored_value", amount_cents: 1130, account_id: "sv_1", account_number: "GC-1", stored_value_kind: "gift_card", code_last4: "1234", customer_name: null, original_tender_index: 0 }],
+  };
+  const built = refund.buildRefundRequest(draft, saleDoc, [], "ref-1", "NL-REG1");
+  if (!built.ok) throw new Error(built.error.kind);
+  expect(built.request.tenders).toStrictEqual([{ kind: "stored_value", amount_cents: 1130, original_tender_index: 0 }]);
+});
+
+it("says nothing about damage or restocking for a returned gift card", () => {
+  const cart = sale.addCashTender(sale.addGiftCardLine(sale.emptyCart(), 2500), 2500);
+  const saleDoc = buildSaleDoc(cart);
+  const { doc } = applyRefund(saleDoc, [], [{ line_id: "L1", quantity: 1, restock_quantity: 1 }], 1);
+  expect(refund.refundReceiptModel(doc).lines.map((line) => line.note)).toEqual([null]);
+});
+
+it("lets card money leave as cash, recording how much", () => {
+  const sold = buildSaleDoc(sale.addStandaloneCardTender(sale.addItem(sale.emptyCart(), item(1000, "zero"), 1), 1000, "ORIG"));
+  const draft = {
+    ...refund.emptyRefundDraft(sold),
+    lines: [{ line_id: "L1", quantity: 1, restock_quantity: 1 }],
+    tenders: [{ kind: "cash" as const, amount_cents: 1000 }],
+    reason: "Card was cancelled",
+  };
+  expect(refund.buildRefundRequest(draft, sold, [], "ref-1", "NL-REG1")).toMatchObject({
+    ok: true,
+    settlement: { card_money_as_cash_cents: 1000 },
   });
 });

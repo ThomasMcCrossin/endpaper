@@ -28,6 +28,8 @@ export interface TenantContext {
   readonly actor: Actor | null;
   /** Looks the actor up again: access may have been taken away while a request was still arriving. */
   readonly current?: () => Actor | null;
+  /** Someone other than the actor approving this request, looked up when called. Nothing sets it yet. */
+  readonly approver?: () => Actor;
   readonly sql: Sql;
   now(): Date;
   /** A unique id that sorts by creation time, e.g. `po_0mbx...`. */
