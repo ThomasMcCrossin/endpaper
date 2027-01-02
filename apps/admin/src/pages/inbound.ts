@@ -44,7 +44,7 @@ function transaction(t: EdiTransactionSummary, manages: boolean) {
 <div class="doc-head"><h3>${documentName(t.st01)} ${t.reference}</h3>${transactionStatusMark(t.status)}</div>
 <p class="muted">ST02 <code>${t.st02}</code>, GS06 <code>${t.gs06}</code>${t.po_numbers.length ? `, for ${t.po_numbers.map(poLabel).join(", ")}` : ""}</p>
 ${t.hold_reason ? (t.status === "held" ? html`<p><strong>Held:</strong> ${t.hold_reason}</p>` : html`<p class="muted">${t.hold_reason}</p>`) : ""}${findingList(t.findings)}
-${manages && t.status === "held" ? html`<div class="actions">${canApply ? action(`${base}/apply`, "Apply this document", { tone: "primary" }) : ""}${action(`${base}/dismiss`, "Dismiss this document")}</div>` : ""}</li>`;
+${manages && t.status === "held" ? html`<div class="actions">${canApply ? action(`${base}/apply`, html`Apply this document<span class="sr"> (${documentName(t.st01)} ${t.reference})</span>`, { tone: "primary" }) : ""}${action(`${base}/dismiss`, html`Dismiss this document<span class="sr"> (${documentName(t.st01)} ${t.reference})</span>`)}</div>` : ""}</li>`;
 }
 
 const RESULT = { A: "Everything accepted", P: "Partly accepted", R: "Rejected" } as const;
@@ -53,8 +53,8 @@ function obligation(o: AckObligation, manages: boolean) {
   const base = url`/admin/edi/acks/${o.id}`;
   return html`<li class="doc"><div class="doc-head"><h3>Receipt (997) for group ${o.group_control} (${o.group_code})</h3>${obligationStatusMark(o.status)}</div>
 <p>${RESULT[o.result]}: ${o.accepted} of ${o.received} documents.</p>
-<div class="actions">${manages && o.status === "due" ? html`${action(`${base}/send`, "Send receipt", { tone: "primary" })}${action(`${base}/waive`, "Do not send one")}` : ""}${
-    o.outbound_id ? html`<a href="${url`/admin/edi/outbound/${o.outbound_id}`}">See the receipt file</a>` : ""
+<div class="actions">${manages && o.status === "due" ? html`${action(`${base}/send`, html`Send receipt<span class="sr"> for group ${o.group_control}</span>`, { tone: "primary" })}${action(`${base}/waive`, html`Do not send one<span class="sr"> for group ${o.group_control}</span>`)}` : ""}${
+    o.outbound_id ? html`<a href="${url`/admin/edi/outbound/${o.outbound_id}`}">See the receipt file<span class="sr"> for group ${o.group_control}</span></a>` : ""
   }</div></li>`;
 }
 

@@ -79,13 +79,13 @@ main:focus-visible{outline-offset:-2px}
 
 .site-header{border-block-end:1px solid var(--line);padding-block:0.75rem}
 .site-header .wrap{display:flex;flex-wrap:wrap;align-items:center;gap:0.5rem 2rem}
-.brand{display:inline-flex;align-items:center;gap:0.6rem;min-block-size:44px;font:600 1.3rem/1.2 var(--serif);color:var(--ink);text-decoration:none}
+.brand{display:inline-flex;align-items:center;gap:0.6rem;min-block-size:44px;max-inline-size:100%;font:600 1.3rem/1.2 var(--serif);color:var(--ink);text-decoration:none}
 .brand img{flex:none;max-block-size:44px;inline-size:auto}
-.search{display:flex;gap:0.5rem;flex:1 1 18rem;order:3}
-.search input{flex:1}
+.search{display:flex;flex-wrap:wrap;gap:0.5rem;flex:1 1 18rem;order:3}
+.search input{flex:1 1 8rem}
 .site-nav ul{display:flex;flex-wrap:wrap;gap:0 1rem;list-style:none;padding:0}
 .site-nav a{justify-content:center}
-.site-nav a,.link-list a,.crumbs a{display:inline-flex;align-items:center;min-block-size:44px;min-inline-size:44px}
+.site-nav a,.link-list a,.crumbs a{display:inline-flex;align-items:center;min-block-size:44px;min-inline-size:44px;max-inline-size:100%}
 @media (width >= 40rem){.site-nav{margin-inline-start:auto}}
 @media (width >= 64rem){.search{order:0;max-inline-size:34rem}}
 
@@ -134,7 +134,7 @@ input,select{padding:0.5rem 0.75rem;border:1px solid var(--field-line);backgroun
 input[type=radio]{min-block-size:0;inline-size:1.25rem;block-size:1.25rem;accent-color:var(--accent-text);flex:none}
 input[type=number]{inline-size:5.5rem}
 input[aria-invalid=true],select[aria-invalid=true]{border:2px solid var(--danger)}
-button,.button{display:inline-flex;align-items:center;justify-content:center;padding:0.5rem 1.25rem;border:1px solid var(--accent-text);background:var(--accent);color:var(--on-accent);font-weight:600;cursor:pointer;text-decoration:none;text-align:center;touch-action:manipulation}
+button,.button{display:inline-flex;align-items:center;justify-content:center;max-inline-size:100%;padding:0.5rem 1.25rem;border:1px solid var(--accent-text);background:var(--accent);color:var(--on-accent);font-weight:600;cursor:pointer;text-decoration:none;text-align:center;touch-action:manipulation}
 button.secondary{background:transparent;color:var(--accent-text)}
 button:active,.button:active{box-shadow:inset 0 0 0 2px var(--on-accent)}
 button.secondary:active{box-shadow:inset 0 0 0 2px var(--accent-text)}
@@ -163,6 +163,7 @@ button:hover,.button:hover{text-decoration:underline;text-decoration-thickness:2
 .aside .line>.what{flex:1 1 10rem}
 .field{display:flex;flex-direction:column;gap:0.25rem;max-inline-size:28rem}
 .field input,.field select{inline-size:100%}
+.field input[type=number]{inline-size:5.5rem}
 fieldset{border:0;border-block-start:1px solid var(--line);padding:0.75rem 0 0;margin:0;display:flex;flex-direction:column;gap:0.75rem}
 legend{font:600 1.2rem/1.3 var(--serif);padding:0;float:inline-start;inline-size:100%}
 .choice{display:flex;align-items:center;gap:0.6rem;min-block-size:44px}
@@ -180,7 +181,7 @@ form:has(#pickup:checked) .address{display:none}
 .site-footer h2{font-size:1.1rem;color:var(--ink)}
 .site-footer address{font-style:normal}
 .site-footer address a{display:flex;align-items:center;min-block-size:44px}
-.hours{display:grid;grid-template-columns:auto auto;gap:0 1.5rem;font-variant-numeric:tabular-nums}
+.hours{display:grid;grid-template-columns:minmax(0,auto) minmax(0,1fr);gap:0 1.5rem;font-variant-numeric:tabular-nums}
 `;
 
 export async function contentHash(text: string): Promise<string> {

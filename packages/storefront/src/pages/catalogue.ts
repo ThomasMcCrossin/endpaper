@@ -98,7 +98,7 @@ function eventTime(page: Page, event: StoreEvent): SafeHtml {
 
 function eventList(page: Page, events: readonly StoreEvent[], level: 2 | 3): SafeHtml {
   return html`<ul class="events">${events.map((event) => {
-    const link = html`<a class="tap" href="${page.href(`/events/${event.slug}`)}" lang="${event.language}">${event.title}</a>`;
+    const link = html`<a class="tap" href="${page.href(`/events/${event.slug}`)}"${langAttr(event.language)}>${event.title}</a>`;
     return html`<li class="flow">${level === 2 ? html`<h2>${link}</h2>` : html`<h3>${link}</h3>`}<p class="muted">${eventTime(page, event)}</p></li>`;
   })}</ul>`;
 }
@@ -345,9 +345,9 @@ export function eventPage(page: Page, event: StoreEvent): Document {
       },
       crumbs.data,
     ],
-    body: html`${crumbs.nav}<article class="flow prose"><h1 lang="${event.language}">${event.title}</h1>
+    body: html`${crumbs.nav}<article class="flow prose"><h1${langAttr(event.language)}>${event.title}</h1>
 <dl class="facts"><dt>${t.when}</dt><dd>${eventTime(page, event)}</dd><dt>${t.where}</dt><dd>${where}</dd></dl>
-<div class="flow" lang="${event.language}">${paragraphs(event.description)}</div></article>`,
+<div class="flow"${langAttr(event.language)}>${paragraphs(event.description)}</div></article>`,
   };
 }
 

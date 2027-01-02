@@ -87,7 +87,7 @@ function ruleEditor(
   partners: ReorderView["partners"],
 ): SafeHtml {
   const pid = line.partner_id ?? "";
-  return html`<details class="reorder-rule"><summary>Rule &amp; supplier</summary>
+  return html`<details class="reorder-rule"><summary>Rule &amp; supplier<span class="sr"> for ${line.title}</span></summary>
 <form method="post" action="/admin/edi/reorder/rules" class="reorder-rule-form">
 <input type="hidden" name="isbn13" value="${line.isbn13}">
 ${run.id ? html`<input type="hidden" name="run_id" value="${run.id}">` : ""}
@@ -98,9 +98,9 @@ ${run.id ? html`<input type="hidden" name="run_id" value="${run.id}">` : ""}
 <div class="field short"><label for="rr-min-${line.isbn13}">Always keep at least</label><input id="rr-min-${line.isbn13}" name="min_stock" type="text" inputmode="numeric" value="${line.min_stock ?? ""}" autocomplete="off"></div>
 </div>
 <div class="actions">
-<button type="submit" name="mode" value="save">Save rule</button>
-${line.min_stock !== null ? html`<button type="submit" name="mode" value="clear_min">Clear minimum</button>` : ""}
-<button type="submit" name="mode" value="never_suggest" class="danger">Never suggest</button>
+<button type="submit" name="mode" value="save">Save rule<span class="sr"> for ${line.title}</span></button>
+${line.min_stock !== null ? html`<button type="submit" name="mode" value="clear_min">Clear minimum<span class="sr"> for ${line.title}</span></button>` : ""}
+<button type="submit" name="mode" value="never_suggest" class="danger">Never suggest<span class="sr"> ${line.title}</span></button>
 </div>
 </form></details>`;
 }
@@ -168,10 +168,10 @@ function supplierSection(
       const weekCell = isDrafted
         ? html`<span class="muted">${line.draft_order_id ? "On draft" : line.skipped ? "Skipped" : "Not ordered"}</span>`
         : line.skipped
-          ? html`<form method="post" action="${url`/admin/edi/reorder/runs/${run.id!}/lines`}" class="inline"><input type="hidden" name="unskip_isbn" value="${line.isbn13}"><input type="hidden" name="partner_id" value="${partner.id}"><button class="reorder-small-btn">Include again</button></form>`
+          ? html`<form method="post" action="${url`/admin/edi/reorder/runs/${run.id!}/lines`}" class="inline"><input type="hidden" name="unskip_isbn" value="${line.isbn13}"><input type="hidden" name="partner_id" value="${partner.id}"><button class="reorder-small-btn">Include again<span class="sr"> ${line.title}</span></button></form>`
           : isPreview
-            ? html`<form method="post" action="/admin/edi/reorder/runs" class="inline"><input type="hidden" name="command_id" value="${commandId}"><input type="hidden" name="lookback_weeks" value="${run.lookback_weeks}"><input type="hidden" name="cover_weeks" value="${run.cover_weeks}"><input type="hidden" name="skip_isbn" value="${line.isbn13}"><input type="hidden" name="partner_id" value="${partner.id}"><button class="reorder-small-btn">Skip this week</button></form>`
-            : html`<form method="post" action="${url`/admin/edi/reorder/runs/${run.id!}/lines`}" class="inline"><input type="hidden" name="skip_isbn" value="${line.isbn13}"><input type="hidden" name="partner_id" value="${partner.id}"><button class="reorder-small-btn">Skip this week</button></form>`;
+            ? html`<form method="post" action="/admin/edi/reorder/runs" class="inline"><input type="hidden" name="command_id" value="${commandId}"><input type="hidden" name="lookback_weeks" value="${run.lookback_weeks}"><input type="hidden" name="cover_weeks" value="${run.cover_weeks}"><input type="hidden" name="skip_isbn" value="${line.isbn13}"><input type="hidden" name="partner_id" value="${partner.id}"><button class="reorder-small-btn">Skip this week<span class="sr"> ${line.title}</span></button></form>`
+            : html`<form method="post" action="${url`/admin/edi/reorder/runs/${run.id!}/lines`}" class="inline"><input type="hidden" name="skip_isbn" value="${line.isbn13}"><input type="hidden" name="partner_id" value="${partner.id}"><button class="reorder-small-btn">Skip this week<span class="sr"> ${line.title}</span></button></form>`;
       return {
         flag: rowFlag,
         cells: [
@@ -200,20 +200,20 @@ ${facts([
       partner.min_order_cents != null
         ? minimumStatus(group)
         : canSee(shell, "owner")
-          ? html`<span class="muted">Not stored</span> · <a href="${url`/admin/edi/partners/${partner.id}`}">Set minimum</a>`
+          ? html`<span class="muted">Not stored</span> · <a href="${url`/admin/edi/partners/${partner.id}`}">Set minimum<span class="sr"> for ${partner.name}</span></a>`
           : html`<span class="muted">Not stored</span>`,
     ],
   ])}
 ${warnings.length ? html`<div class="banner reorder-warnings">
 <p><strong>Check before ordering from ${partner.name}</strong></p>
-<ul class="reorder-warning-list">${warnings.map((w) => html`<li>${mark(w.kind === "bill_problem" ? "bad" : "warn", w.label)} <span>${w.detail}</span> <a href="${w.href}">Open</a></li>`)}</ul>
+<ul class="reorder-warning-list">${warnings.map((w) => html`<li>${mark(w.kind === "bill_problem" ? "bad" : "warn", w.label)} <span>${w.detail}</span> <a href="${w.href}">Open<span class="sr">: ${w.label}</span></a></li>`)}</ul>
 </div>` : ""}
 ${rows}
 ${editable ? html`<div class="reorder-footer">
 ${group.missing_price_count > 0 ? html`<p class="reorder-missing-price">${mark("bad", `${group.missing_price_count} ${group.missing_price_count === 1 ? "title has" : "titles have"} no cost or list price on file.`)} Skip or set a price in the catalogue first — Endpaper will not invent a price.</p>` : ""}
 ${hasOverlap ? html`<label class="check"><input type="checkbox" name="confirm_unsent_overlap" value="${partner.id}" form="${formId}"><span>Also order titles for ${partner.name} that are already on an unsent draft</span></label>` : ""}
 <div class="submit-bar">
-<button type="submit" form="${formId}" name="submit_action" value="save">Save quantities</button>
+<button type="submit" form="${formId}" name="submit_action" value="save">Save quantities<span class="sr"> for ${partner.name}</span></button>
 ${group.active_title_count > 0
   ? isPreview
     ? html`<button type="submit" form="${formId}" name="submit_action" value="draft:${partner.id}" class="primary">Make draft order for ${partner.name}</button>`
@@ -262,15 +262,15 @@ ${isPreview ? html`<input type="hidden" name="mode" value="assign">` : ""}
 <select id="assign-${line.isbn13}" name="${isPreview ? "partner_id" : "assign_partner_id"}" required><option value="">Choose supplier</option>${partners.map(
             (p) => html`<option value="${p.id}">${p.name}</option>`,
           )}</select>
-<button class="reorder-small-btn">Assign</button>
+<button class="reorder-small-btn">Assign<span class="sr"> supplier for ${line.title}</span></button>
 </form>
 <div class="reorder-assign-actions">
 ${line.skipped
-  ? html`<form method="post" action="${url`/admin/edi/reorder/runs/${run.id!}/lines`}" class="inline"><input type="hidden" name="unskip_isbn" value="${line.isbn13}"><button class="reorder-small-btn">Include again</button></form>`
+  ? html`<form method="post" action="${url`/admin/edi/reorder/runs/${run.id!}/lines`}" class="inline"><input type="hidden" name="unskip_isbn" value="${line.isbn13}"><button class="reorder-small-btn">Include again<span class="sr"> ${line.title}</span></button></form>`
   : isPreview
-    ? html`<form method="post" action="/admin/edi/reorder/runs" class="inline"><input type="hidden" name="command_id" value="${commandId}"><input type="hidden" name="lookback_weeks" value="${run.lookback_weeks}"><input type="hidden" name="cover_weeks" value="${run.cover_weeks}"><input type="hidden" name="skip_isbn" value="${line.isbn13}"><button class="reorder-small-btn">Skip this week</button></form>`
-    : html`<form method="post" action="${url`/admin/edi/reorder/runs/${run.id!}/lines`}" class="inline"><input type="hidden" name="skip_isbn" value="${line.isbn13}"><button class="reorder-small-btn">Skip this week</button></form>`}
-<form method="post" action="/admin/edi/reorder/rules" class="inline"><input type="hidden" name="isbn13" value="${line.isbn13}">${run.id ? html`<input type="hidden" name="run_id" value="${run.id}">` : ""}<input type="hidden" name="mode" value="never_suggest"><button class="reorder-small-btn danger">Never suggest</button></form>
+    ? html`<form method="post" action="/admin/edi/reorder/runs" class="inline"><input type="hidden" name="command_id" value="${commandId}"><input type="hidden" name="lookback_weeks" value="${run.lookback_weeks}"><input type="hidden" name="cover_weeks" value="${run.cover_weeks}"><input type="hidden" name="skip_isbn" value="${line.isbn13}"><button class="reorder-small-btn">Skip this week<span class="sr"> ${line.title}</span></button></form>`
+    : html`<form method="post" action="${url`/admin/edi/reorder/runs/${run.id!}/lines`}" class="inline"><input type="hidden" name="skip_isbn" value="${line.isbn13}"><button class="reorder-small-btn">Skip this week<span class="sr"> ${line.title}</span></button></form>`}
+<form method="post" action="/admin/edi/reorder/rules" class="inline"><input type="hidden" name="isbn13" value="${line.isbn13}">${run.id ? html`<input type="hidden" name="run_id" value="${run.id}">` : ""}<input type="hidden" name="mode" value="never_suggest"><button class="reorder-small-btn danger">Never suggest<span class="sr"> ${line.title}</span></button></form>
 </div></div>`
           : html`<span class="muted">${canSee(shell, "owner") ? html`<a href="/admin/edi/partners/new">Add a supplier</a>` : "No suppliers set up"}</span>`,
       ],
@@ -302,7 +302,7 @@ function rulesSection(rules: ReorderTitleRule[], partners: ReorderView["partners
                 : html`<span class="muted">Normal</span>`,
             r.partner_name ?? html`<span class="muted">From last order</span>`,
             html`${r.updated_by_name ?? "Not recorded"}<small>${when(r.updated_at)}</small>`,
-            html`<form method="post" action="/admin/edi/reorder/rules" class="inline"><input type="hidden" name="isbn13" value="${r.isbn13}">${runId ? html`<input type="hidden" name="run_id" value="${runId}">` : ""}<input type="hidden" name="mode" value="clear_all"><button class="reorder-small-btn">Clear</button></form>`,
+            html`<form method="post" action="/admin/edi/reorder/rules" class="inline"><input type="hidden" name="isbn13" value="${r.isbn13}">${runId ? html`<input type="hidden" name="run_id" value="${runId}">` : ""}<input type="hidden" name="mode" value="clear_all"><button class="reorder-small-btn">Clear<span class="sr"> rule for ${r.title ?? r.isbn13}</span></button></form>`,
           ],
         })),
       )
