@@ -181,6 +181,44 @@ describe("upgrade to approvals", () => {
   });
 });
 
+describe("upgrade to catalogue lookup indexes", () => {
+  it("upgrades from V16 to V17 and indexes barcode-SKU and SKU lookups", () => {
+    const sql = databaseAt(16);
+    sql.run(
+      "INSERT INTO catalogue_items (key, isbn13, sku, title, price_cents, tax_class) VALUES ('9780000000019', '9780000000019', '036-000-291452', 'A book', 2000, 'book')",
+    );
+    sql.run(
+      "INSERT INTO catalogue_items (key, isbn13, sku, title, price_cents, tax_class) VALUES ('sku:NL-MUG', NULL, 'NL-MUG', 'A mug', 1200, 'standard')",
+    );
+    migrate(sql);
+    expect(sql.get("SELECT version FROM schema_version WHERE id = 1")).toEqual({ version: MIGRATIONS.length });
+
+    const barcodePlan = sql.all<{ detail: string }>(
+      `EXPLAIN QUERY PLAN SELECT id, key FROM catalogue_items INDEXED BY catalogue_isbn_bare_sku
+       WHERE isbn13 IS NOT NULL AND sku IS NOT NULL
+         AND replace(replace(upper(sku), '-', ''), ' ', '') IN (?, ?) LIMIT 2`,
+      "0036000291452", "036000291452",
+    );
+    expect(barcodePlan.map((row) => row.detail).join("\n")).toContain("SEARCH catalogue_items USING INDEX catalogue_isbn_bare_sku");
+    expect(sql.all(
+      `SELECT key FROM catalogue_items INDEXED BY catalogue_isbn_bare_sku
+       WHERE isbn13 IS NOT NULL AND sku IS NOT NULL
+         AND replace(replace(upper(sku), '-', ''), ' ', '') IN (?, ?) LIMIT 2`,
+      "0036000291452", "036000291452",
+    )).toEqual([{ key: "9780000000019" }]);
+
+    const skuPlan = sql.all<{ detail: string }>(
+      "EXPLAIN QUERY PLAN SELECT id, key FROM catalogue_items INDEXED BY catalogue_sku WHERE sku IS NOT NULL AND sku IN (?, ?)",
+      "NL-MUG", "036-000-291452",
+    );
+    expect(skuPlan.map((row) => row.detail).join("\n")).toContain("SEARCH catalogue_items USING INDEX catalogue_sku");
+    expect(sql.all(
+      "SELECT key FROM catalogue_items INDEXED BY catalogue_sku WHERE sku IS NOT NULL AND sku IN (?, ?) ORDER BY id",
+      "NL-MUG", "036-000-291452",
+    )).toEqual([{ key: "9780000000019" }, { key: "sku:NL-MUG" }]);
+  });
+});
+
 describe("tenant storage", () => {
   it("hands out each control number once and never goes back", () => {
     const { sql } = testTenant();

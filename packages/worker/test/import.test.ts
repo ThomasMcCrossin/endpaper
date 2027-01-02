@@ -171,11 +171,14 @@ describe("import size limits", () => {
     await expect(previewImport(testTenant(), form({ catalogue: half, inventory: half }))).rejects.toMatchObject(tooLarge);
   }, 60_000);
 
-  it("uses indexed lookups for inventory, customers, and store credit instead of scanning unrelated rows", async () => {
+  it("uses indexed lookups for catalogue, inventory, customers, and store credit instead of scanning unrelated rows", async () => {
     const ctx = testTenant();
-    // Seed an existing customer, store credit, and unrelated item inventory.
+    // Seed an existing customer, store credit, and unrelated items + inventory.
     ctx.sql.run(
       "INSERT INTO catalogue_items (id, key, isbn13, sku, title, price_cents, tax_class, on_hand, held) VALUES (1, '9780000000019', '9780000000019', 'SKU-1', 'Existing', 1500, 'book', 4, 0)",
+    );
+    ctx.sql.run(
+      "INSERT INTO catalogue_items (id, key, isbn13, sku, title, price_cents, tax_class, on_hand, held) VALUES (2, 'sku:MUG-1', NULL, 'MUG-1', 'Harbour Mug', 1200, 'standard', 2, 0)",
     );
     ctx.sql.run("INSERT INTO inventory (item, location, on_hand, unit_cost_cents) VALUES ('9780000000019', 'floor', 4, 900)");
     ctx.sql.run("INSERT INTO customers (source_id, name, email) VALUES ('cust-1', 'Claire Roy', 'claire@example.test')");
@@ -190,11 +193,88 @@ describe("import size limits", () => {
       return origAll(query, ...(bindings as never[]));
     }) as typeof ctx.sql.all;
 
-    // Catalogue-only import touching a single new SKU.
-    const report = await previewImport(ctx, form({ catalogue: "sku,title,price\nNEW-1,Brand New,19.95\n" }));
-    expect(report.counts.catalogue.create).toBe(1);
-    expect(queries.some((q) => q.includes("FROM inventory"))).toBe(false);
+    // Catalogue-only import touching a single new SKU and updating one existing ISBN + one existing SKU-only item.
+    const report = await previewImport(ctx, form({
+      catalogue: "isbn,sku,title,price\n,NEW-1,Brand New,19.95\n9780000000019,SKU-1,Existing Updated,16.00\n,MUG-1,Harbour Mug Updated,13.00\n",
+    }));
+    expect(report.counts.catalogue).toEqual({ rows: 3, create: 1, update: 2, unchanged: 0, blocked: 0 });
+    expect(queries.some((q) => q.includes("FROM catalogue_items WHERE id > ?"))).toBe(false);
+    expect(queries.some((q) => q.includes("FROM catalogue_items WHERE key IN"))).toBe(true);
+    expect(queries.some((q) => q.includes("FROM catalogue_items INDEXED BY catalogue_sku WHERE sku IS NOT NULL AND sku IN"))).toBe(true);
     expect(queries.some((q) => q.includes("FROM customers"))).toBe(false);
     expect(queries.some((q) => q.includes("FROM stored_value_accounts"))).toBe(false);
+
+    queries.length = 0;
+    const applied = await applyImport(ctx, { plan_id: report.plan_id });
+    expect(applied).toMatchObject({ already_applied: false, operations_written: 3 });
+    expect(queries.some((q) => q.includes("FROM catalogue_items WHERE id > ?"))).toBe(false);
+    expect(getItem(ctx.sql, "9780000000019")?.price_cents).toBe(1600);
+    expect(getItem(ctx.sql, "sku:MUG-1")?.price_cents).toBe(1300);
+    expect(getItem(ctx.sql, "sku:NEW-1")?.price_cents).toBe(1995);
+
+    // Customer-only import does not touch catalogue_items at all.
+    queries.length = 0;
+    const customerReport = await previewImport(ctx, form({ customers: "id,name\ncust-2,Noah Fraser\n" }));
+    expect(customerReport.counts.customers.create).toBe(1);
+    expect(queries.some((q) => q.includes("FROM catalogue_items"))).toBe(false);
+  });
+
+  it("preserves SKU-only ISBN conflict detection and shared-SKU checks under indexed lookups", async () => {
+    const ctx = testTenant();
+    // Seed a stored SKU-only item, two ISBN items sharing a SKU, and an item whose SKU holds a labelled ISBN.
+    await load(ctx, form({
+      catalogue: [
+        "isbn,sku,title,price,format",
+        ",S-1,Sku Only Book,10.00,Paperback",
+        "9780000000019,SHARED-1,First Shared,20.00,Paperback",
+        "9780000000026,SHARED-2,Second Shared,22.00,Paperback",
+      ].join("\n") + "\n",
+    }));
+    // Force a shared SKU across two ISBN items, as legacy data can contain.
+    ctx.sql.run("UPDATE catalogue_items SET sku = 'SHARED-1' WHERE key = '9780000000026'");
+    // Legacy item whose SKU literally stored a labelled ISBN.
+    ctx.sql.run(
+      "INSERT INTO catalogue_items (key, isbn13, sku, title, price_cents, tax_class) VALUES ('sku:ISBN 9780000000040', NULL, 'ISBN 9780000000040', 'Legacy Labelled', 1800, 'book')",
+    );
+
+    // 1. Conflicting ISBNs across catalogue and inventory for a stored SKU-only item (#103) — labelled.
+    const labelledConflict = await previewImport(ctx, form({
+      catalogue: "ISBN,SKU,Title,Price,Format\nISBN 9780000000033,S-1,Sku Only Book,10.00,Paperback\n",
+      inventory: "ISBN,SKU,Qty,Location\nISBN 9780000000057,S-1,3,floor\n",
+    }));
+    expect(labelledConflict.counts.catalogue.blocked).toBe(1);
+    expect(labelledConflict.counts.inventory.blocked).toBe(1);
+    expect(labelledConflict.findings.filter((f) => f.severity === "error").map((f) => f.code)).toEqual([
+      "identifier_conflict",
+      "identifier_conflict",
+    ]);
+    expect(labelledConflict.findings.map((f) => f.code)).not.toContain("isbn_not_added");
+
+    // 2. Conflicting plain unlabelled ISBNs across catalogue and inventory for a stored SKU-only item (#103).
+    const plainConflict = await previewImport(ctx, form({
+      catalogue: "ISBN,SKU,Title,Price,Format\n9780000000033,S-1,Sku Only Book,10.00,Paperback\n",
+      inventory: "ISBN,SKU,Qty,Location\n9780000000057,S-1,3,floor\n",
+    }));
+    expect(plainConflict.counts.catalogue.blocked).toBe(1);
+    expect(plainConflict.counts.inventory.blocked).toBe(1);
+    expect(plainConflict.findings.filter((f) => f.severity === "error").map((f) => f.code)).toEqual([
+      "identifier_conflict",
+      "identifier_conflict",
+    ]);
+
+    // 3. Shared SKU across two stored ISBN items blocks an ambiguous SKU-only update.
+    const sharedConflict = await previewImport(ctx, form({
+      catalogue: "SKU,Title,Price\nSHARED-1,Ambiguous Update,25.00\n",
+    }));
+    expect(sharedConflict.counts.catalogue.blocked).toBe(1);
+    expect(sharedConflict.findings.filter((f) => f.severity === "error").map((f) => f.code)).toEqual(["identifier_conflict"]);
+
+    // 4. Labelled ISBN stored as a SKU is adopted via catalogue_sku lookup.
+    const adopted = await previewImport(ctx, form({
+      catalogue: "ISBN,Title,Price\nISBN 9780000000040,Legacy Labelled Updated,19.00\n",
+    }));
+    expect(adopted.counts.catalogue.update).toBe(1);
+    expect(adopted.counts.catalogue.blocked).toBe(0);
+    expect(adopted.findings.map((f) => f.code)).toContain("sku_holds_isbn");
   });
 });

@@ -3,7 +3,7 @@ import type { CatalogueRecord } from "@endpaper/migration";
 import { parseCatalogue } from "@endpaper/pos/catalogue";
 import * as sale from "@endpaper/pos/sale";
 import { describe, expect, it } from "vitest";
-import { getItem, putItem, putStock } from "../src/catalogue/items.ts";
+import { getItem, isbnItemsBySku, putItem, putStock } from "../src/catalogue/items.ts";
 import { writeSetting } from "../src/db/store.ts";
 import { posCatalogue, resolveLine } from "../src/pos/catalogue.ts";
 import { listSales, recordSale } from "../src/pos/sales.ts";
@@ -141,6 +141,7 @@ describe("till sales", () => {
   it.each([
     ["012345678905", null, "0012345678905", null], ["0012345678905", null, "0012345678905", null],
     ["0-00-000002-7", "9780000000026", null, null], ["012345678905", null, "0012345678905", "9780000000026"],
+    ["012-345 678905", null, "0012345678905", "9780000000026"],
   ])("takes stock of goods typed in after a scan the till did not know, stored as %s", (sku, isbn, barcode, isbn13) => {
     const ctx = store();
     add(ctx, { sku, isbn13 });
@@ -151,6 +152,25 @@ describe("till sales", () => {
     });
     post(ctx, ring(ctx, undefined, typed));
     expect(getItem(ctx.sql, item)!.on_hand).toBe(4);
+  });
+
+  it("uses catalogue_isbn_bare_sku for barcode-only lookups and refuses ambiguous barcode SKUs", () => {
+    const ctx = store();
+    add(ctx, { isbn13: "9780000000026", sku: "036-000-291452" });
+    const plan = ctx.sql.all<{ detail: string }>(
+      `EXPLAIN QUERY PLAN SELECT id, key FROM catalogue_items INDEXED BY catalogue_isbn_bare_sku
+       WHERE isbn13 IS NOT NULL AND sku IS NOT NULL
+         AND replace(replace(upper(sku), '-', ''), ' ', '') IN (?, ?) LIMIT 2`,
+      "0036000291452", "036000291452",
+    );
+    expect(plan.map((row) => row.detail).join("\n")).toContain("SEARCH catalogue_items USING INDEX catalogue_isbn_bare_sku");
+    expect(isbnItemsBySku(ctx.sql, "0036000291452").map((item) => item.key)).toEqual(["9780000000026"]);
+    expect(resolveLine(ctx.sql, { sku: null, isbn: null, barcode: "0036000291452" })).toBe("9780000000026");
+
+    // A second ISBN item sharing the normalized barcode makes the lookup ambiguous, so resolveLine returns null.
+    add(ctx, { isbn13: "9780000000033", sku: "0036000291452" });
+    expect(isbnItemsBySku(ctx.sql, "0036000291452")).toHaveLength(2);
+    expect(resolveLine(ctx.sql, { sku: null, isbn: null, barcode: "0036000291452" })).toBeNull();
   });
 
   it("refuses an altered amount and stores nothing", () => {
