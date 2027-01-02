@@ -1323,7 +1323,7 @@ describe("till: one page load, one person", () => {
       },
     });
     tap(doc, "1"); tap(doc, "2"); tap(doc, "3"); tap(doc, "4");
-    await waitFor(() => doc.getElementById("staff-name")!.textContent === "Casey");
+    await waitFor(() => doc.getElementById("staff-name")!.textContent === "Casey" && doc.getElementById("prices")!.textContent !== "");
     const scan = doc.getElementById("scan")!;
     scan.value = "NL-1001"; doc.getElementById("scan-form")!.submit();
     await waitFor(() => !(doc.getElementById("pay") as FakeElement & { disabled: boolean }).disabled);
