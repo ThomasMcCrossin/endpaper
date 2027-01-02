@@ -72,13 +72,13 @@ export function backupsPage(
       ? html`<div class="hold"><p>${mark("bad", "Sending is stopped")} Your data was restored from a backup. ${when(hold.since)}</p><p><a href="/admin/edi">Release it on the overview</a></p></div>`
       : "",
     section("Download a backup", html`<p>${linkButton("/api/admin/backup/export", "Download backup", true)}</p>
-<p>The file leaves out supplier passwords and API keys, and sign-in keys. It still holds your store's records, so keep it private.</p>`),
+<p>The file leaves out supplier passwords and API keys, and sign-in keys. It still holds your store's records, so keep it private. It is compressed, and restores as it is, without being unpacked.</p>`),
     section("Scheduled copies", scheduledCopies(status)),
     showStored ? section("Stored copies", storedCopiesSection(copies ?? [], store_name, form, list_error)) : "",
     section(
       "Restore from a backup",
       html`<div class="real"><p><strong>Restoring replaces everything in the store.</strong> Anything added since the backup was made is lost, so download a backup first.</p>
-<p>Sending to suppliers stops until the owner releases it on the overview. Restores through this page take files up to 20 MB.</p>${formBlock(uploadForm, "/admin/backups/restore", [
+<p>Sending to suppliers stops until the owner releases it on the overview. Files can be up to 64 MB, and older backups ending in .json work too.</p>${formBlock(uploadForm, "/admin/backups/restore", [
         html`<div class="field"><label for="f-file">Backup file</label><input id="f-file" name="file" type="file" required${uploadForm.errors.file ? raw(' aria-invalid="true" aria-describedby="f-file-error"') : ""}>${uploadForm.errors.file ? html`<p class="field-error" id="f-file-error">${uploadForm.errors.file}</p>` : ""}</div>`,
         textField(uploadForm, "confirm", "Store name", { hint: `Type ${store_name} exactly to confirm.`, required: true }),
         html`<button class="danger">Replace everything with this backup</button>`,

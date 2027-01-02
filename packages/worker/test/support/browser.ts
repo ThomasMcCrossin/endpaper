@@ -81,12 +81,15 @@ export class Browser {
     return this.request(target, { method: "POST", body: body.toString(), headers: { origin: this.origin, "content-type": "application/x-www-form-urlencoded" } });
   }
 
-  async upload(target: string, filename: string, contents: string, fields: Record<string, string> = {}): Promise<Reply> {
+  async upload(target: string, filename: string, contents: string | Uint8Array, fields: Record<string, string> = {}): Promise<Reply> {
     if (!this.html.includes(`action="${target}"`)) throw new Error(`No upload form on ${this.path}`);
     const edge = "----endpaper-test";
     const part = (disposition: string, value: string) => `--${edge}\r\ncontent-disposition: form-data; ${disposition}\r\n\r\n${value}\r\n`;
-    const body = part(`name="file"; filename="${filename}"\r\ncontent-type: application/octet-stream`, contents) +
-      Object.entries(fields).map(([name, value]) => part(`name="${name}"`, value)).join("") + `--${edge}--\r\n`;
+    const body = Buffer.concat([
+      `--${edge}\r\ncontent-disposition: form-data; name="file"; filename="${filename}"\r\ncontent-type: application/octet-stream\r\n\r\n`,
+      contents,
+      `\r\n${Object.entries(fields).map(([name, value]) => part(`name="${name}"`, value)).join("")}--${edge}--\r\n`,
+    ].map((piece) => Buffer.from(piece as string)));
     return this.request(target, { method: "POST", body, headers: { origin: this.origin, "content-type": `multipart/form-data; boundary=${edge}` } });
   }
 }

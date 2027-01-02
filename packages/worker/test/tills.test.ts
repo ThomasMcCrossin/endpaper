@@ -6,11 +6,12 @@ import type { SaleDocument } from "@endpaper/pos/sale";
 import { makeStoredValueTender } from "@endpaper/pos/stored-value";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { hashKey, setOwnerKeyHash } from "../src/auth.ts";
-import { exportBackup, restoreBackup } from "../src/backup.ts";
+import { restoreBackup } from "../src/backup.ts";
 import { MIGRATIONS, migrate } from "../src/db/migrations.ts";
 import { Sql } from "../src/db/sql.ts";
 import { createStaff, setStaffActive, setStaffPermissions, updateStaff } from "../src/staff.ts";
 import { lock, makePin, removeTill, resetPin, savePinStep, setPinByOwner, setTillSettings, tillSession, tillSettings, trustTill, unlock as unlockTill } from "../src/till.ts";
+import { takeBackup } from "./support/backup.ts";
 import { type Deployment, deploy, ok, type Reply, ringUp, PROFILE, type Store } from "./support/deployment.ts";
 import { NodeSqlDriver, testTenant } from "./support/tenant.ts";
 
@@ -627,7 +628,7 @@ describe("a backup", () => {
     setTillSettings(from, { pin_length: 4 });
     const here = testTenant();
     await setPinByOwner(here, "owner", { pin: PIN });
-    await restoreBackup(here, (await exportBackup(from)).chunks, { confirm: "Endpaper" });
+    await restoreBackup(here, (await takeBackup(from)).chunks, { confirm: "Endpaper" });
     expect(tillSettings(here).pin_length).toBe(6);
   });
 
@@ -639,8 +640,7 @@ describe("a backup", () => {
     const rows = () => ["staff_pins", "pin_key", "till_devices"].map((name) => ctx.sql.all<Record<string, string>>(`SELECT * FROM ${name} /* every row */`));
     const before = rows();
     const [[pin], [key], [held]] = before as [[Record<string, string>], [Record<string, string>], [Record<string, string>]];
-    const { chunks } = await exportBackup(ctx);
-    const text = new TextDecoder().decode(Buffer.concat(chunks));
+    const { chunks, text } = await takeBackup(ctx);
     for (const secret of [pin.hash!, pin.lookup!, key.key!, held.token_hash!, device.token]) expect(text).not.toContain(secret);
     await restoreBackup(ctx, chunks, { confirm: "Endpaper" });
     expect(rows()).toEqual(before);

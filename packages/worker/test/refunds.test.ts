@@ -11,7 +11,7 @@ import {
 } from "@endpaper/pos/refund";
 import * as sale from "@endpaper/pos/sale";
 import { describe, expect, it } from "vitest";
-import { exportBackup, restoreBackup } from "../src/backup.ts";
+import { restoreBackup } from "../src/backup.ts";
 import { fileJournal, journalDay, listRevisions } from "../src/books/filing.ts";
 import { buildJournal } from "../src/books/journal.ts";
 import { getItem, putItem, putStock } from "../src/catalogue/items.ts";
@@ -21,6 +21,7 @@ import { attention } from "../src/edi/attention.ts";
 import { posCatalogue } from "../src/pos/catalogue.ts";
 import { getRefund, listRefunds, lookupSaleForRefund, recordRefund } from "../src/pos/refunds.ts";
 import { recordSale } from "../src/pos/sales.ts";
+import { takeBackup } from "./support/backup.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
 
 const BOOK_ISBN = "9780000000019";
@@ -1057,7 +1058,7 @@ describe("backup and restore", () => {
     ).body.refund;
     expect(r1.refund_number).toBe("R-1");
 
-    const backup = await exportBackup(ctx);
+    const backup = await takeBackup(ctx);
 
     // Restore into a second store and verify refund details survive.
     const other = { ...testTenant({ now: NOW }), tenant_id: "tenant_other" };

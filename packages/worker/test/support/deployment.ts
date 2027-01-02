@@ -33,7 +33,7 @@ export function ringUp(catalogue: CatalogueSnapshot, isbn: string): SaleDocument
   return built.sale;
 }
 
-export interface Reply { status: number; body: any; text: string; headers: Headers; rowsRead: number }
+export interface Reply { status: number; body: any; text: string; bytes: Uint8Array<ArrayBuffer>; headers: Headers; rowsRead: number }
 export interface Store {
   tenant_id: string;
   owner_key: string;
@@ -59,7 +59,9 @@ import { createBuiltinSftp } from "./edi/sftp-client.ts";
 export { TenantRegistry };
 export class BusinessDO extends Base {
   taken = [];
-  snapshots = SNAPSHOTS ? async ({ chunks, ...about }) => { this.taken.push({ ...about, text: await new Blob(chunks).text() }); } : null;
+  snapshots = SNAPSHOTS ? async ({ stream, ...about }) => {
+    this.taken.push({ ...about, text: await new Response(stream().pipeThrough(new DecompressionStream("gzip"))).text() });
+  } : null;
   sftp = ALLOW_LOOPBACK_SFTP
     ? (identity) => {
         const inner = createBuiltinSftp(identity, { allowLoopbackForTest: true });
@@ -70,6 +72,16 @@ export class BusinessDO extends Base {
     if (query === "SNAPSHOTS") return this.taken;
     if (query === "UNSET") { await this.ctx.storage.deleteAlarm(); return []; }
     if (query === "COPIES") return (await this.env.BACKUPS.list()).objects.map((object) => object.key);
+    if (query === "UNZIP_COPIES") { // as they were before backups were compressed
+      const bucket = this.env.BACKUPS;
+      for (const { key } of (await bucket.list()).objects.filter(({ key }) => key.endsWith(".gz"))) {
+        const { body, customMetadata: about } = await bucket.get(key);
+        const plain = await new Response(body.pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+        await bucket.put(key.slice(0, -3), plain, { customMetadata: { ...about, filename: about.filename.slice(0, -3) } });
+        await bucket.delete(key);
+      }
+      return [];
+    }
     if (query === "SLOW_UPLOADS") {
       const bucket = this.env.BACKUPS;
       this.env = { ...this.env, BACKUPS: {
@@ -133,11 +145,14 @@ export async function deploy(options: {
   credentialKey?: string;
   rateLimits?: { checkout: number; search: number; sitemap: number };
   allowLoopbackSftp?: boolean;
+  /** Keep every store in this directory, so that another deployment can be started on it. */
+  directory?: string;
 } = {}): Promise<Deployment> {
   const contents = await getBundleText(options.snapshots ?? false, options.allowLoopbackSftp ?? false);
   const text = (value: string) => ({ type: "text" as const, value });
   const rateLimit = (namespace: string, limit: number) => ({ type: "rate-limit" as const, namespace, simple: { limit, period: 60 as const } });
   const mf = new Miniflare({
+    ...(options.directory ? { resourcePersistencePath: options.directory } : {}),
     workers: [{
       config: {
         name: "endpaper",
@@ -162,10 +177,10 @@ export async function deploy(options: {
 
   const send = async (url: string, init: RequestInit = {}): Promise<Reply> => {
     const response = await mf.dispatchFetch(url, { redirect: "manual", ...init } as never) as unknown as Response;
-    const text = await response.text();
+    const bytes = new Uint8Array(await response.arrayBuffer()), text = new TextDecoder().decode(bytes);
     let body: unknown = null;
     if (text && response.headers.get("content-type")?.startsWith("application/json")) body = JSON.parse(text);
-    return { status: response.status, body, text, headers: response.headers, rowsRead: Number(response.headers.get("x-endpaper-rows-read") ?? 0) };
+    return { status: response.status, body, text, bytes, headers: response.headers, rowsRead: Number(response.headers.get("x-endpaper-rows-read") ?? 0) };
   };
   const platform = (method: string, path: string, body?: unknown) => send(`https://platform.test/platform${path}`, {
     method, headers: { authorization: `Bearer ${PLATFORM_TOKEN}`, "content-type": "application/json" }, ...(body === undefined ? {} : { body: JSON.stringify(body) }),

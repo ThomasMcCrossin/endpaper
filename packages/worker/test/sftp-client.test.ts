@@ -10,7 +10,6 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { exportBackup } from "../src/backup.ts";
 import { type Actor, type SftpIdentity, type TenantContext } from "../src/context.ts";
 import { writeSetting } from "../src/db/store.ts";
 import { listFiles, pollPartner } from "../src/edi/inbound.ts";
@@ -23,6 +22,7 @@ import {
 import { testPartnerConnection } from "../src/edi/transports.ts";
 import { partnerInput } from "../src/tenant/actions.ts";
 import { createVault } from "../src/vault.ts";
+import { takeBackup } from "./support/backup.ts";
 import { makeTestKeyPair, startLocalSftpServer, type LocalSftpServer } from "./support/local-sftp.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
 
@@ -488,8 +488,7 @@ describe("file safety, limits, private-network blocking, secrets, and roles", ()
       credential: keyPair.privateKey,
       credential_passphrase: "secret-passphrase-888",
     });
-    const backup = await exportBackup(ctx);
-    const backupText = new TextDecoder().decode(Buffer.concat(backup.chunks));
+    const { text: backupText } = await takeBackup(ctx);
     expect(backupText).not.toContain("secret-passphrase-888");
     expect(backupText).not.toContain(keyPair.privateKey.split("\n")[1]!);
 

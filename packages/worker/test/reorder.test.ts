@@ -4,7 +4,7 @@ import { REFUND_REQUEST_SCHEMA } from "@endpaper/pos/refund";
 import * as sale from "@endpaper/pos/sale";
 import { describe, expect, it } from "vitest";
 import { hashKey, setOwnerKeyHash } from "../src/auth.ts";
-import { exportBackup, restoreBackup } from "../src/backup.ts";
+import { restoreBackup } from "../src/backup.ts";
 import { putItem, putStock } from "../src/catalogue/items.ts";
 import { writeSetting } from "../src/db/store.ts";
 import { createOrder, deleteOrder, listOrders } from "../src/edi/orders.ts";
@@ -22,6 +22,7 @@ import { receiveCount } from "../src/receiving.ts";
 import { closeShopOrder, listShopOrders, orderPort } from "../src/shop/orders.ts";
 import { createStaff } from "../src/staff.ts";
 import { handleTenant } from "../src/tenant/router.ts";
+import { takeBackup } from "./support/backup.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
 
 const ISBN_A = "9780000000019";
@@ -582,7 +583,7 @@ describe("Friday Reorder service", () => {
 
     // Also update supplier minimum via updatePartner to confirm persistence.
     await updatePartner(ctx, maple.id, { min_order_cents: 25000 });
-    const backup = await exportBackup(ctx);
+    const backup = await takeBackup(ctx);
 
     const other = testTenant({ now: "2026-12-27T16:00:00.000Z" });
     writeSetting(other, "setup.profile", PROFILE);

@@ -8,7 +8,8 @@ import {
 import { approvalsView, posPermissions } from "../approvals.ts";
 import { assertSameOrigin, type Authenticated, authenticate, clearedCookie, renewedTillCookie, requireRole, sessionCookie, sessionToken, signIn, signOut, tillCookie } from "../auth.ts";
 import { approverFrom, changePin, listTills, lock, rungUnder, stillTill, tillSeq, tillSettings, tillsView, tillState, trustTill, unlock } from "../till.ts";
-import { backupStatus, exportBackup, getStoredBackup, listStoredBackups, MAX_BACKUP_BYTES, restoreBackup, restoreStoredBackup } from "../backup.ts";
+import { backupStatus, exportBackup, getStoredBackup, listStoredBackups, MAX_BACKUP_BYTES, putBack, type ReceivedBackup, receiveBackup, restoreBackup, restoreStoredBackup } from "../backup.ts";
+import { GZIP_TYPE } from "../backup-storage.ts";
 import { MAX_X12_BYTES, normalizeIsbn } from "@endpaper/edi";
 import { journalDay, journalResponse, revisionsResponse } from "../books/filing.ts";
 import { webhookUrl } from "../books/notice.ts";
@@ -27,7 +28,7 @@ import { findBySscc, getShipment, listInvoices, listShipments } from "../edi/rec
 import { getReorderRun, getReorderView, listReorderRules } from "../edi/reorder.ts";
 import { getSendHold } from "../edi/holds.ts";
 import { AppError, conflict, MethodError, notFound, RateLimitError } from "../errors.ts";
-import { errorJson, formTree, formValues, json, matchPath, MAX_FORM_BYTES, MAX_RESTORE_FORM_BYTES, MAX_UPLOAD_BYTES, page, type Params, readBody, readChunks, readForm, readJson, seeOther } from "../http.ts";
+import { errorJson, type FormPart, formParts, formTree, formValues, json, matchPath, MAX_FORM_BYTES, MAX_RESTORE_FORM_BYTES, MAX_UPLOAD_BYTES, page, type Params, readBody, readForm, readJson, readPieces, seeOther } from "../http.ts";
 import { posApp } from "../pos-app.ts";
 import { posCatalogue } from "../pos/catalogue.ts";
 import { createCustomer, getCustomer, listCustomers } from "../pos/customers.ts";
@@ -96,18 +97,17 @@ async function books(ctx: TenantContext, url: URL, typed?: string): Promise<Book
 }
 
 async function download(ctx: TenantContext): Promise<Response> {
-  const { filename, sha256, chunks } = await exportBackup(ctx);
-  // One piece at a time, each let go once it is sent.
-  const body = new ReadableStream<Uint8Array>({ pull(controller) { const next = chunks.shift(); if (next) controller.enqueue(next); else controller.close(); } });
-  return new Response(body, { headers: { "content-type": "application/json; charset=utf-8", "content-disposition": `attachment; filename="${filename}"`, "x-endpaper-sha256": sha256 } });
+  const { filename, sha256, stream } = await exportBackup(ctx);
+  // No content-encoding: the file is to be kept as it is, not unpacked by the browser.
+  return new Response(stream(), { headers: { "content-type": GZIP_TYPE, "content-disposition": `attachment; filename="${filename}"`, "x-endpaper-sha256": sha256 } });
 }
 
 async function downloadCopy(ctx: TenantContext, id: string): Promise<Response> {
   const copy = await getStoredBackup(ctx, id);
-  const name = copy.filename.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "endpaper-backup.json";
+  const name = copy.filename.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "endpaper-backup.json.gz";
   return new Response(copy.stream(), {
     headers: {
-      "content-type": "application/json; charset=utf-8",
+      "content-type": name.endsWith(".gz") ? GZIP_TYPE : "application/json; charset=utf-8",
       "content-disposition": `attachment; filename="${name}"`,
       ...(copy.sha256 ? { "x-endpaper-sha256": copy.sha256 } : {}),
     },
@@ -490,7 +490,14 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
     return json(body, status);
   }
   if (path === "/admin/backup/restore") {
-    return json(await restoreBackup(ctx, await allowed(ctx, "owner", () => readChunks(request, MAX_BACKUP_BYTES)), { confirm: url.searchParams.get("confirm") }));
+    requireRole(ctx, "owner");
+    const file = readPieces(request, MAX_BACKUP_BYTES);
+    try {
+      return json(await restoreBackup(ctx, file, { confirm: url.searchParams.get("confirm") }));
+    } catch (error) {
+      for await (const _ of file); // refused before it was read: see `readPieces`
+      throw error;
+    }
   }
   if (restoreCopy) {
     const input = await allowed(ctx, "owner", () => readJson(request));
@@ -505,10 +512,23 @@ async function api(ctx: TenantContext, request: Request, url: URL): Promise<Resp
   return json(result, status);
 }
 
+const MAX_FIELD_BYTES = 10_000;
+
 async function receive(ctx: TenantContext, bytes: Uint8Array, filename: string | null) {
   const result = await ingestFile(ctx, { bytes, filename: (filename || "upload.edi").replace(/[^\x20-\x7e]|[\\/]/g, "_").slice(0, 200), source: "upload" });
   if (!getSendHold(ctx)) await flushOutbound(ctx); // the 997 it just queued
   return result;
+}
+
+async function fieldText({ body }: FormPart): Promise<string> {
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for await (const chunk of body) {
+    size += chunk.length;
+    if (size > MAX_FIELD_BYTES) throw new AppError(400, "bad_form", "The form could not be read.");
+    chunks.push(chunk);
+  }
+  return new TextDecoder().decode(await new Blob(chunks as Uint8Array<ArrayBuffer>[]).arrayBuffer());
 }
 
 async function submit(ctx: TenantContext, request: Request, url: URL, path: string): Promise<Response> {
@@ -531,14 +551,30 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
     return redirect(`/admin/edi/files/${result.file_id}`, "ok", "The file is processed.");
   }
   if (path === "/backups/restore") {
-    const form = await allowed(ctx, "owner", () => readForm(request, MAX_RESTORE_FORM_BYTES)), file = form.get("file"), confirm = form.get("confirm");
+    requireRole(ctx, "owner");
+    let received: ReceivedBackup | null = null, problem: AppError | null = invalid("file", "Choose a backup file."), confirm = "";
     try {
-      if (file === null || typeof file === "string" || !file.size) throw invalid("file", "Choose a backup file.");
-      await restoreBackup(ctx, [new Uint8Array(await file.arrayBuffer())], { confirm });
-    } catch (error) {
-      if (!(error instanceof AppError)) throw error;
-      const values = { confirm: typeof confirm === "string" ? confirm : "" };
-      return page(await backups(ctx, shell(ctx, request, "/admin/backups"), { values, errors: error.fields, message: error.message }), error.status);
+      // The file comes before the store's name, so it is set aside until that is known.
+      for await (const part of formParts(request, MAX_RESTORE_FORM_BYTES)) {
+        if (part.name === "confirm") confirm = await fieldText(part);
+        else if (part.name === "file" && part.filename && !received) {
+          problem = null;
+          try { received = await receiveBackup(ctx, part.body); } catch (error) {
+            // One the page can show, unless there is no reading the rest of the form.
+            if (!(error instanceof AppError) || error.code === "too_large" || error.code === "bad_form") throw error;
+            problem = error;
+          }
+        }
+      }
+      try {
+        if (problem) throw problem;
+        putBack(ctx, received!, { confirm });
+      } catch (error) {
+        if (!(error instanceof AppError)) throw error;
+        return page(await backups(ctx, shell(ctx, request, "/admin/backups"), { values: { confirm }, errors: error.fields, message: error.message }), error.status);
+      }
+    } finally {
+      received?.file.discard();
     }
     return redirect("/admin/edi", "ok", "The backup is restored. Nothing goes to any supplier until you release the hold below.");
   }

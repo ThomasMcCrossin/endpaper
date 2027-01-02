@@ -1,6 +1,6 @@
 import type { EmailMessage, EmailProvider, EmailProviderConfig, EmailSendResult } from "@endpaper/contracts";
 import { describe, expect, it } from "vitest";
-import { buildBackup, restoreBackup } from "../src/backup.ts";
+import { restoreBackup } from "../src/backup.ts";
 import { putItem, putStock } from "../src/catalogue/items.ts";
 import { readSetting, writeSetting } from "../src/db/store.ts";
 import type { DigestState } from "../src/edi/attention.ts";
@@ -9,6 +9,7 @@ import { createEmailProvider } from "../src/notifications/email.ts";
 import { dismissOrderEmail, flushOrderEmails, nextOrderEmailAt, retryOrderEmail } from "../src/notifications/order-emails.ts";
 import { closeShopOrder, getShopOrder, listShopOrders, markShopOrderReady, orderPort, shopOrderAttention } from "../src/shop/orders.ts";
 import { createVault, sealCredential } from "../src/vault.ts";
+import { takeBackup } from "./support/backup.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
 
 const CONFIGS = { resend: { api_key: "test-key" }, postmark: { server_token: "test-token" } };
@@ -363,7 +364,7 @@ describe("online order emails", () => {
     await orderPort(ctx).submit(orderInput("en-CA", "k-close"));
     const id = listShopOrders(ctx, {}).items[0]!.id;
     // Take a backup while placement emails are still queued.
-    const backup = await buildBackup(ctx);
+    const backup = await takeBackup(ctx);
     await flushOrderEmails(ctx);
     expect(sent).toHaveLength(2);
 

@@ -4,7 +4,7 @@ import type { Drawer } from "@endpaper/pos/drawer";
 import { computeRefund, REFUND_REQUEST_SCHEMA, refundCashDue, type RefundDocument, saleCash } from "@endpaper/pos/refund";
 import * as sale from "@endpaper/pos/sale";
 import { describe, expect, it } from "vitest";
-import { exportBackup, restoreBackup } from "../src/backup.ts";
+import { restoreBackup } from "../src/backup.ts";
 import { fileJournal, journalDay } from "../src/books/filing.ts";
 import { buildJournal } from "../src/books/journal.ts";
 import { lateDays } from "../src/books/late-sales.ts";
@@ -16,6 +16,7 @@ import {
 } from "../src/pos/drawers.ts";
 import { lookupSaleForRefund, recordRefund } from "../src/pos/refunds.ts";
 import { recordSale } from "../src/pos/sales.ts";
+import { takeBackup } from "./support/backup.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
 
 const START = "2026-12-21T13:00:00.000Z";
@@ -345,7 +346,7 @@ describe("the cash drawer", () => {
     expect(() => fix(as(ctx, ROBIN), "f5")).toThrow(needed);
 
     const copy = testTenant();
-    await restoreBackup(copy, (await exportBackup(ctx)).chunks, { confirm: "Endpaper" });
+    await restoreBackup(copy, (await takeBackup(ctx)).chunks, { confirm: "Endpaper" });
     expect(getDrawer(copy, drawer.id).counts).toEqual(getDrawer(ctx, drawer.id).counts);
   });
 
@@ -440,7 +441,7 @@ describe("the cash drawer", () => {
     move(ctx, drawer, "out", 500);
     close(ctx, drawer, 11_000, 10_000);
     const before = getDrawer(ctx, drawer.id);
-    const backup = await exportBackup(ctx);
+    const backup = await takeBackup(ctx);
     ctx.at(time(60));
     open(ctx, 10_000);
     await restoreBackup(ctx, backup.chunks, { confirm: STORE.name });

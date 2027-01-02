@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
-  backupAttention, backupStatus, buildBackup, exportBackup, getStoredBackup, listStoredBackups, MAX_BACKUP_BYTES,
+  backupAttention, backupStatus, exportBackup, getStoredBackup, listStoredBackups, MAX_BACKUP_BYTES,
   nextBackup, noteChange, restoreBackup, restoreStoredBackup, runScheduledBackup,
 } from "../src/backup.ts";
 import { r2BackupArchive, selectExpiredBackups } from "../src/backup-storage.ts";
+import { dropBackupWork, WorkFile } from "../src/backup-work.ts";
 import { putItem, putStock } from "../src/catalogue/items.ts";
 import { OWNER } from "../src/context.ts";
 import { MIGRATIONS } from "../src/db/migrations.ts";
@@ -20,6 +21,8 @@ import { openDrawer } from "../src/pos/drawers.ts";
 import { approvalsView, setApprovalSettings } from "../src/approvals.ts";
 import { getStaff, setStaffPermissions } from "../src/staff.ts";
 import { issueManualStoredValue } from "../src/pos/stored-value.ts";
+import { handleTenant } from "../src/tenant/router.ts";
+import { takeBackup } from "./support/backup.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
 
 const ISBN = "9780000000019";
@@ -73,7 +76,6 @@ async function store() {
   return { ctx, partner, order, out: out! };
 }
 
-const textOf = (chunks: Uint8Array[]): string => Buffer.concat(chunks).toString("utf8");
 const bytesOf = (text: string): Uint8Array[] => [new TextEncoder().encode(text)];
 const sha = (text: string): string => createHash("sha256").update(text).digest("hex");
 /** An edited file with a checksum that agrees with it. */
@@ -82,14 +84,14 @@ function resign(text: string): Uint8Array[] {
   return bytesOf(`${body}],"sha256":"${sha(body)}"}\n`);
 }
 const batches = (text: string) => (JSON.parse(text) as { tables: [string, string[], unknown[][]][] }).tables;
-const hashNow = async (ctx: TestTenant) => (await exportBackup(ctx)).sha256;
+const hashNow = async (ctx: TestTenant) => (await takeBackup(ctx)).sha256;
 
 describe("backup file", () => {
   it("is the same bytes every time, with the checksum of everything before the last line", async () => {
     const { ctx } = await store();
-    const first = await exportBackup(ctx);
-    const text = textOf(first.chunks);
-    expect(textOf((await exportBackup(ctx)).chunks)).toBe(text);
+    const first = await takeBackup(ctx);
+    const text = first.text;
+    expect((await takeBackup(ctx)).file).toEqual(first.file);
     expect(sha(text.slice(0, text.lastIndexOf("],\"sha256\"")))).toBe(first.sha256);
     expect(JSON.parse(text)).toMatchObject({ format: "endpaper-backup/1", sha256: first.sha256 });
   });
@@ -98,28 +100,37 @@ describe("backup file", () => {
     const { ctx } = await store();
     addSecrets(ctx);
     writeSetting(ctx, "backup.schedule", { last_error: "backup-state" });
-    const text = textOf((await exportBackup(ctx)).chunks);
+    const text = (await takeBackup(ctx)).text;
     for (const secret of ["owner-hash-secret", "staff-hash-secret", "session-secret", "partner:secret", "backup-state", "\"tenant\""])
       expect(text).not.toContain(secret);
     const included = new Set(batches(text).map(([name]) => name));
     const left = ctx.sql.all<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table' /* every row */")
       .map((row) => row.name).filter((name) => !included.has(name) && !name.startsWith("sqlite_")).sort();
     expect(left).toEqual([
-      "catalogue_search_config", "catalogue_search_content", "catalogue_search_data", "catalogue_search_docsize",
+      "backup_work", "catalogue_search_config", "catalogue_search_content", "catalogue_search_data", "catalogue_search_docsize",
       "catalogue_search_idx", "credentials", "pin_key", "pin_tries", "schema_version", "sessions", "staff_pins", "till_devices",
     ]);
-  });
-
-  it("is refused at export when too large to be restored", async () => {
-    const ctx = testTenant();
-    const chunk = new Uint8Array(1_000_000);
-    for (let i = 0; i * chunk.length * 4 / 3 <= MAX_BACKUP_BYTES; i += 1)
-      ctx.sql.run("INSERT INTO blob_chunks (owner_id, seq, bytes) VALUES ('big', ?, ?)", i, chunk);
-    await expect(exportBackup(ctx).then((made) => made.byte_length)).rejects.toMatchObject({ status: 413, code: "backup_too_large" });
   });
 });
 
 describe("restore", () => {
+  it("clears what an interrupted download or upload set aside, and nothing still in use", async () => {
+    const ctx = testTenant();
+    const pieces = () => ctx.sql.get<{ n: number }>("SELECT COUNT(*) AS n FROM backup_work /* every row */")!.n;
+    const abandoned = new WorkFile(ctx), other = new WorkFile(ctx), last = new WorkFile(ctx);
+    abandoned.append(new Uint8Array(3_000_000));
+    ctx.at("2026-12-21T15:59:00.000Z");
+    other.append(new Uint8Array(1_000_000));
+    expect(pieces()).toBe(4);
+    ctx.at("2026-12-21T16:01:00.000Z");
+    last.append(new Uint8Array(1_000_000));
+    expect(pieces()).toBe(2);
+    expect([...other.pieces()]).toHaveLength(1);
+    expect(() => [...abandoned.pieces()]).toThrow("has been cleared");
+    dropBackupWork(ctx.sql); // as when the store wakes
+    expect(ctx.sql.get("SELECT name FROM sqlite_master WHERE name = 'backup_work' /* every row */")).toBeNull();
+  });
+
   it("is for the owner alone, as exporting is", async () => {
     await expect(exportBackup(testTenant({ actor: { ...OWNER, role: "manager" } }))).rejects.toMatchObject({ status: 403 });
     await expect(restoreBackup(testTenant({ actor: null }), [], BLANK)).rejects.toMatchObject({ status: 403 });
@@ -127,7 +138,7 @@ describe("restore", () => {
 
   it("brings every table into another store and holds sending", async () => {
     const { ctx, out } = await store();
-    const backup = await exportBackup(ctx);
+    const backup = await takeBackup(ctx);
     const other = testTenant();
     expect((await restoreBackup(other, backup.chunks, BLANK)).hold).toMatchObject({ reason: "restore" });
     expect(await flushOutbound(other)).toMatchObject({ sent: 0 });
@@ -144,13 +155,13 @@ describe("restore", () => {
     const ctx = testTenant();
     for (let i = 0; i < 1_200; i += 1) addStaff(ctx, `staff_${i}`, `s${i}@example.com`);
     const other = testTenant();
-    await restoreBackup(other, (await exportBackup(ctx)).chunks, BLANK);
+    await restoreBackup(other, (await takeBackup(ctx)).chunks, BLANK);
     expect(other.sql.get("SELECT COUNT(*) AS n FROM staff")).toEqual({ n: 1_200 });
   });
 
   it("changes nothing for a damaged, foreign, newer or unconfirmed file", async () => {
     const { ctx } = await store();
-    const text = textOf((await exportBackup(ctx)).chunks);
+    const text = (await takeBackup(ctx)).text;
     const other = testTenant();
     addItem(other, ISBN, "Kept Title");
     const before = await hashNow(other);
@@ -168,6 +179,22 @@ describe("restore", () => {
     expect(getSendHold(other)).toBeNull();
   });
 
+  it("takes up to 64 MB through the API and the page alike, and no more", async () => {
+    const ctx = testTenant({ actor: null });
+    const key = "epk_upload-limits";
+    writeSetting(ctx, "owner_key_hash", sha(key));
+    const send = (path: string, type: string, length: number) => handleTenant(ctx, new Request(`https://north.test${path}`, {
+      method: "POST", body: "{", headers: { authorization: `Bearer ${key}`, origin: "https://north.test", "content-type": type, "content-length": String(length) },
+    }));
+    for (const [path, type, limit, accepted] of [
+      ["/api/admin/backup/restore?confirm=Endpaper", "application/gzip", MAX_BACKUP_BYTES, 422],
+      ["/admin/backups/restore", "multipart/form-data; boundary=edge", MAX_BACKUP_BYTES + 100_000, 400],
+    ] as const) {
+      expect((await send(path, type, limit + 1)).status, path).toBe(413);
+      expect((await send(path, type, limit)).status, path).toBe(accepted); // read, and then found not to be a backup
+    }
+  });
+
   it("migrates a file made by an older version", async () => {
     const { ctx, order } = await store();
     const newer = [
@@ -176,7 +203,7 @@ describe("restore", () => {
       "order_closures", "order_closed", "shop_order_holds", "shop_order_emails",
       "reorder_rules", "reorder_runs", "reorder_run_lines", "reorder_run_drafts", "approval_changes", "staff_permissions",
     ];
-    const lines = batches(textOf((await exportBackup(ctx)).chunks)).filter(([name]) => !newer.includes(name)).map(([name, columns, rows]) => {
+    const lines = batches((await takeBackup(ctx)).text).filter(([name]) => !newer.includes(name)).map(([name, columns, rows]) => {
       const keep = columns.map((column) =>
         !/^(actor_id|actor_name|flag|voided_.*|held|ready_at|stock_short_at|min_order_cents|substitute_isbns)$/.test(column)
         && !(name === "catalogue_items" && column === "created_at"));
@@ -194,7 +221,7 @@ describe("restore", () => {
     addStaff(ctx, "staff_a", "a@example.com");
     writeSetting(ctx, "approvals.refunds", true);
     setStaffPermissions(ctx, "staff_a", { may_approve: true });
-    const backup = await exportBackup(ctx);
+    const backup = await takeBackup(ctx);
     const other = testTenant();
     await restoreBackup(other, backup.chunks, BLANK);
     // A restore leaves people from the file switched off, so only the owner is listed as lacking a PIN.
@@ -202,7 +229,7 @@ describe("restore", () => {
     expect(other.sql.all("SELECT * FROM staff_permissions /* every row */")).toEqual([{ staff_id: "staff_a", permission: "may_approve", allowed: 1 }]);
 
     // A file from before approvals has neither table, and no approver columns.
-    const lines = batches(textOf(backup.chunks)).filter(([name]) => name !== "approval_changes" && name !== "staff_permissions")
+    const lines = batches(backup.text).filter(([name]) => name !== "approval_changes" && name !== "staff_permissions")
       .map(([name, columns, rows]) => {
         const keep = columns.flatMap((column, i) => (column.startsWith("approved_by_") ? [] : [i]));
         const kept = rows.filter((row) => !(name === "settings" && String(row[0]).startsWith("approvals.")));
@@ -217,7 +244,7 @@ describe("restore", () => {
   it("does not loosen approvals or permissions when an older backup is restored", async () => {
     const ctx = testTenant();
     addStaff(ctx, "staff_a", "a@example.com");
-    const backup = await exportBackup(ctx);
+    const backup = await takeBackup(ctx);
     setApprovalSettings(ctx, { drawer: false });
     setStaffPermissions(ctx, "staff_a", { may_refund: false });
     const before = approvalsView(ctx);
@@ -230,7 +257,7 @@ describe("restore", () => {
     const source = testTenant();
     addStaff(source, "staff_b", "kit@example.com");
     setStaffPermissions(source, "staff_b", { may_approve: true });
-    const backup = await exportBackup(source);
+    const backup = await takeBackup(source);
     const ctx = testTenant();
     addStaff(ctx, "staff_a", "kit@example.com");
     const permissions = () => ctx.sql.all("SELECT staff_id FROM staff_permissions /* every row */");
@@ -240,7 +267,7 @@ describe("restore", () => {
 
   it("rolls everything back when it fails part way", async () => {
     const { ctx } = await store();
-    const backup = await exportBackup(ctx);
+    const backup = await takeBackup(ctx);
     const other = testTenant();
     addSecrets(other);
     addItem(other, "9780000000026", "Kept Title");
@@ -265,7 +292,7 @@ describe("restore", () => {
     raiseCounter(source.sql, "shop_order", 3);
     writeSetting(source, "books.webhook", { url: "https://old.example.test/hook" });
     fileJournal(source, "2026-12-20", 1, "first");
-    const backup = await exportBackup(source);
+    const backup = await takeBackup(source);
 
     const other = testTenant();
     addSecrets(other);
@@ -299,7 +326,7 @@ describe("restore", () => {
 
   it("waits for a send in progress, however long it has taken, but not for an abandoned one", async () => {
     const { ctx, out } = await store();
-    const { chunks } = await buildBackup(ctx);
+    const { chunks } = await takeBackup(ctx);
     const busy = { status: 409, code: "restore_busy" };
     const sending = flushOutbound(ctx);
     ctx.at("2026-12-21T15:06:00.000Z");
@@ -333,7 +360,7 @@ describe("orders prepared since the backup", () => {
     const { ctx, order, freeze, send, restore } = await setUp();
     const [draft, again] = [order(), order()];
     const first = await freeze(again.id);
-    const { chunks } = await buildBackup(ctx);
+    const { chunks } = await takeBackup(ctx);
     updateOrder(ctx, draft.id, { lines: [{ ...LINES[0], qty: 7 }] });
     await send(draft.id);
     cancelOutbound(ctx, first.id);
@@ -348,7 +375,7 @@ describe("orders prepared since the backup", () => {
   it("need asking when the backup has them as drafts or gives their number to another", async () => {
     const { ctx, order, freeze, send, restore } = await setUp();
     const [waiting, a, b] = [order(), order(), order()];
-    const { chunks } = await buildBackup(ctx);
+    const { chunks } = await takeBackup(ctx);
     await freeze(waiting.id);
     ctx.sql.run("DELETE FROM order_lines WHERE order_id = ?", b.id);
     ctx.sql.run("DELETE FROM orders WHERE id = ?", b.id);
@@ -365,7 +392,7 @@ describe("orders prepared since the backup", () => {
     await send(id);
     closeOrderShort(ctx, id, { command_id: "cl-before", reason: "cancelled_by_us" });
     ctx.sql.run("UPDATE orders SET status = 'rejected' WHERE id = ?", id);
-    const { chunks } = await buildBackup(ctx);
+    const { chunks } = await takeBackup(ctx);
     reopenRejected(ctx, id);
     await send(id);
     await restore(chunks);
@@ -376,9 +403,9 @@ describe("orders prepared since the backup", () => {
 
   it("are still asked about after a second restore of an older backup", async () => {
     const { ctx, order, freeze, send, restore } = await setUp();
-    const { chunks: before } = await buildBackup(ctx);
+    const { chunks: before } = await takeBackup(ctx);
     const late = order();
-    const { chunks: after } = await buildBackup(ctx);
+    const { chunks: after } = await takeBackup(ctx);
     await send(late.id);
     await restore(before);
     await restore(after);
@@ -388,9 +415,9 @@ describe("orders prepared since the backup", () => {
   it("never have their PO numbers offered again, even in a new store", async () => {
     const { ctx, partner } = await store();
     const next = (into: TestTenant) => createOrder(into, { partner_id: partner.id, lines: LINES }).po_number;
-    const { chunks: early } = await buildBackup(ctx);
+    const { chunks: early } = await takeBackup(ctx);
     createOrder(ctx, { partner_id: partner.id, po_number: "PO-2500", lines: LINES });
-    const { chunks: late } = await buildBackup(ctx);
+    const { chunks: late } = await takeBackup(ctx);
     expect(next(ctx)).toBe("PO-2501");
     await restoreBackup(ctx, early, NAME);
     expect(next(ctx)).toBe("PO-2502");
@@ -412,15 +439,16 @@ describe("whose backup it is", () => {
   const filedStore = async (tenant_id: string) => {
     const ctx = tenant(tenant_id);
     fileJournal(ctx, "2026-12-01", 1, tenant_id);
-    return { ctx, chunks: (await buildBackup(ctx)).chunks };
+    const { chunks, text } = await takeBackup(ctx);
+    return { ctx, chunks, text };
   };
 
   it("takes another store's file only when told so, and drops the journals filed here", async () => {
     const { ctx: a } = await filedStore("tenant_a");
-    const { chunks } = await filedStore("tenant_b");
+    const { chunks, text } = await filedStore("tenant_b");
     fileJournal(a, "2026-12-02", 1, "tenant_a");
     const before = await hashNow(a);
-    const unmarked = resign(textOf(chunks).replace(/"store_id":"[^"]*",/, ""));
+    const unmarked = resign(text.replace(/"store_id":"[^"]*",/, ""));
     for (const input of [BLANK, { confirm: "Endpaper from this store" }])
       await expect(restoreBackup(a, chunks, input)).rejects.toMatchObject({ status: 409, code: "other_store" });
     await expect(restoreBackup(a, unmarked, BLANK)).rejects.toMatchObject({ status: 409, code: "store_unknown" });
@@ -478,9 +506,9 @@ describe("scheduled copies", () => {
 function memoryR2(options: { failPut?: boolean } = {}) {
   const objects = new Map<string, { bytes: Uint8Array; customMetadata?: Record<string, string> }>();
   const bucket = {
-    async put(key: string, value: Uint8Array, opts?: { customMetadata?: Record<string, string> }) {
+    async put(key: string, value: BodyInit, opts?: { customMetadata?: Record<string, string> }) {
       if (options.failPut) throw new Error("r2 unavailable");
-      objects.set(key, { bytes: new Uint8Array(value), ...(opts?.customMetadata ? { customMetadata: opts.customMetadata } : {}) });
+      objects.set(key, { bytes: new Uint8Array(await new Response(value).arrayBuffer()), ...(opts?.customMetadata ? { customMetadata: opts.customMetadata } : {}) });
     },
     async list(opts?: { prefix?: string }) {
       const prefix = opts?.prefix ?? "";
@@ -500,7 +528,6 @@ function memoryR2(options: { failPut?: boolean } = {}) {
         body: new ReadableStream<Uint8Array>({
           start(controller) { controller.enqueue(entry.bytes); controller.close(); },
         }),
-        async arrayBuffer() { return entry.bytes.slice().buffer; },
       };
     },
     async delete(keys: string | string[]) {
@@ -603,7 +630,7 @@ describe("R2 backup storage, round-trip proof, and overview warnings", () => {
     // Restore the stored copy into a completely empty store and compare.
     const stored = await getStoredBackup(rich, copies[0]!.id);
     const empty = { ...testTenant({ backups: archive }), tenant_id: "tenant_empty" };
-    const restored = await restoreBackup(empty, await stored.chunks(), { confirm: "Endpaper from another store" });
+    const restored = await restoreBackup(empty, stored.stream(), { confirm: "Endpaper from another store" });
     expect(restored.hold.reason).toBe("restore");
     expect(restored.stored_value_warning).toBeDefined();
     deleteSetting(empty.sql, "send_hold");
@@ -745,7 +772,7 @@ describe("R2 backup storage, round-trip proof, and overview warnings", () => {
       return origAll(query, ...(bindings as never[]));
     }) as typeof ctx.sql.all;
 
-    const backup = await exportBackup(ctx);
+    const backup = await takeBackup(ctx);
     const ftsQueries = queries.filter((q) => q.includes('FROM "catalogue_search"'));
     const shadowQueries = queries.filter((q) => q.includes('FROM "catalogue_search_content"'));
     expect(ftsQueries).toEqual([]);

@@ -107,7 +107,7 @@ describe("staff and backups", () => {
     const order = ok(await store.post("/edi/orders/new", { partner_id: partner, lines: LINES })).id;
     const file = ok(await store.post("/edi/orders/freeze", { partner_id: partner, order_ids: [order] })).items[0];
     ok(await store.post(`/edi/outbound/${file.id}/release`));
-    const backup = (await store.get("/admin/backup/export")).text;
+    const backup = (await store.get("/admin/backup/export")).bytes;
     ok(await store.post("/edi/hold/release"));
     const sending = async () => ok(await store.get(`/edi/outbound/${file.id}`));
     expect(await sending()).toMatchObject({ status: "sent" });
@@ -115,7 +115,7 @@ describe("staff and backups", () => {
     const owner = new Browser(app, store.origin);
     await owner.signIn(store.owner_key);
     await owner.visit("/admin/backups");
-    await owner.upload("/admin/backups/restore", "backup.json", backup, { confirm: "Northern Leaf Books" });
+    await owner.upload("/admin/backups/restore", "backup.json.gz", backup, { confirm: "Northern Leaf Books" });
     expect(owner.path).toBe("/admin/edi");
     await app.sql(store, "ALARM");
     ok(await store.post("/edi/flush"));
@@ -229,7 +229,7 @@ describe("automatic R2 backups", () => {
 
     const restoredOther = await app.fetch(
       `${other.origin}/api/admin/backup/restore?confirm=${encodeURIComponent("Harbour Page Books from another store")}`,
-      { method: "POST", headers: { authorization: `Bearer ${other.owner_key}` }, body: downloaded.text },
+      { method: "POST", headers: { authorization: `Bearer ${other.owner_key}` }, body: downloaded.bytes },
     );
     expect(restoredOther.status).toBe(200);
     expect(ok(await other.get("/setup")).profile).toMatchObject({ store_name: "Northern Leaf Books", san: "1000012" });

@@ -132,7 +132,7 @@ describe("till refunds end to end", () => {
   });
 
   it("keeps refund numbers moving forward across a backup restore and reads few rows on receipt lookup", async () => {
-    const backup = (await store.get("/admin/backup/export")).text;
+    const backup = (await store.get("/admin/backup/export")).bytes;
     const catalogue = parseCatalogue(ok(await as("Robin").get("/pos/catalogue")));
     const extraSale = sellCopies(catalogue, 1, "R1-200");
     ok(await as("Robin").post("/pos/sales", extraSale, { "idempotency-key": extraSale.sale_id }));

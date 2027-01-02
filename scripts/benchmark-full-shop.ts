@@ -3,9 +3,18 @@
 // into a real Worker + SQLite Durable Object via Miniflare, then times user-facing operations
 // with real Durable Object `rowsRead` counts and response byte sizes.
 //
+// Backup and restore are timed last, each in a Workers runtime started for it alone, with the most memory
+// that process used above what it held when idle (Linux only). That counts SQLite and garbage not yet
+// collected along with what was needed, and the runtime here enforces no limit, so read it as an upper
+// bound to compare between versions, not as the 128 MB a deployed Worker may use.
+//
 // Run: npx tsx scripts/benchmark-full-shop.ts [--quick] [--json]
 import { performance } from "node:perf_hooks";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
 import { parseCatalogue } from "../packages/pos/src/catalogue.ts";
 import {
   addCashTender,
@@ -20,7 +29,9 @@ import {
 } from "../packages/pos/src/sale.ts";
 import { parseScan } from "../packages/pos/src/scan.ts";
 import { openStore } from "../packages/pos/src/store.ts";
-import { deploy, PROFILE, type Deployment, type Store } from "../packages/worker/test/support/deployment.ts";
+import { MAX_BACKUP_BYTES } from "../packages/worker/src/backup.ts";
+import { Browser } from "../packages/worker/test/support/browser.ts";
+import { deploy, PROFILE, type Deployment, type Reply, type Store } from "../packages/worker/test/support/deployment.ts";
 
 const require = createRequire(import.meta.url);
 const { IDBFactory, IDBKeyRange } = require("fake-indexeddb") as { IDBFactory: new () => IDBFactory; IDBKeyRange: typeof globalThis.IDBKeyRange };
@@ -112,7 +123,7 @@ interface TimingRow {
   rowsRead: number | null;
   bytes: number;
   status: number | string;
-  note?: string;
+  note?: string | undefined;
 }
 
 const args = process.argv.slice(2);
@@ -813,10 +824,99 @@ async function seedShop(dep: Deployment, store: Store, today: string, busyDate: 
   };
 }
 
+/** The Workers runtime this process started, or null where there is no /proc to find it in. */
+function runtimePid(): string | null {
+  try {
+    return readdirSync("/proc").filter((name) => /^\d+$/.test(name)).find((pid) => {
+      try {
+        const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+        return stat.includes("(workerd)") && stat.split(") ")[1]!.split(" ")[1] === String(process.pid);
+      } catch { return false; }
+    }) ?? null;
+  } catch { return null; }
+}
+
+/** Runs one operation and says how far the runtime's memory rose above where it started, and how long it kept a processor busy. */
+async function watched<T>(run: () => Promise<T>): Promise<{ result: T; ms: number; used: string }> {
+  const pid = runtimePid();
+  const memory = (field: string): number => Number(new RegExp(`${field}:\\s+(\\d+)`).exec(readFileSync(`/proc/${pid}/status`, "utf8"))![1]) * 1024 / 1e6;
+  const busy = (): number => {
+    const fields = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ");
+    return (Number(fields[11]) + Number(fields[12])) / 100;
+  };
+  if (pid) writeFileSync(`/proc/${pid}/clear_refs`, "5"); // forget the highest so far
+  const idle = pid ? memory("VmRSS") : 0, before = pid ? busy() : 0;
+  const t0 = performance.now();
+  const result = await run();
+  const ms = performance.now() - t0;
+  const used = pid ? `memory +${Math.round(memory("VmHWM") - idle)} MB over ${Math.round(idle)} MB idle, ${(busy() - before).toFixed(1)} s processor` : "memory not measured";
+  return { result, ms, used };
+}
+
+/** Backs the shop up and puts it back every way an owner can, each in a fresh runtime over the same files. */
+async function benchBackups(directory: string, shop: Store, empty: Store): Promise<TimingRow[]> {
+  const rows: TimingRow[] = [];
+  const step = async (operation: string, run: (dep: Deployment) => Promise<Reply>, note: (reply: Reply) => string = () => ""): Promise<Reply> => {
+    const dep = await deploy({ r2: true, directory });
+    try {
+      // Wakes both stores, so that opening them is not counted.
+      for (const store of [shop, empty]) await dep.fetch(`${store.origin}/`);
+      const { result, ms, used } = await watched(() => run(dep));
+      rows.push({
+        operation, ms: Math.round(ms * 10) / 10, rowsRead: result.rowsRead, bytes: result.bytes.length, status: result.status,
+        note: [result.status >= 400 ? result.body?.error?.message ?? result.text.slice(0, 200) : note(result), used].filter(Boolean).join("; "),
+      });
+      return result;
+    } finally { await dep.dispose(); }
+  };
+  const api = (dep: Deployment, store: Store, path: string, body?: Uint8Array | string) => dep.fetch(`${store.origin}/api/admin/backup${path}`, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { authorization: `Bearer ${store.owner_key}`, "content-type": "application/json" },
+    ...(body === undefined ? {} : { body: body as BodyInit }),
+  });
+  const anyStore = encodeURIComponent(`${PROFILE.store_name} from another store`);
+  const unpacked = (file: Uint8Array): Buffer => gunzipSync(file);
+
+  const made = await step("Backup: export (GET /api/admin/backup/export)", (dep) => api(dep, shop, "/export"), (file) => `unpacks to ${unpacked(file.bytes).length.toLocaleString("en-CA")} bytes`);
+  if (made.status !== 200) return rows;
+  await step("Backup: restore into an empty store (POST /api/admin/backup/restore)", (dep) => api(dep, empty, `/restore?confirm=${anyStore}`, made.bytes));
+  const same = (file: Reply) => file.headers.get("x-endpaper-sha256") === made.headers.get("x-endpaper-sha256");
+  const again = await step("Backup: export the restored store", async (dep) => {
+    // A restore adds its hold, and a warning to check open gift cards and store credit. Nothing else may differ.
+    await dep.sql(empty, "DELETE FROM settings WHERE key IN ('send_hold', 'stored_value.restore_warning')");
+    return api(dep, empty, "/export");
+  }, (file) => (same(file) ? "same checksum as the original" : "DIFFERENT from the original"));
+  if (!same(again)) process.exitCode = 1;
+  await step("Backup: restore through the Backups page", async (dep) => {
+    const owner = new Browser(dep, empty.origin);
+    await owner.signIn(empty.owner_key);
+    await owner.visit("/admin/backups");
+    return owner.upload("/admin/backups/restore", "backup.json.gz", made.bytes, { confirm: PROFILE.store_name });
+  });
+  const plain = unpacked(made.bytes);
+  // A file from before backups were compressed was never larger than this.
+  if (plain.length <= MAX_BACKUP_BYTES)
+    await step("Backup: restore the same file uncompressed", (dep) => api(dep, empty, `/restore?confirm=${encodeURIComponent(PROFILE.store_name)}`, plain));
+
+  const status = async (dep: Deployment) => api(dep, shop, "");
+  const copied = await step("Backup: scheduled copy to R2", async (dep) => {
+    await dep.sql(shop, "DELETE FROM settings WHERE key = 'backup.schedule'");
+    const changed = await dep.fetch(`${shop.origin}/api/edi/hold`, { method: "POST", headers: { authorization: `Bearer ${shop.owner_key}`, "content-type": "application/json" }, body: "{}" });
+    if (changed.status >= 300) return changed;
+    await dep.sql(shop, "UNSET"); // only the alarm fired below takes the copy
+    await dep.sql(shop, "ALARM");
+    return status(dep);
+  }, (reply) => reply.body.last_error ?? `${reply.body.last_size_bytes.toLocaleString("en-CA")} bytes stored`);
+  const copy = copied.body?.copies?.[0]?.id as string | undefined;
+  if (copy) await step("Backup: restore the stored copy", (dep) => api(dep, shop, `/copies/${copy}/restore`, JSON.stringify({ confirm: PROFILE.store_name })));
+  return rows;
+}
+
 async function runBench() {
   const today = localToday(PROFILE.timezone);
   const busyDate = shiftDate(today, -1);
-  const dep = await deploy({ snapshots: true });
+  const directory = mkdtempSync(join(tmpdir(), "endpaper-bench-"));
+  const dep = await deploy({ r2: true, directory });
   const results: TimingRow[] = [];
 
   try {
@@ -1202,48 +1302,12 @@ async function runBench() {
       }
     }
 
-    // 14. Backup: export and restore
+    // 14. Backup and restore
     {
-      const t0 = performance.now();
-      const exp = await store.get("/admin/backup/export");
-      const expMs = performance.now() - t0;
-      const expBytes = Buffer.byteLength(exp.text, "utf8");
-      let note = exp.status >= 400 ? (exp.body?.error?.message ?? exp.body?.message) : undefined;
-      if (exp.status === 413) {
-        const [{ salesBytes }] = await dep.sql(store, "SELECT sum(length(body)) AS salesBytes FROM sales") as { salesBytes: number }[];
-        const [{ salesCount }] = await dep.sql(store, "SELECT count(*) AS salesCount FROM sales") as { salesCount: number }[];
-        const [{ catCount }] = await dep.sql(store, "SELECT count(*) AS catCount FROM catalogue_items") as { catCount: number }[];
-        note = `413 backup_too_large (sales.body raw: ${(salesBytes / 1e6).toFixed(1)} MB across ${salesCount} sales; ${catCount} titles)`;
-      }
-      results.push({
-        operation: "Backup: export (GET /api/admin/backup/export)",
-        ms: Math.round(expMs * 10) / 10,
-        rowsRead: exp.rowsRead,
-        bytes: expBytes,
-        status: exp.status,
-        note,
-      });
-
-      if (exp.status === 200) {
-        const t1 = performance.now();
-        const rst = await dep.fetch(
-          `${store.origin}/api/admin/backup/restore?confirm=${encodeURIComponent(PROFILE.store_name)}`,
-          {
-            method: "POST",
-            headers: { authorization: `Bearer ${store.owner_key}`, "content-type": "application/json" },
-            body: exp.text,
-          },
-        );
-        const rstMs = performance.now() - t1;
-        results.push({
-          operation: "Backup: restore (POST /api/admin/backup/restore)",
-          ms: Math.round(rstMs * 10) / 10,
-          rowsRead: rst.rowsRead,
-          bytes: Buffer.byteLength(rst.text, "utf8"),
-          status: rst.status,
-          note: rst.status >= 400 ? rst.body?.message : undefined,
-        });
-      }
+      const empty = await dep.store(PROFILE.store_name, "second.example.test");
+      await empty.post("/setup/profile", PROFILE);
+      await dep.dispose();
+      results.push(...await benchBackups(directory, store, empty));
     }
 
     if (JSON_OUT) {
@@ -1259,6 +1323,7 @@ async function runBench() {
     }
   } finally {
     await dep.dispose();
+    rmSync(directory, { recursive: true, force: true });
   }
 }
 

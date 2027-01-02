@@ -18,7 +18,7 @@ All examples in this guide use made-up store, supplier, and book details (such a
 - **Optional email notifications:** Using **Resend** or **Postmark**, sends a daily 8:00 AM summary email to your store when items need attention, plus order-received and ready-for-pickup emails for online orders.
 - **Staff sign-in keys:** Gives each staff member their own sign-in key under **Staff** so orders, delivery counts, and sales record who did what.
 - **Bookkeeping export (`Books`):** Builds a balanced daily journal of till sales for **BorealBooks**, downloadable as JSON or CSV.
-- **Backups (`Backups`):** Downloads your whole store as one JSON file, restores from a backup file (stopping supplier sending until control numbers are confirmed), and keeps automatic daily copies if your host configured Cloudflare R2 backup storage.
+- **Backups (`Backups`):** Downloads your whole store as one compressed file, restores from a backup file (stopping supplier sending until control numbers are confirmed), and keeps automatic daily copies if your host configured Cloudflare R2 backup storage.
 
 ---
 
@@ -395,11 +395,12 @@ Open **Backups** in the left menu (`/admin/backups`).
 
 ### Download a backup yourself
 
-Under **Download a backup**, click **Download backup**. Your browser saves one JSON file containing your store's records (orders, catalogue, stock, sales, online orders, staff list, and settings).
+Under **Download a backup**, click **Download backup**. Your browser saves one compressed file (its name ends in `.json.gz`) containing your store's records (orders, catalogue, stock, sales, online orders, staff list, and settings).
 
 - **What is left out:** Supplier passwords, API keys, and staff sign-in keys are never included in a backup file.
 - **Keep it private:** The file does hold customer details, orders, and sales history, so store it somewhere private and secure.
-- **Size limits:** Downloads support stores up to 64 MB. Restoring through the **Backups** web page accepts files up to 20 MB (larger files are restored through the API).
+- **Keep the file as it is:** There is no need to open or unpack it. Some computers unpack downloads by themselves and leave a file ending in `.json`; that one restores too, unless it is over 64 MB, and so do `.json` backups you downloaded before Endpaper compressed them.
+- **Size limits:** A backup file can be up to 64 MB, and hold up to 200 MB once unpacked. A shop with 20,000 titles and 50,000 till sales makes a file of about 7 MB. The **Backups** page restores any backup Endpaper makes. If your store outgrows the limit, Endpaper says so and makes no file, so tell whoever hosts it.
 
 ### Automatic daily copies
 
