@@ -257,7 +257,7 @@ export async function planImport({ files, existing: given = emptySnapshot(), opt
    * or have ignored it beside a SKU. Such a row is that item, under its stored identifiers.
    * Blocks and returns null if another item also matches.
    */
-  const adopt = <T extends ItemRef>(entity: ImportKind, row: ParsedRow<T>): ParsedRow<T> | null => {
+  const adopt = <T extends ItemRef>(entity: ImportKind, row: ParsedRow<T>, silent = false): ParsedRow<T> | null => {
     const { record, isbn_cell } = row;
     if (!isbn_cell) return row;
     const cell = unwrapCell(isbn_cell);
@@ -267,11 +267,15 @@ export async function planImport({ files, existing: given = emptySnapshot(), opt
     if (!holdsIsbn && (record.isbn13 !== null || record.sku !== cell)) return row;
     // Digits and hyphens were always read as an ISBN, so another item's equal SKU is a coincidence.
     const plain = holdsIsbn && PLAIN_ISBN.test(cell);
-    if (plain && cell === isbn_cell.trim()) return row;
-    const warn = (code: string, message: string, fix: string) => findings.push({ severity: "warning", code, message, fix, file: entity, line: row.line });
+    const rawPlain = plain && cell === isbn_cell.trim();
+    // A plain ISBN in the catalogue must not silently replace a SKU-only item's key; it is blocked as a re-key below.
+    if (rawPlain && entity === "catalogue") return row;
+    const warn = (code: string, message: string, fix: string) => {
+      if (!silent) findings.push({ severity: "warning", code, message, fix, file: entity, line: row.line });
+    };
 
     const hit = resolveItem(record);
-    const written = (plain ? [isbn_cell] : [isbn_cell, cell]).find((sku) => sku !== record.isbn13 && sku !== record.sku && bySku.has(sku));
+    const written = (plain ? (rawPlain ? [] : [isbn_cell]) : [isbn_cell, cell]).find((sku) => sku !== record.isbn13 && sku !== record.sku && bySku.has(sku));
     if (written === undefined) {
       if (record.isbn13 === null || typeof hit !== "string" || isbnOf.get(hit) !== null) return row;
       warn("isbn_not_added", `This item is stored without an ISBN, so the row was matched by its SKU and ${record.isbn13} was not added.`, "Add the ISBN to the item.");
@@ -281,7 +285,7 @@ export async function planImport({ files, existing: given = emptySnapshot(), opt
     if (hit === key) return row;
     const isbn13 = isbnOf.get(key) ?? null;
     if (hit !== null || sharedSkus.has(written) || (isbn13 !== null && record.isbn13 !== null && isbn13 !== record.isbn13)) {
-      block(entity, catalogueKey(record), [row], "identifier_conflict", "This ISBN and SKU are tied to different items.", "Make each SKU and ISBN point to one item.");
+      if (!silent) block(entity, catalogueKey(record), [row], "identifier_conflict", "This ISBN and SKU are tied to different items.", "Make each SKU and ISBN point to one item.");
       return null;
     }
     if (record.isbn13 === null) {
@@ -294,25 +298,58 @@ export async function planImport({ files, existing: given = emptySnapshot(), opt
   };
   const adoptAll = <T extends ItemRef>(entity: ImportKind, rows: readonly ParsedRow<T>[]) => rows.flatMap((row) => adopt(entity, row) ?? []);
 
-  const blockedCatalogueKeys = new Set<string>();
-  const separateConflictingIsbns = <T extends ItemRef>(entity: ImportKind, adopted: readonly ParsedRow<T>[]): ParsedRow<T>[] => {
-    // A row matched by its SKU alone drops its labelled ISBN, so different ISBNs on one stored SKU would fold into one item.
-    const isbnsByKey = new Map<string, Set<string>>();
-    for (const row of adopted) {
-      if (row.record.isbn13 !== null || !row.isbn_cell) continue;
+  /** The stored item key a row belongs to when it names a stored SKU-only item, else its own key. */
+  const conflictKey = <T extends ItemRef>(row: ParsedRow<T>): string => {
+    if (row.record.isbn13 !== null) {
+      const hit = resolveItem(row.record);
+      if (typeof hit === "string" && isbnOf.get(hit) === null) return hit;
+    }
+    return catalogueKey(row.record);
+  };
+
+  /** ISBNs a row offers for a stored SKU-only item, whether its ISBN was dropped on adoption or left on a plain row. */
+  const isbnsByStoredKey = <T extends ItemRef>(rows: readonly ParsedRow<T>[]): Map<string, Set<string>> => {
+    const isbns = new Map<string, Set<string>>();
+    for (const row of rows) {
+      if (!row.isbn_cell) continue;
       const read = parseIdentifier(row.isbn_cell);
       if (!read.ok || read.value.isbn13 === null) continue;
-      const key = catalogueKey(row.record);
-      const set = isbnsByKey.get(key) ?? new Set<string>();
-      isbnsByKey.set(key, set);
+      if (row.record.isbn13 !== null) {
+        const hit = resolveItem(row.record);
+        if (typeof hit !== "string" || isbnOf.get(hit) !== null) continue;
+      }
+      const key = conflictKey(row);
+      const set = isbns.get(key) ?? new Set<string>();
+      isbns.set(key, set);
       set.add(read.value.isbn13);
     }
-    const conflicted = new Set([...isbnsByKey].filter(([, set]) => set.size > 1).map(([key]) => key));
+    return isbns;
+  };
+
+  const dropIsbnNotAdded = (entity: ImportKind, lines: ReadonlySet<number>) => {
+    for (let i = findings.length - 1; i >= 0; i--) {
+      const f = findings[i]!;
+      if (f.file === entity && f.code === "isbn_not_added" && f.line !== undefined && lines.has(f.line)) {
+        findings.splice(i, 1);
+      }
+    }
+  };
+
+  const blockedCatalogueKeys = new Set<string>();
+  const separateConflictingIsbns = <T extends ItemRef>(
+    entity: ImportKind,
+    adopted: readonly ParsedRow<T>[],
+    sharedConflicts: ReadonlySet<string> = new Set(),
+  ): ParsedRow<T>[] => {
+    // A row matched by its SKU alone drops its labelled ISBN, so different ISBNs on one stored SKU would fold into one item.
+    const isbnsByKey = isbnsByStoredKey(adopted);
+    const conflicted = new Set(sharedConflicts);
+    for (const [key, set] of isbnsByKey) if (set.size > 1) conflicted.add(key);
     if (conflicted.size === 0) return [...adopted];
     const kept: ParsedRow<T>[] = [];
     const blockedByKey = new Map<string, ParsedRow<T>[]>();
     for (const row of adopted) {
-      const key = catalogueKey(row.record);
+      const key = conflictKey(row);
       if (!conflicted.has(key)) { kept.push(row); continue; }
       blockedByKey.set(key, [...(blockedByKey.get(key) ?? []), row]);
     }
@@ -323,18 +360,31 @@ export async function planImport({ files, existing: given = emptySnapshot(), opt
       block(entity, key, group, "identifier_conflict", "These rows give the same stored SKU different ISBNs.", "Keep one row, or correct the ISBNs.");
     }
     // Remove misleading sku-match warnings emitted for rows that are now blocked as conflicts.
-    for (let i = findings.length - 1; i >= 0; i--) {
-      const f = findings[i]!;
-      if (f.file === entity && f.code === "isbn_not_added" && f.line !== undefined && blockedLines.has(f.line)) {
-        findings.splice(i, 1);
-      }
-    }
+    dropIsbnNotAdded(entity, blockedLines);
     return kept;
   };
 
+  const catalogueAdopted = parsed.catalogue ? adoptAll("catalogue", parsed.catalogue.rows) : [];
+  const inventoryProbe = parsed.inventory
+    ? parsed.inventory.rows.flatMap((row) => adopt("inventory", row, true) ?? [])
+    : [];
+  const catalogueIsbns = isbnsByStoredKey(catalogueAdopted);
+  const inventoryProbeIsbns = isbnsByStoredKey(inventoryProbe);
+  const combinedIsbns = new Map<string, Set<string>>();
+  for (const source of [catalogueIsbns, inventoryProbeIsbns]) {
+    for (const [key, set] of source) {
+      const combined = combinedIsbns.get(key) ?? new Set<string>();
+      combinedIsbns.set(key, combined);
+      for (const isbn of set) combined.add(isbn);
+    }
+  }
+  const catalogueLocalConflictKeys = new Set([...catalogueIsbns].filter(([, set]) => set.size > 1).map(([key]) => key));
+  const sharedConflictKeys = new Set([...combinedIsbns].filter(([, set]) => set.size > 1).map(([key]) => key));
+  // Rows for keys already blocked as catalogue conflicts are blocked by the inventory loop with the catalogue message.
+  const inventorySharedConflicts = new Set([...sharedConflictKeys].filter((key) => !catalogueLocalConflictKeys.has(key)));
+
   if (parsed.catalogue) {
-    const adopted = adoptAll("catalogue", parsed.catalogue.rows);
-    const kept = separateConflictingIsbns("catalogue", adopted);
+    const kept = separateConflictingIsbns("catalogue", catalogueAdopted, sharedConflictKeys);
     const rows = dedupe<CatalogueRecord>("catalogue", kept, catalogueKey);
     const skuUses = new Map<string, Set<string>>();
     for (const { record } of rows) {
@@ -444,20 +494,24 @@ export async function planImport({ files, existing: given = emptySnapshot(), opt
 
   if (parsed.inventory) {
     const resolved: ParsedRow<InventoryEntry>[] = [];
-    for (const row of separateConflictingIsbns("inventory", adoptAll("inventory", parsed.inventory.rows))) {
+    for (const row of separateConflictingIsbns("inventory", adoptAll("inventory", parsed.inventory.rows), inventorySharedConflicts)) {
       const record: InventoryRecord = row.record;
       const item = resolveItem(record);
       if (item === null || item === false || blockedCatalogueKeys.has(item)) {
+        const blockedByCatalogue = typeof item === "string" && blockedCatalogueKeys.has(item);
         block(
           "inventory",
           catalogueKey(record),
           [row],
-          item === false ? "identifier_conflict" : "unknown_title",
+          item === false || blockedByCatalogue ? "identifier_conflict" : "unknown_title",
           item === false
             ? "This ISBN and SKU are tied to different items."
-            : "No title with this identifier is in the catalogue file or the existing data, or its catalogue row has errors.",
-          "Fix the catalogue first.",
+            : blockedByCatalogue
+              ? "The catalogue rows for this SKU give conflicting ISBNs."
+              : "No title with this identifier is in the catalogue file or the existing data, or its catalogue row has errors.",
+          item === false ? "Make each SKU and ISBN point to one item." : "Fix the catalogue first.",
         );
+        if (item === false || blockedByCatalogue) dropIsbnNotAdded("inventory", new Set([row.line]));
         continue;
       }
       const { on_hand, location, unit_cost_cents } = record;
