@@ -564,6 +564,8 @@ export function createPinScreen(options: PinScreenOptions) {
     buffer.reset();
     if (response.status === 403 && err.code === "not_a_till") { await confirmUnauthorized(); return; }
     if (err.code === "pins_off") { await refreshState(); return; }
+    observeHeaders(headers);
+    if (dead) return;
     if (err.code === "pin_wait" || err.waitSeconds !== undefined) { startWait(err.waitSeconds ?? 30); return; }
     setMessage(err.message, true);
     renderPadState();
@@ -611,6 +613,8 @@ export function createPinScreen(options: PinScreenOptions) {
       await confirmUnauthorized();
       return;
     }
+    observeHeaders(headers);
+    if (dead) return;
     if (response.status === 429 && err.code === "pin_wait") {
       changeStep("old");
       startWait(err.waitSeconds ?? 30);

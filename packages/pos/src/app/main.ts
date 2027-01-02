@@ -198,7 +198,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   const act = (fn: (cart: sale.Cart) => sale.Cart) => void change(fn).catch(() => {});
 
   function focusScan(): void {
-    if (pins.padOpen) return;
+    if (pins.dead || pins.padOpen) return;
     const active = document.activeElement;
     // Never take focus from another control.
     if (panel.kind === "find" && (!active || active === document.body)) scanInput.focus({ preventScroll: true });
@@ -740,6 +740,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   async function saveCopies(ids: string[], file: (sales: StoredSale[]) => till.SavedFile): Promise<void> {
     try {
       const sales = (await Promise.all(ids.map((id) => store.getSale(id)))).filter((s) => s !== undefined);
+      if (pins.dead) return;
       if (sales.length < ids.length) return alertUser("That sale is no longer on this device.");
       download(file(sales));
     } catch {
@@ -833,7 +834,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
     kept = key;
     const turn = ++drawn;
     if (panel.kind === "find") return box.replaceChildren();
-    if (panel.kind === "refund") return void refunds.render(box, () => turn === drawn);
+    if (panel.kind === "refund") return void refunds.render(box, () => !pins.dead && turn === drawn);
     if (panel.kind === "pay") {
       const hadFocus = document.activeElement !== null && box.contains(document.activeElement);
       box.replaceChildren(...payPanel());
@@ -842,7 +843,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
     }
     const work = panel.kind === "done" ? donePanel(panel.sale_id) : salesPanel();
     void work.then((nodes) => {
-      if (turn !== drawn) return;
+      if (pins.dead || turn !== drawn) return;
       box.replaceChildren(...nodes);
       box.querySelector<HTMLElement>("h2")?.focus();
     }).catch(() => {});
@@ -887,6 +888,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
       const response = await fetch("/api/pos/catalogue", { cache: "no-store" });
       if (pins.dead) return;
       pins.observeHeaders(parseTillHeaders(response.headers));
+      if (pins.dead) return;
       if (response.status === 401) {
         await pins.confirmUnauthorized();
         if (pins.dead) return;

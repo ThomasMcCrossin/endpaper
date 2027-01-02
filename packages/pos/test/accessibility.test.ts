@@ -1178,8 +1178,8 @@ describe("till: one page load, one person", () => {
         if (url === "/api/till/state") {
           stateCalls += 1;
           if (stateCalls === 1) return Promise.resolve(reply(200, tillReply(person, [], { seq: seq2, pin_length: pinLength })));
-          if (stateCalls === 2) { seq2 += 1; return Promise.resolve(reply(200, tillReply(person, [], { seq: seq2, pin_length: pinLength }))); }
-          return Promise.resolve(reply(200, tillReply(person, [], { seq: seq2, pin_length: 6 })));
+          seq2 += 1;
+          return Promise.resolve(reply(200, tillReply(person, [], { seq: seq2, pin_length: pinLength })));
         }
         if (url === "/api/till/unlock" && init?.method === "POST") { seq2 += 1; person = casey; return Promise.resolve(reply(200, tillReply(person, [], { seq: seq2, pin_length: pinLength }))); }
         if (url === "/api/till/lock" && init?.method === "POST") { lockBodies2.push(JSON.parse(String(init.body ?? "{}"))); return Promise.resolve(reply(200, tillReply(null, [], { seq: seq2 + 1 }))); }
@@ -1191,6 +1191,28 @@ describe("till: one page load, one person", () => {
     second.fireVisibility();
     await waitFor(() => second.reloads() === 1);
     expect(lockBodies2[0]).toEqual({ seq: 3 });
+
+    // A settings-only change (same seq, changed pin_length) also locks and reloads.
+    let settingsCalls = 0;
+    let settingsPerson: Person | null = null;
+    const lockBodiesSettings: unknown[] = [];
+    const settingsOnly = await mountTill({
+      fetch: (url, init) => {
+        if (url === "/api/till/state") {
+          settingsCalls += 1;
+          return Promise.resolve(reply(200, tillReply(settingsPerson, [], { seq: settingsCalls === 1 ? 1 : 2, pin_length: settingsCalls === 1 ? 4 : 6 })));
+        }
+        if (url === "/api/till/unlock" && init?.method === "POST") { settingsPerson = casey; return Promise.resolve(reply(200, tillReply(settingsPerson, [], { seq: 2, pin_length: 4 }))); }
+        if (url === "/api/till/lock" && init?.method === "POST") { lockBodiesSettings.push(JSON.parse(String(init.body ?? "{}"))); return Promise.resolve(reply(200, tillReply(null, [], { seq: 3 }))); }
+        return Promise.resolve(reply(404, { error: "not_found" }));
+      },
+    });
+    tap(settingsOnly.doc, "1"); tap(settingsOnly.doc, "2"); tap(settingsOnly.doc, "3"); tap(settingsOnly.doc, "4");
+    await waitFor(() => settingsOnly.doc.getElementById("staff-name")!.textContent === "Casey");
+    settingsOnly.fireVisibility();
+    await waitFor(() => settingsOnly.reloads() === 1);
+    expect(lockBodiesSettings[0]).toEqual({ seq: 2 });
+    expect(settingsOnly.doc.getElementById("app")!.hidden).toBe(true);
     // Till removal also locks and reloads, clearing saved state.
     let stateCalls3 = 0;
     const removed = await mountTill({
@@ -1328,6 +1350,77 @@ describe("till: one page load, one person", () => {
     doc.getElementById("lock-button")!.click();
     await waitFor(() => reloads() === 1);
     expect(lockBodies[0]).toEqual({ seq: 2 });
+
+    // Card step open: Lock and quiet lock are off, while a server-forced lock still reloads.
+    let cardSeq = 1;
+    let cardSignedIn: Person | null = null;
+    const cardLocks: unknown[] = [];
+    const cardItem = { sku: "NL-1001", isbn: fakeIsbn(1), barcode: null, title: "The Lantern Keeper's Almanac", unit_cents: 1000, tax_class: "book" as const };
+    const cardTill = await mountTill({
+      seed: async (store) => {
+        await store.updateCart((c) => sale.beginCardAttempt(sale.addItem(c, cardItem), "card-att-1", 1050));
+      },
+      fetch: (url, init) => {
+        if (url === "/api/till/state") return Promise.resolve(reply(200, tillReply(cardSignedIn, [], { seq: cardSeq })));
+        if (url === "/api/till/unlock" && init?.method === "POST") { cardSeq += 1; cardSignedIn = casey; return Promise.resolve(reply(200, tillReply(cardSignedIn, [], { seq: cardSeq }))); }
+        if (url === "/api/till/lock" && init?.method === "POST") { cardLocks.push(JSON.parse(String(init.body ?? "{}"))); return Promise.resolve(reply(200, tillReply(null, [], { seq: cardSeq + 1 }))); }
+        return Promise.resolve(reply(404, { error: "not_found" }));
+      },
+    });
+    tap(cardTill.doc, "1"); tap(cardTill.doc, "2"); tap(cardTill.doc, "3"); tap(cardTill.doc, "4");
+    await waitFor(() => cardTill.doc.getElementById("staff-name")!.textContent === "Casey");
+    expect((cardTill.doc.getElementById("lock-button") as FakeElement & { disabled: boolean }).disabled).toBe(true);
+    cardTill.doc.getElementById("lock-button")!.click();
+    let cardNow = Date.now();
+    const cardSpy = vi.spyOn(Date, "now").mockImplementation(() => cardNow);
+    cardNow += 16 * 60_000;
+    for (const fn of cardTill.intervals) fn();
+    cardSpy.mockRestore();
+    await flush();
+    expect(cardTill.reloads()).toBe(0);
+    expect(cardLocks).toHaveLength(0);
+    cardSeq += 1;
+    cardTill.fireVisibility();
+    await waitFor(() => cardTill.reloads() === 1);
+    expect(cardLocks[0]).toEqual({ seq: 3 });
+
+    // Unfinished refund on screen: Lock and quiet lock are off.
+    const sold = makeCashSale();
+    let refSeq = 1;
+    let refSignedIn: Person | null = null;
+    const refLocks: unknown[] = [];
+    const refTill = await mountTill({
+      fetch: (url, init) => {
+        if (url === "/api/till/state") return Promise.resolve(reply(200, tillReply(refSignedIn, [], { seq: refSeq })));
+        if (url === "/api/till/unlock" && init?.method === "POST") { refSeq += 1; refSignedIn = casey; return Promise.resolve(reply(200, tillReply(refSignedIn, [], { seq: refSeq }))); }
+        if (url === "/api/till/lock" && init?.method === "POST") { refLocks.push(JSON.parse(String(init.body ?? "{}"))); return Promise.resolve(reply(200, tillReply(null, [], { seq: refSeq + 1 }))); }
+        if (url === "/api/pos/permissions") return Promise.resolve(reply(200, { may_refund: true, may_approve: false, areas: { refunds: { needs_approval: false } } }));
+        if (url.startsWith("/api/pos/sales/lookup")) {
+          return Promise.resolve(reply(200, { sale: sold, sale_meta: { received_at: sold.sold_at, actor_id: "s_1", actor_name: "Casey", flag: null }, refunds: [], refundable: refundableState(sold, []) }));
+        }
+        return Promise.resolve(reply(404, { error: "not_found" }));
+      },
+    });
+    tap(refTill.doc, "1"); tap(refTill.doc, "2"); tap(refTill.doc, "3"); tap(refTill.doc, "4");
+    await waitFor(() => refTill.doc.getElementById("staff-name")!.textContent === "Casey");
+    refTill.doc.getElementById("refund-button")!.click();
+    const refPanel = refTill.doc.getElementById("panel")!;
+    await waitFor(() => refPanel.querySelector('[data-key="receipt"]') !== null && refPanel.getAttribute("aria-busy") !== "true");
+    const receiptField = refPanel.querySelector('[data-key="receipt"]')!;
+    receiptField.value = sold.receipt_number;
+    receiptField.oninput?.(new FakeEvent("input"));
+    refPanel.querySelector("form")!.submit();
+    await waitFor(() => refPanel.querySelector('[data-key="L1-more"]') !== null);
+    expect((refTill.doc.getElementById("lock-button") as FakeElement & { disabled: boolean }).disabled).toBe(true);
+    refTill.doc.getElementById("lock-button")!.click();
+    let refNow = Date.now();
+    const refSpy = vi.spyOn(Date, "now").mockImplementation(() => refNow);
+    refNow += 16 * 60_000;
+    for (const fn of refTill.intervals) fn();
+    refSpy.mockRestore();
+    await flush();
+    expect(refTill.reloads()).toBe(0);
+    expect(refLocks).toHaveLength(0);
   });
 
   it("one pad request at a time; a timed-out unlock aborts and frees the pad", async () => {
@@ -1415,6 +1508,25 @@ describe("till: one page load, one person", () => {
     up = true;
     unreachable.fireOnline();
     await waitFor(() => !unreachable.doc.getElementById("app")!.hidden);
+
+    // A failed first read followed by a server answer with PINs on stays locked on the pad (never opens without PIN).
+    let upPins = false;
+    const unreachablePins = await mountTill({
+      fetch: (url) => {
+        if (url === "/api/till/state") {
+          if (!upPins) return Promise.reject(new TypeError("offline"));
+          return Promise.resolve(reply(200, tillReply(casey, [], { pins: true, seq: 4 })));
+        }
+        return Promise.resolve(reply(404, { error: "not_found" }));
+      },
+    });
+    expect(unreachablePins.doc.getElementById("app")!.hidden).toBe(true);
+    expect(unreachablePins.doc.getElementById("window-lock")!.hidden).toBe(false);
+    upPins = true;
+    unreachablePins.fireOnline();
+    await waitFor(() => !unreachablePins.doc.getElementById("pin-screen")!.hidden);
+    expect(unreachablePins.doc.getElementById("app")!.hidden).toBe(true);
+    expect(unreachablePins.doc.getElementById("staff-name")!.textContent).toBe("");
   });
 
   it("a new app version waits for the next lock and never reloads a signed-in page", async () => {
@@ -1625,7 +1737,7 @@ describe("till: one page load, one person", () => {
     });
     doc.getElementById("refund-button")!.click();
     const panel = doc.getElementById("panel")!;
-    await waitFor(() => panel.querySelector('[data-key="receipt"]') !== null);
+    await waitFor(() => panel.querySelector('[data-key="receipt"]') !== null && panel.getAttribute("aria-busy") !== "true");
     const receipt = panel.querySelector('[data-key="receipt"]')!;
     receipt.value = mixed.receipt_number;
     receipt.oninput?.(new FakeEvent("input"));
@@ -1650,17 +1762,21 @@ describe("till: one page load, one person", () => {
     let pinLength: 4 | 6 = 6;
     let seq = 1;
     let stateCalls = 0;
-    const { doc, fireVisibility } = await mountTill({
+    const { doc } = await mountTill({
       fetch: (url, init) => {
         if (url === "/api/till/state") {
           stateCalls += 1;
-          if (stateCalls > 1) { seq += 1; pinLength = 4; }
           return Promise.resolve(reply(200, tillReply(null, [], { seq, pin_length: pinLength })));
         }
         if (url === "/api/till/unlock" && init?.method === "POST") {
           const { pin } = JSON.parse(String(init.body ?? "{}")) as { pin: string };
-          if (pin === "1234") { seq += 1; return Promise.resolve(reply(200, tillReply(casey, [], { seq, pin_length: 4 }))); }
-          return Promise.resolve(reply(409, { error: { code: "pin_wrong", message: "That PIN is not right." } }));
+          if (pin === "1234") {
+            seq += 1;
+            return Promise.resolve(reply(200, tillReply(casey, [], { seq, pin_length: 4 }), { "x-till-id": "t_1", "x-till-seq": String(seq) }));
+          }
+          return Promise.resolve(
+            reply(409, { error: { code: "pin_wrong", message: "That PIN is not right." } }, { "x-till-id": "t_1", "x-till-seq": String(seq) }),
+          );
         }
         return Promise.resolve(reply(404, { error: "not_found" }));
       },
@@ -1668,15 +1784,43 @@ describe("till: one page load, one person", () => {
     const screen = doc.getElementById("pin-screen")!;
     await waitFor(() => !screen.hidden);
     expect(screen.querySelector("#pin-dot-count")?.textContent).toBe("Enter 6 digits");
-    tap(doc, "9"); tap(doc, "9");
-    fireVisibility();
+    // Owner changes PIN length from 6 to 4 on the server (bumping seq) before the cashier tries a 6-digit PIN.
+    seq = 2;
+    pinLength = 4;
+    tap(doc, "0"); tap(doc, "0"); tap(doc, "0"); tap(doc, "0"); tap(doc, "0"); tap(doc, "0");
     await waitFor(() => screen.querySelector("#pin-dot-count")?.textContent === "Enter 4 digits");
-    tap(doc, "0"); tap(doc, "0"); tap(doc, "0"); tap(doc, "0");
-    await waitFor(() => screen.querySelector("#pin-error")?.textContent === "That PIN is not right.");
-    expect(screen.querySelector("#pin-dot-count")?.textContent).toBe("Enter 4 digits");
+    expect(stateCalls).toBe(2);
+    expect(screen.querySelector("#pin-error")?.textContent).toBe("That PIN is not right.");
     expect(screen.querySelectorAll(".pin-key").every((b) => !(b as FakeElement & { disabled: boolean }).disabled)).toBe(true);
     tap(doc, "1"); tap(doc, "2"); tap(doc, "3"); tap(doc, "4");
     await waitFor(() => screen.hidden && doc.getElementById("staff-name")!.textContent === "Casey");
+  });
+
+  it("reloads when a refused Change PIN carries a newer x-till-seq header", async () => {
+    let seq = 1;
+    const lockBodies: unknown[] = [];
+    const { doc, reloads } = await mountTill({
+      fetch: (url, init) => {
+        if (url === "/api/till/state") return Promise.resolve(reply(200, tillReply(null, [], { seq })));
+        if (url === "/api/till/unlock" && init?.method === "POST") { seq += 1; return Promise.resolve(reply(200, tillReply(casey, [], { seq }))); }
+        if (url === "/api/till/pin" && init?.method === "POST") {
+          return Promise.resolve(
+            reply(409, { error: { code: "pin_wrong", message: "That PIN is not right." } }, { "x-till-id": "t_1", "x-till-seq": "5" }),
+          );
+        }
+        if (url === "/api/till/lock" && init?.method === "POST") { lockBodies.push(JSON.parse(String(init.body ?? "{}"))); return Promise.resolve(reply(200, tillReply(null, [], { seq: 6 }))); }
+        return Promise.resolve(reply(404, { error: "not_found" }));
+      },
+    });
+    tap(doc, "1"); tap(doc, "2"); tap(doc, "3"); tap(doc, "4");
+    await waitFor(() => doc.getElementById("staff-name")!.textContent === "Casey");
+    doc.getElementById("change-pin-button")!.click();
+    tap(doc, "1"); tap(doc, "2"); tap(doc, "3"); tap(doc, "4");
+    tap(doc, "5"); tap(doc, "6"); tap(doc, "7"); tap(doc, "8");
+    tap(doc, "5"); tap(doc, "6"); tap(doc, "7"); tap(doc, "8");
+    await waitFor(() => reloads() === 1);
+    expect(lockBodies[0]).toEqual({ seq: 5 });
+    expect(doc.getElementById("app")!.hidden).toBe(true);
   });
 
   it("an approval pad is discarded by a forced lock, and a timed-out approval frees the pad", async () => {
@@ -1873,7 +2017,7 @@ describe("till: one page load, one person", () => {
     await waitFor(() => first.doc.getElementById("staff-name")!.textContent === "Casey");
     first.doc.getElementById("refund-button")!.click();
     const panel = first.doc.getElementById("panel")!;
-    await waitFor(() => panel.querySelector('[data-key="receipt"]') !== null);
+    await waitFor(() => panel.querySelector('[data-key="receipt"]') !== null && panel.getAttribute("aria-busy") !== "true");
     const receipt = panel.querySelector('[data-key="receipt"]')!;
     receipt.value = sold.receipt_number;
     receipt.oninput?.(new FakeEvent("input"));

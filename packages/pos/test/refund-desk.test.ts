@@ -882,9 +882,56 @@ it("allows one request at a time and ignores a replaced desk's late answer when 
   expect(second.recorded?.refund_number).toBe("R-81");
   release[0]!();
   expect(await firstWork).toBeNull();
+  expect(first.step).not.toBe("done");
+  expect(first.recorded).toBeNull();
   expect(second.step).toBe("done");
   expect(second.recorded?.refund_number).toBe("R-81");
   expect((await store.loadRefund())?.refund_id).toBe("ref-cross-order");
   await second.finish();
   expect(await store.loadRefund()).toBeUndefined();
+
+  // A replaced desk receiving a late 409 locked refusal does not call onLocked or clear the kept sent refund.
+  let lateLocked = 0;
+  let releaseRefusal!: () => void;
+  let refusalStarted!: () => void;
+  const refusalBegan = new Promise<void>((resolve) => { refusalStarted = resolve; });
+  const lateDesk = createRefundDesk({
+    store,
+    money: fmt,
+    online: () => true,
+    newId: () => "ref-replaced-refusal",
+    onLocked: () => { lateLocked += 1; },
+    fetch: async (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      if (url === "/api/pos/permissions") {
+        return jsonReply(200, { may_refund: true, may_approve: false, areas: { refunds: { needs_approval: false } } });
+      }
+      if (url.startsWith("/api/pos/sales/lookup")) {
+        return jsonReply(200, {
+          sale: sold,
+          sale_meta: { received_at: sold.sold_at, actor_id: "s_1", actor_name: "Casey", flag: null },
+          refunds: [],
+          refundable: refundableState(sold, []),
+        });
+      }
+      if (url === "/api/pos/refunds" && method === "POST") {
+        refusalStarted();
+        return new Promise<Response>((resolve) => {
+          releaseRefusal = () => resolve(jsonReply(409, { error: "locked", message: "Locked." }));
+        });
+      }
+      return jsonReply(404, {});
+    },
+  });
+  await lateDesk.find(sold.receipt_number);
+  await lateDesk.choose(refundableState(sold, []).lines[0]!, 1, 0);
+  await lateDesk.toPay("Changed mind");
+  const lateWork = lateDesk.record();
+  await refusalBegan;
+  lateDesk.replace();
+  releaseRefusal();
+  expect(await lateWork).toBeNull();
+  expect(lateLocked).toBe(0);
+  expect((await store.loadRefund())?.sent).not.toBeNull();
 });

@@ -387,6 +387,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
     const { status, body, headers } = await read("/api/pos/permissions", false);
     if (stopped()) return null;
     if (status !== 0) options.onTillHeaders?.(headers);
+    if (stopped()) return null;
     const may = body as PosPermissions | null;
     if (status !== 200 || typeof may?.may_refund !== "boolean") return unread(status);
     signedOut = false;
@@ -603,11 +604,11 @@ export function createRefundDesk(options: RefundDeskOptions) {
 
     /** On unlock or start with PINs off: opens at once for a sent kept refund or a remembered recorded one. */
     async attention(): Promise<boolean> {
-      if (stopped() || options.isOfflinePin?.()) return false;
+      if (stopped() || busy || options.isOfflinePin?.()) return false;
       const saved = await store.loadRefund().catch(() => undefined);
-      if (stopped()) return false;
+      if (stopped() || busy) return false;
       const found = online() ? (await checkCancelled()).recorded : [];
-      if (stopped()) return false;
+      if (stopped() || busy) return false;
       if (found.length > 0) {
         open = saved ?? null;
         sale = null;
@@ -848,6 +849,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
         if (gated) return gated;
         if (!online()) return OFFLINE_REFUND_MESSAGE;
         const refused = await allowed();
+        if (stopped()) return null;
         if (refused) return refused;
         const { account_id, account_number, stored_value_kind, code_last4, customer_name } = row.stored_value;
         const tender: RefundTender = {
