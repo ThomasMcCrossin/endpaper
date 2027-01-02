@@ -96,9 +96,9 @@ export function isbnItemsBySku(sql: Sql, ean: string): CatalogueItem[] {
     ean, ean.replace(/^0/, ""),
   );
 }
-/** Only a 978 ISBN has a ten-digit form. */
+/** Only a 13-digit 978 ISBN has a ten-digit form. */
 function isbn10Of(isbn13: string): string | null {
-  if (!isbn13.startsWith("978")) return null;
+  if (!/^978\d{10}$/.test(isbn13)) return null;
   const core = isbn13.slice(3, 12);
   const check = (11 - ([...core].reduce((sum, digit, at) => sum + Number(digit) * (10 - at), 0) % 11)) % 11;
   return core + (check === 10 ? "X" : check);

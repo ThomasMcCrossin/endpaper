@@ -233,17 +233,23 @@ function lineCount(data: Uint8Array): number {
   // A UTF-16 byte order mark: then a line end is a whole 16-bit unit, never one byte of another character.
   const little = data[0] === 0xff && data[1] === 0xfe, big = data[0] === 0xfe && data[1] === 0xff;
   const width = little || big ? 2 : 1;
+  const start = width === 2 ? 2 : (data[0] === 0xef && data[1] === 0xbb && data[2] === 0xbf ? 3 : 0);
   const unit = (i: number) => (width === 1 ? data[i] : little ? data[i]! | (data[i + 1]! << 8) : (data[i]! << 8) | data[i + 1]!);
   let ends = 0;
-  for (let i = 0; i < data.length; i += width) {
+  let last: number | undefined;
+  for (let i = start; i + width <= data.length; i += width) {
     const at = unit(i);
-    if (at === 10 || (at === 13 && unit(i + width) !== 10)) ends += 1;
+    last = at;
+    if (at === 10 || (at === 13 && (i + width * 2 > data.length || unit(i + width) !== 10))) ends += 1;
   }
+  // A non-empty file without a trailing line break still has one final line.
+  if (last !== undefined && last !== 10 && last !== 13) ends += 1;
   return ends;
 }
 
 async function readUpload(form: FormData): Promise<{ files: Partial<Record<ImportKind, FileInput>>; options: PlanOptions }> {
   const uploads: [ImportKind, File][] = [];
+  const seenKinds = new Set<ImportKind>();
   const text: Record<string, string> = {};
   const mappings: Partial<Record<ImportKind, Record<string, string>>> = {};
   for (const [name, value] of form.entries() as Iterable<[string, string | File]>) {
@@ -251,6 +257,8 @@ async function readUpload(form: FormData): Promise<{ files: Partial<Record<Impor
     if (typeof value === "string" ? value.trim() === "" : value.size === 0) continue;
     if (isKind(name)) {
       if (typeof value === "string") throw badField(name, "Choose a file.");
+      if (seenKinds.has(name)) throw badField(name, "Choose only one file.");
+      seenKinds.add(name);
       uploads.push([name, value]);
       continue;
     }

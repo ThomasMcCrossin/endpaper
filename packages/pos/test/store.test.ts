@@ -81,6 +81,17 @@ it("finds an item by scanned code or title words", async () => {
   expect(await store.search("eloise pha")).toMatchObject([{ sku: "NL-1005" }]);
 });
 
+it("handles empty, punctuation, wildcard, accented, and zero-limit POS search queries", async () => {
+  const { store } = await newTill();
+  for (const empty of ["", "   \t\n ", "%", "_", '"""', "---", "!!!"]) {
+    expect(await store.search(empty), JSON.stringify(empty)).toEqual([]);
+  }
+  // NFD combining accent matches precomposed French words.
+  expect(await store.search("e\u0301loi\u0308se")).toMatchObject([{ sku: "NL-1005" }]);
+  expect(await store.search("eloise", 0)).toEqual([]);
+  expect(await store.search("z".repeat(500))).toEqual([]);
+});
+
 it("keeps the old catalogue when a replacement fails part way or the download is bad", async () => {
   const { store } = await newTill();
   const good = syntheticCatalogue({ name: "Other" });
