@@ -14,7 +14,7 @@ import {
   type SaleError,
   type StoreProfile,
 } from "./sale.ts";
-import type { OpenRefund, RefundNotice } from "./refund-desk.ts";
+import type { OpenRefund } from "./refund-desk.ts";
 import {
   LAST_ACTIVITY_KEY,
   OFFLINE_TRIES_KEY,
@@ -23,8 +23,6 @@ import {
 } from "./pin-pad.ts";
 
 const REFUND_KEY = "refund";
-const REFUND_NOTICES_KEY = "refund_notices";
-const SHOWN_REFUND_IDS_KEY = "shown_refund_ids";
 const CANCELLED_REFUND_IDS_KEY = "cancelled_sale_refund_ids";
 import type { ScanResult } from "./scan.ts";
 import type { TillState } from "./till-state.ts";
@@ -420,28 +418,11 @@ export async function openStore(options: StoreOptions = {}) {
       });
     },
 
-    loadRefundNotices: async (): Promise<RefundNotice[]> =>
-      (await transact(["meta"], "readonly", (tx) => getMeta<RefundNotice[]>(tx, REFUND_NOTICES_KEY))) ?? [],
-
-    dismissRefundNotice(refund_id: string): Promise<void> {
-      return transact(["meta"], "readwrite", async (tx) => {
-        const meta = tx.objectStore("meta");
-        const notices = (await getMeta<RefundNotice[]>(tx, REFUND_NOTICES_KEY)) ?? [];
-        const next = notices.filter((n) => n.refund_id !== refund_id);
-        if (next.length !== notices.length) meta.put(next, REFUND_NOTICES_KEY);
-      });
-    },
-
-    /** Marks a refund as shown on screen, clearing the kept refund and any matching notice in one transaction. */
-    recordShownRefund(refund_id: string, sale_id?: string): Promise<void> {
+    /** Finish on a recorded refund: clears the kept refund if it is that one and drops its remembered cancelled id. */
+    finishRefund(refund_id: string, sale_id?: string): Promise<void> {
       return transact(["meta"], "readwrite", async (tx) => {
         const meta = tx.objectStore("meta");
         if ((await getMeta<OpenRefund>(tx, REFUND_KEY))?.refund_id === refund_id) meta.delete(REFUND_KEY);
-        const shown = (await getMeta<string[]>(tx, SHOWN_REFUND_IDS_KEY)) ?? [];
-        if (!shown.includes(refund_id)) meta.put([...shown, refund_id], SHOWN_REFUND_IDS_KEY);
-        const notices = (await getMeta<RefundNotice[]>(tx, REFUND_NOTICES_KEY)) ?? [];
-        const nextNotices = notices.filter((n) => n.refund_id !== refund_id);
-        if (nextNotices.length !== notices.length) meta.put(nextNotices, REFUND_NOTICES_KEY);
         if (sale_id) {
           const map = (await getMeta<Record<string, string>>(tx, CANCELLED_REFUND_IDS_KEY)) ?? {};
           if (map[sale_id] === refund_id) {
@@ -453,43 +434,13 @@ export async function openStore(options: StoreOptions = {}) {
       });
     },
 
-    /**
-     * For a replaced desk that learns its refund was recorded: in one transaction,
-     * deletes the kept refund if still there and appends the notice unless a later desk already showed it.
-     */
-    recordUnseenRefund(notice: RefundNotice, sale_id?: string): Promise<boolean> {
-      return transact(["meta"], "readwrite", async (tx) => {
-        const meta = tx.objectStore("meta");
-        if ((await getMeta<OpenRefund>(tx, REFUND_KEY))?.refund_id === notice.refund_id) meta.delete(REFUND_KEY);
-        if (sale_id) {
-          const map = (await getMeta<Record<string, string>>(tx, CANCELLED_REFUND_IDS_KEY)) ?? {};
-          if (map[sale_id] === notice.refund_id) {
-            const nextMap = { ...map };
-            delete nextMap[sale_id];
-            meta.put(nextMap, CANCELLED_REFUND_IDS_KEY);
-          }
-        }
-        const shown = (await getMeta<string[]>(tx, SHOWN_REFUND_IDS_KEY)) ?? [];
-        if (shown.includes(notice.refund_id)) return false;
-        const notices = (await getMeta<RefundNotice[]>(tx, REFUND_NOTICES_KEY)) ?? [];
-        if (notices.some((n) => n.refund_id === notice.refund_id)) return false;
-        meta.put([...notices, notice], REFUND_NOTICES_KEY);
-        return true;
-      });
-    },
-
     cancelledRefundId: async (sale_id: string): Promise<string | undefined> =>
       ((await transact(["meta"], "readonly", (tx) => getMeta<Record<string, string>>(tx, CANCELLED_REFUND_IDS_KEY))) ?? {})[sale_id],
 
-    forgetCancelledRefundId(sale_id: string, refund_id: string): Promise<void> {
-      return transact(["meta"], "readwrite", async (tx) => {
-        const meta = tx.objectStore("meta");
+    cancelledRefunds(): Promise<{ sale_id: string; refund_id: string }[]> {
+      return transact(["meta"], "readonly", async (tx) => {
         const map = (await getMeta<Record<string, string>>(tx, CANCELLED_REFUND_IDS_KEY)) ?? {};
-        if (map[sale_id] === refund_id) {
-          const nextMap = { ...map };
-          delete nextMap[sale_id];
-          meta.put(nextMap, CANCELLED_REFUND_IDS_KEY);
-        }
+        return Object.entries(map).map(([sale_id, refund_id]) => ({ sale_id, refund_id }));
       });
     },
 

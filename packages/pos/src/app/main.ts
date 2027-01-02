@@ -137,6 +137,13 @@ export async function start(options: AppOptions = {}): Promise<void> {
       if (lastTurn !== nextTurn) {
         refunds.reset(nextStaffId);
         if (panel.kind === "refund") show({ kind: "find" });
+        const turn = nextTurn;
+        if (!pins.locked && !pins.isOfflinePin()) {
+          void refunds.attention().then((needed) => {
+            if (!needed || pins.dead || lastTurn !== turn || panel.kind === "refund") return;
+            show({ kind: "refund" });
+          }).catch(() => {});
+        }
       }
       lastTurn = nextTurn;
       void renderStatus().catch(() => {});
@@ -1109,10 +1116,6 @@ export async function start(options: AppOptions = {}): Promise<void> {
   await pins.boot();
   booted = true;
   if (!pins.padOpen) focusScan();
-  void store.loadRefund().then((saved) => {
-    if (pins.dead) return;
-    if (saved?.sent) alertUser("A refund was sent from this till but never confirmed. Press Finish refund to check it.");
-  }).catch(() => {});
   void registerWorker().catch(() => {
     try {
       alertUser("Offline use is not available in this browser window.");

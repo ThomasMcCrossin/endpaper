@@ -112,6 +112,24 @@ export function createRefundScreen(options: RefundScreenOptions) {
     if (current) draw();
   }
 
+  /** Finish on the recorded ("Give cash") screen; keeps going if more recorded refunds or a kept one follow. */
+  async function finishRecorded(): Promise<void> {
+    const activeDesk = desk;
+    const box = byId("panel");
+    box.setAttribute("aria-busy", "true");
+    const said = await activeDesk.finish();
+    const current = isCurrent(activeDesk);
+    if (current) box.removeAttribute("aria-busy");
+    options.onSaved();
+    if (!current) return;
+    alertUser(said ?? "");
+    if (activeDesk.step === "find") {
+      options.close();
+      return;
+    }
+    draw();
+  }
+
   const leave = () => button(desk.step === "find" || desk.step === "done" ? "Back to scanning" : "Back to scanning, keep this refund", options.close);
 
   function cancelButton(): HTMLElement {
@@ -410,10 +428,7 @@ export function createRefundScreen(options: RefundScreenOptions) {
       h("p", { className: "due give" }, cash > 0 ? `Give ${money(cash)} cash` : "No cash to give"),
       options.printControls(() => print(refund), show),
       paper,
-      h("div", { className: "actions" }, button("Finish", options.close, "primary big"), button("Another refund", () => {
-        desk.leave();
-        draw();
-      })),
+      h("div", { className: "actions" }, button("Finish", () => void finishRecorded(), "primary big")),
     ];
   }
 
@@ -482,6 +497,10 @@ export function createRefundScreen(options: RefundScreenOptions) {
     open(): void {
       shown = null;
       void run(desk.start());
+    },
+    async attention(): Promise<boolean> {
+      const activeDesk = desk;
+      return (await activeDesk.attention()) && isCurrent(activeDesk);
     },
     /** True when the scan was for this screen, so it must not add to the sale. */
     scanned(code: string): boolean {

@@ -281,7 +281,6 @@ class FakeDocument {
       header,
       el("p", "alert", { role: "alert" }),
       el("p", "clock", { role: "alert" }),
-      el("section", "refund-notices", { class: "refund-notices", "aria-label": "Refund notices", hidden: "" }),
       main,
     );
     this.body.append(
@@ -389,6 +388,56 @@ function makeMixedSale(): sale.SaleDocument {
   });
   if (!built.ok) throw new Error(built.error.kind);
   return built.sale;
+}
+
+function makeCashSale(): sale.SaleDocument {
+  let cart = sale.addItem(sale.emptyCart(), {
+    sku: "NL-1001", isbn: fakeIsbn(1), barcode: null, title: "The Lantern Keeper's Almanac", unit_cents: 1000, tax_class: "book",
+  }, 1);
+  cart = sale.addCashTender(cart, 10000);
+  const built = sale.buildSale(cart, {
+    sale_id: "00000000-0000-4000-8000-000000000002",
+    register_id: "ABCD",
+    receipt_number: "ABCD-000102",
+    sold_at: new Date("2026-01-15T17:00:00Z"),
+    store: syntheticCatalogue().store,
+  });
+  if (!built.ok) throw new Error(built.error.kind);
+  return built.sale;
+}
+
+function makeRecordedRefund(sold: sale.SaleDocument, refund_id: string, refund_number: string): RefundDocument {
+  const line = sold.lines[0]!;
+  const net = -line.unit_cents;
+  const tax = Math.round(net * 0.05);
+  const total = net + tax;
+  return {
+    schema: "endpaper.pos_refund/1",
+    refund_id,
+    refund_number,
+    sale_id: sold.sale_id,
+    receipt_number: sold.receipt_number,
+    register_id: sold.register_id,
+    refunded_at: "2026-01-15T18:00:00.000Z",
+    business_date: "2026-01-15",
+    sale_business_date: sold.business_date,
+    currency: "CAD",
+    store: sold.store,
+    reason: "Changed mind",
+    actor_id: "s_1",
+    actor_name: "Casey",
+    card_money_as_cash_cents: 0,
+    lines: [{
+      line_id: line.line_id, sku: line.sku, isbn: line.isbn, barcode: line.barcode, title: line.title,
+      quantity: 1, restock_quantity: 1, unit_cents: line.unit_cents, net_cents: net,
+      tax_class: line.tax_class, tax_cents: tax,
+    }],
+    totals: {
+      subtotal_cents: net, tax_cents: tax, total_cents: total, cash_rounding_cents: 0,
+      tax_components: [], tax_breakdown: [],
+    },
+    tenders: [{ kind: "cash", amount_cents: Math.abs(total) }],
+  };
 }
 
 describe("till accessibility rules", () => {
@@ -1714,5 +1763,223 @@ describe("till: one page load, one person", () => {
     }
     screen2.querySelector(".pin-cancel")!.click();
     expect(await pending).toBe(false);
+  });
+
+  it("opens the refund panel at once on unlock for a kept refund that was sent", async () => {
+    const { doc } = await mountTill({
+      seed: async (store) => {
+        await store.saveTillState(tillReply(null, [], { seq: 1 }));
+        await store.saveRefund({
+          refund_id: "ref-sent-keep",
+          rev: 0,
+          draft: emptyRefundDraft({ sale_id: "sale-1", receipt_number: "ABCD-000001" }),
+          sent: {} as never,
+          was_sent: true,
+        });
+      },
+      fetch: (url, init) => {
+        if (url === "/api/till/state") return Promise.resolve(reply(200, tillReply(null, [], { seq: 1 })));
+        if (url === "/api/till/unlock" && init?.method === "POST") return Promise.resolve(reply(200, tillReply(casey, [], { seq: 2 })));
+        return Promise.resolve(reply(404, { error: "not_found" }));
+      },
+    });
+    await waitFor(() => !doc.getElementById("pin-screen")!.hidden);
+    tap(doc, "1"); tap(doc, "2"); tap(doc, "3"); tap(doc, "4");
+    await waitFor(() => doc.getElementById("panel")!.querySelector("h2")?.textContent === "Not confirmed yet");
+    expect(doc.getElementById("panel")!.dataset.kind).toBe("refund");
+    expect(doc.getElementById("staff-name")!.textContent).toBe("Casey");
+  });
+
+  it("opens the refund panel at once on start with PINs off for a kept refund with was_sent", async () => {
+    const { doc } = await mountTill({
+      seed: async (store) => {
+        await store.saveTillState(tillReply(null, [], { pins: false, seq: 1 }));
+        await store.saveRefund({
+          refund_id: "ref-was-keep",
+          rev: 0,
+          draft: emptyRefundDraft({ sale_id: "sale-1", receipt_number: "ABCD-000001" }),
+          sent: null,
+          was_sent: true,
+        });
+      },
+      fetch: (url) => {
+        if (url === "/api/till/state") return Promise.resolve(reply(200, tillReply(null, [], { pins: false, seq: 1 })));
+        return Promise.resolve(reply(404, { error: "not_found" }));
+      },
+    });
+    await waitFor(() => doc.getElementById("panel")!.querySelector("h2")?.textContent === "Not confirmed yet");
+    expect(doc.getElementById("panel")!.dataset.kind).toBe("refund");
+    expect(doc.getElementById("app")!.hidden).toBe(false);
+    await waitFor(() => doc.getElementById("refund-button")!.textContent === "Finish refund");
+  });
+
+  it("a refund answered during a forced lock stays saved; the next person checks it with GET and finishes it", async () => {
+    const sold = makeCashSale();
+    let signedIn: Person | null = null;
+    let seq = 1;
+    let posts = 0;
+    let gets = 0;
+    let serverRefund: RefundDocument | null = null;
+    let resolvePost!: () => void;
+    let markPost!: () => void;
+    const postBegan = new Promise<void>((resolve) => { markPost = resolve; });
+    const lockBodies: unknown[] = [];
+    const fetchTill = (url: string, init?: RequestInit): Promise<Response> => {
+      const method = init?.method ?? "GET";
+      if (url === "/api/till/state") return Promise.resolve(reply(200, tillReply(signedIn, [], { seq })));
+      if (url === "/api/till/unlock" && method === "POST") {
+        seq += 1;
+        signedIn = casey;
+        return Promise.resolve(reply(200, tillReply(signedIn, [], { seq })));
+      }
+      if (url === "/api/till/lock" && method === "POST") {
+        lockBodies.push(JSON.parse(String(init?.body ?? "{}")));
+        seq += 1;
+        signedIn = null;
+        return Promise.resolve(reply(200, tillReply(null, [], { seq })));
+      }
+      if (url === "/api/pos/permissions") {
+        return Promise.resolve(reply(200, { may_refund: true, may_approve: false, areas: { refunds: { needs_approval: false } } }));
+      }
+      if (url.startsWith("/api/pos/sales/lookup")) {
+        return Promise.resolve(reply(200, {
+          sale: sold,
+          sale_meta: { received_at: sold.sold_at, actor_id: "s_1", actor_name: "Casey", flag: null },
+          refunds: [],
+          refundable: refundableState(sold, []),
+        }));
+      }
+      if (url === "/api/pos/refunds" && method === "POST") {
+        posts += 1;
+        const req = JSON.parse(String(init?.body)) as { refund_id: string };
+        const rec = makeRecordedRefund(sold, req.refund_id, "REF-100");
+        markPost();
+        return new Promise<Response>((resolve) => {
+          resolvePost = () => {
+            serverRefund = rec;
+            resolve(reply(201, { refund_id: req.refund_id, status: "accepted", refund: rec }));
+          };
+        });
+      }
+      if (url.startsWith("/api/pos/refunds/") && method === "GET") {
+        gets += 1;
+        return Promise.resolve(serverRefund ? reply(200, serverRefund) : reply(404, { error: "not_found", message: "Not found." }));
+      }
+      return Promise.resolve(reply(404, { error: "not_found" }));
+    };
+    const first = await mountTill({ fetch: fetchTill });
+    await waitFor(() => !first.doc.getElementById("pin-screen")!.hidden);
+    tap(first.doc, "1"); tap(first.doc, "2"); tap(first.doc, "3"); tap(first.doc, "4");
+    await waitFor(() => first.doc.getElementById("staff-name")!.textContent === "Casey");
+    first.doc.getElementById("refund-button")!.click();
+    const panel = first.doc.getElementById("panel")!;
+    await waitFor(() => panel.querySelector('[data-key="receipt"]') !== null);
+    const receipt = panel.querySelector('[data-key="receipt"]')!;
+    receipt.value = sold.receipt_number;
+    receipt.oninput?.(new FakeEvent("input"));
+    panel.querySelector("form")!.submit();
+    await waitFor(() => panel.querySelector('[data-key="L1-more"]') !== null);
+    panel.querySelector('[data-key="L1-more"]')!.click();
+    await waitFor(() => panel.querySelector('[data-key="next"]')?.disabled === false);
+    const reason = panel.querySelector('[data-key="reason"]')!;
+    reason.value = "Changed mind";
+    reason.oninput?.(new FakeEvent("input"));
+    panel.querySelector('[data-key="next"]')!.click();
+    await waitFor(() => panel.querySelectorAll("button").some((b) => b.textContent.startsWith("Record refund")));
+    panel.querySelectorAll("button").find((b) => b.textContent.startsWith("Record refund"))!.click();
+    await postBegan;
+    // Server state moves on, forcing the page to lock and reload while the refund answer is in flight.
+    seq += 1;
+    first.fireVisibility();
+    await waitFor(() => first.reloads() === 1);
+    expect(lockBodies).toEqual([{ seq: 3 }]);
+    resolvePost();
+    await flush();
+    expect(first.doc.getElementById("app")!.hidden).toBe(true);
+    expect(first.doc.body.textContent).not.toContain("No cash to give");
+
+    // The next person unlocks: the still-saved refund opens on "Not confirmed yet"; Check again only GETs.
+    const second = await mountTill({ idb: first.idb, fetch: fetchTill });
+    await waitFor(() => !second.doc.getElementById("pin-screen")!.hidden);
+    tap(second.doc, "1"); tap(second.doc, "2"); tap(second.doc, "3"); tap(second.doc, "4");
+    await waitFor(() => second.doc.getElementById("panel")!.querySelector("h2")?.textContent === "Not confirmed yet");
+    expect(second.doc.getElementById("panel")!.dataset.kind).toBe("refund");
+    const check = second.doc.getElementById("panel")!.querySelectorAll("button").find((b) => b.textContent === "Check again")!;
+    check.click();
+    await waitFor(() => second.doc.getElementById("panel")!.querySelector("h2")?.textContent === "Refund recorded");
+    expect(gets).toBe(1);
+    expect(posts).toBe(1);
+    expect(second.doc.getElementById("panel")!.textContent).toContain("Give $");
+    const finish = second.doc.getElementById("panel")!.querySelectorAll("button").find((b) => b.textContent === "Finish")!;
+    finish.click();
+    await waitFor(() => second.doc.getElementById("panel")!.hidden);
+    const store = await openStore({ factory: first.idb });
+    expect(await store.loadRefund()).toBeUndefined();
+    store.close();
+  });
+
+  it("offline reconnect does not check remembered cancelled refunds until the next online unlock", async () => {
+    const hash = await derivePinHash("1234", "salt-a", 100);
+    const row = { staff_id: "s_1", name: "Casey", may_approve: true, salt: "salt-a", hash };
+    const sold = makeCashSale();
+    const rec = makeRecordedRefund(sold, "ref-cancel-offline", "REF-200");
+    let online = false;
+    let signedIn: Person | null = null;
+    let seq = 1;
+    let cancelledGets = 0;
+    const fetchTill = (url: string, init?: RequestInit): Promise<Response> => {
+      const method = init?.method ?? "GET";
+      if (url === "/api/till/state") return Promise.resolve(reply(200, tillReply(signedIn, [row], { seq })));
+      if (url === "/api/till/unlock" && method === "POST") {
+        seq += 1;
+        signedIn = casey;
+        return Promise.resolve(reply(200, tillReply(signedIn, [row], { seq })));
+      }
+      if (url === "/api/till/lock" && method === "POST") {
+        seq += 1;
+        signedIn = null;
+        return Promise.resolve(reply(200, tillReply(null, [row], { seq })));
+      }
+      if (url === `/api/pos/refunds/${rec.refund_id}` && method === "GET") {
+        cancelledGets += 1;
+        return Promise.resolve(reply(200, rec));
+      }
+      return Promise.resolve(reply(404, { error: "not_found" }));
+    };
+    const first = await mountTill({
+      online: () => online,
+      seed: async (store) => {
+        await store.saveTillState(tillReply(null, [row], { seq: 1 }));
+        await store.clearRefund(rec.refund_id, rec.sale_id);
+      },
+      fetch: fetchTill,
+    });
+    await waitFor(() => !first.doc.getElementById("pin-screen")!.hidden);
+    tap(first.doc, "1"); tap(first.doc, "2"); tap(first.doc, "3"); tap(first.doc, "4");
+    await waitFor(() => first.doc.getElementById("staff-name")!.textContent === "Casey (offline)");
+    await flush();
+    expect(cancelledGets).toBe(0);
+    expect(first.doc.getElementById("panel")!.hidden).toBe(true);
+    online = true;
+    first.fireOnline();
+    await flush();
+    expect(cancelledGets).toBe(0);
+    expect(first.reloads()).toBe(0);
+    expect(first.doc.getElementById("staff-name")!.textContent).toBe("Casey (offline)");
+    expect(first.doc.getElementById("panel")!.hidden).toBe(true);
+
+    // The next online unlock reads the remembered id and shows it as recorded to Finish.
+    const second = await mountTill({ idb: first.idb, online: () => true, fetch: fetchTill });
+    await waitFor(() => !second.doc.getElementById("pin-screen")!.hidden);
+    tap(second.doc, "1"); tap(second.doc, "2"); tap(second.doc, "3"); tap(second.doc, "4");
+    await waitFor(() => second.doc.getElementById("panel")!.querySelector("h2")?.textContent === "Refund recorded");
+    expect(cancelledGets).toBe(1);
+    expect(second.reloads()).toBe(0);
+    const finish = second.doc.getElementById("panel")!.querySelectorAll("button").find((b) => b.textContent === "Finish")!;
+    finish.click();
+    await waitFor(() => second.doc.getElementById("panel")!.hidden);
+    const store = await openStore({ factory: first.idb });
+    expect(await store.cancelledRefundId(rec.sale_id)).toBeUndefined();
+    store.close();
   });
 });

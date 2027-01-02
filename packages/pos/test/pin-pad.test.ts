@@ -452,6 +452,7 @@ describe("outbox staff_id, headers, and zero-PIN storage guarantees", () => {
     // Right approver PIN succeeds and sends X-Approver-PIN only as a header.
     expect(await desk.record(secretPin)).toBeNull();
     expect(desk.step).toBe("done");
+    await desk.finish();
 
     const permissionsReq = requests.find((r) => r.url.startsWith("/api/pos/permissions"))!;
     expect(permissionsReq.headers["X-Till-Staff"]).toBeUndefined();

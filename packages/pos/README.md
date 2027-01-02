@@ -78,7 +78,7 @@ Headers: `Content-Type: application/json`, `Idempotency-Key: <refund_id>`. The b
 - The till asks the server whether the person may refund when the screen opens, before it looks a sale up, and again just before the card step. Someone who may not is told to ask someone who may. Someone who needs approval is told that approval is not available yet, and is not offered a way to record.
 - The card is refunded on the terminal before the refund is recorded, so the till also looks the sale up again just before that step. If the server then refuses, the approval code stays on the screen and the till says nothing was recorded and not to refund the card again.
 - Cash is given only after the screen says the refund is recorded.
-- One refund at a time is kept in IndexedDB with its `refund_id`, so a reload does not lose it. It is never sent by itself. If an answer is lost, **Check again** repeats the same request under the same ID. A refund that was ever sent can be cancelled only once the server says it does not have it.
+- One refund at a time is kept in IndexedDB with its `refund_id` until **Finish** on its recorded screen, so a reload does not lose it and an answer never clears it. It is never sent by itself. If an answer is lost, **Check again** only GETs the refund with the same ID. A refund that was ever sent can be cancelled only once the server says it does not have it; the cancelled ID is remembered for that sale and checked again on the next unlock.
 - The receipt is shown on the screen and can be printed in English or French. Earlier refunds on a sale can be printed again.
 
 `src/refund-desk.ts` decides all of this without a screen; `src/app/refund.ts` draws it.

@@ -161,52 +161,11 @@ export interface RefundStore {
   loadRefund(): Promise<OpenRefund | undefined>;
   saveRefund(next: OpenRefund): Promise<OpenRefund>;
   clearRefund(refund_id: string, rememberForSaleId?: string): Promise<void>;
-  loadRefundNotices(): Promise<RefundNotice[]>;
-  dismissRefundNotice(refund_id: string): Promise<void>;
-  recordShownRefund(refund_id: string, sale_id?: string): Promise<void>;
-  recordUnseenRefund(notice: RefundNotice, sale_id?: string): Promise<boolean>;
+  finishRefund(refund_id: string, sale_id?: string): Promise<void>;
   cancelledRefundId(sale_id: string): Promise<string | undefined>;
-  forgetCancelledRefundId(sale_id: string, refund_id: string): Promise<void>;
+  cancelledRefunds(): Promise<{ sale_id: string; refund_id: string }[]>;
   registerId(): Promise<string>;
   outbox(state: "pending" | "parked"): Promise<{ receipt_number: string }[]>;
-}
-
-/** Saved on the till when a refund was recorded after a lock hid the result from the person who sent it. */
-export interface RefundNotice {
-  refund_id: string;
-  refund_number: string;
-  total_cents: number;
-  how: string;
-}
-
-export function refundHow(refund: RefundDocument, money: (cents: number) => string): string {
-  if (refund.tenders.length === 0) return "no money to give";
-  const label = (t: RefundTender): string => {
-    if (t.kind === "cash") return "cash";
-    if (t.kind === "card") return `card (approval ${t.approval_ref})`;
-    return t.stored_value_kind === "gift_card"
-      ? `gift card${t.code_last4 ? ` ending ${t.code_last4}` : ""}`
-      : `store credit${t.customer_name ? ` of ${t.customer_name}` : ""}`;
-  };
-  if (refund.tenders.length === 1) return label(refund.tenders[0]!);
-  return refund.tenders.map((t) => `${money(t.amount_cents)} ${label(t)}`).join(", ");
-}
-
-export function makeRefundNotice(refund: RefundDocument, money: (cents: number) => string): RefundNotice {
-  const amount =
-    refund.tenders.length > 0
-      ? refund.tenders.reduce((sum, t) => sum + t.amount_cents, 0)
-      : Math.abs(refund.totals.total_cents);
-  return {
-    refund_id: refund.refund_id,
-    refund_number: refund.refund_number,
-    total_cents: amount,
-    how: refundHow(refund, money),
-  };
-}
-
-export function refundNoticeText(notice: RefundNotice, money: (cents: number) => string): string {
-  return `Refund ${notice.refund_number} (${money(notice.total_cents)}, ${notice.how}). Check it was given.`;
 }
 
 export interface RefundDeskOptions {
@@ -232,8 +191,6 @@ export interface RefundDeskOptions {
   onNeedsReauth?: () => void;
   /** True once the page is dead; no later response or save may touch the device. */
   isDead?: () => boolean;
-  /** Called when a replaced desk saves an unseen refund notice. */
-  onNoticeRecorded?: (notice: RefundNotice) => void;
 }
 
 const NO_SERVER = "The server could not be reached. Refunds need a connection to the server.";
@@ -267,6 +224,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
   let lastPinError: TillApiError | null = null;
   let approvalNeededNow = false;
   let recorded: RefundDocument | null = null;
+  let recordedQueue: RefundDocument[] = [];
   let busy = false;
   let replaced = false;
   let signedOut = false;
@@ -320,6 +278,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
       }
     }
     if (status !== 0) options.onTillHeaders?.(headers);
+    if (stopped()) return { status, refund: null };
     const refund = body as RefundDocument | null;
     return { status, refund: status === 200 && typeof refund?.refund_number === "string" ? refund : null };
   }
@@ -360,7 +319,9 @@ export function createRefundDesk(options: RefundDeskOptions) {
 
   async function save(next: OpenRefund): Promise<void> {
     if (stopped()) return;
-    open = await store.saveRefund(next);
+    const saved = await store.saveRefund(next);
+    if (stopped()) return;
+    open = saved;
   }
 
   const editDraft = (change: (draft: RefundDraft) => RefundDraft) => save({ ...open!, draft: change(open!.draft) });
@@ -394,12 +355,18 @@ export function createRefundDesk(options: RefundDeskOptions) {
   function adopt(saved: OpenRefund | undefined): void {
     open = saved ?? null;
     sale = null;
-    step = saved ? (saved.sent ? "unanswered" : "resume") : "find";
+    step = saved ? (saved.sent || saved.was_sent ? "unanswered" : "resume") : "find";
   }
 
-  function finish(refund: RefundDocument): void {
+  function setRecorded(refund: RefundDocument): void {
     recorded = refund;
-    open = sale = null;
+    recordedQueue = [];
+    step = "done";
+  }
+
+  function showRecorded(refunds: RefundDocument[]): void {
+    recorded = refunds[0]!;
+    recordedQueue = refunds.slice(1);
     step = "done";
   }
 
@@ -448,10 +415,19 @@ export function createRefundDesk(options: RefundDeskOptions) {
       ? " Nothing was recorded. The card was already refunded on the terminal, so do not refund it again."
       : " Nothing was recorded.";
 
-  async function recordUnseen(refund: RefundDocument, currentOpen: OpenRefund): Promise<void> {
-    const notice = makeRefundNotice(refund, money);
-    const added = await store.recordUnseenRefund(notice, currentOpen.draft.sale_id).catch(() => false);
-    if (added) options.onNoticeRecorded?.(notice);
+  /** Reads every remembered cancelled id with GET only, keeping each id until Finish on its recorded screen. */
+  async function checkCancelled(): Promise<{ recorded: RefundDocument[]; message: string | null }> {
+    const entries = await store.cancelledRefunds().catch(() => []);
+    if (stopped()) return { recorded: [], message: null };
+    const found: RefundDocument[] = [];
+    let message: string | null = null;
+    for (const { refund_id } of entries) {
+      const { status, refund, lockedMessage } = await readRefund(refund_id);
+      if (stopped()) return { recorded: [], message: null };
+      if (status === 200 && refund) found.push(refund);
+      else if (status !== 404 && message === null) message = unread(status, lockedMessage);
+    }
+    return { recorded: found, message };
   }
 
   async function toPay(): Promise<string | null> {
@@ -476,22 +452,14 @@ export function createRefundDesk(options: RefundDeskOptions) {
     return null;
   }
 
-  async function answer(outcome: RefundSubmitOutcome, unsure: boolean): Promise<string | null> {
+  async function answer(outcome: RefundSubmitOutcome, sentBefore: boolean): Promise<string | null> {
     if (options.isDead?.()) return null;
-    if (replaced) {
-      // A replaced desk saves an unseen notice when recorded, and writes nothing otherwise.
-      if (outcome.kind === "accepted" || outcome.kind === "already_accepted") {
-        if (open) await recordUnseen(outcome.refund, open);
-      }
-      return null;
-    }
+    if (replaced) return null;
     lastPinError = null;
     approvalNeededNow = false;
     if (outcome.kind === "accepted" || outcome.kind === "already_accepted") {
-      const { refund_id, draft } = open!;
-      finish(outcome.refund);
-      // One transaction marks this refund as shown, removes the kept refund, and clears any matching notice/cancelled id.
-      await store.recordShownRefund(refund_id, draft.sale_id).catch(() => {});
+      // Keep the saved refund until Finish on the recorded screen, even though the answer arrived.
+      setRecorded(outcome.refund);
       return null;
     }
     if (outcome.kind === "offline" || outcome.kind === "error") {
@@ -499,10 +467,14 @@ export function createRefundDesk(options: RefundDeskOptions) {
       return outcome.kind === "error" ? outcome.message : null;
     }
     if (outcome.kind === "pin_error") {
-      // Server rejected X-Approver-PIN before inserting the refund.
-      await save({ ...open!, sent: null });
-      if (stopped()) return null;
-      step = sale ? "pay" : "resume";
+      // Server rejected X-Approver-PIN before inserting this try, but an earlier try may still land.
+      if (!sentBefore) {
+        await save({ ...open!, sent: null });
+        if (stopped()) return null;
+        step = sale ? "pay" : "resume";
+      } else {
+        step = "unanswered";
+      }
       lastPinError = {
         code: outcome.code,
         message: outcome.message,
@@ -513,7 +485,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
     if (outcome.kind === "sign_in") {
       signedOut = true;
       // This try was turned away, but an earlier one may have been recorded.
-      if (unsure) step = "unanswered";
+      if (sentBefore) step = "unanswered";
       else {
         await save({ ...open!, sent: null });
         if (stopped()) return null;
@@ -529,10 +501,12 @@ export function createRefundDesk(options: RefundDeskOptions) {
         step = "unanswered";
         return outcome.message;
       }
-      const { refund_id, draft } = open!;
-      finish(refund);
-      await store.recordShownRefund(refund_id, draft.sale_id).catch(() => {});
+      setRecorded(refund);
       return "This refund was already recorded. Check the details shown.";
+    }
+    if (outcome.kind === "conflict" && outcome.code === "locked" && sentBefore) {
+      step = "unanswered";
+      return outcome.message;
     }
     await save({ ...open!, sent: null });
     if (stopped()) return null;
@@ -570,7 +544,6 @@ export function createRefundDesk(options: RefundDeskOptions) {
     }
     return `${outcome.message}${given}`;
   }
-
   return {
     get step() {
       return step;
@@ -628,6 +601,28 @@ export function createRefundDesk(options: RefundDeskOptions) {
     computed,
     plan,
 
+    /** On unlock or start with PINs off: opens at once for a sent kept refund or a remembered recorded one. */
+    async attention(): Promise<boolean> {
+      if (stopped() || options.isOfflinePin?.()) return false;
+      const saved = await store.loadRefund().catch(() => undefined);
+      if (stopped()) return false;
+      const found = online() ? (await checkCancelled()).recorded : [];
+      if (stopped()) return false;
+      if (found.length > 0) {
+        open = saved ?? null;
+        sale = null;
+        showRecorded(found);
+        return true;
+      }
+      if (saved && (saved.sent || saved.was_sent)) {
+        open = saved;
+        sale = null;
+        step = "unanswered";
+        return true;
+      }
+      return false;
+    },
+
     /** Opens the screen where it was left, or with a refund this device still holds. */
     start: () =>
       act(async () => {
@@ -636,14 +631,30 @@ export function createRefundDesk(options: RefundDeskOptions) {
         needsApproval = false;
         lastPinError = null;
         approvalNeededNow = false;
+        const gated = offlinePinGate();
+        if (gated) return gated;
+        let warning: string | null = null;
+        if (online()) {
+          const checked = await checkCancelled();
+          if (stopped()) return null;
+          warning = checked.message;
+          if (checked.recorded.length > 0) {
+            if (!open) {
+              open = (await store.loadRefund().catch(() => undefined)) ?? null;
+              if (stopped()) return null;
+            }
+            sale = null;
+            showRecorded(checked.recorded);
+            return warning;
+          }
+        }
         if (!open) {
           const saved = await store.loadRefund();
           if (stopped()) return null;
           adopt(saved);
         }
-        const gated = offlinePinGate();
-        if (gated) return gated;
-        if (!online()) return null;
+        if (step === "unanswered") return warning;
+        if (!online()) return warning;
         // Another till may have refunded this sale while the panel was closed.
         if (step === "pay") {
           const said = await toPay();
@@ -653,7 +664,35 @@ export function createRefundDesk(options: RefundDeskOptions) {
         // A refusal is on the screen itself; only a failure to ask is worth saying.
         const said = await allowed();
         if (stopped()) return null;
+        if (warning) return warning;
         return said === refusal ? null : said;
+      }),
+
+    /** Finish on the recorded ("Give cash") screen; then the next recorded copy or kept refund resumes. */
+    finish: () =>
+      act(async () => {
+        if (!recorded) return null;
+        const done = recorded;
+        await store.finishRefund(done.refund_id, done.sale_id);
+        if (stopped()) return null;
+        recorded = null;
+        if (recordedQueue.length > 0) {
+          recorded = recordedQueue.shift()!;
+          step = "done";
+          return null;
+        }
+        const saved = await store.loadRefund().catch(() => undefined);
+        if (stopped()) return null;
+        if (saved) {
+          open = saved;
+          sale = null;
+          step = saved.sent || saved.was_sent ? "unanswered" : "resume";
+        } else {
+          open = null;
+          sale = null;
+          step = "find";
+        }
+        return null;
       }),
 
     /** Another window saved something. */
@@ -694,9 +733,13 @@ export function createRefundDesk(options: RefundDeskOptions) {
         let reusedId = await store.cancelledRefundId(saleId);
         if (stopped()) return null;
         if (reusedId && loaded.lookup.refunds.some((r) => r.id === reusedId)) {
-          await store.forgetCancelledRefundId(saleId, reusedId).catch(() => {});
+          const got = await readRefund(reusedId);
           if (stopped()) return null;
-          reusedId = undefined;
+          if (got.status === 200 && got.refund) {
+            showRecorded([got.refund]);
+            return null;
+          }
+          return unread(got.status, got.lockedMessage);
         }
         sale = loaded;
         candidates = [];
@@ -847,11 +890,12 @@ export function createRefundDesk(options: RefundDeskOptions) {
         if (stopped()) return null;
         const built = buildRefundRequest({ ...draft, tenders }, sale!.lookup.sale, sale!.prior, refund_id, registerId);
         if (!built.ok) return refundProblem(built.error, money);
+        const sentBefore = Boolean(open!.sent || open!.was_sent);
         // Never persist approverPin inside `open.sent`.
         await save({ ...open!, sent: built.request, was_sent: true });
         if (stopped()) return null;
         const outcome = await client.submit(built.request, approverPin ? { approverPin } : undefined);
-        return await answer(outcome, false);
+        return await answer(outcome, sentBefore);
       }),
 
     /** Checks the server with GET only (never POST): 200 shows the refund, 404 returns to review with the same id. */
@@ -865,8 +909,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
         const { status, refund, lockedMessage } = await readRefund(currentOpen.refund_id);
         if (stopped()) return null;
         if (status === 200 && refund) {
-          finish(refund);
-          await store.recordShownRefund(currentOpen.refund_id, currentOpen.draft.sale_id).catch(() => {});
+          setRecorded(refund);
           return null;
         }
         if (status === 404) {
@@ -894,8 +937,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
           const { status, refund, lockedMessage } = await readRefund(currentOpen.refund_id);
           if (stopped()) return null;
           if (refund) {
-            finish(refund);
-            await store.recordShownRefund(currentOpen.refund_id, currentOpen.draft.sale_id).catch(() => {});
+            setRecorded(refund);
             return "This refund was already recorded, so it cannot be cancelled.";
           }
           if (status !== 404) return unread(status, lockedMessage);
@@ -913,6 +955,7 @@ export function createRefundDesk(options: RefundDeskOptions) {
       if (stopped()) return;
       if (step === "done" || (step === "pick" && open?.rev === 0)) {
         recorded = null;
+        recordedQueue = [];
         adopt(undefined);
       }
       candidates = [];
