@@ -1,14 +1,26 @@
 import type { Partner } from "@endpaper/admin";
-import { render850, render997, VirtualPartnerTransport, type VirtualPartnerConfig } from "@endpaper/edi";
-import { describe, expect, it } from "vitest";
+import { render850, render997, VirtualPartnerTransport, type EdiTransport, type VirtualPartnerConfig } from "@endpaper/edi";
+import { describe, expect, it, vi } from "vitest";
 import { readBytes, writeSetting } from "../src/db/store.ts";
-import { applyHeld, dismissFile, dismissTransaction, fileBytes, getFile, ingestFile, listFiles, pollPartner, reprocessFile } from "../src/edi/inbound.ts";
+import { applyHeld, dismissFile, dismissTransaction, failedFiles, fileBytes, getFile, ingestFile, listFiles, pollPartner, reprocessFile } from "../src/edi/inbound.ts";
 import { createOrder, getOrder } from "../src/edi/orders.ts";
 import { cancelOutbound, flushOutbound, freezeOrders, getOutbound, releaseOutbound } from "../src/edi/outbound.ts";
 import { activatePartner, confirmSan, createPartner } from "../src/edi/partners.ts";
 import { listInvoices, listShipments } from "../src/edi/receiving.ts";
 import { recomputeOrder } from "../src/edi/reconcile.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
+
+const transportOverride = vi.hoisted(() => ({ wrap: null as null | ((transport: EdiTransport) => EdiTransport) }));
+vi.mock("../src/edi/transports.ts", async (original) => {
+  const actual = await original<typeof import("../src/edi/transports.ts")>();
+  return {
+    ...actual,
+    openTransport: vi.fn(async (...args: Parameters<typeof actual.openTransport>) => {
+      const transport = await actual.openTransport(...args);
+      return transportOverride.wrap ? transportOverride.wrap(transport) : transport;
+    }),
+  };
+});
 
 const A = "9780000000019";
 const B = "9780000000026";
@@ -67,6 +79,24 @@ const upload = (ctx: TestTenant, bytes: Uint8Array) => ingestFile(ctx, { bytes, 
 const collect = (ctx: TestTenant, bytes: Uint8Array, partner_id: string) =>
   ingestFile(ctx, { bytes, filename: "in.edi", source: "transport", transport_object_id: "in.edi", partner_id });
 const only = (ctx: TestTenant, file_id: string) => getFile(ctx, file_id).transactions[0]!;
+
+/** A valid 856 cut off at the item limit; "mixed" adds other errors and "overflow" fills findings first. */
+function truncated856(base: Uint8Array, kind: "clean" | "mixed" | "overflow" = "clean"): Uint8Array {
+  return edit(base, (t) => {
+    const term = t[105]!;
+    const pattern = new RegExp(`HL\\*4\\*3\\*I[\\s\\S]*?CTT\\*\\d+\\*\\d+\\${term}`);
+    const items = Array.from({ length: 2001 }, (_, i) => {
+      const isbn = kind === "mixed" && i < 250 || kind === "overflow" && i < 99 ? "9780000000018" : A;
+      const unit = kind === "overflow" && i === 99 ? "CS" : "UN";
+      return `HL*${i + 4}*3*I${term}LIN*1*EN*${isbn}${term}SN1**1*${unit}${term}`;
+    }).join("");
+    const replaced = t.replace(pattern, `${items}CTT*2004*2001${term}`);
+    const segs = replaced.split(term).map((s) => s.trim()).filter(Boolean);
+    const stIdx = segs.findIndex((s) => s.startsWith("ST*"));
+    const seIdx = segs.findIndex((s) => s.startsWith("SE*"));
+    return replaced.replace(/SE\*\d+\*/, `SE*${seIdx - stIdx + 1}*`);
+  });
+}
 
 async function ordered(qty = 2) {
   const ctx = tenant();
@@ -505,8 +535,70 @@ describe("live and practice partners", () => {
       expect(tx.status).toBe("held");
       expect(tx.hold_reason).toContain("Ask the supplier to split it into smaller documents");
       expect(tx.findings.some((f) => f.code === "TOO_MANY_LINES")).toBe(true);
+      if (tag === "flooded") expect(tx.hold_reason).toContain("other problems");
+      else expect(tx.hold_reason).not.toContain("other problems");
       expect(() => applyHeld(ctx, tx.id)).toThrow(/more than 2,000 lines/);
       expect(getOrder(ctx, id).status).toBe("frozen");
+    }
+  });
+
+  it("holds a truncated 856 with both cut-off and other problems, and refuses manual apply", async () => {
+    const { ctx, p, id, docs } = await ordered();
+    const file = await collect(ctx, truncated856(docs["856"], "mixed"), p.id);
+    const tx = only(ctx, file.file_id);
+    expect(tx.status).toBe("held");
+    expect(tx.findings.some((f) => f.code === "ITEM_LIMIT")).toBe(true);
+    expect(tx.hold_reason).toContain("cannot be filed because it was cut off");
+    expect(tx.hold_reason).toContain("other problems");
+    expect(() => applyHeld(ctx, tx.id)).toThrow(/cut off/);
+    expect(getOrder(ctx, id).status).toBe("frozen");
+  });
+
+  it("says a cut-off 856 was truncated even when its findings overflowed without a limit code", async () => {
+    const { ctx, p, docs } = await ordered();
+    const file = await collect(ctx, truncated856(docs["856"], "overflow"), p.id);
+    const tx = only(ctx, file.file_id);
+    expect(tx.status).toBe("held");
+    expect(tx.findings.some((f) => ["TOO_MANY_LINES", "HL_LIMIT", "ITEM_LIMIT", "EVIDENCE_LIMIT"].includes(f.code))).toBe(false);
+    expect(tx.hold_reason).toContain("cannot be filed because it was cut off");
+    expect(tx.hold_reason).toContain("other problems");
+    expect(() => applyHeld(ctx, tx.id)).toThrow(/cut off/);
+  });
+
+  it("keeps a rejected file marked rejected when its move failed and a later read fails", async () => {
+    const ctx = tenant();
+    const p = await partner(ctx, { transport: { kind: "virtual" }, poll_minutes: 30 });
+    ctx.sql.run(
+      "INSERT INTO sandbox_inbox (id, partner_id, filename, document_type, byte_length, received_at) VALUES ('sbx-empty', ?, 'empty.edi', '855', 0, ?)",
+      p.id, NOW,
+    );
+    let failSettle = true, failGet = false;
+    transportOverride.wrap = (transport) => ({
+      ...transport,
+      get: async (id) => {
+        if (failGet) throw new Error("Temporary read failure.");
+        return transport.get(id);
+      },
+      settle: async (id, input) => {
+        if (failSettle) { failSettle = false; throw new Error("Archive folder unavailable."); }
+        return transport.settle(id, input);
+      },
+    });
+    try {
+      for (let check = 1; check <= 3; check += 1) await pollPartner(ctx, p.id);
+      expect(failedFiles(ctx, p.id)).toContainEqual(expect.objectContaining({
+        id: "sbx-empty", tries: 3, failures: 3, stage: "reject", error: "Archive folder unavailable.",
+      }));
+      failGet = true;
+      await pollPartner(ctx, p.id);
+      expect(failedFiles(ctx, p.id)).toContainEqual(expect.objectContaining({
+        id: "sbx-empty", tries: 3, failures: 4, stage: "reject", error: "Temporary read failure.",
+      }));
+      expect(listFiles(ctx).items).toMatchObject([{
+        filename: "empty.edi", status: "held", hold_reason: expect.stringContaining("The file is empty."),
+      }]);
+    } finally {
+      transportOverride.wrap = null;
     }
   });
 });

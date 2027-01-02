@@ -99,12 +99,18 @@ describe("what needs a person", () => {
       title: "2 files in the mailbox could not be collected", detail: expect.stringContaining("café.edi"),
       since: "2026-12-21T13:00:00.000Z",
     }));
+    writeSetting(ctx, `edi.poll_skipped:${partner}`, {
+      count: 1, shown: ["café.edi: bad name"], more: 0, since: "2026-12-21T13:00:00.000Z",
+    });
+    expect(attention(ctx).items).toContainEqual(expect.objectContaining({
+      kind: "mailbox_failing", title: "1 file in the mailbox could not be collected",
+    }));
     writeSetting(ctx, `edi.poll_failed:${partner}`, [{
       id: "in:far.edi", filename: "far.edi", byte_length: 10, received_at: "2026-12-21T14:00:00.000Z",
       tries: 0, failures: 3, error: "Connection reset.", since: "2026-12-21T13:30:00.000Z",
     }]);
     expect(attention(ctx).items).toContainEqual(expect.objectContaining({
-      kind: "mailbox_failing", ref_id: partner, title: "far.edi could not be collected after 3 checks",
+      kind: "mailbox_failing", ref_id: partner, title: "far.edi could not be read after 3 checks",
       detail: expect.stringContaining("Connection reset."), since: "2026-12-21T13:30:00.000Z",
     }));
   });
@@ -119,10 +125,11 @@ describe("what needs a person", () => {
     }]);
     expect(attention(ctx).items).toContainEqual(expect.objectContaining({
       kind: "mailbox_failing", ref_id: partner,
-      title: "far.edi was collected but could not be moved after 3 checks",
+      title: "far.edi was stored but could not be moved after 3 checks",
       detail: expect.stringContaining("does not need sending again"),
     }));
     expect(attention(ctx).items.find((item) => item.kind === "mailbox_failing")?.title).not.toContain("could not be collected");
+    expect(attention(ctx).items.find((item) => item.kind === "mailbox_failing")?.title).not.toContain("could not be read");
   });
 
   it("never claims a rejected file whose move failed was stored", async () => {
@@ -136,7 +143,7 @@ describe("what needs a person", () => {
     const item = attention(ctx).items.find((entry) => entry.kind === "mailbox_failing");
     expect(item).toMatchObject({
       ref_id: partner,
-      title: "empty.edi was rejected but could not be moved after 3 checks",
+      title: "empty.edi could not be moved after rejecting it (3 checks)",
     });
     expect(item?.detail).toContain("Its contents were not stored.");
     expect(item?.detail).not.toContain("does not need sending again");
@@ -168,7 +175,7 @@ describe("what needs a person", () => {
       tries: 0, failures: 3, error: "Connection reset.", since: "2026-12-21T13:30:00.000Z",
     }]);
     expect(attention(ctx).items).toContainEqual(expect.objectContaining({
-      kind: "mailbox_failing", ref_id: partner, title: "far.edi could not be collected after 3 checks",
+      kind: "mailbox_failing", ref_id: partner, title: "far.edi could not be read after 3 checks",
     }));
   });
 

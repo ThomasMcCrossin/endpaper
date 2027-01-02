@@ -47,10 +47,21 @@ interface FactRow {
 const isoDate = (d: string): string => (/^\d{8}$/.test(d) ? `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6)}` : d);
 const hasError = (findings: readonly { severity: string }[]): boolean => findings.some((f) => f.severity === "error");
 
+const CUT_OFF_CODES = new Set(["TOO_MANY_LINES", "HL_LIMIT", "ITEM_LIMIT", "EVIDENCE_LIMIT"]);
+const OVERFLOW_CODES = new Set(["TOO_MANY_ISSUES", "FINDINGS_CUT"]);
+
 /** Why content findings hold a document: the first error says more than a generic sentence. */
-function contentReason(findings: readonly Finding[]): string {
-  const tooMany = findings.find((f) => f.code === "TOO_MANY_LINES");
-  if (tooMany) return `This document cannot be filed because it was cut off. ${tooMany.message} Ask the supplier to split it into smaller documents, or dismiss it.`;
+function contentReason(findings: readonly Finding[], doc: { type: string; complete?: boolean | undefined }): string {
+  const cutOff = findings.find((f) => CUT_OFF_CODES.has(f.code));
+  const cutOff856 = doc.type === "856" && doc.complete === false;
+  if (cutOff || cutOff856) {
+    const detail = cutOff?.message ?? "Parts of this shipment notice were not read.";
+    const other = findings.find((f) => f.severity === "error" && !CUT_OFF_CODES.has(f.code) && !OVERFLOW_CODES.has(f.code));
+    const overflowed = findings.some((f) => OVERFLOW_CODES.has(f.code));
+    const more = other ? ` It also has other problems; for example: ${other.message}`
+      : overflowed ? " It also has other problems listed in the findings." : "";
+    return `This document cannot be filed because it was cut off. ${detail}${more} Ask the supplier to split it into smaller documents${other ? " and fix those problems" : ""}, or dismiss it.`;
+  }
   const first = findings.find((f) => f.severity === "error") ?? findings[0];
   return `This document needs checking before it is filed. ${first?.message ?? ""} Read it, then accept or dismiss it.`;
 }
@@ -122,7 +133,7 @@ function documentFindings(staged: StagedTransaction): { findings: Finding[]; hol
       return { findings, holds: summary.held || hasError(findings), reference: doc.value.po_number };
     }
     case "856":
-      return { findings: doc.value.findings, holds: hasError(doc.value.findings), reference: doc.value.bsn[0]?.[1] ?? "" };
+      return { findings: doc.value.findings, holds: hasError(doc.value.findings) || !doc.value.complete, reference: doc.value.bsn[0]?.[1] ?? "" };
     case "810":
       // Arithmetic problems are shown and flag the invoice; only the document's own errors hold it.
       return { findings: arithmetic(doc.value).findings, holds: hasError(doc.value.findings), reference: doc.value.invoice_number };
@@ -542,7 +553,8 @@ export function applyDocument(ctx: TenantContext, input: DocumentInput): Documen
   // A replacement or cancellation is bound to fail the "original notice" check, which would only confuse.
   const shown = filed && doc.type === "856" ? findings.filter((f) => f.code !== "BSN") : findings;
   if (!input.accept && (holds || reasons.length))
-    return finish("held", [...reasons, holds && (shown === findings || hasError(shown)) ? contentReason(shown) : null].filter(Boolean).join(" "));
+    return finish("held", [...reasons, holds && (shown === findings || hasError(shown))
+      ? contentReason(shown, { type: doc.type, complete: doc.type === "856" ? doc.value.complete : undefined }) : null].filter(Boolean).join(" "));
 
   const rows = doc.type === "855" ? facts855(doc.value, orders)
     : doc.type === "856" ? (cancels ? [] : facts856(doc.value, orders))
