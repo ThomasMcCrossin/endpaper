@@ -243,7 +243,7 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
     if (row.stage === "settle") {
       return {
         kind: "mailbox_failing",
-        title: `${name} was collected but could not be moved after ${checks} checks`,
+        title: `${name} was stored but could not be moved after ${checks} checks`,
         detail: `The file is stored, so it does not need sending again. Moving it out of the mailbox failed. ${cause}`.trim(),
         ref_id: row.partner.id, partner_name: row.partner.name, since: row.since ?? row.partner.last_polled_at ?? row.partner.created_at,
       };
@@ -251,15 +251,15 @@ export function attention(ctx: TenantContext): { items: AttentionItem[]; truncat
     if (row.stage === "reject") {
       return {
         kind: "mailbox_failing",
-        title: `${name} was rejected but could not be moved after ${checks} checks`,
+        title: `${name} could not be moved after rejecting it (${checks} checks)`,
         detail: `Its contents were not stored. Moving it out of the mailbox failed. ${cause}`.trim(),
         ref_id: row.partner.id, partner_name: row.partner.name, since: row.since ?? row.partner.last_polled_at ?? row.partner.created_at,
       };
     }
     return {
       kind: "mailbox_failing",
-      title: `${name} could not be collected after ${checks} checks`,
-      detail: `The mailbox check failed on this file. ${cause}`.trim(),
+      title: `${name} could not be read after ${checks} checks`,
+      detail: `The file could not be read from the mailbox. ${cause}`.trim(),
       ref_id: row.partner.id, partner_name: row.partner.name, since: row.since ?? row.partner.last_polled_at ?? row.partner.created_at,
     };
   });

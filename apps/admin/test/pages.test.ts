@@ -503,7 +503,7 @@ describe("supplier files", () => {
     for (const sscc of ["ROOT", "LOOP-A", "LOOP-B"]) expect(page.split(sscc), sscc).toHaveLength(2);
   });
 
-  it("hides Apply this document on held documents truncated at 2,000 lines", () => {
+  it("hides Apply this document on held documents truncated or cut off", () => {
     const file = {
       id: "f-big", direction: "inbound" as const, partner_id: "p1", partner_name: "Maple", filename: "big.edi",
       byte_length: 1000, sha256: "abc", source: "upload" as const, status: "held" as const, hold_reason: null,
@@ -516,9 +516,36 @@ describe("supplier files", () => {
         findings: [{ severity: "error" as const, code: "TOO_MANY_LINES", message: "More than 2,000 invoice lines.", offset: 100 }],
       }],
     };
-    const page = filePage(shell, file, null);
-    expect(page).not.toContain("Apply this document");
-    expect(page).toContain("Dismiss this document");
+    const caseWith = (code: string | null, hold_reason: string) => ({
+      ...file,
+      transactions: [{
+        ...file.transactions[0]!,
+        hold_reason,
+        findings: code ? [{ severity: "error" as const, code, message: `Problem ${code}.`, offset: 100 }] : [],
+      }],
+    });
+    for (const sample of [
+      file,
+      caseWith("HL_LIMIT", "Held"),
+      caseWith("ITEM_LIMIT", "Held"),
+      caseWith("EVIDENCE_LIMIT", "Held"),
+      caseWith(null, "This document cannot be filed because it was cut off."),
+    ]) {
+      const page = filePage(shell, sample, null);
+      expect(page).not.toContain("Apply this document");
+      expect(page).toContain("Dismiss this document");
+    }
+  });
+
+  it("labels a mailbox file problem without saying the whole mailbox was not checked", () => {
+    const page = overviewPage(shell, overview({
+      attention: [{
+        kind: "mailbox_failing", title: "1 file in the mailbox could not be collected", detail: "a.edi: bad name",
+        ref_id: "p1", partner_name: "Maple", since: AT,
+      }],
+    }));
+    expect(page).toContain("Mailbox problem");
+    expect(page).not.toContain("Mailbox not checked");
   });
 
   it("the browser script parses", () => {

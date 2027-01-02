@@ -28,6 +28,7 @@ const MAX_FAILED = 1_000;
 const MAX_SKIPPED_SHOWN = 5;
 const MAX_DUE_POLLS = 5;
 const LATE = "The mailbox did not answer in time. It will be tried again at the next check.";
+const TRUNCATED_856_CODES = new Set(["HL_LIMIT", "ITEM_LIMIT", "EVIDENCE_LIMIT"]);
 /** A SQLite row holds 2 MB, and a damaged file must still be stored. */
 const MAX_FINDINGS_BYTES = 1_000_000;
 const message = (error: unknown): string => (error instanceof Error ? error.message : String(error)).slice(0, 500);
@@ -338,6 +339,8 @@ function fileHeld(ctx: TenantContext, transaction_id: string): EdiTransactionSum
   if (!group || !tx) throw conflict("cannot_apply", "The document could not be found in the stored file.");
   if ((tx.document.type === "855" || tx.document.type === "810") && tx.document.value.findings.some((f) => f.code === "TOO_MANY_LINES"))
     throw conflict("cannot_apply", "This document has more than 2,000 lines, so later lines were not read. Ask the supplier to split it into smaller documents.");
+  if (tx.document.type === "856" && (!tx.document.value.complete || tx.document.value.findings.some((f) => TRUNCATED_856_CODES.has(f.code))))
+    throw conflict("cannot_apply", "This shipment notice was cut off, so later contents were not read. Ask the supplier to split it into smaller shipment notices and send them again.");
 
   ctx.sql.run("DELETE FROM transactions WHERE id = ?", row.id);
   ctx.sql.run("DELETE FROM transaction_orders WHERE transaction_id = ?", row.id);
@@ -464,8 +467,8 @@ export async function pollPartner(ctx: TenantContext, partner_id: string): Promi
       let failures = previous?.failures ?? 0;
       let since = previous?.since;
       let lastError = previous?.error;
-      // Keep "settle" once a file is stored so a later failed retry never asks the supplier to resend it.
-      let stage: NonNullable<FailedFile["stage"]> = previous?.stage === "settle" ? "settle" : "collect";
+      // Keep "settle" once a file is stored, and "reject" once it is set aside, so a later failed retry never misstates it.
+      let stage: NonNullable<FailedFile["stage"]> = previous?.stage === "settle" || previous?.stage === "reject" ? previous.stage : "collect";
       const forget = () => { failed = failed.filter((f) => f.id !== object.id); };
       const note = () => {
         forget();
