@@ -87,6 +87,7 @@ function upgradeFromV11(ctx: TestTenant) {
     "DROP TABLE staff_permissions", "DROP TABLE approval_changes",
     "ALTER TABLE stored_value_entries DROP COLUMN approved_by_id", "ALTER TABLE stored_value_entries DROP COLUMN approved_by_name",
     "ALTER TABLE drawer_events DROP COLUMN approved_by_id", "ALTER TABLE drawer_events DROP COLUMN approved_by_name",
+    "DROP INDEX catalogue_isbn_bare_sku", "DROP INDEX catalogue_sku",
     "UPDATE schema_version SET version = 11",
   ]) ctx.sql.run(statement);
   migrate(ctx.sql);

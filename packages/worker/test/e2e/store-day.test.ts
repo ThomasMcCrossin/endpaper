@@ -1,6 +1,7 @@
 // A store's working day: import the old system's files, sell, take a web order, count books in and close the books.
 import { readFileSync } from "node:fs";
 import { parseCatalogue } from "@endpaper/pos/catalogue";
+import { addCashTender, addItem, buildSale, cartTotals, emptyCart, settle, storeDate } from "@endpaper/pos/sale";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { Browser } from "../support/browser.ts";
 import { deploy, type Deployment, ok, PROFILE, ringUp, type Store } from "../support/deployment.ts";
@@ -159,5 +160,88 @@ describe("a day in the store", () => {
       expect(reply.rowsRead, path).toBeGreaterThan(0);
       expect(reply.rowsRead, path).toBeLessThan(most);
     }
+  });
+
+  it("reads rows in proportion to the lookup for barcode-only sales and small catalogue imports", async () => {
+    const BARCODE_BOOK = "9780000000095";
+    const NEW_BOOK = "9780000000101";
+    await app.sql(
+      store,
+      `INSERT INTO catalogue_items (key, isbn13, sku, title, price_cents, tax_class, on_hand, held)
+       VALUES (?, ?, '036-000-291452', 'Barcode ISBN Book', 1800, 'book', 5, 0),
+              ('sku:NL-MUG-1', NULL, 'NL-MUG-1', 'Harbour Mug', 1200, 'standard', 3, 0)`,
+      BARCODE_BOOK, BARCODE_BOOK,
+    );
+    await app.sql(
+      store,
+      "INSERT INTO inventory (item, location, on_hand, unit_cost_cents) VALUES (?, 'floor', 5, 1000)",
+      BARCODE_BOOK,
+    );
+
+    // 1. Barcode-only till sale (matching an ISBN item's barcode SKU and an unknown barcode) against 2,000+ titles.
+    const cat = parseCatalogue(ok(await store.get("/pos/catalogue")));
+    const postBarcodeSale = async (saleId: string, barcode: string) => {
+      const cart = addItem(emptyCart(), {
+        sku: null, isbn: null, barcode, title: "Scanned by barcode", unit_cents: 1800, tax_class: "book",
+      });
+      const sold_at = new Date("2026-12-21T17:00:00.000Z");
+      const total = cartTotals(cart, cat.store.province, storeDate(sold_at, cat.store.time_zone), cat.store.gst_hst_number).total_cents;
+      const tendered = addCashTender(cart, settle(total, [{ kind: "cash", tendered_cents: 0 }]).cash_due_cents);
+      const built = buildSale(tendered, { sale_id: saleId, register_id: "R1", receipt_number: `R1-${saleId}`, sold_at, store: cat.store });
+      if (!built.ok) throw new Error(JSON.stringify(built.error));
+      return app.fetch(`${store.origin}/api/pos/sales`, {
+        method: "POST",
+        body: JSON.stringify(built.sale),
+        headers: {
+          authorization: `Bearer ${store.owner_key}`,
+          "content-type": "application/json",
+          "idempotency-key": built.sale.sale_id,
+        },
+      });
+    };
+
+    const matchedSale = await postBarcodeSale("bc-matched-1", "0036000291452");
+    expect(matchedSale.status).toBe(201);
+    expect(matchedSale.rowsRead).toBeGreaterThan(0);
+    expect(matchedSale.rowsRead).toBeLessThan(60);
+    expect((await app.sql(store, "SELECT on_hand FROM catalogue_items WHERE key = ?", BARCODE_BOOK))[0]?.on_hand).toBe(4);
+
+    const unknownSale = await postBarcodeSale("bc-unknown-1", "0099999999994");
+    expect(unknownSale.status).toBe(201);
+    expect(unknownSale.rowsRead).toBeGreaterThan(0);
+    expect(unknownSale.rowsRead).toBeLessThan(60);
+
+    // 2. Small catalogue import (preview + apply) against 2,000+ titles reads rows proportional to the file.
+    const csv = [
+      "isbn,sku,title,price,tax_class",
+      `${BARCODE_BOOK},036-000-291452,Barcode ISBN Book Revised,19.50,book`,
+      ",NL-MUG-1,Harbour Mug Revised,14.00,standard",
+      `${NEW_BOOK},NL-NEW-1,Newly Imported Title,22.00,book`,
+    ].join("\n") + "\n";
+    const form = new FormData();
+    form.set("profile", "generic");
+    form.set("catalogue", new File([csv], "small.csv", { type: "text/csv" }));
+    const encoded = new Response(form);
+    const preview = await app.fetch(`${store.origin}/api/import/preview`, {
+      method: "POST",
+      body: await encoded.arrayBuffer(),
+      headers: {
+        authorization: `Bearer ${store.owner_key}`,
+        "content-type": encoded.headers.get("content-type")!,
+      },
+    });
+    expect(preview.status).toBe(200);
+    expect(preview.body.counts.catalogue).toEqual({ rows: 3, create: 1, update: 2, unchanged: 0, blocked: 0 });
+    expect(preview.rowsRead).toBeGreaterThan(0);
+    expect(preview.rowsRead).toBeLessThan(100);
+
+    const applied = await store.post("/import/apply", { plan_id: preview.body.plan_id });
+    expect(applied.status).toBe(200);
+    expect(applied.body).toMatchObject({ already_applied: false, operations_written: 3 });
+    expect(applied.rowsRead).toBeGreaterThan(0);
+    expect(applied.rowsRead).toBeLessThan(150);
+    expect((await app.sql(store, "SELECT price_cents FROM catalogue_items WHERE key = ?", BARCODE_BOOK))[0]?.price_cents).toBe(1950);
+    expect((await app.sql(store, "SELECT price_cents FROM catalogue_items WHERE key = ?", "sku:NL-MUG-1"))[0]?.price_cents).toBe(1400);
+    expect((await app.sql(store, "SELECT price_cents FROM catalogue_items WHERE key = ?", NEW_BOOK))[0]?.price_cents).toBe(2200);
   });
 });
