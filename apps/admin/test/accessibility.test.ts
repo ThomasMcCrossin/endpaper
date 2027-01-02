@@ -4,20 +4,28 @@ import {
   ADMIN_JS,
   backupsPage,
   booksPage,
+  brandCss,
   countPage,
+  filePage,
   inspector,
   invoicesPage,
   orderFormPage,
   orderPage,
   outboundDetailPage,
+  overviewPage,
+  reorderPage,
   setupPage,
   shopClosedPage,
+  shopOrderDetailPage,
+  shopOrdersPage,
   staffMemberPage,
   staffPage,
   taxReviewPage,
+  type ReorderLine,
+  type ReorderView,
   type StaffMember,
 } from "../src/index.ts";
-import { AT, noForm, order, outbound, partner, setup, shell, toCount, view } from "./fixtures.ts";
+import { AT, file, noForm, order, outbound, overview, partner, setup, shell, toCount, view } from "./fixtures.ts";
 
 describe("admin accessibility rules", () => {
   it("error summary links have target-size spacing and padding", () => {
@@ -351,5 +359,206 @@ describe("admin accessibility rules", () => {
     expect(activePage).toContain('<div class="actions"><form method="post" action="/admin/staff/st1/reset-key"');
     expect(activePage).toContain('<div class="actions"><form method="post" action="/admin/staff/st1/deactivate"');
     expect(inactivePage).toContain('<div class="actions"><form method="post" action="/admin/staff/st1/activate"');
+  });
+
+  it("styles admin placeholders at full opacity, keeps focused main inset, and gives skip link a 44px target", () => {
+    expect(ADMIN_CSS).toContain("::placeholder { color: var(--muted); opacity: 1; }");
+    expect(ADMIN_CSS).toContain("main:focus-visible { outline-offset: -2px; }");
+    expect(ADMIN_CSS).toMatch(/\.skip:focus\s*\{[^}]*min-block-size:\s*44px/);
+  });
+
+  it("preserves primary button hover contrast for both light and dark store brand accents", () => {
+    expect(brandCss("#787878")).toContain("--brand-ink: black; --brand-hover-mix: white;");
+    expect(brandCss("#2f5d50")).toContain("--brand-ink: white; --brand-hover-mix: black;");
+    expect(ADMIN_CSS).toMatch(/button\.primary:hover,\s*\.button\.primary:hover\s*\{[^}]*var\(--brand-hover-mix\)[^}]*text-decoration:\s*underline/);
+  });
+
+  it("prevents Friday Reorder table column overlap on tablets and stacks narrow mobile order lines cleanly", () => {
+    expect(ADMIN_CSS).toMatch(/\.reorder-supplier table\s*\{[^}]*table-layout:\s*fixed;\s*min-inline-size:\s*52rem/);
+    expect(ADMIN_CSS).toMatch(/@media \(max-width: 28rem\)\s*\{[^}]*\.line \.basis\s*\{[^}]*grid-column:\s*span 4[^}]*\}[^}]*\.line \.price\s*\{[^}]*grid-column:\s*1 \/ -1/);
+    expect(ADMIN_CSS).not.toMatch(/\.shortcuts a\s*\{[^}]*white-space:\s*nowrap/);
+    expect(ADMIN_CSS).toMatch(/\.actions a:not\(\.button\),\s*\.pager a,\s*\.shortcuts a\s*\{[^}]*min-block-size:\s*44px/);
+  });
+
+  it("wraps online order customer and books cells for clean phone reflow and scopes repeated action buttons", () => {
+    const sampleOrder = {
+      id: "so1", reference: "NL-2001", status: "open" as const, locale: "en-CA" as const,
+      created_at: AT, ready_at: null, closed_at: null, stock_short_at: null, overdue: false,
+      customer: { name: "Pat Sample", email: "pat@example.com", phone: "555-0100" },
+      lines: [{ isbn13: "9780000000019", title: "Small Harbours", quantity: 1, unit_price_cents: 2000, amount_cents: 2000, held_quantity: 1, short_quantity: 0, special_order: false }],
+      tax_cents: 100, total_cents: 2100,
+      emails: [
+        { id: "e1", kind: "order_received" as const, recipient: "pat@example.com", locale: "en-CA" as const, status: "failed" as const, attempts: 1, error: "bounce", sent_at: null, updated_at: AT },
+        { id: "e2", kind: "shop_new_order" as const, recipient: "shop@example.com", locale: "en-CA" as const, status: "failed" as const, attempts: 1, error: "bounce", sent_at: null, updated_at: AT },
+      ],
+    };
+    const list = shopOrdersPage(shell, { next_cursor: null, items: [sampleOrder] }, { all: false });
+    expect(list).toContain('<td data-label="Customer" class=""><div>Pat Sample<br>pat@example.com<br>555-0100</div></td>');
+    expect(list).toContain('<td data-label="Books" class=""><div><div>1 × Small Harbours');
+    expect(list).toContain('Ready for pickup<span class="sr"> NL-2001</span>');
+    expect(list).toContain('Collected<span class="sr"> NL-2001</span>');
+    expect(list).toContain('Cancel order<span class="sr"> NL-2001</span>');
+
+    const detail = shopOrderDetailPage(shell, sampleOrder);
+    expect(detail).toContain('Retry email<span class="sr"> (Order received (shopper))</span>');
+    expect(detail).toContain('Dismiss<span class="sr"> (New online order (store))</span>');
+  });
+
+  it("gives repeated queue, file, books revision, and Friday Reorder controls distinct accessible names", () => {
+    const ov = overviewPage(shell, overview({
+      attention: [
+        { kind: "order_exceptions", ref_id: "o1", title: "PO NL-1042", detail: "1 backordered", partner_name: "Maple", since: AT },
+        { kind: "send_failed", ref_id: "x1", title: "Purchase order NL-1044", detail: "Timeout", partner_name: "Maple", since: AT },
+      ],
+    }));
+    expect(ov).toContain('Open the order<span class="sr">: PO NL-1042</span>');
+    expect(ov).toContain('Open the sent file<span class="sr">: Purchase order NL-1044</span>');
+
+    const received = filePage(shell, file({
+      transactions: [{ ...file().transactions[0]!, status: "held", st01: "855", reference: "NL-1042" }],
+      obligations: [{ ...file().obligations[0]!, group_control: "7", status: "due" }],
+    }), view());
+    expect(received).toContain('Apply this document<span class="sr"> (Order reply (855) NL-1042)</span>');
+    expect(received).toContain('Dismiss this document<span class="sr"> (Order reply (855) NL-1042)</span>');
+    expect(received).toContain('Send receipt<span class="sr"> for group 7</span>');
+    expect(received).toContain('Do not send one<span class="sr"> for group 7</span>');
+
+    const books = booksPage(shell, {
+      date: "2026-12-21", problem: null, webhook_url: "https://books.example.com/hook",
+      day: {
+        date: "2026-12-21", provisional: false, status: "filed", revision: 1, changed_since_filed: false, sale_count: 1,
+        collected_orders: { count: 0, total_cents: 0 },
+        revisions: [{ business_date: "2026-12-21", revision: 1, status: "filed", batch_id: "b1", payload_sha256: "ab".repeat(32), reason: "End of day", filed_at: AT, notice: { status: "failed", at: AT, error: "500" } }],
+        batch: { payload_sha256: "ab".repeat(32), timezone: "America/Toronto", totals: { debits: "10.00", credits: "10.00", balanced: true }, lines: [] },
+      },
+    }, { command_id: "c1" }, noForm);
+    expect(books).toContain('><span class="sr">Revision </span>1</a>');
+    expect(books).toContain('Send notice again<span class="sr"> for revision 1</span>');
+
+    const line = (isbn13: string, title: string, partner_id: string | null): ReorderLine => ({
+      isbn13, title, publisher: "North Press", partner_id, partner_source: partner_id ? "last_ordered" : "none",
+      gross_sold: 4, returned: 0, net_sold: 4, on_hand: 1, held: 0, free_to_sell: 1, on_order: 0,
+      min_stock: 2, min_stock_by: null, suggested_qty: 2, order_qty: 2, skipped: false,
+      unit_cost_cents: 1200, list_price_cents: 2000, draft_price_basis: "NT", draft_price_cents: 1200,
+      reason: "Sold 4.", flags: [], draft_order_id: null,
+    });
+    const reorderView: ReorderView = {
+      settings: { lookback_weeks: 4, cover_weeks: 4 },
+      today: "2026-12-21",
+      partners: [{ id: "p1", name: "Maple", environment: "production", status: "active", min_order_cents: null }],
+      rules: [{ isbn13: "9780000000019", title: "Small Harbours", never_suggest: true, min_stock: null, partner_id: null, partner_name: null, updated_at: AT, updated_by_id: "st1", updated_by_name: "Alex" }],
+      recent_runs: [],
+      run: {
+        id: "rr1", lookback_weeks: 4, cover_weeks: 4, as_of_date: "2026-12-21", window_start_date: "2026-11-23",
+        history_start_date: "2026-01-01", history_days: 350, sales_count: 10, non_isbn_sold_count: 0,
+        status: "open", created_at: AT, updated_at: AT, actor_id: "st1", actor_name: "Alex",
+        total_active_titles: 2, total_skipped_titles: 0, total_copies: 4, known_cost_cents: 4800, unknown_cost_count: 0,
+        suppliers: [{
+          partner: { id: "p1", name: "Maple", environment: "production", status: "active", min_order_cents: null },
+          lines: [line("9780000000019", "Small Harbours", "p1")],
+          active_title_count: 1, skipped_title_count: 0, total_copies: 2, known_cost_cents: 2400, unknown_cost_count: 0, missing_price_count: 0,
+          warnings: [{ kind: "bill_problem", label: "Bill problem", detail: "NL-100", href: "/admin/edi/orders/o1" }],
+          draft: null,
+        }],
+        unassigned: [line("9780000000026", "Orphan Book", null)],
+      },
+    };
+    const reorder = reorderPage(shell, reorderView, { command_id: "c1" });
+    expect(reorder).toContain('<summary>Rule &amp; supplier<span class="sr"> for Small Harbours</span></summary>');
+    expect(reorder).toContain('Save rule<span class="sr"> for Small Harbours</span>');
+    expect(reorder).toContain('Clear minimum<span class="sr"> for Small Harbours</span>');
+    expect(reorder).toContain('Never suggest<span class="sr"> Small Harbours</span>');
+    expect(reorder).toContain('Skip this week<span class="sr"> Small Harbours</span>');
+    expect(reorder).toContain('Set minimum<span class="sr"> for Maple</span>');
+    expect(reorder).toContain('Open<span class="sr">: Bill problem</span>');
+    expect(reorder).toContain('Save quantities<span class="sr"> for Maple</span>');
+    expect(reorder).toContain('Assign<span class="sr"> supplier for Orphan Book</span>');
+    expect(reorder).toContain('Clear<span class="sr"> rule for Small Harbours</span>');
+  });
+
+  it("copy button announces status in a live region and resets cloned selects when adding a line", async () => {
+    class FakeEl {
+      tagName: string;
+      attrs = new Map<string, string>();
+      dataset: Record<string, string> = {};
+      children: FakeEl[] = [];
+      className = "";
+      textContent = "";
+      value = "";
+      selectedIndex = 0;
+      hidden = true;
+      focused = false;
+      afterEl: FakeEl | null = null;
+      listeners = new Map<string, () => Promise<void> | void>();
+      constructor(tagName: string, attrs: Record<string, string> = {}) {
+        this.tagName = tagName.toUpperCase();
+        for (const [k, v] of Object.entries(attrs)) this.attrs.set(k, v);
+      }
+      getAttribute(k: string) { return this.attrs.get(k) ?? null; }
+      setAttribute(k: string, v: string) { this.attrs.set(k, v); }
+      removeAttribute(k: string) { this.attrs.delete(k); }
+      addEventListener(type: string, fn: () => Promise<void> | void) { this.listeners.set(type, fn); }
+      after(el: FakeEl) { this.afterEl = el; }
+      append(el: FakeEl) { this.children.push(el); }
+      focus() { this.focused = true; }
+      get lastElementChild(): FakeEl | null { return this.children.at(-1) ?? null; }
+      cloneNode(): FakeEl {
+        const copy = new FakeEl(this.tagName, Object.fromEntries(this.attrs));
+        copy.textContent = this.textContent;
+        copy.value = this.value;
+        copy.selectedIndex = this.selectedIndex;
+        copy.children = this.children.map((c) => c.cloneNode());
+        return copy;
+      }
+      querySelector(sel: string): FakeEl | null { return this.querySelectorAll(sel)[0] ?? null; }
+      querySelectorAll(sel: string): FakeEl[] {
+        const out: FakeEl[] = [];
+        const visit = (node: FakeEl) => {
+          for (const child of node.children) {
+            if (sel === "input" && child.tagName === "INPUT") out.push(child);
+            else if (sel === "select" && child.tagName === "SELECT") out.push(child);
+            else if (sel.includes("[name]") && ["name", "id", "for", "aria-describedby"].some((a) => child.attrs.has(a))) out.push(child);
+            visit(child);
+          }
+        };
+        visit(this);
+        return out;
+      }
+    }
+
+    const copyBtn = new FakeEl("button");
+    copyBtn.dataset = { copy: "raw-text" };
+    const rawPre = new FakeEl("pre");
+    rawPre.textContent = "ISA*00~";
+
+    const lines = new FakeEl("div");
+    const row = new FakeEl("div");
+    const input = new FakeEl("input", { id: "f-lines-0-isbn13", name: "lines.0.isbn13" });
+    const select = new FakeEl("select", { id: "f-lines-0-price_basis", name: "lines.0.price_basis" });
+    select.selectedIndex = 1;
+    row.children.push(input, select);
+    lines.children.push(row);
+
+    const doc = {
+      querySelector: (sel: string) => (sel === "[data-lines]" ? lines : null),
+      querySelectorAll: (sel: string) => (sel === "[data-copy]" ? [copyBtn] : []),
+      getElementById: (id: string) => (id === "raw-text" ? rawPre : null),
+      createElement: (tag: string) => new FakeEl(tag),
+    };
+    let copied = "";
+    const nav = { clipboard: { writeText: async (text: string) => { copied = text; } } };
+    new Function("document", "navigator", "addEventListener", ADMIN_JS)(doc, nav, () => {});
+
+    expect(copyBtn.hidden).toBe(false);
+    expect(copyBtn.afterEl?.getAttribute("role")).toBe("status");
+    expect(copyBtn.afterEl?.className).toBe("sr");
+    await copyBtn.listeners.get("click")!();
+    expect(copied).toBe("ISA*00~");
+    expect(copyBtn.textContent).toBe("Copied");
+    expect(copyBtn.afterEl?.textContent).toBe("Copied to clipboard.");
+
+    lines.afterEl!.listeners.get("click")!();
+    const clonedSelect = lines.children[1]!.querySelector("select")!;
+    expect(clonedSelect.selectedIndex).toBe(0);
   });
 });

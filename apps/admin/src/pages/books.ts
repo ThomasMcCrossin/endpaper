@@ -119,11 +119,11 @@ function revisionTable(revisions: JournalRevision[], canNotify: boolean): SafeHt
     [{ label: "Revision" }, { label: "Filed" }, { label: "Reason" }, { label: "Fingerprint" }, { label: "BorealBooks told" }],
     revisions.map((r) => ({
       cells: [
-        html`<a href="${url`/admin/books?date=${r.business_date}&revision=${r.revision}`}">${r.revision}</a>`,
+        html`<a href="${url`/admin/books?date=${r.business_date}&revision=${r.revision}`}"><span class="sr">Revision </span>${r.revision}</a>`,
         when(r.filed_at),
         r.reason,
         html`<code>${r.payload_sha256.slice(0, 12)}</code>`,
-        html`${told(r)}${canNotify && r.notice?.status !== "sent" ? action("/admin/books/journal/notify", "Send notice again", { hidden: { date: r.business_date, revision: String(r.revision) } }) : ""}`,
+        html`${told(r)}${canNotify && r.notice?.status !== "sent" ? action("/admin/books/journal/notify", html`Send notice again<span class="sr"> for revision ${r.revision}</span>`, { hidden: { date: r.business_date, revision: String(r.revision) } }) : ""}`,
       ],
     })),
   ));

@@ -48,8 +48,19 @@ function availability(page: Page, title: Title, detailed: boolean): string {
 
 function longDate(page: Page, date: string | undefined): string | undefined {
   if (!date) return undefined;
-  const parsed = new Date(`${date}T00:00:00Z`);
-  if (Number.isNaN(parsed.getTime())) return date;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+  if (!match) return date;
+  const [year, month, day] = [Number(match[1]), Number(match[2]), Number(match[3])];
+  const parsed = new Date(Date.UTC(year, month - 1, day));
+  parsed.setUTCFullYear(year);
+  if (
+    Number.isNaN(parsed.getTime()) ||
+    parsed.getUTCFullYear() !== year ||
+    parsed.getUTCMonth() !== month - 1 ||
+    parsed.getUTCDate() !== day
+  ) {
+    return date;
+  }
   return new Intl.DateTimeFormat(page.locale, { dateStyle: "long", timeZone: "UTC" }).format(parsed);
 }
 
@@ -73,17 +84,21 @@ function categoryLinks(page: Page, categories: readonly Category[], active?: str
 }
 
 function eventTime(page: Page, event: StoreEvent): SafeHtml {
+  const parsed = new Date(event.starts_at);
+  if (Number.isNaN(parsed.getTime())) {
+    return html`<time datetime="${event.starts_at}">${event.starts_at}</time>`;
+  }
   const format = new Intl.DateTimeFormat(page.locale, {
     dateStyle: "full",
     timeStyle: "short",
     timeZone: page.store.timezone,
   });
-  return html`<time datetime="${event.starts_at}">${format.format(new Date(event.starts_at))}</time>`;
+  return html`<time datetime="${event.starts_at}">${format.format(parsed)}</time>`;
 }
 
 function eventList(page: Page, events: readonly StoreEvent[], level: 2 | 3): SafeHtml {
   return html`<ul class="events">${events.map((event) => {
-    const link = html`<a class="tap" href="${page.href(`/events/${event.slug}`)}" lang="${event.language}">${event.title}</a>`;
+    const link = html`<a class="tap" href="${page.href(`/events/${event.slug}`)}"${langAttr(event.language)}>${event.title}</a>`;
     return html`<li class="flow">${level === 2 ? html`<h2>${link}</h2>` : html`<h3>${link}</h3>`}<p class="muted">${eventTime(page, event)}</p></li>`;
   })}</ul>`;
 }
@@ -147,8 +162,8 @@ export function homePage(
       },
     ],
     body: html`<div class="intro"><h1>${store.name}</h1>${tagline ? html`<p class="muted">${tagline}</p>` : null}</div>
-<section class="flow" aria-labelledby="shelves"><h2 id="shelves">${t.onOurShelves}</h2>${bookGrid(page, titles, 3)}
-<p><a class="tap" href="${page.href("/search")}">${t.seeAll}</a></p></section>
+${titles.length > 0 ? html`<section class="flow" aria-labelledby="shelves"><h2 id="shelves">${t.onOurShelves}</h2>${bookGrid(page, titles, 3)}
+<p><a class="tap" href="${page.href("/search")}">${t.seeAll}</a></p></section>` : null}
 ${categoryLinks(page, categories)}
 ${events.length > 0 ? html`<section class="flow" aria-labelledby="events"><h2 id="events">${t.upcomingEvents}</h2>${eventList(page, events, 3)}</section>` : null}
 <p class="prose">${page.text(store.description)}</p>`,
@@ -190,7 +205,7 @@ export function searchPage(
     body: html`<div class="intro"><h1>${heading}</h1><p class="muted">${t.resultCount(input.total)}</p></div>
 ${categoryLinks(page, input.categories, input.category?.slug)}
 ${input.items.length > 0 ? bookGrid(page, input.items, 2) : html`<p>${t.noResults}</p>`}
-${input.pages > 1 ? html`<nav aria-label="${t.pagination}"><ul class="link-list">
+${input.pages > 1 || (input.pages > 0 && input.page > 1) ? html`<nav aria-label="${t.pagination}"><ul class="link-list">
 ${input.page > 1 ? html`<li><a rel="prev" href="${page.href(params(Math.min(input.page - 1, input.pages)))}">${t.previous}</a></li>` : null}
 <li class="choice">${t.pageNumber(input.page, input.pages)}</li>
 ${input.page < input.pages ? html`<li><a rel="next" href="${page.href(params(input.page + 1))}">${t.next}</a></li>` : null}
@@ -222,7 +237,10 @@ export function bookPage(page: Page, title: Title, categories: readonly Category
   const own = categories.filter((c) => title.categories.includes(c.slug));
   const languageName = title.language === "en" || title.language === "fr" ? t.languages[title.language] : title.language;
   const byline = authors(title);
-  const description = (title.description ?? `${title.title} ${t.by(byline)}`).replace(/\s+/g, " ").slice(0, 160);
+  const descText = title.description?.trim() ?? "";
+  const aboutParagraphs = descText ? paragraphs(title.description!) : [];
+  const fallbackDescription = byline ? `${title.title} ${t.by(byline)}` : title.title;
+  const description = (descText || fallbackDescription).replace(/\s+/g, " ").slice(0, 160);
   const fact = (label: string, value: string | undefined) =>
     value ? html`<dt>${label}</dt><dd>${value}</dd>` : null;
   const people = (role: "author" | "illustrator" | "translator" | "editor") =>
@@ -239,7 +257,7 @@ export function bookPage(page: Page, title: Title, categories: readonly Category
         "@type": "Book",
         name: title.title,
         isbn: title.isbn13,
-        inLanguage: title.language,
+        inLanguage: title.language || undefined,
         bookFormat: SCHEMA_FORMAT[title.format] && `https://schema.org/${SCHEMA_FORMAT[title.format]}`,
         author: people("author"),
         illustrator: people("illustrator"),
@@ -247,7 +265,7 @@ export function bookPage(page: Page, title: Title, categories: readonly Category
         editor: people("editor"),
         publisher: title.publisher && { "@type": "Organization", name: title.publisher },
         datePublished: title.publication_date,
-        description: title.description,
+        description: descText ? title.description : undefined,
         image: coverUrl ? absoluteUrl(page, coverUrl) : undefined,
         offers: {
           "@type": "Offer",
@@ -268,7 +286,7 @@ export function bookPage(page: Page, title: Title, categories: readonly Category
 ${sellable ? html`<form method="post" action="${page.href("/cart")}">
 <input type="hidden" name="action" value="add"><input type="hidden" name="item" value="${title.isbn13}">
 <button type="submit">${t.addToCart}</button></form>` : null}</div>
-${title.description ? html`<section class="flow prose" aria-labelledby="about"><h2 id="about">${t.about}</h2><div class="flow" lang="${title.language}">${paragraphs(title.description)}</div></section>` : null}
+${aboutParagraphs.length > 0 ? html`<section class="flow prose" aria-labelledby="about"><h2 id="about">${t.about}</h2><div class="flow"${langAttr(title.language)}>${aboutParagraphs}</div></section>` : null}
 <dl class="facts">
 ${fact(t.format, t.formats[title.format])}
 ${title.contributors.filter((c) => c.role !== "author").map((c) => fact(t.roles[c.role], c.name))}
@@ -327,9 +345,9 @@ export function eventPage(page: Page, event: StoreEvent): Document {
       },
       crumbs.data,
     ],
-    body: html`${crumbs.nav}<article class="flow prose"><h1 lang="${event.language}">${event.title}</h1>
+    body: html`${crumbs.nav}<article class="flow prose"><h1${langAttr(event.language)}>${event.title}</h1>
 <dl class="facts"><dt>${t.when}</dt><dd>${eventTime(page, event)}</dd><dt>${t.where}</dt><dd>${where}</dd></dl>
-<div class="flow" lang="${event.language}">${paragraphs(event.description)}</div></article>`,
+<div class="flow"${langAttr(event.language)}>${paragraphs(event.description)}</div></article>`,
   };
 }
 

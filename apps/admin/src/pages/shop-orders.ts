@@ -27,10 +27,11 @@ const EMAIL_STATUS: Record<ShopOrderEmailStatus, SafeHtml> = {
   dismissed: mark("off", "Dismissed"),
 };
 
-function orderActions(order: ShopOrder): SafeHtml {
+function orderActions(order: ShopOrder, scoped = false): SafeHtml {
   if (order.status !== "open" && order.status !== "ready") return html``;
   const closeTarget = url`/admin/shop/orders/${order.id}/close`;
-  return html`<div class="actions">${order.status === "open" ? action(url`/admin/shop/orders/${order.id}/ready`, "Ready for pickup", { tone: "primary" }) : ""}${action(closeTarget, "Collected", { hidden: { outcome: "collected" } })}${action(closeTarget, "Cancel order", { tone: "danger", hidden: { outcome: "cancelled" } })}</div>`;
+  const label = (text: string) => (scoped ? html`${text}<span class="sr"> ${order.reference}</span>` : text);
+  return html`<div class="actions">${order.status === "open" ? action(url`/admin/shop/orders/${order.id}/ready`, label("Ready for pickup"), { tone: "primary" }) : ""}${action(closeTarget, label("Collected"), { hidden: { outcome: "collected" } })}${action(closeTarget, label("Cancel order"), { tone: "danger", hidden: { outcome: "cancelled" } })}</div>`;
 }
 
 function noEmailBanner(shell: Shell, configured: boolean): SafeHtml {
@@ -69,10 +70,10 @@ export function shopOrdersPage(
               cells: [
                 html`<a href="${url`/admin/shop/orders/${o.id}`}">${o.reference}</a>${flags.length ? html`<div class="flags">${flags}</div>` : ""}`,
                 when(o.created_at),
-                html`${o.customer.name}<br>${o.customer.email}${o.customer.phone ? html`<br>${o.customer.phone}` : ""}`,
-                html`${o.lines.map((l) => html`<div>${l.quantity} × ${l.title} <code>${l.isbn13}</code>${l.short_quantity > 0 ? html` ${mark("bad", `${l.short_quantity} short`)}` : l.held_quantity > 0 ? html` <small>${l.held_quantity} held</small>` : l.special_order ? html` <small>Special order</small>` : ""}</div>`)}`,
+                html`<div>${o.customer.name}<br>${o.customer.email}${o.customer.phone ? html`<br>${o.customer.phone}` : ""}</div>`,
+                html`<div>${o.lines.map((l) => html`<div>${l.quantity} × ${l.title} <code>${l.isbn13}</code>${l.short_quantity > 0 ? html` ${mark("bad", `${l.short_quantity} short`)}` : l.held_quantity > 0 ? html` <small>${l.held_quantity} held</small>` : l.special_order ? html` <small>Special order</small>` : ""}</div>`)}</div>`,
                 money(o.total_cents),
-                html`${STATUS[o.status]}${orderActions(o)}`,
+                html`${STATUS[o.status]}${orderActions(o, true)}`,
               ],
             };
           }),
@@ -97,7 +98,7 @@ function emailRow(order: ShopOrder, email: ShopOrderEmailSummary, emailConfigure
       html`${EMAIL_STATUS[email.status]}${email.error ? html`<small>${email.error}</small>` : ""}`,
       when(email.sent_at ?? email.updated_at),
       canRetry || canDismiss
-        ? html`<div class="actions">${canRetry ? action(url`/admin/shop/orders/${order.id}/emails/${email.id}/retry`, "Retry email") : ""}${canDismiss ? action(url`/admin/shop/orders/${order.id}/emails/${email.id}/dismiss`, "Dismiss") : ""}</div>`
+        ? html`<div class="actions">${canRetry ? action(url`/admin/shop/orders/${order.id}/emails/${email.id}/retry`, html`Retry email<span class="sr"> (${EMAIL_KIND[email.kind]})</span>`) : ""}${canDismiss ? action(url`/admin/shop/orders/${order.id}/emails/${email.id}/dismiss`, html`Dismiss<span class="sr"> (${EMAIL_KIND[email.kind]})</span>`) : ""}</div>`
         : "",
     ],
   };

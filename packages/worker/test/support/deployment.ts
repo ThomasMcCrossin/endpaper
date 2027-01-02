@@ -97,6 +97,35 @@ const NODE_BUILTINS = [
   "net", "os", "path", "process", "stream", "string_decoder", "timers", "tls", "tty", "url", "util", "zlib",
 ];
 
+const bundleCache = new Map<string, Promise<string>>();
+
+function getBundleText(snapshots: boolean, allowLoopbackSftp: boolean): Promise<string> {
+  const key = `${snapshots}:${allowLoopbackSftp}`;
+  let cached = bundleCache.get(key);
+  if (!cached) {
+    const src = fileURLToPath(new URL("../../src/", import.meta.url));
+    cached = build({
+      define: {
+        SNAPSHOTS: String(snapshots),
+        ALLOW_LOOPBACK_SFTP: String(allowLoopbackSftp),
+      },
+      stdin: { contents: ENTRY, resolveDir: src, loader: "ts" },
+      bundle: true, write: false, format: "esm", target: "es2022", conditions: ["workerd", "worker", "browser"],
+      banner: { js: 'import { createRequire as __cr } from "node:module"; const require = __cr(import.meta.url);' },
+      external: ["cloudflare:workers", "cloudflare:sockets", "node:*", ...NODE_BUILTINS],
+      plugins: [{
+        name: "stub-optional-native-addons",
+        setup(b) {
+          b.onResolve({ filter: /(cpu-features|\.node$)/ }, (args) => ({ path: args.path, namespace: "native-stub" }));
+          b.onLoad({ filter: /.*/, namespace: "native-stub" }, () => ({ contents: "throw new Error('native bindings disabled in Workers');", loader: "js" }));
+        },
+      }],
+    }).then((bundle) => bundle.outputFiles[0]!.text);
+    bundleCache.set(key, cached);
+  }
+  return cached;
+}
+
 /** `snapshots` keeps scheduled backups in memory; `r2` binds a real Miniflare R2 bucket (`BACKUPS`); `rateLimits` binds Miniflare rate limiters. */
 export async function deploy(options: {
   snapshots?: boolean;
@@ -105,24 +134,7 @@ export async function deploy(options: {
   rateLimits?: { checkout: number; search: number; sitemap: number };
   allowLoopbackSftp?: boolean;
 } = {}): Promise<Deployment> {
-  const src = fileURLToPath(new URL("../../src/", import.meta.url));
-  const bundle = await build({
-    define: {
-      SNAPSHOTS: String(options.snapshots ?? false),
-      ALLOW_LOOPBACK_SFTP: String(options.allowLoopbackSftp ?? false),
-    },
-    stdin: { contents: ENTRY, resolveDir: src, loader: "ts" },
-    bundle: true, write: false, format: "esm", target: "es2022", conditions: ["workerd", "worker", "browser"],
-    banner: { js: 'import { createRequire as __cr } from "node:module"; const require = __cr(import.meta.url);' },
-    external: ["cloudflare:workers", "cloudflare:sockets", "node:*", ...NODE_BUILTINS],
-    plugins: [{
-      name: "stub-optional-native-addons",
-      setup(b) {
-        b.onResolve({ filter: /(cpu-features|\.node$)/ }, (args) => ({ path: args.path, namespace: "native-stub" }));
-        b.onLoad({ filter: /.*/, namespace: "native-stub" }, () => ({ contents: "throw new Error('native bindings disabled in Workers');", loader: "js" }));
-      },
-    }],
-  });
+  const contents = await getBundleText(options.snapshots ?? false, options.allowLoopbackSftp ?? false);
   const text = (value: string) => ({ type: "text" as const, value });
   const rateLimit = (namespace: string, limit: number) => ({ type: "rate-limit" as const, namespace, simple: { limit, period: 60 as const } });
   const mf = new Miniflare({
@@ -130,7 +142,7 @@ export async function deploy(options: {
       config: {
         name: "endpaper",
         compatibilityDate: "2026-12-01",
-        manifest: { mainModule: "index.js", modules: { "index.js": { type: "esm", contents: bundle.outputFiles[0]!.text } } },
+        manifest: { mainModule: "index.js", modules: { "index.js": { type: "esm", contents } } },
         env: {
           PLATFORM_ADMIN_TOKEN: text(PLATFORM_TOKEN),
           PLATFORM_HOSTNAME: text("platform.test"),

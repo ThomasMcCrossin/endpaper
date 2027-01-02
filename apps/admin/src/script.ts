@@ -12,9 +12,18 @@ export const ADMIN_JS = `"use strict";
   for (const button of document.querySelectorAll("[data-copy]")) {
     if (!navigator.clipboard) continue;
     button.hidden = false;
+    const status = document.createElement("span");
+    status.className = "sr";
+    status.setAttribute("role", "status");
+    button.after(status);
     button.addEventListener("click", async () => {
-      await navigator.clipboard.writeText(document.getElementById(button.dataset.copy).textContent);
-      button.textContent = "Copied";
+      try {
+        await navigator.clipboard.writeText(document.getElementById(button.dataset.copy).textContent);
+        button.textContent = "Copied";
+        status.textContent = "Copied to clipboard.";
+      } catch {
+        status.textContent = "Could not copy text.";
+      }
     });
   }
 
@@ -39,6 +48,7 @@ export const ADMIN_JS = `"use strict";
         }
         if (el.tagName === "LABEL") el.textContent = el.textContent.replace(/line \\d+$/, "line " + (n + 1));
         if (el.tagName === "INPUT") el.value = "";
+        if (el.tagName === "SELECT") el.selectedIndex = 0;
         el.removeAttribute("aria-invalid");
       }
       lines.append(row);
