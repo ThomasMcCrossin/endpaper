@@ -1,9 +1,10 @@
 // The migration importer against this store's tables. A preview writes only the plan; applying it checks
 // every record again as it writes, because the till keeps selling while an import runs.
+import { isValidIsbn13 } from "@endpaper/edi";
 import {
   applyPlan, ApplyRefused, buildReport, changedFields, fieldsOf, IMPORT_KINDS, inventoryKey, planImport, PROFILE_NAMES,
   type ApplyResult, type CreditEntry, type CustomerRecord, type Delimiter, type FileInput, type ImportKind, type ImportSink,
-  type InventoryEntry, type Operation, type Plan, type PlanOptions, type Report, type Snapshot, wantedMatcher, type Wanted,
+  type InventoryEntry, type Operation, type Plan, type PlanOptions, type Report, type Snapshot, type Wanted,
 } from "@endpaper/migration";
 import { nowIso, type TenantContext } from "../context.ts";
 import type { Sql } from "../db/sql.ts";
@@ -11,7 +12,7 @@ import { putBytes, readBytes, writeSetting } from "../db/store.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
 import { readForm } from "../http.ts";
 import { importStoreCreditBalance } from "../pos/stored-value.ts";
-import { allItems, getItem, putItem, putStock, STOCK_IMPORTED, toRecord } from "./items.ts";
+import { allItems, type CatalogueItem, getItem, putItem, putStock, selectItems, STOCK_IMPORTED, toRecord } from "./items.ts";
 
 const PAGE = 2_000;
 /** Stay under SQLite / Durable Object's 100-parameter binding limit per statement. */
@@ -50,19 +51,13 @@ function pages<T>(next: (last: T | null) => T[], keep: (row: T) => boolean): T[]
 }
 
 /**
- * With `wanted`, only the records those identifiers can match, so memory follows the files and not the size of
- * the store. Inventory, customers and store credit use their existing indexes; catalogue items are still walked
- * because `catalogue_items` has no index on `sku` or `isbn13`.
+ * With `wanted`, only the records those identifiers can match, so memory and rows read follow the files and
+ * not the size of the store. Items with an ISBN are keyed by that ISBN (`key`), SKU lookups use `catalogue_sku`,
+ * and inventory, customers and store credit use their existing indexes.
  */
 function snapshot(sql: Sql, wanted?: Wanted): Snapshot {
-  const match = wanted && wantedMatcher(wanted);
-  const catalogue: Snapshot["catalogue"] = [], items = new Set<string>();
-  for (const item of allItems(sql)) {
-    if (match && !match.item(item)) continue;
-    catalogue.push(toRecord(item));
-    items.add(item.key);
-  }
-  if (!match || !wanted) {
+  if (!wanted) {
+    const catalogue = [...allItems(sql)].map(toRecord);
     const inventory = pages<InventoryEntry>((last) =>
       sql.all<InventoryEntry>(`${INVENTORY} WHERE (item, location) > (?, ?) ORDER BY item, location LIMIT ?`, last?.item ?? "", last?.location ?? "", PAGE),
     () => true);
@@ -72,6 +67,23 @@ function snapshot(sql: Sql, wanted?: Wanted): Snapshot {
       () => true);
     return { catalogue, inventory, customers, store_credit };
   }
+
+  const wantedIds = new Set(wanted.items);
+  const catalogueMap = new Map<number, CatalogueItem>();
+  // Stored items with an ISBN are always keyed by that ISBN (`key = isbn13`), so the unique `key` index finds them.
+  for (const batch of chunks([...wantedIds].filter(isValidIsbn13))) {
+    for (const item of selectItems(sql, `WHERE key IN (${placeholders(batch.length)}) AND isbn13 = key`, ...batch)) {
+      catalogueMap.set(item.id, item);
+    }
+  }
+  for (const batch of chunks(wantedIds)) {
+    for (const item of selectItems(sql, `INDEXED BY catalogue_sku WHERE sku IS NOT NULL AND sku IN (${placeholders(batch.length)})`, ...batch)) {
+      catalogueMap.set(item.id, item);
+    }
+  }
+  const matchedItems = [...catalogueMap.values()].sort((a, b) => a.id - b.id);
+  const catalogue = matchedItems.map(toRecord);
+  const items = new Set(matchedItems.map((item) => item.key));
 
   const inventory: InventoryEntry[] = [];
   for (const batch of chunks(items)) {

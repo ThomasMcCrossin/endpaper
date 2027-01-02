@@ -703,7 +703,14 @@ const V16 = [
   `INSERT INTO settings (key, value, updated_at) SELECT 'till.pins', 'false', updated_at FROM settings WHERE key = 'tenant'`,
 ];
 
-export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16];
+const V17 = [
+  // Finds an item with an ISBN whose SKU is a scanned barcode, however punctuated. Queries repeat this expression exactly.
+  `CREATE INDEX catalogue_isbn_bare_sku ON catalogue_items (replace(replace(upper(sku), '-', ''), ' ', '')) WHERE isbn13 IS NOT NULL AND sku IS NOT NULL`,
+  // Matches imported rows to stored items by SKU during import preview and apply without scanning the catalogue.
+  `CREATE INDEX catalogue_sku ON catalogue_items (sku) WHERE sku IS NOT NULL`,
+];
+
+export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17];
 
 export function migrate(sql: Sql): void {
   sql.run("CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");

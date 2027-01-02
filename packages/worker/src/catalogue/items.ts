@@ -38,7 +38,7 @@ export const selectItems = (sql: Sql, tail: string, ...bindings: (string | numbe
 export const getItem = (sql: Sql, key: string): CatalogueItem | null => selectItems(sql, "WHERE key = ?", key)[0] ?? null;
 
 const PAGE = 2_000;
-/** Every item in id order, a page at a time. Reads the whole catalogue: for imports and the till's copy only. */
+/** Every item in id order, a page at a time. Reads the whole catalogue: for full snapshots and the till's copy only. */
 export function* allItems(sql: Sql): Generator<CatalogueItem> {
   for (let after = 0; ;) {
     const rows = selectItems(sql, "WHERE id > ? ORDER BY id LIMIT ?", after, PAGE);
@@ -87,12 +87,12 @@ export function bareSkuItems(sql: Sql, isbn13: string): CatalogueItem[] {
   );
 }
 /**
- * Items with an ISBN whose SKU is this barcode, or it without its leading zero. No index covers them, so this
- * reads the whole catalogue: ask only for a barcode typed in by hand.
+ * Items with an ISBN whose SKU is this barcode, or it without its leading zero. Two are enough to know
+ * it is shared. The expression and condition are written exactly as in the index, or SQLite will not use it.
  */
 export function isbnItemsBySku(sql: Sql, ean: string): CatalogueItem[] {
   return selectItems(
-    sql, "WHERE isbn13 IS NOT NULL AND replace(replace(upper(sku), '-', ''), ' ', '') IN (?, ?) LIMIT 2 /* every row */",
+    sql, "INDEXED BY catalogue_isbn_bare_sku WHERE isbn13 IS NOT NULL AND sku IS NOT NULL AND replace(replace(upper(sku), '-', ''), ' ', '') IN (?, ?) LIMIT 2",
     ean, ean.replace(/^0/, ""),
   );
 }
