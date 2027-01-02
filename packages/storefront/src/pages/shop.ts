@@ -14,7 +14,7 @@ function percent(page: Page, tenthsBp: number): string {
   return page.locale === "fr-CA" ? `${number}\u00a0%` : `${number}%`;
 }
 
-export function totalsList(page: Page, totals: Totals): SafeHtml {
+function totalsList(page: Page, totals: Totals): SafeHtml {
   const { t } = page;
   const { tax } = totals;
   return html`<dl class="totals">

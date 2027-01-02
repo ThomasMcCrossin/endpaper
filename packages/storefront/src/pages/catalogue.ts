@@ -55,7 +55,7 @@ function longDate(page: Page, date: string | undefined): string | undefined {
 
 const langAttr = (lang: string | undefined): SafeHtml | null => (lang ? html` lang="${lang}"` : null);
 
-export function bookGrid(page: Page, titles: readonly Title[], level: 2 | 3): SafeHtml {
+function bookGrid(page: Page, titles: readonly Title[], level: 2 | 3): SafeHtml {
   return html`<ul class="books">${titles.map((title, index) => {
     const byline = authors(title);
     const link = html`<a href="${page.href(`/books/${title.isbn13}`)}"${langAttr(title.language)}>${title.title}</a>`;

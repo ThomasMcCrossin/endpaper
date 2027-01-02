@@ -1,4 +1,4 @@
-export const CART_COOKIE = "ep_cart";
+const CART_COOKIE = "ep_cart";
 export const MAX_ENTRIES = 30;
 export const MAX_QUANTITY = 99;
 const MAX_COOKIE_LENGTH = 1024;

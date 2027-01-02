@@ -5,7 +5,7 @@ const DEFAULT_ACCENT = "#2f5d50";
 const LIGHT_BACKDROP: Rgb = [240, 237, 231];
 const DARK_BACKDROP: Rgb = [38, 35, 33];
 
-export function parseAccent(value: string): Rgb | null {
+function parseAccent(value: string): Rgb | null {
   const match = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(value);
   if (!match) return null;
   const hex = match[1]!.length === 3 ? match[1]!.replace(/./g, "$&$&") : match[1]!;
