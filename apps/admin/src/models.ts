@@ -439,6 +439,8 @@ export interface Invoice {
   residual_cents: number | null;
   /** `matched` agrees with the order and the shipment and adds up. */
   match: "matched" | "exceptions" | "held";
+  /** Plain labels for prices on this invoice that are above the linked order's or its own list price. */
+  price_warnings?: string[];
   received_at: string;
 }
 
@@ -466,6 +468,8 @@ export interface OpenOrderLine {
   in_catalogue: boolean;
   /** The selling price: the catalogue's, else the order's Canadian list price, else null. */
   price_cents: number | null;
+  /** Plain warning when a supplier document quotes this line's price above the order. */
+  price_warning?: string;
 }
 /** A purchase order with copies still to count. */
 export interface OpenOrder {
@@ -485,6 +489,8 @@ export interface OpenOrder {
   /** The lines' copies still to come, and substitutes not yet counted. */
   outstanding: number;
   shipments: { transaction_id: string; shipment_id: string; carton_count: number }[];
+  /** Price differences found on this order's supplier documents. Empty or absent when none. */
+  price_warnings?: OrderException[];
   lines: OpenOrderLine[];
 }
 

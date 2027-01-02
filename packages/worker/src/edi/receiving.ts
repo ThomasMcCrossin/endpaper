@@ -1,5 +1,5 @@
 // Read side of what suppliers have shipped and billed, for the receiving and invoice screens.
-import type { Invoice, Page, ReceivingItem, ReceivingPack, Shipment, ShipmentDetail } from "@endpaper/admin";
+import type { Invoice, OrderException, Page, ReceivingItem, ReceivingPack, Shipment, ShipmentDetail } from "@endpaper/admin";
 import { cursorId, pageLimit, type PageRequest, toPage } from "../db/store.ts";
 import type { TenantContext } from "../context.ts";
 import { notFound } from "../errors.ts";
@@ -95,16 +95,26 @@ export function listInvoices(ctx: TenantContext, request: PageRequest = {}): Pag
   );
   return toPage(rows.map((row) => ({ id: row.transaction_id, row })), limit, ({ row }) => {
     const { file_id, po_numbers, ...rest } = row;
-    const orders = ctx.sql.all<{ id: string; po_number: string }>(
-      `SELECT o.id, o.po_number FROM transaction_orders to_link INDEXED BY transaction_orders_tx
+    const linked = ctx.sql.all<{ id: string; po_number: string; exceptions: string }>(
+      `SELECT o.id, o.po_number, o.exceptions FROM transaction_orders to_link INDEXED BY transaction_orders_tx
        JOIN orders o ON o.id = to_link.order_id WHERE to_link.transaction_id = ? ORDER BY o.po_number`,
       row.transaction_id,
     );
+    const priceWarnings = new Set<string>();
+    for (const order of linked) {
+      let exceptions: OrderException[] = [];
+      try { exceptions = JSON.parse(order.exceptions) as OrderException[]; } catch { exceptions = []; }
+      for (const e of exceptions) {
+        if (e.code !== "PRICE_ABOVE_ORDER" || e.transaction_id !== row.transaction_id) continue;
+        priceWarnings.add(/net price (?:is )?above/i.test(e.message) ? "Net price above list price" : "Price higher than ordered");
+      }
+    }
     return {
       ...rest,
       ...(file_id !== null ? { file_id } : {}),
       po_numbers: JSON.parse(po_numbers) as string[],
-      orders,
+      orders: linked.map(({ id, po_number }) => ({ id, po_number })),
+      ...(priceWarnings.size ? { price_warnings: [...priceWarnings] } : {}),
     };
   });
 }

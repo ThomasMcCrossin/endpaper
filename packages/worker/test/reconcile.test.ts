@@ -327,13 +327,105 @@ describe("reconcile", () => {
   it.each([
     ["NT", { net_numerator: "10", net_denominator: "1", list_numerator: "30", list_denominator: "1" }, []],
     ["NT", { net_numerator: "10001", net_denominator: "1000" }, ["PRICE_ABOVE_ORDER"]],
-    ["SR", { list_numerator: "10", list_denominator: "1", net_numerator: "30", net_denominator: "1" }, []],
+    ["SR", { list_numerator: "10", list_denominator: "1", net_numerator: "30", net_denominator: "1" }, ["PRICE_ABOVE_ORDER"]],
     ["SR", { list_numerator: "1001", list_denominator: "100" }, ["PRICE_ABOVE_ORDER"]],
   ] as const)("compares the price of a %s order exactly: %o", (price_basis, price, expected) => {
     const facts = [fact("t1", "856", A, { shipped: 1 }), fact("t2", "810", A, { invoiced: 1, ...price })];
     expect(codes(
       reconcile({ order, lines: [line(1, A, 1, { price_basis, unit_price_cents: 1000 })], facts }),
     )).toEqual(expected);
+  });
+
+  it.each([
+    ["net above the order's list, list equal to the order list",
+      { list_numerator: "1000", list_denominator: "100", net_numerator: "1500", net_denominator: "100" },
+      /confirmed at a net price above the order's list price/, /the invoice's net price is above the order's list price/],
+    ["net above the order's list, list omitted",
+      { net_numerator: "1500", net_denominator: "100" },
+      /confirmed at a net price above the order's list price/, /the invoice's net price is above the order's list price/],
+    ["both list and net above the order's list",
+      { list_numerator: "1500", list_denominator: "100", net_numerator: "1800", net_denominator: "100" },
+      /confirmed at list and net prices above the order's list price/, /the invoice's list and net prices are above the order's list price/],
+    ["net above the document list while both are at or below the order list",
+      { list_numerator: "800", list_denominator: "100", net_numerator: "900", net_denominator: "100" },
+      /confirmed at a net price above its list price/, /the invoice's net price is above its list price/],
+  ] as const)("flags an SR confirmation and invoice at a higher price: %s", (_label, prices, confirmationText, invoiceText) => {
+    const lines = [line(1, A, 1, { price_basis: "SR", unit_price_cents: 1000 })];
+    const confirmed = reconcile({ order, lines, facts: [fact("t1", "855", A, { shipping: 1, ...prices })] });
+    expect(codes(confirmed)).toEqual(["PRICE_ABOVE_ORDER"]);
+    expect(confirmed.exceptions[0]!.message).toMatch(confirmationText);
+    expect(confirmed.exceptions[0]!.message).toMatch(/Ask the supplier about it now, before the bill comes\.$/);
+
+    const billed = reconcile({
+      order, lines, facts: [fact("t1", "856", A, { shipped: 1 }), fact("t2", "810", A, { invoiced: 1, ...prices })],
+    });
+    expect(codes(billed)).toEqual(["PRICE_ABOVE_ORDER"]);
+    expect(billed.exceptions[0]!.message).toMatch(invoiceText);
+    expect(billed.exceptions[0]!.message).toMatch(/Check it with the supplier before paying\.$/);
+  });
+
+  it("flags an exact sub-cent SR net price above the order's list price", () => {
+    const lines = [line(1, A, 1, { price_basis: "SR", unit_price_cents: 1000 })];
+    const prices = { list_numerator: "1000", list_denominator: "100", net_numerator: "10001", net_denominator: "1000" };
+    const confirmed = reconcile({ order, lines, facts: [fact("t1", "855", A, { shipping: 1, ...prices })] });
+    expect(codes(confirmed)).toEqual(["PRICE_ABOVE_ORDER"]);
+    const billed = reconcile({
+      order, lines, facts: [fact("t1", "856", A, { shipped: 1 }), fact("t2", "810", A, { invoiced: 1, ...prices })],
+    });
+    expect(codes(billed)).toEqual(["PRICE_ABOVE_ORDER"]);
+  });
+
+  it("ignores zero or negative denominators and unreadable fractions without crashing or flagging", () => {
+    const lines = [line(1, A, 1, { price_basis: "SR", unit_price_cents: 1000 })];
+    for (const prices of [
+      { net_numerator: "20000", net_denominator: "0", list_numerator: "20000", list_denominator: "0" },
+      { net_numerator: "20000", net_denominator: "-100", list_numerator: "20000", list_denominator: "-1" },
+      { net_numerator: "20000", net_denominator: "0", list_numerator: "1000", list_denominator: "100" },
+      { net_numerator: "not-a-number", net_denominator: "100", list_numerator: "", list_denominator: "100" },
+      { net_numerator: null, net_denominator: null, list_numerator: null, list_denominator: null },
+    ]) {
+      const confirmed = reconcile({ order, lines, facts: [fact("t1", "855", A, { shipping: 1, ...prices })] });
+      expect(codes(confirmed), `confirmation ${JSON.stringify(prices)}`).toEqual([]);
+      const billed = reconcile({
+        order, lines, facts: [fact("t1", "856", A, { shipped: 1 }), fact("t2", "810", A, { invoiced: 1, ...prices })],
+      });
+      expect(codes(billed), `invoice ${JSON.stringify(prices)}`).toEqual([]);
+    }
+  });
+
+  it("does not raise PRICE_ABOVE_ORDER for an SR confirmation in another currency even when net is high", () => {
+    const lines = [line(1, A, 1, { price_basis: "SR", unit_price_cents: 1000 })];
+    const result = reconcile({ order, lines, facts: [fact("t1", "855", A, {
+      shipping: 1, currency: "USD", net_numerator: "20000", net_denominator: "100", list_numerator: "3000", list_denominator: "100",
+    })] });
+    expect(codes(result)).toEqual(["CURRENCY_MISMATCH"]);
+  });
+
+  it("clears an SR confirmation price warning once the bill arrives or all copies are counted", () => {
+    const lines = [line(1, A, 1, { price_basis: "SR", unit_price_cents: 1000 })];
+    const confirmed = fact("t1", "855", A, {
+      shipping: 1, net_numerator: "1500", net_denominator: "100", list_numerator: "1000", list_denominator: "100",
+    });
+    expect(reconcile({ order, lines, facts: [confirmed] }).exceptions).toMatchObject([
+      { code: "PRICE_ABOVE_ORDER", transaction_id: "t1" },
+    ]);
+    expect(reconcile({ order, lines, facts: [confirmed], received: counted([A, 1]) })).toMatchObject({
+      status: "complete", exceptions: [],
+    });
+
+    const shipped = fact("t2", "856", A, { shipped: 1 });
+    const good = fact("t3", "810", A, {
+      invoiced: 1, net_numerator: "1000", net_denominator: "100", list_numerator: "1000", list_denominator: "100",
+    });
+    expect(reconcile({ order, lines, facts: [confirmed, shipped, good] })).toMatchObject({ status: "invoiced", exceptions: [] });
+
+    const high = fact("t4", "810", A, {
+      invoiced: 1, net_numerator: "1500", net_denominator: "100", list_numerator: "1000", list_denominator: "100",
+    });
+    const billed = reconcile({ order, lines, facts: [confirmed, shipped, high] });
+    expect(billed.exceptions).toMatchObject([{ code: "PRICE_ABOVE_ORDER", transaction_id: "t4" }]);
+    expect(billed.exceptions).toHaveLength(1);
+    expect(billed.exceptions[0]!.message).toMatch(/the invoice's net price is above the order's list price/);
   });
 
   it("flags a confirmation above the order's price until the bill or the count takes over", () => {
