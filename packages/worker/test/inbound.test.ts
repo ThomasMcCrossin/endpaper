@@ -542,6 +542,18 @@ describe("live and practice partners", () => {
     }
   });
 
+  it("holds a clean truncated 856 without claiming it has other problems", async () => {
+    const { ctx, p, id, docs } = await ordered();
+    const file = await collect(ctx, truncated856(docs["856"], "clean"), p.id);
+    const tx = only(ctx, file.file_id);
+    expect(tx.status).toBe("held");
+    expect(tx.findings.some((f) => f.code === "ITEM_LIMIT")).toBe(true);
+    expect(tx.hold_reason).toContain("cannot be filed because it was cut off");
+    expect(tx.hold_reason).not.toContain("other problems");
+    expect(() => applyHeld(ctx, tx.id)).toThrow(/cut off/);
+    expect(getOrder(ctx, id).status).toBe("frozen");
+  });
+
   it("holds a truncated 856 with both cut-off and other problems, and refuses manual apply", async () => {
     const { ctx, p, id, docs } = await ordered();
     const file = await collect(ctx, truncated856(docs["856"], "mixed"), p.id);

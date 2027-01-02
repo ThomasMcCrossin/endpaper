@@ -56,8 +56,11 @@ function contentReason(findings: readonly Finding[], doc: { type: string; comple
   const cutOff856 = doc.type === "856" && doc.complete === false;
   if (cutOff || cutOff856) {
     const detail = cutOff?.message ?? "Parts of this shipment notice were not read.";
-    const other = findings.find((f) => f.severity === "error" && !CUT_OFF_CODES.has(f.code) && !OVERFLOW_CODES.has(f.code));
-    const overflowed = findings.some((f) => OVERFLOW_CODES.has(f.code));
+    // Hitting an 856 limit skips the rest of the segment/hierarchy, which causes follow-on parse errors of its own.
+    const at = cutOff ? findings.indexOf(cutOff) : -1;
+    const before = doc.type === "856" && at >= 0 ? findings.slice(0, at) : findings;
+    const other = before.find((f) => f.severity === "error" && !CUT_OFF_CODES.has(f.code) && !OVERFLOW_CODES.has(f.code));
+    const overflowed = before.some((f) => OVERFLOW_CODES.has(f.code));
     const more = other ? ` It also has other problems; for example: ${other.message}`
       : overflowed ? " It also has other problems listed in the findings." : "";
     return `This document cannot be filed because it was cut off. ${detail}${more} Ask the supplier to split it into smaller documents${other ? " and fix those problems" : ""}, or dismiss it.`;
