@@ -78,7 +78,7 @@ ${asked ? html`<label class="check"><input type="checkbox" name="confirm_not_rec
 
 // --- Writing an order --------------------------------------------------------------------------
 
-export const BLANK_ORDER_ROWS = 8;
+const BLANK_ORDER_ROWS = 8;
 
 export function orderFormPage(shell: Shell, data: { order: OrderDetail | null; partners: PartnerChoice[]; form: FormState; next_po?: string | undefined; command_id?: string }): string {
   const { order, partners, form, next_po, command_id } = data;

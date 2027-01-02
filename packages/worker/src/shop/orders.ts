@@ -27,7 +27,7 @@ interface Row {
 interface HoldRow { item_key: string; quantity: number; short_qty: number }
 
 const COLUMNS = "id, reference, status, body, created_at, ready_at, closed_at, stock_short_at";
-export const SHOP_ORDER_OVERDUE_MS = 7 * 86_400_000;
+const SHOP_ORDER_OVERDUE_MS = 7 * 86_400_000;
 const ATTENTION_EACH = 20;
 
 const isActive = (status: ShopOrderStatus): boolean => status === "open" || status === "ready";
