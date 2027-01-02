@@ -37,7 +37,9 @@ export function inboundPage(shell: Shell, page: Page<EdiFileSummary>): string {
 
 function transaction(t: EdiTransactionSummary, manages: boolean) {
   const base = url`/admin/edi/transactions/${t.id}`;
-  const canApply = ["997", "855", "856", "810"].includes(t.st01) && !/arrived damaged|cannot read|Record it by hand/i.test(t.hold_reason ?? "");
+  const canApply = ["997", "855", "856", "810"].includes(t.st01)
+    && !t.findings.some((f) => f.code === "TOO_MANY_LINES")
+    && !/arrived damaged|cannot read|Record it by hand|more than 2,?000 lines|lines after 2,?000 were not read/i.test(t.hold_reason ?? "");
   return html`<li class="doc${t.status === "held" ? " flag-warn" : ""}">
 <div class="doc-head"><h3>${documentName(t.st01)} ${t.reference}</h3>${transactionStatusMark(t.status)}</div>
 <p class="muted">ST02 <code>${t.st02}</code>, GS06 <code>${t.gs06}</code>${t.po_numbers.length ? `, for ${t.po_numbers.map(poLabel).join(", ")}` : ""}</p>

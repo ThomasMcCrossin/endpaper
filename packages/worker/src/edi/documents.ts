@@ -49,6 +49,8 @@ const hasError = (findings: readonly { severity: string }[]): boolean => finding
 
 /** Why content findings hold a document: the first error says more than a generic sentence. */
 function contentReason(findings: readonly Finding[]): string {
+  const tooMany = findings.find((f) => f.code === "TOO_MANY_LINES");
+  if (tooMany) return `This document cannot be filed because it was cut off. ${tooMany.message} Ask the supplier to split it into smaller documents, or dismiss it.`;
   const first = findings.find((f) => f.severity === "error") ?? findings[0];
   return `This document needs checking before it is filed. ${first?.message ?? ""} Read it, then accept or dismiss it.`;
 }
