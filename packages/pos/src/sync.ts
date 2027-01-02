@@ -1,3 +1,4 @@
+import { parseTillHeaders, type TillHeaders } from "./pin-pad.ts";
 import type { OutboxEntry, PosStore } from "./store.ts";
 
 export type SendOutcome =
@@ -10,7 +11,7 @@ export type SendOutcome =
   | { kind: "retry"; message: string; server_wide: boolean; retry_after_ms?: number };
 
 export interface SaleTransport {
-  send(sale: { sale_id: string; body: string }): Promise<SendOutcome>;
+  send(sale: { sale_id: string; body: string; staff_id?: string | null }): Promise<SendOutcome>;
 }
 
 const MAX_RETRY_AFTER_MS = 24 * 60 * 60 * 1000;
@@ -31,6 +32,10 @@ export interface HttpTransportOptions {
   url?: string;
   timeoutMs?: number;
   now?: () => number;
+  /** Called on 401 so a trusted till confirms with `/api/till/state` before clearing saved state. */
+  onUnauthorized?: () => void;
+  /** Called with `x-till-id` and `x-till-seq` on every response. */
+  onTillHeaders?: (headers: TillHeaders) => void;
 }
 
 export function httpTransport(options: HttpTransportOptions = {}): SaleTransport {
@@ -41,9 +46,14 @@ export function httpTransport(options: HttpTransportOptions = {}): SaleTransport
       let response: Response;
       let reply: { sale_id?: unknown; status?: unknown; error?: unknown; message?: unknown } = {};
       try {
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+          "Idempotency-Key": sale.sale_id,
+        };
+        if (sale.staff_id) headers["X-Till-Staff"] = sale.staff_id;
         response = await send(options.url ?? "/api/pos/sales", {
           method: "POST",
-          headers: { "Content-Type": "application/json", "Idempotency-Key": sale.sale_id },
+          headers,
           body: sale.body,
           redirect: "manual",
           signal: AbortSignal.timeout(options.timeoutMs ?? 20_000),
@@ -54,6 +64,7 @@ export function httpTransport(options: HttpTransportOptions = {}): SaleTransport
         return { kind: "retry", message: "The server could not be reached.", server_wide: true };
       }
       const { status } = response;
+      options.onTillHeaders?.(parseTillHeaders(response.headers));
       // An expired session is often a redirect to a sign-in page, which browsers report as status 0.
       if (response.type === "opaqueredirect" || (status >= 300 && status < 400)) return { kind: "sign_in" };
       const said = typeof reply.message === "string" ? reply.message : `The server answered ${status}.`;
@@ -65,7 +76,11 @@ export function httpTransport(options: HttpTransportOptions = {}): SaleTransport
         }
         return { kind: "retry", message: "The reply did not confirm the sale.", server_wide: true };
       }
-      if (status === 401 || status === 403) return { kind: "sign_in" };
+      if (status === 401) {
+        options.onUnauthorized?.();
+        return { kind: "sign_in" };
+      }
+      if (status === 403) return { kind: "sign_in" };
       if (status === 409 && reply.error === "idempotency_conflict") return { kind: "conflict", message: said };
       if (status >= 400 && status < 500 && ![408, 409, 425, 429].includes(status)) {
         return { kind: "rejected", message: said };
@@ -120,7 +135,11 @@ export function createSync(options: SyncOptions) {
     if (!sale || sale.state !== "pending") return { kind: "already_accepted" };
     let outcome: SendOutcome;
     try {
-      outcome = await transport.send({ sale_id: sale.sale_id, body: sale.body });
+      outcome = await transport.send({
+        sale_id: sale.sale_id,
+        body: sale.body,
+        ...(sale.staff_id ? { staff_id: sale.staff_id } : {}),
+      });
     } catch {
       outcome = { kind: "retry", message: "The server could not be reached.", server_wide: true };
     }

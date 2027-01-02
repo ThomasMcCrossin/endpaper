@@ -11,3 +11,4 @@ export * from "./status.ts";
 export * from "./store.ts";
 export * from "./stored-value.ts";
 export * from "./sync.ts";
+export * from "./till-state.ts";

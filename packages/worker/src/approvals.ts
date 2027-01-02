@@ -8,6 +8,7 @@ import { type Actor, type TenantContext, nowIso } from "./context.ts";
 import { readSetting, writeSetting } from "./db/store.ts";
 import { parseInput } from "./edi/partners.ts";
 import { conflict } from "./errors.ts";
+import { anyApproverHasPin, approversWithoutPin } from "./till.ts";
 
 export type { ApprovalArea };
 
@@ -73,7 +74,7 @@ export function approvalsView(ctx: TenantContext): ApprovalsView {
     "SELECT at, actor_id, actor_name, subject_id, subject_name, what, old_value, new_value FROM approval_changes WHERE id < '~' ORDER BY id DESC LIMIT ?",
     SHOWN_CHANGES,
   ).map((row) => ({ ...row, old_value: row.old_value === 1, new_value: row.new_value === 1 }));
-  return { settings: settings(ctx), changes };
+  return { settings: settings(ctx), changes, without_pin: approversWithoutPin(ctx) };
 }
 
 /** Writes down a change by the signed-in person, if it is one. Call inside the transaction that makes it. */
@@ -95,10 +96,12 @@ const settingsSchema = z.strictObject({ refunds: choice, stored_value: choice, d
 export function setApprovalSettings(ctx: TenantContext, input: unknown): ApprovalSettings {
   requireRole(ctx, "owner");
   const changes = parseInput(settingsSchema, input);
-  // Nobody can give approval on another person's sign-in yet, so no area can be turned on.
-  if (Object.values(changes).includes(true)) throw conflict("approval_unavailable", "Approval is not available yet.");
   return ctx.sql.tx(() => {
     requireRole(ctx, "owner");
+    // Approval is an approver's PIN, so one of them needs a PIN first.
+    if (Object.values(changes).includes(true) && !anyApproverHasPin(ctx)) {
+      throw conflict("pin_needed", "Set a PIN for someone who may approve first.");
+    }
     for (const area of ["refunds", "stored_value", "drawer"] as const) {
       const value = changes[area];
       if (value === undefined) continue;

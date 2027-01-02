@@ -30,6 +30,7 @@ describe("from setup to a matched invoice", () => {
         [`partners.${row}.san`]: "200-0024",
     });
     await browser.submit("/admin/setup/accounting", { export: "none" });
+    await browser.submit("/admin/setup/pins", { pin: "314159" });
     await browser.submit("/admin/setup/publish");
     expect(browser.html).toContain("Your online store is open.");
     expect((await app.fetch(`${store.origin}/search`)).status).toBe(200);

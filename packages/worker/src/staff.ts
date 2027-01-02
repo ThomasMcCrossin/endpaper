@@ -3,6 +3,7 @@ import { type Permission, PERMISSIONS, type Permissions, ROLES, type Role, type 
 import { z } from "zod";
 import { permissionsOf, recordApprovalChange, roleDefaults } from "./approvals.ts";
 import { hashKey, newStaffKey, requireRole } from "./auth.ts";
+import { bumpAllTills, clearStaffAndBumpTills, dropTakenPin } from "./till.ts";
 import { type TenantContext, nowIso } from "./context.ts";
 import { invalid, parseInput } from "./edi/partners.ts";
 import { conflict, notFound } from "./errors.ts";
@@ -77,6 +78,8 @@ export function setStaffPermissions(ctx: TenantContext, id: string, input: unkno
     if (current.role === "owner" && Object.values(wanted).includes(false))
       throw conflict("owner_permissions", "Owners may always refund and approve.");
     savePermissions(ctx, current, current.role, wanted);
+    const after = readStaff(ctx, id);
+    if (PERMISSION_NAMES.some((name) => current[name] !== after[name])) bumpAllTills(ctx);
     ctx.sql.run("UPDATE staff SET updated_at = ? WHERE id = ?", nowIso(ctx), id);
   });
   return readStaff(ctx, id);
@@ -109,6 +112,7 @@ export function updateStaff(ctx: TenantContext, id: string, input: unknown): Sta
     if (next.role !== current.role) assertNotSelf(ctx, id);
     assertEmailFree(ctx, next.email, id);
     ctx.sql.run("UPDATE staff SET name = ?, email = ?, role = ?, updated_at = ? WHERE id = ?", next.name, next.email, next.role, nowIso(ctx), id);
+    if (next.name !== current.name || next.role !== current.role) bumpAllTills(ctx);
     if (next.role === current.role) return;
     // Their own overrides stay. One that matches the new role's default is no longer an override.
     const own = ctx.sql.all<{ permission: Permission; allowed: number }>("SELECT permission, allowed FROM staff_permissions WHERE staff_id = ?", id);
@@ -125,8 +129,12 @@ export async function setStaffActive(ctx: TenantContext, id: string, active: boo
       assertNotSelf(ctx, id);
       ctx.sql.run("UPDATE staff SET key_hash = NULL WHERE id = ?", id);
       ctx.sql.run("DELETE FROM sessions WHERE staff_id = ?", id);
+      clearStaffAndBumpTills(ctx, id);
+    } else {
+      // Reactivating restores no key: the owner issues a new one.
+      dropTakenPin(ctx, id);
+      bumpAllTills(ctx);
     }
-    // Reactivating restores no key: the owner issues a new one.
     ctx.sql.run("UPDATE staff SET active = ?, updated_at = ? WHERE id = ?", active ? 1 : 0, nowIso(ctx), id);
   });
   return readStaff(ctx, id);

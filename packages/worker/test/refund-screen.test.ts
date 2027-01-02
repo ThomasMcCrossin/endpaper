@@ -20,14 +20,25 @@ const ORIGIN = "https://north.test";
 /** The till's storage in memory, with the same refusals. */
 function memoryStore(unsent: string[] = []): RefundStore {
   let held: OpenRefund | undefined;
+  const cancelled = new Map<string, string>();
   return {
     loadRefund: async () => structuredClone(held),
     async saveRefund(next) {
+      if (held && held.refund_id !== next.refund_id) throw new Error("Another refund is open");
       if ((held?.rev ?? 0) !== next.rev) throw new Error("stale");
       held = { ...structuredClone(next), rev: next.rev + 1 };
       return structuredClone(held);
     },
-    clearRefund: async () => void (held = undefined),
+    clearRefund: async (refund_id, rememberForSaleId) => {
+      if (held?.refund_id === refund_id) held = undefined;
+      if (rememberForSaleId) cancelled.set(rememberForSaleId, refund_id);
+    },
+    finishRefund: async (refund_id, sale_id) => {
+      if (held?.refund_id === refund_id) held = undefined;
+      if (sale_id && cancelled.get(sale_id) === refund_id) cancelled.delete(sale_id);
+    },
+    cancelledRefundId: async (sale_id) => cancelled.get(sale_id),
+    cancelledRefunds: async () => [...cancelled.entries()].map(([sale_id, refund_id]) => ({ sale_id, refund_id })),
     registerId: async () => "TILL-9",
     outbox: async (state) => (state === "pending" ? unsent.map((receipt_number) => ({ receipt_number })) : []),
   };
@@ -150,7 +161,7 @@ it("refunds part of a cash sale, then the rest, to the exact total the customer 
   expect(desk.recorded).toMatchObject({ refund_number: "R-1", register_id: "TILL-9", actor_name: "Robin Example", lines: [{ quantity: 1, restock_quantity: 0 }] });
   expect(refundReceiptModel(desk.recorded!)).toMatchObject({ number: "Refund R-1", original: "Original receipt ABCD-000001", lines: [{ note: "1 damaged, not restocked" }] });
 
-  desk.leave();
+  await desk.finish();
   expect(await desk.find("ABCD-000001")).toBeNull();
   expect(desk.sale!.lookup.refunds).toMatchObject([{ refund_number: "R-1" }]);
   expect(await desk.chooseAll()).toBeNull();
@@ -162,7 +173,7 @@ it("refunds part of a cash sale, then the rest, to the exact total the customer 
   // Across both refunds the customer gets back exactly the rounded cash they paid.
   expect(2100 + cashToGive(desk.recorded!)).toBe(sold.totals.total_cents + sold.totals.cash_rounding_cents);
 
-  desk.leave();
+  await desk.finish();
   expect(await desk.find("ABCD-000001")).toBeNull();
   expect(desk.sale!.lookup.refundable.lines.every((l) => l.remaining_quantity === 0)).toBe(true);
   expect(desk.computed()).toBeNull();
@@ -249,9 +260,11 @@ it("says nothing was recorded when permission is removed while a refund is open"
   expect(await desk.record()).toBe(said);
   expect([desk.step, desk.refusal, refunds(ctx)]).toEqual(["pay", "You may not make refunds. Ask someone who may.", 0]);
 
-  // After a reload the saved refund says the same, and can still be cancelled.
+  // After a reload a refund that was ever sent waits as not confirmed; Check again 404 brings back the refusal and review.
   const reloaded = till.open();
   await reloaded.start();
+  expect(reloaded.step).toBe("unanswered");
+  expect(await reloaded.checkAgain()).toBe("You may not make refunds. Ask someone who may.");
   expect([reloaded.step, reloaded.refusal]).toEqual(["resume", "You may not make refunds. Ask someone who may."]);
   expect(await reloaded.resume()).toBe("You may not make refunds. Ask someone who may.");
   expect(await reloaded.cancel()).toBeNull();
@@ -272,7 +285,8 @@ it("shows a refusal of Check again plainly, and cancel still finds a refund that
   allow(false);
   const reloaded = till.open();
   await reloaded.start();
-  expect(await reloaded.checkAgain()).toBe("You may not make refunds. Ask someone who may. Nothing was recorded.");
+  expect(await reloaded.checkAgain()).toBe("You may not make refunds. Ask someone who may.");
+  expect(reloaded.refusal).toBe("You may not make refunds. Ask someone who may.");
   expect(reloaded.step).toBe("resume");
   allow(true);
   await till.net.deliver();
@@ -290,7 +304,7 @@ it("blocks a person who needs approval, and records a manager as approver, while
   await desk.toPay("Changed mind");
   // Test data: the setting cannot be turned on yet.
   writeSetting(ctx, "approvals.refunds", true);
-  const needs = "This refund needs approval, and approval is not available yet.";
+  const needs = "Approving refunds needs a trusted till.";
   expect(await desk.record()).toBe(`${needs} Nothing was recorded.`);
   expect([desk.refusal, refunds(ctx)]).toEqual([needs, 0]);
   expect(await desk.cancel()).toBeNull();
@@ -327,6 +341,8 @@ it("records a refund once when its answer is lost, even after the till is reload
   till.net.online = true;
   expect(await reloaded.checkAgain()).toBeNull();
   expect([reloaded.step, reloaded.recorded!.refund_number, refunds(ctx)]).toEqual(["done", "R-1", 1]);
+  expect((await till.store.loadRefund())?.refund_id).toBeDefined();
+  await reloaded.finish();
   expect(await till.store.loadRefund()).toBeUndefined();
 });
 

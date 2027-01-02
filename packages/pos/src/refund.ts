@@ -13,6 +13,7 @@ import {
   type TaxComponentAmount,
   type TaxRule,
 } from "@endpaper/domain";
+import { parseTillError, parseTillHeaders, type TillHeaders } from "./pin-pad.ts";
 import {
   assertApprovalRef,
   MAX_QUANTITY,
@@ -1403,6 +1404,7 @@ export type LookupOutcome =
   | { kind: "ambiguous"; message: string; sales: AmbiguousSaleCandidate[] }
   | { kind: "offline"; message: string }
   | { kind: "sign_in"; message: string }
+  | { kind: "locked"; message: string }
   | { kind: "error"; message: string };
 
 export type RefundSubmitOutcome =
@@ -1410,6 +1412,7 @@ export type RefundSubmitOutcome =
   | { kind: "already_accepted"; refund: RefundDocument }
   | { kind: "offline"; retry_same_id: boolean; message: string }
   | { kind: "sign_in"; message: string }
+  | { kind: "pin_error"; code: string; message: string; waitSeconds?: number }
   | { kind: "not_found"; message: string }
   | { kind: "conflict"; code: string; message: string }
   | { kind: "rejected"; code: string; message: string }
@@ -1421,11 +1424,19 @@ export interface RefundClientOptions {
   lookupUrl?: string;
   refundUrl?: string;
   timeoutMs?: number;
+  /** Sends `X-Till-Staff` of the person currently shown on a trusted till. */
+  staffId?: () => string | null;
+  /** Called on 401 so a trusted till confirms with `/api/till/state` before clearing saved state. */
+  onUnauthorized?: () => void;
+  /** Called on `409 locked` with the response headers and the request's `X-Till-Staff`. */
+  onLocked?: (message: string, info?: { headers: TillHeaders; requestStaffId: string | null }) => void;
+  /** Called with `x-till-id` and `x-till-seq` on every response. */
+  onTillHeaders?: (headers: TillHeaders) => void;
 }
 
 export interface RefundClient {
   lookup(receiptNumber: string, saleId?: string): Promise<LookupOutcome>;
-  submit(request: RefundRequest): Promise<RefundSubmitOutcome>;
+  submit(request: RefundRequest, submitOptions?: { approverPin?: string }): Promise<RefundSubmitOutcome>;
 }
 
 const defaultOnline = (): boolean =>
@@ -1449,9 +1460,12 @@ export function createRefundClient(options: RefundClientOptions = {}): RefundCli
       if (saleId) params.set("sale_id", saleId);
       let response: Response;
       let reply: Record<string, unknown> = {};
+      let staff: string | null = null;
       try {
+        staff = options.staffId?.() ?? null;
         response = await send(`${lookupBase}?${params.toString()}`, {
           method: "GET",
+          ...(staff ? { headers: { "X-Till-Staff": staff } } : {}),
           redirect: "manual",
           signal: AbortSignal.timeout(timeoutMs),
         });
@@ -1461,10 +1475,20 @@ export function createRefundClient(options: RefundClientOptions = {}): RefundCli
         return { kind: "offline", message: "The server could not be reached. Refunds need a connection to the server." };
       }
       const { status } = response;
-      if ((response.type as string) === "opaqueredirect" || (status >= 300 && status < 400) || status === 401 || status === 403) {
+      const tillHeaders = parseTillHeaders(response.headers);
+      if (status === 401) {
+        options.onUnauthorized?.();
+        return { kind: "sign_in", message: "Sign in to look up sales and process refunds." };
+      }
+      if ((response.type as string) === "opaqueredirect" || (status >= 300 && status < 400) || status === 403) {
         return { kind: "sign_in", message: "Sign in to look up sales and process refunds." };
       }
       const said = typeof reply.message === "string" ? reply.message : `The server answered ${status}.`;
+      if (status === 409 && reply.error === "locked") {
+        options.onLocked?.(said, { headers: tillHeaders, requestStaffId: staff });
+        return { kind: "locked", message: said };
+      }
+      options.onTillHeaders?.(tillHeaders);
       if (status === 200 && typeof reply.sale === "object" && reply.sale !== null && typeof reply.refundable === "object" && reply.refundable !== null) {
         return { kind: "found", lookup: reply as unknown as SaleLookupResult };
       }
@@ -1475,20 +1499,26 @@ export function createRefundClient(options: RefundClientOptions = {}): RefundCli
       return { kind: "error", message: said };
     },
 
-    async submit(request) {
+    async submit(request, submitOptions) {
       if (!isOnline()) {
         // Always advise keeping the same refund_id in case an earlier attempt timed out after committing.
         return { kind: "offline", retry_same_id: true, message: OFFLINE_REFUND_MESSAGE };
       }
       let response: Response;
       let reply: Record<string, unknown> = {};
+      let staff: string | null = null;
       try {
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+          "Idempotency-Key": request.refund_id,
+        };
+        staff = options.staffId?.() ?? null;
+        if (staff) headers["X-Till-Staff"] = staff;
+        // Sent on this request only; never stored on `request` or persisted anywhere.
+        if (submitOptions?.approverPin) headers["X-Approver-PIN"] = submitOptions.approverPin;
         response = await send(refundUrl, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Idempotency-Key": request.refund_id,
-          },
+          headers,
           body: JSON.stringify(request),
           redirect: "manual",
           signal: AbortSignal.timeout(timeoutMs),
@@ -1504,12 +1534,19 @@ export function createRefundClient(options: RefundClientOptions = {}): RefundCli
         };
       }
       const { status } = response;
-      if ((response.type as string) === "opaqueredirect" || (status >= 300 && status < 400) || status === 401 || status === 403) {
+      const tillHeaders = parseTillHeaders(response.headers);
+      if (status === 401) {
+        options.onUnauthorized?.();
         return { kind: "sign_in", message: "Sign in to record refunds." };
       }
-      const said = typeof reply.message === "string" ? reply.message : `The server answered ${status}.`;
-      const code = typeof reply.error === "string" ? reply.error : `http_${status}`;
+      if ((response.type as string) === "opaqueredirect" || (status >= 300 && status < 400) || status === 403) {
+        return { kind: "sign_in", message: "Sign in to record refunds." };
+      }
+      const parsedError = parseTillError(status, reply, response.headers.get("Retry-After"));
+      const said = parsedError.message;
+      const code = parsedError.code;
       if (status >= 200 && status < 300) {
+        options.onTillHeaders?.(tillHeaders);
         const refund = reply.refund as RefundDocument | undefined;
         if (
           reply.refund_id === request.refund_id &&
@@ -1520,6 +1557,20 @@ export function createRefundClient(options: RefundClientOptions = {}): RefundCli
         }
         return { kind: "error", retry_same_id: true, message: "The reply did not confirm the refund." };
       }
+      if ((status === 409 && code === "pin_wrong") || (status === 429 && code === "pin_wait")) {
+        options.onTillHeaders?.(tillHeaders);
+        return {
+          kind: "pin_error",
+          code,
+          message: said,
+          ...(parsedError.waitSeconds !== undefined ? { waitSeconds: parsedError.waitSeconds } : {}),
+        };
+      }
+      if (status === 409 && code === "locked") {
+        options.onLocked?.(said, { headers: tillHeaders, requestStaffId: staff });
+        return { kind: "conflict", code, message: said };
+      }
+      options.onTillHeaders?.(tillHeaders);
       if (status === 404) return { kind: "not_found", message: said };
       if (status === 409) return { kind: "conflict", code, message: said };
       if (status === 408 || status === 425 || status === 429) {

@@ -6,7 +6,8 @@ import {
   type OrderStatus, type Role, SETUP_STEPS, type SetupStep, setupPage, type Shell, shipmentPage, shipmentsPage, shopOrderDetailPage, shopOrdersPage, staffMemberPage, staffPage, taxReviewPage,
 } from "@endpaper/admin";
 import { approvalsView, posPermissions } from "../approvals.ts";
-import { assertSameOrigin, authenticate, clearedCookie, requireRole, sessionCookie, sessionToken, signIn, signOut } from "../auth.ts";
+import { assertSameOrigin, type Authenticated, authenticate, clearedCookie, renewedTillCookie, requireRole, sessionCookie, sessionToken, signIn, signOut, tillCookie } from "../auth.ts";
+import { approverFrom, changePin, listTills, lock, rungUnder, stillTill, tillSeq, tillSettings, tillsView, tillState, trustTill, unlock } from "../till.ts";
 import { backupStatus, exportBackup, getStoredBackup, listStoredBackups, MAX_BACKUP_BYTES, restoreBackup, restoreStoredBackup } from "../backup.ts";
 import { MAX_X12_BYTES, normalizeIsbn } from "@endpaper/edi";
 import { journalDay, journalResponse, revisionsResponse } from "../books/filing.ts";
@@ -155,6 +156,8 @@ const READS: readonly Row<Reader>[] = [
   ["/receiving/open/:id", (ctx, { id }) => getOpenOrder(ctx, id!), "associate"],
   ["/receiving/receipts", (ctx, _params, url) => listReceipts(ctx, receiptFilter(url)), "associate"],
   ["/receiving/receipts/:id", (ctx, { id }) => getReceipt(ctx, id!), "associate"],
+  ["/till/state", (ctx) => tillState(ctx), "associate"],
+  ["/tills", (ctx) => listTills(ctx)],
   ["/pos/permissions", (ctx) => posPermissions(ctx), "associate"],
   ["/pos/catalogue", (ctx) => posCatalogue(ctx), "associate"],
   ["/pos/sales", (ctx, _params, url) => listSales(ctx, paging(url)), "manager"],
@@ -276,8 +279,8 @@ const SCREENS: readonly Row<Screen>[] = [
   ["/receiving/receipts/:id", (ctx, shell, { id }) => { const receipt = getReceipt(ctx, id!); return receiptPage(shell, receipt, stockImportedSince(ctx, receipt)); }, "associate"],
   ["/shop/orders", (ctx, shell, _params, url) => shopOrdersPage(shell, listShopOrders(ctx, shopFilter(url)), { all: url.searchParams.has("all"), emailConfigured: emailConfigured(ctx) }), "associate"],
   ["/shop/orders/:id", (ctx, shell, { id }) => shopOrderDetailPage(shell, getShopOrder(ctx, id!), { emailConfigured: emailConfigured(ctx) }), "associate"],
-  ["/staff", (ctx, shell, _params, _url, form) => staffPage(shell, listStaff(ctx), approvalsView(ctx).changes, form)],
-  ["/staff/:id", (ctx, shell, { id }, _url, form) => staffMemberPage(shell, getStaff(ctx, id!), form)],
+  ["/staff", (ctx, shell, _params, _url, form) => staffPage(shell, listStaff(ctx), approvalsView(ctx), tillsView(ctx), form)],
+  ["/staff/:id", (ctx, shell, { id }, _url, form) => staffMemberPage(shell, getStaff(ctx, id!), tillsView(ctx), form)],
   ["/backups", (ctx, shell, _params, _url, form) => backups(ctx, shell, form)],
   ["/catalogue/tax-review", taxReview, "manager"],
   // The tax class forms post here, so a refused one is shown again.
@@ -376,33 +379,114 @@ function checkMethod(request: Request, read: Match, write: Match, what: string):
 }
 const only = (request: Request, ...methods: string[]): void => { if (!methods.includes(request.method)) throw new MethodError(methods); };
 const API_UPLOADS = ["/edi/inbound", "/pos/sales", "/pos/refunds", "/admin/backup/restore", "/import/preview"];
+const LOCKED_READS = ["/pos/catalogue", "/pos/permissions"];
+/** Posts with a route of their own below. */
+const TILL_POSTS = ["/till/unlock", "/till/lock", "/till/pin"];
+
+/**
+ * Money and stock need the till unlocked. A till also says who it shows as signed in: after a PIN entered
+ * offline the server still holds the person before, and nothing may be recorded under them.
+ */
+function requireUnlocked(ctx: TenantContext, request: Request): void {
+  const actor = requireRole(ctx, "associate");
+  const shown = ctx.device ? request.headers.get("x-till-staff") : null;
+  if (actor.locked || (shown !== null && shown !== actor.id)) throw conflict("locked", "Enter your PIN on the till first.");
+}
+
+/**
+ * Only the owner, signed in on the computer that is to be the till. It signs them out there, which is the
+ * point: the till that results can never reach the office pages.
+ */
+async function makeTill(ctx: TenantContext, request: Request, who: Authenticated | null, read: () => Promise<unknown>) {
+  if (who?.via !== "session") throw new AppError(403, "forbidden", "Sign in to admin on the computer that is to be a till.");
+  const owner = { ...ctx, actor: who.actor, current: who.current };
+  const made = await trustTill(owner, await allowed(owner, "owner", read));
+  await signOut(ctx, sessionToken(request) ?? "");
+  return { made, cookies: [tillCookie(made.token), clearedCookie()] };
+}
+
+/** Adds the approver whose PIN a till sent. Nobody else can send one. */
+async function withApprover(ctx: TenantContext, request: Request): Promise<TenantContext> {
+  const pin = request.headers.get("x-approver-pin");
+  if (!ctx.device || pin === null) return ctx;
+  requireUnlocked(ctx, request);
+  const approver = await approverFrom(ctx, pin);
+  // The till may have locked or changed hands while the PIN was being checked.
+  requireUnlocked(ctx, request);
+  return { ...ctx, approver };
+}
+
+/** Till control and state work only while this computer is still a till, whatever person arrived signed in. */
+function tillControl(ctx: TenantContext): TenantContext {
+  if (!ctx.device) return ctx;
+  const device = ctx.device;
+  return {
+    ...ctx,
+    current: () => (stillTill(ctx) ? { id: device.id, name: device.name, role: "associate" } : null),
+  };
+}
 
 async function api(ctx: TenantContext, request: Request, url: URL): Promise<Response> {
   const path = url.pathname.slice("/api".length);
   const posWrite = find(POS_WRITES, path);
   const restoreCopy = matchPath("/admin/backup/copies/:id/restore", path);
-  checkMethod(request, find(READS, path), API_UPLOADS.includes(path) ? EXACT : restoreCopy ? { params: restoreCopy } : posWrite ?? find(ACTION_TABLE, path), "That address");
+  checkMethod(request, find(READS, path), API_UPLOADS.includes(path) || TILL_POSTS.includes(path) ? EXACT : restoreCopy ? { params: restoreCopy } : posWrite ?? find(ACTION_TABLE, path), "That address");
   if (reading(request)) {
     const found = find(READS, path)!;
-    requireRole(ctx, found.access);
-    const result = await found.value(ctx, found.params, url);
-    return result instanceof Response ? result : json(result);
+    // A locked till reads only what it needs to stay ready: no customers, receipts or drawer.
+    if (ctx.device && path.startsWith("/pos/") && !LOCKED_READS.includes(path)) requireUnlocked(ctx, request);
+    const readCtx = ctx.device && path === "/till/state" ? tillControl(ctx) : ctx;
+    requireRole(readCtx, found.access);
+    const result = await found.value(readCtx, found.params, url);
+    const response = result instanceof Response ? result : json(result);
+    const renewed = path === "/till/state" ? renewedTillCookie(request) : null;
+    if (renewed) response.headers.append("set-cookie", renewed);
+    return response;
+  }
+  if (TILL_POSTS.includes(path)) {
+    const control = ctx.device ? tillControl(ctx) : ctx;
+    const input = await allowed(control, "associate", () => readJson(request));
+    return json(await (path === "/till/unlock" ? unlock(control, input) : path === "/till/pin" ? changePin(control, input) : lock(control, input)));
   }
   if (path === "/edi/inbound") {
     const result = await receive(ctx, await allowed(ctx, "manager", () => readBody(request, MAX_X12_BYTES)), url.searchParams.get("filename"));
     return json(result, result.duplicate ? 200 : 201);
   }
   if (path === "/pos/sales") {
-    const { status, body } = await recordSale(ctx, request.headers.get("idempotency-key"), await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES)));
+    const requireTill = () => {
+      if (!stillTill(ctx)) throw new AppError(401, "unauthorized", "This computer is no longer a till.");
+    };
+    const bytes = ctx.device
+      ? await (async () => {
+          requireTill();
+          const body = await readBody(request, MAX_FORM_BYTES);
+          requireTill();
+          return body;
+        })()
+      : await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES));
+    // A till may send a sale later, after someone else unlocked it: it says who rang it.
+    const named = ctx.device && tillSettings(ctx).pins ? request.headers.get("x-till-staff") : null;
+    const rung = named === null ? null : rungUnder(ctx, named);
+    const acting = rung ?? (ctx.device ? ctx.actor : null);
+    // Everything the sale writes goes under that one person, whoever is signed in by now.
+    const { status, body } = await recordSale(
+      acting ? { ...ctx, actor: acting, current: () => (stillTill(ctx) ? acting : null) } : ctx,
+      request.headers.get("idempotency-key"),
+      bytes,
+    );
     return json(body, status);
   }
   if (path === "/pos/refunds") {
-    const { status, body } = await recordRefund(ctx, request.headers.get("idempotency-key"), await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES)));
+    const bytes = await allowed(ctx, "associate", () => readBody(request, MAX_FORM_BYTES));
+    requireUnlocked(ctx, request);
+    const acting = await withApprover(ctx, request);
+    const { status, body } = await recordRefund(acting, request.headers.get("idempotency-key"), bytes);
     return json(body, status);
   }
   if (posWrite) {
     const input = await allowed(ctx, posWrite.access, () => readJson(request));
-    const { status, body } = posWrite.value(ctx, posWrite.params.id ?? "", input);
+    requireUnlocked(ctx, request);
+    const { status, body } = posWrite.value(await withApprover(ctx, request), posWrite.params.id ?? "", input);
     return json(body, status);
   }
   if (path === "/admin/backup/restore") {
@@ -475,7 +559,7 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
   const form = await allowed(ctx, found.access, () => readForm(request));
   let values = formValues(form), tree = formTree(form);
   // Secret fields must never be written back into an HTML form when re-rendering after an error.
-  for (const secretField of ["credential", "credential_key", "credential_passphrase", "secret"]) delete values[secretField];
+  for (const secretField of ["pin", "credential", "credential_key", "credential_passphrase", "secret"]) delete values[secretField];
   // An action with a screen at its own route is a form: it can be shown again with what was typed.
   const own = SCREENS.find(([pattern]) => pattern === found.value.path);
   const screen = own && find([own], path);
@@ -503,7 +587,7 @@ async function submit(ctx: TenantContext, request: Request, url: URL, path: stri
     if (!(error instanceof AppError)) throw error;
     if (error.status === 409 && found.value.onConflict) return redirect(found.value.onConflict, "error", error.message);
     // Actions without a form of their own are buttons.
-    if (!screen || (error.status === 404 && path !== "/catalogue/tax-class")) return redirect(path.startsWith("/setup") ? "/admin/setup/publish" : backTo(path), "error", error.message);
+    if (!screen || found.params.id === "owner" || (error.status === 404 && path !== "/catalogue/tax-class")) return redirect(path.startsWith("/setup") ? "/admin/setup/publish" : backTo(path), "error", error.message);
     const errors = found.value.formErrors?.(tree, error.fields, found.params) ?? error.fields;
     return show({ values, errors: { ...errors, ...prepared?.errors }, message: error.message, ...(prepared ? { notes: prepared.notes } : {}) }, error.status);
   }
@@ -513,6 +597,7 @@ function backTo(path: string): string {
   const reorderRun = matchPath("/edi/reorder/runs/:id/lines", path) ?? matchPath("/edi/reorder/runs/:id/drafts", path);
   if (reorderRun) return `/admin/edi/reorder?run=${reorderRun.id}`;
   if (path.startsWith("/edi/reorder")) return "/admin/edi/reorder";
+  if (path === "/approvals" || path === "/till-settings" || path.startsWith("/tills") || path.startsWith("/staff/owner/")) return "/admin/staff";
   const parent = path.split("/").slice(0, -1).join("/");
   return find(SCREENS, parent) ? `/admin${parent}` : parent.startsWith("/shop/orders") ? "/admin/shop/orders" : parent.startsWith("/books") ? "/admin/books" : parent.startsWith("/edi/orders") ? "/admin/edi/orders" : parent.startsWith("/edi/transactions") ? "/admin/edi/inbound" : "/admin/edi";
 }
@@ -549,6 +634,14 @@ function shop(ctx: TenantContext, request: Request, url: URL): Response | Promis
 export async function handleTenant(ctx: TenantContext, request: Request): Promise<Response> {
   const url = new URL(request.url);
   const isApi = url.pathname.startsWith("/api/");
+  let tillId: string | null = null;
+  const stamp = (response: Response): Response => {
+    if (!isApi || !tillId) return response;
+    response.headers.set("x-till-id", tillId);
+    const seq = tillSeq(ctx, tillId);
+    if (seq !== null) response.headers.set("x-till-seq", String(seq));
+    return response;
+  };
   try {
     if (url.pathname === "/admin/app.css" || url.pathname === "/admin/app.js") only(request, "GET", "HEAD");
     if (url.pathname === "/admin/app.css") return asset(`${ADMIN_CSS}\n${brandCss(readSetting<{ accent: string }>(ctx.sql, "setup.brand")?.accent ?? "#1f4b3f")}`, "text/css");
@@ -558,9 +651,17 @@ export async function handleTenant(ctx: TenantContext, request: Request): Promis
       return await shop(ctx, request, url);
 
     const who = await authenticate(ctx, request);
+    tillId = who?.device?.id ?? null;
     if (who?.via !== "key") assertSameOrigin(request);
+    if ((url.pathname === "/api/tills" || url.pathname === "/admin/tills") && request.method === "POST") {
+      const form = url.pathname === "/admin/tills";
+      const { made, cookies } = await makeTill(ctx, request, who, async () => (form ? Object.fromEntries(await readForm(request)) : readJson(request)));
+      const response = form ? seeOther("/pos/") : json({ id: made.id, name: made.name }, 201);
+      for (const cookie of cookies) response.headers.append("set-cookie", cookie);
+      return stamp(response);
+    }
     if (url.pathname === "/admin/login") { only(request, "GET", "HEAD", "POST"); return await login(ctx, request, who !== null); }
-    if (url.pathname === "/api/auth/sign-in") { only(request, "POST"); return await signInWithJson(ctx, request); }
+    if (url.pathname === "/api/auth/sign-in") { only(request, "POST"); return stamp(await signInWithJson(ctx, request)); }
     if (!who) {
       if (isApi) throw new AppError(401, "unauthorized", "Sign in, or send a sign-in key as a bearer token.");
       return seeOther("/admin/login");
@@ -572,20 +673,25 @@ export async function handleTenant(ctx: TenantContext, request: Request): Promis
       response.headers.append("set-cookie", clearedCookie());
       return response;
     }
-    const acting: TenantContext = { ...ctx, actor: who.actor, current: who.current };
-    return await (isApi ? api(acting, request, url) : admin(acting, request, url));
+    const acting: TenantContext = { ...ctx, actor: who.actor, current: who.current, ...(who.device ? { device: who.device } : {}) };
+    return stamp(await (isApi ? api(acting, request, url) : admin(acting, request, url)));
   } catch (error) {
     if (!(error instanceof AppError)) throw error;
     const response = failed(ctx, url, isApi, error);
     if (error instanceof MethodError) response.headers.set("allow", error.allow);
     if (error instanceof RateLimitError) response.headers.set("retry-after", String(error.retryAfterSeconds));
-    return response;
+    return stamp(response);
   }
 }
 
 function failed(ctx: TenantContext, url: URL, isApi: boolean, error: AppError): Response {
   // The till reads `error` as a code and shows `message` to the cashier.
-  if (url.pathname.startsWith("/api/pos/")) return json({ error: error.code, message: error.message }, error.status);
+  if (url.pathname.startsWith("/api/pos/")) {
+    const response = json({ error: error.code, message: error.message }, error.status);
+    // A wrong approver PIN that starts a wait says how long.
+    if (error.fields.seconds) response.headers.set("retry-after", error.fields.seconds);
+    return response;
+  }
   if (isApi) return errorJson(error);
   return page(errorPage({ status: error.status, title: error.status === 404 ? "Page not found" : "That did not work", message: error.message, store_name: storeName(ctx) }), error.status);
 }

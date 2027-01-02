@@ -9,6 +9,7 @@ import type { TenantContext } from "../context.ts";
 import { AppError } from "../errors.ts";
 import { createStaff, resetStaffKey, setStaffActive, setStaffPermissions, updateStaff } from "../staff.ts";
 import { setApprovalSettings } from "../approvals.ts";
+import { makePin, removeTill, resetPin, setPinByOwner, setTillSettings, tillsView } from "../till.ts";
 import { formRows, type FormTree, type Params } from "../http.ts";
 import { closeOrderShort, reopenOrderShort } from "../edi/close-short.ts";
 import { getSendHold, placeSendHold, releaseRestoreHold, releaseSendHold } from "../edi/holds.ts";
@@ -24,7 +25,7 @@ import { publish, saveStep, unpublish } from "../setup/steps.ts";
 import { emailConfigured } from "../notifications/deliver.ts";
 import { dismissOrderEmail, retryOrderEmail } from "../notifications/order-emails.ts";
 import { closeShopOrder, getShopOrder, markShopOrderReady } from "../shop/orders.ts";
-import { EXTRA_ROWS_FROM, partnerFormPage, type Role, SETUP_STEPS, type SetupStep, type Shell, staffKeyPage, type StaffWithKey, PERMISSIONS } from "@endpaper/admin";
+import { EXTRA_ROWS_FROM, partnerFormPage, type Role, SETUP_STEPS, type SetupStep, type Shell, staffKeyPage, staffPinPage, type StaffWithKey, PERMISSIONS } from "@endpaper/admin";
 
 export interface Outcome {
   /** What the API returns. */
@@ -179,12 +180,18 @@ const countErrors = (tree: FormTree, fields: Record<string, string>): Record<str
 
 const chosenSuppliers = (tree: FormTree) => formRows(tree.partners).filter(({ row }) => isOn(row.selected) || (!row.distributor_id && row.name));
 
+/** The till boxes: one left unticked is not sent. */
+const tillSettingsInput = (tree: FormTree): Input => ({
+  pins: isOn(tree.pins), pin_length: Number(tree.pin_length), lock_minutes: Number(tree.lock_minutes), confirm_new_pins: isOn(tree.confirm_new_pins),
+});
+
 export function setupInput(step: SetupStep, tree: FormTree): Input {
   if (step === "tax") {
     // The radios send text. Anything else is left for the service to refuse.
     const chosen = tree.gst_hst_registered;
     return { ...tree, ...(chosen === "true" || chosen === "false" ? { gst_hst_registered: chosen === "true" } : {}), confirmed: isOn(tree.confirmed) };
   }
+  if (step === "pins") return { ...tillSettingsInput(tree), pin: tree.pin };
   if (step === "suppliers") {
     return { partners: chosenSuppliers(tree).map(({ row }) => {
       const { selected: _selected, ...partner } = row;
@@ -353,11 +360,21 @@ export const ACTIONS: readonly Action[] = [
   { path: "/staff/:id", run: (ctx, { id }, input) => done(updateStaff(ctx, id!, input), `/admin/staff/${id}`, "Saved.") },
   { path: "/staff/:id/reset-key", run: async (ctx, { id }) => withKey(await resetStaffKey(ctx, id!), 200) },
   { path: "/staff/:id/deactivate", run: async (ctx, { id }) => { const saved = await setStaffActive(ctx, id!, false); return done(saved, `/admin/staff/${id}`, `${saved.name} is signed out and can no longer sign in.`); } },
-  { path: "/staff/:id/activate", run: async (ctx, { id }) => { const saved = await setStaffActive(ctx, id!, true); return done(saved, `/admin/staff/${id}`, `${saved.name} is active again. Issue a new key so they can sign in.`); } },
+  { path: "/staff/:id/activate", run: async (ctx, { id }) => { const saved = await setStaffActive(ctx, id!, true); return done(saved, `/admin/staff/${id}`, `${saved.name} is active again. Issue a new key so they can sign in.${tillsView(ctx).has_pin.includes(id!) ? "" : " They have no till PIN."}`); } },
+
+  { path: "/tills/:id/remove", run: (ctx, { id }) => done(removeTill(ctx, id!), "/admin/staff", "That computer is no longer a till.") },
+  { path: "/till-settings", form: tillSettingsInput, run: (ctx, _params, input) => done(setTillSettings(ctx, input), "/admin/staff", "Saved.") },
+  { path: "/staff/:id/pin", run: async (ctx, { id }, input) => done(await setPinByOwner(ctx, id!, input), "/admin/staff", "The PIN is set.") },
+  { path: "/staff/:id/pin/make", run: async (ctx, { id }) => {
+    const made = await makePin(ctx, id!);
+    return { ...done(made, "/admin/staff", `${made.name} has a new PIN.`), page: (shell) => staffPinPage(shell, made) };
+  } },
+  { path: "/staff/:id/pin/reset", run: (ctx, { id }) => done(resetPin(ctx, id!), "/admin/staff", "The PIN is removed.") },
 
   {
     path: "/approvals",
-    form: (tree) => Object.fromEntries(Object.entries(tree).map(([area, value]) => [area, isOn(value)])),
+    // A box left unticked is not sent, so each area is read.
+    form: (tree) => Object.fromEntries(["refunds", "stored_value", "drawer"].map((area) => [area, isOn(tree[area])])),
     run: (ctx, _params, input) => done(setApprovalSettings(ctx, input), "/admin/staff", "Approval settings saved."),
   },
   {

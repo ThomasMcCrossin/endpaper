@@ -181,6 +181,7 @@ main {
 .form > label { display: grid; gap: 0.25rem; }
 .form > .wide, .form > .actions { grid-column: 1 / -1; }
 .actions, .sum-actions, .find-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
+.actions button { flex: 0 1 auto; max-inline-size: 100%; }
 
 .sum {
   display: grid;
@@ -254,6 +255,15 @@ main {
 
 .rows > li { flex-wrap: wrap; }
 .rows .grow { flex: 1 1 12rem; }
+.refund-items > li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  border-block-end: 1px solid var(--line);
+  padding-block: 0.5rem;
+}
+.refund-items .grow { flex: 1 1 12rem; }
 #results .grow, .picks .grow { flex: 1; }
 #results button, .picks button { flex: 1; display: flex; justify-content: space-between; gap: 0.75rem; text-align: start; }
 
@@ -288,11 +298,109 @@ main {
 
 #print { display: none; }
 
+/* Signed-in person in the top bar on a trusted till. */
+.staff-info {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+#staff-name { font-weight: 650; }
+
+/* Shared number pad for unlocking, changing a PIN, and approver PINs. */
+.pin-screen,
+.window-lock {
+  display: grid;
+  place-items: safe center;
+  min-block-size: 100dvh;
+  padding: 0.75rem;
+  padding-block-start: max(0.75rem, env(safe-area-inset-top, 0px));
+  padding-block-end: max(0.75rem, env(safe-area-inset-bottom, 0px));
+  background: var(--bg);
+}
+
+.window-lock {
+  font-size: 1.25rem;
+  font-weight: 650;
+  text-align: center;
+}
+
+.pin-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.75rem;
+  inline-size: min(100%, 22rem);
+  padding: 1rem;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 0.5rem;
+  text-align: center;
+}
+
+#pin-heading:focus { outline: none; }
+.pin-note { color: var(--muted); }
+.pin-status { color: var(--muted); font-weight: 600; }
+.pin-status:empty, .pin-error:empty, .pin-wait:empty { display: none; }
+.pin-error, .pin-wait { color: var(--danger); font-weight: 650; }
+
+.pin-dots {
+  display: flex;
+  justify-content: center;
+  gap: 0.75rem;
+  padding-block: 0.5rem;
+}
+
+.pin-dot {
+  inline-size: 1rem;
+  block-size: 1rem;
+  border-radius: 999px;
+  border: 2px solid var(--muted);
+  background: transparent;
+}
+
+.pin-dot.filled {
+  border-color: var(--ink);
+  background: var(--ink);
+}
+
+.pin-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(4.5rem, 1fr));
+  gap: 0.5rem;
+  inline-size: 100%;
+}
+
+.pin-key {
+  min-block-size: 4.5rem;
+  min-inline-size: 4.5rem;
+  padding: 0.5rem;
+  font-size: 1.5rem;
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+}
+
+.pin-key-action {
+  font-size: 1.0625rem;
+  font-weight: 600;
+}
+
+.pin-footer {
+  display: flex;
+  justify-content: center;
+  inline-size: 100%;
+}
+
+.pin-cancel {
+  min-inline-size: 8rem;
+}
+
 @media print {
   @page { size: 80mm auto; margin: 0; }
   :root { color-scheme: light; }
   body { background: none; color: black; }
-  #app { display: none; }
+  #app, #pin-screen, #window-lock { display: none; }
   #print { display: block; }
   .receipt { inline-size: 72mm; max-inline-size: none; padding-block: 3mm; font: 11px/1.35 ui-monospace, monospace; }
   .receipt .r-total { font-size: 15px; font-weight: 700; }

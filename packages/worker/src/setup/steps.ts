@@ -18,6 +18,7 @@ import {
   NUMBER_FIELDS, PROVIDER_AREAS, PROVIDER_OPTIONS, PROVIDER_SCHEMAS, providerOption, type ProviderArea,
 } from "./providers.ts";
 import { localDate, taxPreview } from "./tax-preview.ts";
+import { pinState, savePinStep } from "../till.ts";
 
 const STEPS: Record<SetupStep, { title: string; required: boolean }> = {
   profile: { title: "Store profile", required: true },
@@ -27,6 +28,7 @@ const STEPS: Record<SetupStep, { title: string; required: boolean }> = {
   providers: { title: "Payments, email and shipping", required: false },
   suppliers: { title: "Suppliers", required: true },
   accounting: { title: "Accounting", required: false },
+  pins: { title: "Till PINs", required: false },
   publish: { title: "Publish", required: true },
 };
 
@@ -53,10 +55,11 @@ export function getSetup(ctx: TenantContext): SetupState {
   const accounting = read<AccountingSettings>("accounting");
   const published_at = read<string>("published_at");
   const partners = listPartners(ctx);
+  const pins = pinState(ctx);
 
   const done: Record<SetupStep, boolean> = {
     profile: !!profile, tax: gstRegistered(tax) !== null, brand: !!brand, catalogue: !!catalogue, providers: !!stored,
-    suppliers: partners.length > 0, accounting: !!accounting, publish: !!published_at,
+    suppliers: partners.length > 0, accounting: !!accounting, pins: pins.owner_has_pin, publish: !!published_at,
   };
   const choice = (area: ProviderArea): ProviderChoice => ({ ...stored![area], has_credential: hasCredential(ctx, credentialName(area)) });
 
@@ -71,6 +74,7 @@ export function getSetup(ctx: TenantContext): SetupState {
     catalogue,
     providers: stored ? { payments: choice("payments"), email: choice("email"), shipping: choice("shipping") } satisfies ProviderSettings : null,
     accounting,
+    pins,
     directory: directory(ctx),
     partners,
     provider_options: PROVIDER_OPTIONS,
@@ -87,6 +91,7 @@ export async function saveStep(ctx: TenantContext, step: SetupStep, input: unkno
     case "providers": await saveProviders(ctx, input); break;
     case "suppliers": await saveSuppliers(ctx, input); break;
     case "accounting": await saveAccounting(ctx, input); break;
+    case "pins": await savePinStep(ctx, input); break;
     // Publishing has its own action, so it cannot happen by saving a form.
     default: throw notFound("The setup step");
   }

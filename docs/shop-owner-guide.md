@@ -89,7 +89,7 @@ Have these handy before opening **Store setup**:
 
 Open `/admin/login` at your store's web address (for example, `https://books.example.com/admin/login`). Paste your owner key into **Sign-in key** and click **Sign in**.
 
-On a new store, Endpaper opens **Store setup** at Step 1 of 8. Follow the steps in order. You can return to any step later by clicking **Store setup** in the left menu.
+On a new store, Endpaper opens **Store setup** at Step 1 of 9. Follow the steps in order. You can return to any step later by clicking **Store setup** in the left menu.
 
 ### 1. Store profile (`/admin/setup/profile`) — required
 
@@ -152,7 +152,16 @@ Choose **No export** or **BorealBooks** (entering **Store identifier in BorealBo
 
 When **BorealBooks** is turned on, the **Books** page in the left menu builds one balanced daily journal entry for each day's till sales.
 
-### 8. Publish (`/admin/setup/publish`)
+### 8. Till PINs (`/admin/setup/pins`) — optional
+
+Choose how a [trusted till](#trusted-tills-and-pins) knows who is using it, and pick your own PIN.
+
+- **Staff type a PIN to use the till** is on for a new store.
+- **PIN length:** **6 digits (recommended)** or **4 digits**. Everyone uses the same length.
+- **Lock the till after this many quiet minutes:** 1 to 60.
+- **Your own PIN:** type it here. Give other people theirs later on the **Staff** page.
+
+### 9. Publish (`/admin/setup/publish`)
 
 Check the setup checklist: every required step should show **Done**. Click **Publish my store**.
 
@@ -175,7 +184,23 @@ On the back-office screens that exist today:
 - **Manager:** everything an associate does, plus prepares/releases/retries/cancels supplier files, deals with held files and receipts owed, cancels delivery counts, and settles tax classes.
 - **Owner:** everything a manager does, plus manages **Staff**, **Suppliers**, **Store setup**, imports, **Books**, and **Backups**, and releases the hold after a backup restore.
 
-> **Refunds and approval:** On a person's page the owner can give or take **may refund** and **may approve**. Every role may refund to start with; owners and managers may approve. The store settings that require approval (refunds; gift cards and store credit; cash drawer) are off and show as not available yet, so no one is asked for a manager.
+> **Refunds and approval:** On a person's page the owner can give or take **may refund** and **may approve**. Every role may refund to start with; owners and managers may approve. Asking for approval (refunds; gift cards and store credit; cash drawer) is off to start with. It can be switched on under **Approvals** on the **Staff** page once one person who may approve has a PIN.
+
+### Trusted tills and PINs
+
+A trusted till is a counter computer that works without anyone's sign-in key. It can sell and refund, and can never open the back office.
+
+- **Make one:** sign in to the office on the till computer itself, open **Staff**, and under **Tills** press **Use this computer as a till**. You are signed out of the office there.
+- **Give people PINs:** on the **Staff** page, type one for each person, or press **Make a PIN for them** (or **Make a PIN for me** for your own), which shows it once. No two people can have the same PIN.
+- **Unlock the till:** when PINs are turned on, the till opens to a number pad with no name list. Enter your PIN (on the screen or a physical keyboard); it signs you in on the last digit and shows your name in the top bar. Who is signed in lives only in that page: reloading or reopening the till always starts locked, and nothing else can change the person on the page. Any open sale or kept refund carries on under whoever unlocks the till next.
+- **Lock the till:** press **Lock** in the top bar. The till also locks itself after the quiet minutes you chose. **Lock** and the quiet-time lock are off while a refund request, a card step, or a part payment is open, and nothing waits to lock later. Whenever the till locks, including when the server forces a lock (for example the till, its PINs, or its settings changed elsewhere, or the till was removed), the page hides the till, sends the lock, and reloads at once. Anything already saved on the device comes back after the reload: the open sale, a kept refund, and unsent sales. If there is no connection and the page has no offline copy, the till shows **Locked. Reconnect to continue.** and reloads when the connection returns.
+- **One window at a time:** the till runs in one browser window at a time. A second window shows **This till is open in another window. Use the other window.** and starts by itself when the first closes.
+- **Change your PIN:** while signed in online, press **Change PIN** in the top bar, enter your current PIN, then enter your new PIN twice.
+- **Working offline:** once a till has opened online, it keeps hashed copies of active PINs so staff can unlock it without the internet for **sales only**. Queued sales still carry who rang them and still send even while the till is locked. After reconnecting, an offline-signed-in page stays signed in and keeps its sales under that person, even if the till's change number moved; it reloads only if that person was removed or deactivated, their PIN changed or was taken away, PINs or PIN length changed, or the till was removed. Refunds and approvals need a connection; after an offline PIN, reconnect and enter your PIN online again before refunding or approving.
+- **Approvals:** when approval is turned on for refunds, the till asks for an approver's PIN on the same number pad.
+- **PINs off:** if you turn PINs off, the till shows no number pad and no Lock button and simply sells. If PINs are turned back on, the till locks and reloads to the number pad. A refund made while PINs are off is sent as the till itself, so it is refused once PINs are on and someone has unlocked.
+- **Lost or stolen till:** remove it under **Tills**, then give everyone a new PIN. A till keeps what it needs to check PINs while the internet is down, so someone who can get into the computer itself could work them out. 6 digits is much harder than 4.
+- **Wrong PINs:** after five in a row the till makes everyone wait before the next try (30 seconds, then 60 seconds for each further wrong try; more than 20 in an hour wait 60 seconds each). The same rule applies offline. Someone already signed in carries on.
 
 ---
 
@@ -338,9 +363,11 @@ Endpaper shows the count receipt (`Counted for order …`) listing **Added**, **
    - **Card:** Refund the card on your card terminal **first**, then type the approval code it shows and click **Card refunded on terminal**.
    - **Gift card or store credit:** What was paid that way usually goes back the same way first.
    - **Cash:** Click **Record refund**. Cash is rounded to 5 cents.
-6. **Give the cash only after the screen says the refund is recorded.** Then print the refund receipt.
+6. **Give the cash only after the screen says the refund is recorded.** The recorded screen shows the amount to give (for example **Give $12.50 cash**); print the refund receipt, then press **Finish**.
 
-If the till says **Not confirmed yet**, do not give cash or refund the card again. Click **Check again**; the refund is recorded only once.
+The till saves a refund as sent before it goes out, and keeps it saved until someone presses **Finish** on the recorded screen. An answer arriving does not clear it, and leaving that screen any other way (including a lock or reload) keeps it. After a reload the next person sees **Not confirmed yet** for that refund. Click **Check again**: it only asks the server whether the refund was recorded. If it was, the recorded refund and the amount to give are shown; if not yet, the till brings back the items, amount, reason, and payment details with the same refund number so you can record or cancel it. Do not give cash or refund the card again while it says **Not confirmed yet**. The same refund number is kept through edits in case the first try still arrives.
+
+Cancelling a sent refund first asks the server whether it has that refund; only if the server does not have it does the till cancel it and remember that refund number for the sale, to reuse next time. Remembered cancelled refund numbers are checked with the server again on the next unlock, on starting with PINs off, and when **Refund** is opened. If one turns out to have been recorded, the till shows it on the recorded **Give cash** screen to **Finish** (one after another if there is more than one) before any kept refund carries on. Remembered numbers stay until **Finish** is pressed on that recorded screen. An offline-signed-in person is not interrupted for this on reconnect; the check waits for the next online unlock.
 
 **Not on the till yet:** No screens exist today for cash drawer counts, gift cards, or store credit.
 

@@ -12,7 +12,7 @@ import { Sql, type SqlDriver, type SqlRow, type SqlValue } from "../../src/db/sq
 const { DatabaseSync: Database } = process.getBuiltinModule("node:sqlite") as { DatabaseSync: typeof DatabaseSync };
 
 /** Bounded by what one store sets up, so reading all of them is fine. */
-const SMALL_TABLES = new Set(["partners", "staff", "settings", "credentials", "counters", "schema_version", "json_each", "CONSTANT"]);
+const SMALL_TABLES = new Set(["partners", "staff", "till_devices", "staff_pins", "pin_key", "pin_tries", "settings", "credentials", "counters", "schema_version", "json_each", "CONSTANT"]);
 
 export class NodeSqlDriver implements SqlDriver {
   readonly db = new Database(":memory:");

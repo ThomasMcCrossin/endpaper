@@ -15,7 +15,17 @@ import {
   type StoreProfile,
 } from "./sale.ts";
 import type { OpenRefund } from "./refund-desk.ts";
+import {
+  LAST_ACTIVITY_KEY,
+  OFFLINE_TRIES_KEY,
+  TILL_STATE_KEY,
+  type OfflinePinTries,
+} from "./pin-pad.ts";
+
+const REFUND_KEY = "refund";
+const CANCELLED_REFUND_IDS_KEY = "cancelled_sale_refund_ids";
 import type { ScanResult } from "./scan.ts";
+import type { TillState } from "./till-state.ts";
 
 export const DB_NAME = "endpaper-pos";
 
@@ -49,6 +59,8 @@ export interface OutboxEntry {
   synced_at: number | null;
   /** Why the last try failed or why the sale is parked. */
   problem: string | null;
+  /** The person signed in when this sale was rung up on a trusted till. Sent as X-Till-Staff. */
+  staff_id?: string | null;
 }
 
 export interface StoredSale extends OutboxEntry {
@@ -214,7 +226,7 @@ export async function openStore(options: StoreOptions = {}) {
     },
 
     /** Writes the sale, its outbox entry, the receipt number and the cleared cart together. */
-    async completeSale(input: { rev: number; sale_id: string; sold_at: Date }): Promise<CompleteResult> {
+    async completeSale(input: { rev: number; sale_id: string; sold_at: Date; staff_id?: string | null }): Promise<CompleteResult> {
       try {
         return await transact(
           ["cart", "sales", "outbox", "meta"],
@@ -247,6 +259,7 @@ export async function openStore(options: StoreOptions = {}) {
               next_attempt_at: 0,
               synced_at: null,
               problem: null,
+              ...(input.staff_id ? { staff_id: input.staff_id } : {}),
             };
             tx.objectStore("sales").add({ sale_id: input.sale_id, body: JSON.stringify(built.sale) });
             tx.objectStore("outbox").add(entry);
@@ -376,31 +389,95 @@ export async function openStore(options: StoreOptions = {}) {
       });
     },
 
-    loadRefund: () => transact(["meta"], "readonly", (tx) => getMeta<OpenRefund>(tx, "refund")),
+    loadRefund: () => transact(["meta"], "readonly", (tx) => getMeta<OpenRefund>(tx, REFUND_KEY)),
 
     /** One refund at a time on a device, and never over a newer save from another window. */
     saveRefund(next: OpenRefund): Promise<OpenRefund> {
       return transact(["meta"], "readwrite", async (tx) => {
-        const current = await getMeta<OpenRefund>(tx, "refund");
+        const current = await getMeta<OpenRefund>(tx, REFUND_KEY);
         if (current && current.refund_id !== next.refund_id) {
           throw new Error("Another refund is open on this till. Finish or cancel it first.");
         }
         if ((current?.rev ?? 0) !== next.rev) throw new Error("The refund changed in another window. Check it and try again.");
         const saved = { ...next, rev: next.rev + 1 };
-        tx.objectStore("meta").put(saved, "refund");
+        tx.objectStore("meta").put(saved, REFUND_KEY);
         return saved;
       });
     },
 
-    clearRefund(refund_id: string): Promise<void> {
+    /** Clears the kept refund if it matches; optionally remembers its id for that sale so a new refund reuses it. */
+    clearRefund(refund_id: string, rememberForSaleId?: string): Promise<void> {
       return transact(["meta"], "readwrite", async (tx) => {
-        if ((await getMeta<OpenRefund>(tx, "refund"))?.refund_id === refund_id) tx.objectStore("meta").delete("refund");
+        const meta = tx.objectStore("meta");
+        if ((await getMeta<OpenRefund>(tx, REFUND_KEY))?.refund_id === refund_id) meta.delete(REFUND_KEY);
+        if (rememberForSaleId) {
+          const map = { ...((await getMeta<Record<string, string>>(tx, CANCELLED_REFUND_IDS_KEY)) ?? {}) };
+          map[rememberForSaleId] = refund_id;
+          meta.put(map, CANCELLED_REFUND_IDS_KEY);
+        }
+      });
+    },
+
+    /** Finish on a recorded refund: clears the kept refund if it is that one and drops its remembered cancelled id. */
+    finishRefund(refund_id: string, sale_id?: string): Promise<void> {
+      return transact(["meta"], "readwrite", async (tx) => {
+        const meta = tx.objectStore("meta");
+        if ((await getMeta<OpenRefund>(tx, REFUND_KEY))?.refund_id === refund_id) meta.delete(REFUND_KEY);
+        if (sale_id) {
+          const map = (await getMeta<Record<string, string>>(tx, CANCELLED_REFUND_IDS_KEY)) ?? {};
+          if (map[sale_id] === refund_id) {
+            const nextMap = { ...map };
+            delete nextMap[sale_id];
+            meta.put(nextMap, CANCELLED_REFUND_IDS_KEY);
+          }
+        }
+      });
+    },
+
+    cancelledRefundId: async (sale_id: string): Promise<string | undefined> =>
+      ((await transact(["meta"], "readonly", (tx) => getMeta<Record<string, string>>(tx, CANCELLED_REFUND_IDS_KEY))) ?? {})[sale_id],
+
+    cancelledRefunds(): Promise<{ sale_id: string; refund_id: string }[]> {
+      return transact(["meta"], "readonly", async (tx) => {
+        const map = (await getMeta<Record<string, string>>(tx, CANCELLED_REFUND_IDS_KEY)) ?? {};
+        return Object.entries(map).map(([sale_id, refund_id]) => ({ sale_id, refund_id }));
       });
     },
 
     profile: () => transact(["meta"], "readonly", (tx) => getMeta<StoreProfile>(tx, "profile")),
 
     catalogueAt: () => transact(["meta"], "readonly", (tx) => getMeta<string>(tx, "catalogue_at")),
+
+    loadTillState: () => transact(["meta"], "readonly", (tx) => getMeta<TillState>(tx, TILL_STATE_KEY)),
+
+    saveTillState: (state: TillState): Promise<void> =>
+      transact(["meta"], "readwrite", async (tx) => {
+        tx.objectStore("meta").put(state, TILL_STATE_KEY);
+      }),
+
+    clearTillState: (): Promise<void> =>
+      transact(["meta"], "readwrite", async (tx) => {
+        const meta = tx.objectStore("meta");
+        meta.delete(TILL_STATE_KEY);
+        meta.delete(OFFLINE_TRIES_KEY);
+        meta.delete(LAST_ACTIVITY_KEY);
+      }),
+
+    loadOfflinePinTries: () =>
+      transact(["meta"], "readonly", (tx) => getMeta<OfflinePinTries>(tx, OFFLINE_TRIES_KEY)),
+
+    saveOfflinePinTries: (tries: OfflinePinTries): Promise<void> =>
+      transact(["meta"], "readwrite", async (tx) => {
+        tx.objectStore("meta").put(tries, OFFLINE_TRIES_KEY);
+      }),
+
+    loadLastActivity: () =>
+      transact(["meta"], "readonly", (tx) => getMeta<number>(tx, LAST_ACTIVITY_KEY)),
+
+    saveLastActivity: (atMs: number): Promise<void> =>
+      transact(["meta"], "readwrite", async (tx) => {
+        tx.objectStore("meta").put(atMs, LAST_ACTIVITY_KEY);
+      }),
 
     /** An item waiting for a tax decision, so a scan can say so. It is not for sale. */
     findHeld(scan: ScanResult): Promise<NeedsReviewItem | undefined> {

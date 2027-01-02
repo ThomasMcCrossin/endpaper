@@ -1,3 +1,4 @@
+import { tillSettingFields } from "./staff.ts";
 import { html, raw, url, type SafeHtml } from "../html.ts";
 import { money } from "../format.ts";
 import { SETUP_STEPS, type ProviderChoice, type ProviderField, type ProviderOption, type SetupState, type SetupStep, type TaxPreview } from "../models.ts";
@@ -22,6 +23,7 @@ const INTRO: Record<SetupStep, string> = {
   providers: "The services that take payments, send email and ship parcels. Practice versions let you try everything without an account.",
   suppliers: "The distributors you order from.",
   accounting: "Whether sales and purchases are exported to your bookkeeping.",
+  pins: "How the till knows who is selling.",
   publish: "Check everything, then open your online store.",
 };
 
@@ -209,6 +211,16 @@ ${form.errors.partners ? html`<p class="field-error" id="f-partners-error">${for
         ]}</div>`,
       ];
     }
+    case "pins":
+      return [
+        html`<p>On a trusted till, each person types their PIN and the till knows who they are. 6 digits is much harder to work out than 4.</p>`,
+        html`${tillSettingFields(form, state.pins, state.pins.any_pin)}`,
+        textField(form, "pin", "Your own PIN", {
+          type: "password", inputmode: "numeric",
+          hint: state.pins.owner_has_pin ? "Leave blank to keep the one you have." : "As many digits as the length above.",
+        }),
+        html`<p>Give each other person their PIN on the Staff page.</p>`,
+      ];
     case "publish":
       return html``;
   }

@@ -666,7 +666,44 @@ const V15 = [
   `ALTER TABLE drawer_events ADD COLUMN approved_by_name TEXT`,
 ];
 
-export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15];
+const V16 = [
+  // A browser the owner trusts as a till. staff_id is who is signed in on it, or null while it is locked.
+  `CREATE TABLE till_devices (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    token_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    created_by TEXT NOT NULL,
+    removed_at TEXT,
+    staff_id TEXT,
+    seq INTEGER NOT NULL DEFAULT 0,
+    unlock_seq INTEGER NOT NULL DEFAULT 0
+  ) WITHOUT ROWID`,
+  `CREATE UNIQUE INDEX till_devices_token ON till_devices (token_hash)`,
+  // staff_id is 'owner' for the owner. lookup is a keyed hash that finds the person a PIN belongs to.
+  `CREATE TABLE staff_pins (
+    staff_id TEXT PRIMARY KEY,
+    salt TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    lookup TEXT NOT NULL,
+    set_at TEXT NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE INDEX staff_pins_lookup ON staff_pins (lookup)`,
+  `CREATE TABLE pin_key (id INTEGER PRIMARY KEY CHECK (id = 1), key TEXT NOT NULL)`,
+  // Wrong PINs on one till: in a row, and the times of those in the last hour.
+  `CREATE TABLE pin_tries (
+    device_id TEXT PRIMARY KEY,
+    fails INTEGER NOT NULL,
+    wait_until TEXT,
+    recent TEXT NOT NULL,
+    seq INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  // PINs are on in a new store. A store that already exists keeps working as it did: only it has its own
+  // record when this runs.
+  `INSERT INTO settings (key, value, updated_at) SELECT 'till.pins', 'false', updated_at FROM settings WHERE key = 'tenant'`,
+];
+
+export const MIGRATIONS: readonly (readonly string[])[] = [V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16];
 
 export function migrate(sql: Sql): void {
   sql.run("CREATE TABLE IF NOT EXISTS schema_version (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL)");
