@@ -24,7 +24,7 @@ export const LISTED = "isbn13 IS NOT NULL AND tax_class <> 'needs_review'";
 const LISTED_COUNT = "catalogue:listed";
 const isListed = (item: CatalogueRecord): boolean => item.isbn13 !== null && item.tax_class !== "needs_review";
 
-export const freeStock = (onHand: number | null, held: number): number | null =>
+const freeStock = (onHand: number | null, held: number): number | null =>
   onHand === null ? null : Math.max(0, onHand - held);
 
 const toItem = (row: ItemRow): CatalogueItem => ({

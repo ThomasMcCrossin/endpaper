@@ -4,7 +4,7 @@ import { openX12, utf8Text, validateX12, type InspectorView, type ValidationDocu
 import { DOCUMENTS, RESULTS, cents, explainSegment, plain } from "./explain.ts";
 
 export const PAGE_SIZE = 200;
-export const PROBLEM_PAGE = 100;
+const PROBLEM_PAGE = 100;
 const MAX_DOCUMENTS = 20;
 const MAX_LINE_PROBLEMS = 20;
 const MAX_RAW = 2_000;

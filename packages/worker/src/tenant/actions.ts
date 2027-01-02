@@ -161,7 +161,7 @@ export function orderInput(tree: FormTree): Input {
 const countedLines = (tree: FormTree) => formRows(tree.lines).filter(({ index, row }) =>
   (row.quantity ? row.quantity !== "0" : (!tree.order_id || Number(index) >= EXTRA_ROWS_FROM) && (row.isbn13 || row.title || row.price)));
 
-export function countInput(tree: FormTree): Input {
+function countInput(tree: FormTree): Input {
   const { command_id, order_id, reference } = tree;
   return {
     command_id, ...(order_id ? { order_id } : {}), ...(reference ? { reference } : {}),
@@ -185,7 +185,7 @@ const tillSettingsInput = (tree: FormTree): Input => ({
   pins: isOn(tree.pins), pin_length: Number(tree.pin_length), lock_minutes: Number(tree.lock_minutes), confirm_new_pins: isOn(tree.confirm_new_pins),
 });
 
-export function setupInput(step: SetupStep, tree: FormTree): Input {
+function setupInput(step: SetupStep, tree: FormTree): Input {
   if (step === "tax") {
     // The radios send text. Anything else is left for the service to refuse.
     const chosen = tree.gst_hst_registered;
