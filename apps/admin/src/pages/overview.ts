@@ -21,7 +21,7 @@ const ATTENTION: Record<AttentionKind, [Tone, string]> = {
   tax_not_set: ["bad", "Shop closed"],
   sale_flagged: ["warn", "Check till sale"],
   books_changed: ["warn", "File again"],
-  mailbox_failing: ["bad", "Mailbox not checked"],
+  mailbox_failing: ["bad", "Mailbox problem"],
   backup_problem: ["warn", "Backups"],
   shop_order_short: ["bad", "Held copy sold"],
   shop_order_overdue: ["warn", "Waiting over 7 days"],

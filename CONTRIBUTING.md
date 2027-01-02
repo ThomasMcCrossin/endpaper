@@ -1,6 +1,6 @@
 # Contributing to Endpaper
 
-Thanks for helping build Endpaper. We welcome contributions from developers, booksellers, and Canadian publishing and EDI specialists — issues, documentation fixes, test cases, and code are all valuable.
+Thanks for helping build Endpaper. We welcome contributions from developers, booksellers, and Canadian publishing and EDI specialists — issues, documentation fixes, test cases, and code are all valuable. Participation in this project is governed by our [Code of Conduct](./CODE_OF_CONDUCT.md).
 
 ## Development workflow
 
@@ -16,6 +16,8 @@ npm run check:oss
 
 `npm run check:oss` must pass before opening a pull request. It fails on private keys and access tokens, home directory paths, private network addresses, and email addresses outside example domains. It also fails when it cannot read a file.
 
+If you change `packages/pos` or anything it imports, rebuild the embedded till bundle with `npm run build:till --workspace @endpaper/worker` and commit the updated `packages/worker/src/pos-app.generated.ts` (`npm test` checks that it is current).
+
 To check for terms of your own, such as a customer or host name, list them one per line in `.oss-hygiene.local` at the repository root. Git ignores that file, and the check reports where a term appears without printing it.
 
 ## Sample data policy
@@ -30,9 +32,9 @@ Never include real bookstore data, real customer PII, real supplier pricing tabl
 
 ## Pull requests
 
-- Keep changes scoped and explain the behavior being changed.
+- Keep changes scoped and explain the behavior being changed, filling out the pull request checklist.
 - Give each new or changed rule one test, at the level where a user or another system would notice it break.
-- Run `npm run typecheck`, `npm test`, and `npm run check:oss` locally.
+- Run `npm run typecheck`, `npm test`, and `npm run check:oss` locally (plus `npm run edi:demo` when changing EDI or related flows).
 - Update the relevant documentation when behavior changes.
 - For an EDI rule, name its public source in [`packages/edi/SOURCES.md`](./packages/edi/SOURCES.md) and describe it in your own words.
 

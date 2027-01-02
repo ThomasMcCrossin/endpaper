@@ -7,9 +7,9 @@ import { mapColumns, type MappingOverride, type ProfileName } from "./profiles.t
 export type DateOrder = "mdy" | "dmy";
 
 export interface ParseOptions {
-  profile?: ProfileName;
-  locale?: MoneyLocale;
-  date_order?: DateOrder;
+  profile?: ProfileName | undefined;
+  locale?: MoneyLocale | undefined;
+  date_order?: DateOrder | undefined;
 }
 
 export interface ItemRef {
@@ -67,7 +67,7 @@ export interface ParsedRow<T> {
   /** The untouched cells, used to tell identical rows from rows that only parse alike. */
   raw: string[];
   /** The ISBN cell, trimmed. An earlier import may have stored it whole as a SKU. */
-  isbn_cell?: string;
+  isbn_cell?: string | undefined;
 }
 
 export interface RejectedRow {
@@ -86,8 +86,8 @@ export interface SourceTotals {
 
 export interface FileInput extends Pick<CsvOptions, "delimiter" | "limits"> {
   data: Uint8Array | string;
-  name?: string;
-  mapping?: MappingOverride;
+  name?: string | undefined;
+  mapping?: MappingOverride | undefined;
 }
 
 export interface ParsedFile<K extends ImportKind = ImportKind> {

@@ -154,6 +154,8 @@ describe("staff and backups", () => {
     ok(await other.post(`/edi/outbound/${file.id}/release`));
     await app.sql(other, "DELETE FROM settings WHERE key = 'send_hold'");
 
+    // Hold polling so the first alarm only sends; the second alarm below checks the replies arriving.
+    await app.sql(other, "UPDATE partners SET next_poll_at = '2099-01-01T00:00:00.000Z'");
     await app.sql(other, "ALARM"); // sends the order
     expect(ok(await other.get(`/edi/outbound/${file.id}`)).status).toBe("sent");
     await app.sql(other, "UPDATE partners SET next_poll_at = '2000-01-01T00:00:00.000Z'");

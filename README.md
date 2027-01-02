@@ -14,14 +14,14 @@ The Canadian book trade runs on standards, not proprietary APIs. Endpaper treats
 - **Standard Address Numbers (SAN)** with mod-11 check-digit validation
 - **ISBN-13** title and product identifiers
 - **SSCC-18** carton and logistics-unit identifiers
-- **ONIX 3.x** bibliographic and pricing metadata
+- **ONIX 3.x** bibliographic and pricing metadata (ingestion planned)
 
 ## Packages
 
 - [`packages/domain`](./packages/domain/README.md) (`@endpaper/domain`): money arithmetic and Canadian sales tax for all 13 provinces and territories
-- [`packages/contracts`](./packages/contracts/README.md) (`@endpaper/contracts`): interfaces for payments, email, shipping, catalogue feeds, optional AI and accounting export
+- [`packages/contracts`](./packages/contracts/README.md) (`@endpaper/contracts`): interfaces and schemas for payments, email, shipping, catalogue feeds, optional AI, entitlements, and `books.posting_batch/1` accounting export
 - [`packages/edi`](./packages/edi/README.md) (`@endpaper/edi`): X12 framing, the five book-trade documents, SFTP and practice-partner transports, and the distributor directory, in plain TypeScript with no runtime dependencies
-- [`packages/worker`](./packages/worker/README.md) (`@endpaper/worker`): the server, a Cloudflare Worker with one private database per bookstore, the EDI control plane, the setup wizard, catalogue import, the till's server side and the online store
+- [`packages/worker`](./packages/worker/README.md) (`@endpaper/worker`): the server, a Cloudflare Worker with one private database per bookstore, the EDI control plane, delivery receiving, the setup wizard, catalogue import, the till's server side, the online store, and daily accounting export
 - [`apps/admin`](./apps/admin/README.md) (`@endpaper/admin`): the admin screens
 - [`apps/playground`](./apps/playground/README.md) (`@endpaper/playground`): one offline page that explains an EDI file without uploading it
 - [`packages/storefront`](./packages/storefront/README.md) (`@endpaper/storefront`): server-rendered shop in English and French that works without JavaScript
@@ -48,12 +48,13 @@ To run the server and create a store, follow [`packages/worker`](./packages/work
 
 ## Roadmap highlights
 
-- ONIX 3.x / BiblioShare title metadata ingestion and receiving workflows
-- Live payment, email, shipping and catalogue adapters behind the interfaces in `@endpaper/contracts`; optional AI assistance strictly off by default
-- Accounting export using BorealBooks `books.posting_batch/1` journal posting contracts
+- ONIX 3.x / BiblioShare title metadata ingestion (`packages/onix`), building on the delivery receiving workflows already in `@endpaper/worker`
+- Live payment, shipping, catalogue-feed, and additional email (SES/SMTP) adapters behind the interfaces in `@endpaper/contracts` (Resend and Postmark email are already built into `@endpaper/worker`); optional AI assistance stays strictly off by default
+- Expanded accounting integrations beyond the `books.posting_batch/1` contract in `@endpaper/contracts` and daily till journal export in `@endpaper/worker` (such as supplier 810 invoice export and deeper BorealBooks integration)
+- Additional EDI transports (such as PubNet and AS2) alongside the built-in SFTP transport, plus admin and till screens for cash drawers, gift cards, store credit, and CSV catalogue uploads
 
 ## License
 
 Endpaper is licensed under the GNU Affero General Public License v3.0 (`AGPL-3.0-only`). See [`LICENSE`](./LICENSE) for the full text.
 
-For how the system fits together, read [`ARCHITECTURE.md`](./ARCHITECTURE.md). For development setup, sample-data rules, and contribution licensing, read [`CONTRIBUTING.md`](./CONTRIBUTING.md). For vulnerability reporting, read [`SECURITY.md`](./SECURITY.md).
+For how the system fits together, read [`ARCHITECTURE.md`](./ARCHITECTURE.md). For development setup, sample-data rules, and contribution licensing, read [`CONTRIBUTING.md`](./CONTRIBUTING.md). For community expectations, read [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md). For vulnerability reporting, read [`SECURITY.md`](./SECURITY.md).

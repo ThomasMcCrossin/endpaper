@@ -173,6 +173,7 @@ function closureText(c: OrderClosure): SafeHtml {
 }
 
 function exceptionLabel(e: OrderException, order: OrderDetail): string {
+  if (e.code === "PRICE_ABOVE_ORDER") return /net price (?:is )?above/i.test(e.message) ? "Net price above list price" : "Price higher than ordered";
   if (e.code === "INVOICED_OVER_SHIPPED") {
     if (/none have been counted/i.test(e.message)) return "Billed, not counted yet";
     if (/have been counted/i.test(e.message)) return "Billed more than counted";

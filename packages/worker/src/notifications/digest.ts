@@ -21,7 +21,7 @@ const HEADINGS: Record<Exclude<AttentionKind, "digest_failed">, string> = {
   reply_overdue: "No reply from the supplier",
   delivery_overdue: "Books that have not been counted",
   ack_rejected: "Rejected or received with problems",
-  mailbox_failing: "Mailboxes that cannot be checked",
+  mailbox_failing: "Mailbox problems",
   file_held: "Files not processed",
   document_held: "Documents that need a decision",
   ack_due: "Receipts to send",

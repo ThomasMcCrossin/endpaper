@@ -22,7 +22,7 @@ export interface ImportSink {
 export interface ApplyOptions {
   confirm_plan_id: string;
   /** Apply the good rows although some rows have errors. */
-  skip_bad_rows?: boolean;
+  skip_bad_rows?: boolean | undefined;
 }
 
 export type ApplyRefusal = "confirm_mismatch" | "plan_altered" | "file_errors" | "row_errors" | "snapshot_changed";

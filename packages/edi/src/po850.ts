@@ -47,6 +47,7 @@ export interface Edi850Order {
 
 export const MAX_850_LINES = 2_000;
 const MAX_850_QTY = 999_999_999;
+const MAX_FINDINGS = 200;
 
 /** The segments between ST and SE, each as [id, ...elements]. */
 export function build850Body(order: Edi850Order): string[][] {
@@ -81,15 +82,21 @@ export function build850Body(order: Edi850Order): string[][] {
     seen.add(l.isbn13);
     if (!Number.isSafeInteger(l.qty) || l.qty < 1 || l.qty > MAX_850_QTY) throw new X12RenderError(`Line ${i + 1}: quantity must be a positive whole number.`);
     units += l.qty;
-    const explicit = "price_basis" in l || "unit_price_cents" in l;
-    if (explicit && (l.price_basis !== "SR" && l.price_basis !== "NT" || "net_unit_cents" in l))
-      throw new X12RenderError(`Line ${i + 1}: specify an SR or NT price basis and unit price, without a legacy net cost.`);
-    const basis = explicit ? l.price_basis! : "NT";
-    const cents = explicit ? l.unit_price_cents : l.net_unit_cents;
+    let basis: "SR" | "NT";
+    let cents: number | null | undefined;
+    if ("price_basis" in l || "unit_price_cents" in l) {
+      if ((l.price_basis !== "SR" && l.price_basis !== "NT") || "net_unit_cents" in l)
+        throw new X12RenderError(`Line ${i + 1}: specify an SR or NT price basis and unit price, without a legacy net cost.`);
+      basis = l.price_basis;
+      cents = l.unit_price_cents;
+    } else {
+      basis = "NT";
+      cents = l.net_unit_cents;
+    }
     const label = basis === "SR" ? "list unit price" : "net unit cost";
-    if (!Number.isSafeInteger(cents) || cents! <= 0)
+    if (typeof cents !== "number" || !Number.isSafeInteger(cents) || cents <= 0)
       throw new X12RenderError(`PO ${order.po_number}, line ${i + 1}, ISBN ${l.isbn13}: enter a positive known ${label} in ${order.currency} (whole cents) before creating an 850.`);
-    body.push(["PO1", String(i + 1), String(l.qty), "UN", centsToX12(cents!), basis, "EN", l.isbn13]);
+    body.push(["PO1", String(i + 1), String(l.qty), "UN", centsToX12(cents), basis, "EN", l.isbn13]);
     const description = pidText(l.description);
     if (description) body.push(["PID", "F", "", "", "", description]);
   });
@@ -165,7 +172,15 @@ export interface Edi850Parsed {
 /** Parse one framed 850 transaction into header facts, PO1 lines and CTT counts. */
 export function parse850(tx: X12Transaction): Edi850Parsed {
   const findings: X12Finding[] = [];
-  const err = (code: string, message: string, offset: number | null = null) => findings.push({ severity: "error", code, message, offset });
+  const err = (code: string, message: string, offset: number | null = null) => {
+    const finding: X12Finding = { severity: "error", code, message, offset };
+    if (findings.length < MAX_FINDINGS - 1) findings.push(finding);
+    else if (findings.length === MAX_FINDINGS - 1) {
+      findings.push(code === "TOO_MANY_LINES" ? finding : { severity: "error", code: "TOO_MANY_ISSUES", message: "There are more problems than are listed here. Check the original file.", offset });
+    } else if (code === "TOO_MANY_LINES") {
+      findings[MAX_FINDINGS - 2] = finding;
+    }
+  };
   const out: Edi850Parsed = {
     purpose: "",
     po_number: "",
@@ -255,6 +270,10 @@ export function parse850(tx: X12Transaction): Edi850Parsed {
         break;
       }
       case "PO1": {
+        if (out.lines.length === MAX_850_LINES) {
+          err("TOO_MANY_LINES", `More than ${MAX_850_LINES} purchase order lines.`, seg.start);
+          return out;
+        }
         const line_no = e(1);
         const line_number = /^\d+$/.test(line_no) ? Number(line_no) : null;
         if (line_number === null || line_number < 1) err("PO101", `Line number '${line_no}' is not a positive whole number.`, seg.start);

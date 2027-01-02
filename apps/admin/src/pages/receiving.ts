@@ -20,8 +20,10 @@ export function openOrdersPage(shell: Shell, page: Page<OpenOrder>): string {
           "Orders with books to count",
           [{ label: "PO number" }, { label: "Supplier" }, { label: "Ordered on" }, { label: "Status" }, { label: "Ordered", numeric: true }, { label: "On shipping notice", numeric: true }, { label: "Counted", numeric: true }, { label: "Still to come", numeric: true }],
           page.items.map((o) => ({
+            flag: o.price_warnings?.length ? "warn" : undefined,
             cells: [
-              html`<a href="${url`/admin/receiving/${o.id}`}">${o.po_number}</a>`, o.partner_name, formatDate(o.order_date), orderStatusMark(o.status),
+              html`<a href="${url`/admin/receiving/${o.id}`}">${o.po_number}</a>`, o.partner_name, formatDate(o.order_date),
+              html`${orderStatusMark(o.status)}${o.price_warnings?.length ? html` ${mark("warn", "Check price")}` : ""}`,
               o.ordered, o.expected ?? NO_NOTICE, o.received,
               o.closed ? html`${o.outstanding}<small>${copies(o.closed)} closed</small>` : o.outstanding,
             ],
@@ -55,6 +57,7 @@ export function countPage(shell: Shell, data: { order: OpenOrder | null; command
       cells: [
         html`<div class="count-book">${line.title || "Untitled"}<small><code>${line.isbn13}</code></small>${[
           line.ordered ? "" : mark("warn", "Not on the order"),
+          line.price_warning ? mark("warn", /net price (?:is )?above/i.test(line.price_warning) ? "Net price above list" : "Price higher than ordered") : "",
           line.closed ? mark("off", `${line.closed} closed`) : "",
           line.closed_received ? mark("ok", `${line.closed_received} closed arrived`) : "",
           line.cancelled && line.cancelled > (line.closed ?? 0) ? mark("off", `${line.cancelled - (line.closed ?? 0)} cancelled`) : "",
@@ -125,7 +128,9 @@ ${form.errors.lines ? html`<p class="field-error" id="f-lines-error">${form.erro
         substitutesLeft > 0
           ? html`<p class="hint">Still to come includes ${copies(substitutesLeft)} from a replacement edition. Count each replacement copy once: in its row in the table below if the book is already listed there, otherwise under “Books that are not on the order”.</p>`
           : ""
-      }${table(
+      }${order.price_warnings?.length
+        ? html`<div class="banner"><p><strong>Check these prices before paying.</strong> A supplier document has a price that needs checking.</p><ul>${order.price_warnings.map((w) => html`<li>${w.message}</li>`)}</ul></div>`
+        : ""}${table(
         "Books on the order",
         [{ label: "Book" }, { label: "Ordered", numeric: true }, { label: "On notice", numeric: true }, { label: "Counted", numeric: true }, { label: "Still to come", numeric: true }, { label: "Count now" }],
         order.lines.map(orderLine),
@@ -294,7 +299,7 @@ export function invoicesPage(shell: Shell, page: Page<Invoice>): string {
               })(),
               money(i.total_cents, i.currency),
               i.residual_cents === null ? "Cannot check" : money(i.residual_cents),
-              matchStatusMark(i.match),
+              html`${matchStatusMark(i.match)}${i.price_warnings?.length ? i.price_warnings.map((warning) => html`<small>${warning}</small>`) : ""}`,
             ],
           })),
         )

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { writeSetting } from "../src/db/store.ts";
+import { failedFiles, mailboxDown, skippedFiles } from "../src/edi/inbound.ts";
 import { nextWake } from "../src/edi/outbound.ts";
 import {
   activatePartner, confirmSan, createPartner, getPartner, listPartners, pausePartner, updatePartner,
@@ -97,6 +98,39 @@ describe("trading partners", () => {
     expect(await readCredential(ctx, `partner:${id}`)).toBe("second");
     await updatePartner(ctx, id, { transport: { kind: "manual" } });
     expect(await readCredential(ctx, `partner:${id}`)).toBeNull();
+  });
+
+  it("clear mailbox warnings when the connection changes or the partner becomes manual", async () => {
+    const ctx = await tenant();
+    const { id } = await createPartner(ctx, { ...MAPLE, transport: SFTP, credential: "secret", poll_minutes: 30 });
+    activatePartner(ctx, id);
+    const warn = () => {
+      writeSetting(ctx, `edi.poll_down:${id}`, { checks: 3, since: "2026-12-21T13:00:00.000Z" });
+      writeSetting(ctx, `edi.poll_skipped:${id}`, {
+        count: 1, shown: ["café.edi: bad name"], more: 0, since: "2026-12-21T13:00:00.000Z",
+      });
+      writeSetting(ctx, `edi.poll_failed:${id}`, [{
+        id: "in:far.edi", filename: "far.edi", byte_length: 10, received_at: "2026-12-21T14:00:00.000Z",
+        tries: 0, failures: 3, error: "Connection reset.", since: "2026-12-21T13:30:00.000Z",
+      }]);
+    };
+    const clean = () => {
+      expect(mailboxDown(ctx, id)).toBeNull();
+      expect(skippedFiles(ctx, id)).toBeNull();
+      expect(failedFiles(ctx, id)).toEqual([]);
+    };
+    warn();
+    await updatePartner(ctx, id, { poll_minutes: 45 });
+    expect(mailboxDown(ctx, id)).not.toBeNull();
+    await updatePartner(ctx, id, { transport: { ...SFTP, folders: { ...SFTP.folders, inbound: "/new" } } });
+    clean();
+    warn();
+    await updatePartner(ctx, id, { transport: { kind: "manual" } });
+    clean();
+    warn();
+    pausePartner(ctx, id);
+    activatePartner(ctx, id);
+    clean();
   });
 
   it("are not polled while their files are moved by hand or they are not active", async () => {

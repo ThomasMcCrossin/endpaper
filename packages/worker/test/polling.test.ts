@@ -2,7 +2,7 @@ import type { Partner } from "@endpaper/admin";
 import { type EdiTransport, type EdiTransportObject, MAX_X12_BYTES } from "@endpaper/edi";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { writeSetting } from "../src/db/store.ts";
-import { duePolls, getFile, listFiles, mailboxDown, pollPartner } from "../src/edi/inbound.ts";
+import { duePolls, failedFiles, getFile, listFiles, mailboxDown, pollPartner, skippedFiles } from "../src/edi/inbound.ts";
 import { activatePartner, createPartner, pausePartner } from "../src/edi/partners.ts";
 import { openTransport } from "../src/edi/transports.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
@@ -136,6 +136,75 @@ describe("files collected from a mailbox", () => {
     await pollPartner(ctx, p.id);
     // The six never tried come first, then the oldest failures.
     expect(box.got.slice(0, 7)).toEqual(["bad-25.edi", "bad-26.edi", "bad-27.edi", "bad-28.edi", "bad-29.edi", "good.edi", "bad-0.edi"]);
+  });
+
+  it("keeps files the mailbox skipped until a later check lists none", async () => {
+    const { ctx, p } = await setup();
+    const box = mailbox([]);
+    box.transport.list.mockImplementationOnce(async (skipped?: (filename: string, reason: string) => void) => {
+      skipped?.("café.edi", "Its name has characters that cannot be collected.");
+      skipped?.("long.edi", "Its name is longer than 200 characters.");
+      return [];
+    });
+    expect((await pollPartner(ctx, p.id)).errors).toEqual([
+      "café.edi: Its name has characters that cannot be collected.",
+      "long.edi: Its name is longer than 200 characters.",
+    ]);
+    expect(skippedFiles(ctx, p.id)).toEqual({
+      count: 2, shown: [
+        "café.edi: Its name has characters that cannot be collected.",
+        "long.edi: Its name is longer than 200 characters.",
+      ], more: 0, since: NOW,
+    });
+    // A check that cannot list keeps the last summary; one that lists clean clears it.
+    box.transport.list.mockRejectedValueOnce(new Error("Connection reset."));
+    await pollPartner(ctx, p.id);
+    expect(skippedFiles(ctx, p.id)).not.toBeNull();
+    await pollPartner(ctx, p.id);
+    expect(skippedFiles(ctx, p.id)).toBeNull();
+  });
+
+  it("surfaces a file that keeps failing while other files succeed", async () => {
+    const { ctx, p } = await setup();
+    const box = mailbox([{ name: "far.edi", length: 10, fail: true }, { name: "good-0.edi", bytes: text("hello") }]);
+    for (let check = 1; check <= 3; check += 1) {
+      if (check > 1) box.files.push({ name: `good-${check}.edi`, bytes: text("hello") });
+      await pollPartner(ctx, p.id);
+      expect(mailboxDown(ctx, p.id)).toBeNull();
+    }
+    expect(failedFiles(ctx, p.id)).toContainEqual(expect.objectContaining({
+      id: "far.edi", filename: "far.edi", failures: 3, error: "Connection reset.",
+    }));
+  });
+
+  it("marks a stored file whose move fails as a settle failure and keeps it across retries", async () => {
+    const { ctx, p } = await setup();
+    const box = mailbox([{ name: "text.edi", bytes: text("hello") }]);
+    box.transport.settle.mockRejectedValueOnce(new Error("Archive folder unavailable."));
+    const result = await pollPartner(ctx, p.id);
+    expect(result.errors).toEqual(["text.edi: Archive folder unavailable."]);
+    expect(listFiles(ctx).items).toMatchObject([{ filename: "text.edi", partner_id: p.id }]);
+    expect(failedFiles(ctx, p.id)).toContainEqual(expect.objectContaining({
+      id: "text.edi", filename: "text.edi", failures: 1, stage: "settle", error: "Archive folder unavailable.",
+    }));
+
+    box.transport.get.mockRejectedValueOnce(new Error("Temporary read failure."));
+    await pollPartner(ctx, p.id);
+    expect(failedFiles(ctx, p.id)).toContainEqual(expect.objectContaining({
+      id: "text.edi", filename: "text.edi", failures: 2, stage: "settle", error: "Temporary read failure.",
+    }));
+  });
+
+  it("marks a rejected file whose move fails as a reject failure", async () => {
+    const { ctx, p } = await setup();
+    const box = mailbox([{ name: "empty.edi", bytes: new Uint8Array() }]);
+    box.transport.settle.mockRejectedValueOnce(new Error("Archive folder unavailable."));
+    await pollPartner(ctx, p.id);
+    await pollPartner(ctx, p.id);
+    await pollPartner(ctx, p.id);
+    expect(failedFiles(ctx, p.id)).toContainEqual(expect.objectContaining({
+      id: "empty.edi", filename: "empty.edi", tries: 3, failures: 3, stage: "reject", error: "Archive folder unavailable.",
+    }));
   });
 
   it("puts a file that kills the check behind the others next time", async () => {

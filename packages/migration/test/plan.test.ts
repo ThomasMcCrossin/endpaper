@@ -101,6 +101,141 @@ describe("planning an import", () => {
     expect(p.updates[0]!.after).toMatchObject({ isbn13: null, sku: "S-1" });
   });
 
+  it("refuses to fold two labelled ISBNs onto one item stored by its SKU alone", async () => {
+    const store = await storeWith({ catalogue: "SKU,Title,Price,Format\nS-1,A,10.00,Paperback\n" });
+    const rows = [
+      `ISBN ${BOOK_A},S-1,A,10.00,Paperback`,
+      `ISBN ${BOOK_B},S-1,A,10.00,Paperback`,
+      `,S-1,A,11.00,Paperback`,
+    ].join("\n");
+    const p = await plan({ catalogue: `ISBN,SKU,Title,Price,Format\n${rows}\n` }, store.snapshot);
+    expect(errorCodes(p)).toEqual(["identifier_conflict"]);
+    expect(p.blocked.map((b) => b.line)).toEqual([2, 3, 4]);
+    expect(p.findings.map((f) => f.code)).not.toContain("isbn_not_added");
+    expect(p.operations).toEqual([]);
+
+    const inv = await plan(
+      {
+        inventory: `ISBN,SKU,Qty,Location\nISBN ${BOOK_A},S-1,3,floor\nISBN ${BOOK_B},S-1,4,back\n`,
+      },
+      store.snapshot,
+    );
+    expect(errorCodes(inv)).toEqual(["identifier_conflict"]);
+    expect(inv.blocked.map((b) => b.line)).toEqual([2, 3]);
+    expect(inv.operations).toEqual([]);
+
+    const both = await plan(
+      {
+        catalogue: `ISBN,SKU,Title,Price,Format\n${rows}\n`,
+        inventory: `ISBN,SKU,Qty,Location\nISBN ${BOOK_A},S-1,3,floor\n`,
+      },
+      store.snapshot,
+    );
+    expect(both.operations).toEqual([]);
+    expect(both.blocked.some((b) => b.entity === "inventory" && b.line === 2)).toBe(true);
+  });
+
+  it("reports identifier_conflict for inventory rows whose catalogue SKU is conflicted", async () => {
+    const store = await storeWith({ catalogue: "SKU,Title,Price\nS-1,A,10.00\n" });
+    const p = await plan(
+      {
+        catalogue: `ISBN,SKU,Title,Price\nISBN ${BOOK_A},S-1,A,10.00\nISBN ${BOOK_B},S-1,A,10.00\n`,
+        inventory: `ISBN,SKU,Qty\nISBN ${BOOK_A},S-1,3\n`,
+      },
+      store.snapshot,
+    );
+    expect(p.operations).toEqual([]);
+    expect(p.blocked.filter((b) => b.entity === "inventory").map((b) => [b.line, b.codes])).toEqual([
+      [2, ["identifier_conflict"]],
+    ]);
+    expect(p.findings.filter((f) => f.file === "inventory" && f.severity === "error")).toMatchObject([
+      { code: "identifier_conflict", message: "The catalogue rows for this SKU give conflicting ISBNs.", fix: "Fix the catalogue first." },
+    ]);
+  });
+
+  it("blocks different ISBNs across catalogue and inventory for one stored SKU-only item", async () => {
+    const store = await storeWith({ catalogue: "SKU,Title,Price,Format\nS-1,A,10.00,Paperback\n" });
+    const p = await plan(
+      {
+        catalogue: `ISBN,SKU,Title,Price,Format\nISBN ${BOOK_A},S-1,A,10.00,Paperback\n`,
+        inventory: `ISBN,SKU,Qty,Location\nISBN ${BOOK_B},S-1,3,floor\n,S-1,4,back\n`,
+      },
+      store.snapshot,
+    );
+    expect(errorCodes(p)).toEqual(["identifier_conflict", "identifier_conflict"]);
+    expect(p.operations).toEqual([]);
+    expect(p.blocked.filter((b) => b.entity === "catalogue").map((b) => [b.line, b.codes])).toEqual([
+      [2, ["identifier_conflict"]],
+    ]);
+    expect(p.blocked.filter((b) => b.entity === "inventory").map((b) => [b.line, b.codes])).toEqual([
+      [2, ["identifier_conflict"]],
+      [3, ["identifier_conflict"]],
+    ]);
+    expect(p.findings.map((f) => f.code)).not.toContain("isbn_not_added");
+  });
+
+  it("keeps a single ISBN shared by catalogue and inventory matching a stored SKU-only item", async () => {
+    const store = await storeWith({ catalogue: "SKU,Title,Price,Format\nS-1,A,10.00,Paperback\n" });
+    const p = await plan(
+      {
+        catalogue: `ISBN,SKU,Title,Price,Format\nISBN ${BOOK_A},S-1,A,10.00,Paperback\n`,
+        inventory: `ISBN,SKU,Qty,Location\nISBN ${BOOK_A},S-1,3,floor\n`,
+      },
+      store.snapshot,
+    );
+    expect(errorCodes(p)).toEqual([]);
+    expect(p.operations.map((op) => [op.entity, op.action, op.after])).toMatchObject([
+      ["inventory", "create", { item: "sku:S-1", location: "floor", on_hand: 3 }],
+    ]);
+    expect(p.findings.filter((f) => f.code === "isbn_not_added").map((f) => f.file)).toEqual([
+      "catalogue",
+      "inventory",
+    ]);
+  });
+
+  it("handles plain unlabelled ISBNs against a stored SKU-only item like labelled ones", async () => {
+    const store = await storeWith({ catalogue: "SKU,Title,Price\nS-1,A,10.00\n" });
+
+    const single = await plan({ inventory: `ISBN,SKU,Qty\n${BOOK_A},S-1,3\n` }, store.snapshot);
+    expect(errorCodes(single)).toEqual([]);
+    expect(single.creates.map((c) => c.after)).toMatchObject([{ item: "sku:S-1", on_hand: 3 }]);
+    expect(single.findings.filter((f) => f.code === "isbn_not_added").map((f) => f.line)).toEqual([2]);
+
+    const two = await plan(
+      { inventory: `ISBN,SKU,Qty,Location\n${BOOK_A},S-1,3,floor\n${BOOK_B},S-1,4,back\n` },
+      store.snapshot,
+    );
+    expect(errorCodes(two)).toEqual(["identifier_conflict"]);
+    expect(two.operations).toEqual([]);
+    expect(two.blocked.map((b) => [b.line, b.codes])).toEqual([
+      [2, ["identifier_conflict"]],
+      [3, ["identifier_conflict"]],
+    ]);
+    expect(two.findings.map((f) => f.code)).not.toContain("isbn_not_added");
+
+    const bothPlain = await plan(
+      {
+        catalogue: `ISBN,SKU,Title,Price\n${BOOK_A},S-1,A,10.00\n`,
+        inventory: `ISBN,SKU,Qty\n${BOOK_B},S-1,3\n`,
+      },
+      store.snapshot,
+    );
+    expect(errorCodes(bothPlain)).toEqual(["identifier_conflict", "identifier_conflict"]);
+    expect(bothPlain.operations).toEqual([]);
+    expect(bothPlain.findings.map((f) => f.code)).not.toContain("isbn_not_added");
+
+    const mixed = await plan(
+      {
+        catalogue: `ISBN,SKU,Title,Price\nISBN ${BOOK_A},S-1,A,10.00\n`,
+        inventory: `ISBN,SKU,Qty\n${BOOK_B},S-1,3\n`,
+      },
+      store.snapshot,
+    );
+    expect(errorCodes(mixed)).toEqual(["identifier_conflict", "identifier_conflict"]);
+    expect(mixed.operations).toEqual([]);
+    expect(mixed.findings.map((f) => f.code)).not.toContain("isbn_not_added");
+  });
+
   it("blocks a new customer from taking an existing customer's card code", async () => {
     const store = await storeWith({ customers: CUSTOMERS });
     const p = await plan({ customers: "ID,Card Code,Name\nC-2,CARD-1,Robin Madeup\n" }, store.snapshot);
