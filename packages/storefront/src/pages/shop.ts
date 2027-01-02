@@ -144,11 +144,11 @@ ${input("phone", t.phone, "tel", "tel", false)}
 </fieldset>
 ${store.features.shipping ? html`<fieldset><legend>${t.delivery}</legend>${fulfilmentRadios(page, values.fulfilment)}</fieldset>
 <fieldset class="address"><legend>${t.address}</legend>
-${input("street", t.street, "text", "street-address", false)}
-${input("city", t.city, "text", "address-level2", false)}
+${input("street", t.street, "text", "street-address", true)}
+${input("city", t.city, "text", "address-level2", true)}
 <div class="field"><label for="province">${t.province}</label>
-<select id="province" name="province" autocomplete="address-level1"${describe("province")}>${provinceOptions(page, values.province)}</select>${message("province")}</div>
-${input("postal_code", t.postalCode, "text", "postal-code", false)}
+<select id="province" name="province" autocomplete="address-level1" required${describe("province")}>${provinceOptions(page, values.province)}</select>${message("province")}</div>
+${input("postal_code", t.postalCode, "text", "postal-code", true)}
 </fieldset>
 ` : null}
 <div class="actions"><button type="submit" name="intent" value="order">${t.placeOrder}</button>

@@ -191,4 +191,32 @@ describe("storefront accessibility rules", () => {
     const bookFr = await shop.text(`/fr/books/${isbn(1)}`);
     expect(bookFr).not.toContain("<p>de </p>");
   });
+
+  it("wraps header search, footer hours, nav links, and buttons without horizontal overflow on narrow viewports", async () => {
+    const css = await cssOf(setup());
+    expect(css).toMatch(/\.search\{[^}]*flex-wrap:wrap/);
+    expect(css).toMatch(/\.hours\{[^}]*grid-template-columns:minmax\(0,auto\) minmax\(0,1fr\)/);
+    expect(css).toMatch(/\.brand\{[^}]*max-inline-size:100%/);
+    expect(css).toMatch(/\.site-nav a,\.link-list a,\.crumbs a\{[^}]*max-inline-size:100%/);
+    expect(css).toMatch(/button,\.button\{[^}]*max-inline-size:100%/);
+    expect(css).toContain(".field input[type=number]{inline-size:5.5rem}");
+  });
+
+  it("omits empty lang attributes when a book has no language tag", async () => {
+    const unlabeled = { ...titles[0]!, language: "", description: "A maritime tale." };
+    const shop = setup({ titles: [unlabeled] });
+    const book = await shop.text(`/books/${isbn(1)}`);
+    expect(book).not.toContain('lang=""');
+    expect(book).toContain('<div class="flow"><p>A maritime tale.</p></div>');
+  });
+
+  it("marks shipping address fields as required on checkout while keeping pickup submissions valid via novalidate", async () => {
+    const shop = setup();
+    const cookie = `ep_cart=${isbn(1)}:1`;
+    const checkout = await shop.text("/checkout", cookie);
+    expect(checkout).toContain('id="street" name="street" type="text" autocomplete="street-address" value="" required');
+    expect(checkout).toContain('id="city" name="city" type="text" autocomplete="address-level2" value="" required');
+    expect(checkout).toContain('<select id="province" name="province" autocomplete="address-level1" required>');
+    expect(checkout).toContain('id="postal_code" name="postal_code" type="text" autocomplete="postal-code" value="" required');
+  });
 });

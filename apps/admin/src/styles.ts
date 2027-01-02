@@ -17,6 +17,7 @@ export const ADMIN_CSS = `
   --doubt: light-dark(oklch(0.46 0.15 320), oklch(0.79 0.11 320));
   --brand: oklch(0.42 0.07 170);
   --brand-ink: white;
+  --brand-hover-mix: black;
   --serif: "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia, serif;
   --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
@@ -39,8 +40,9 @@ small { display: block; font-size: 0.82rem; color: var(--muted); }
 .hash, .wrap { overflow-wrap: anywhere; }
 .pin-shown { display: block; font-size: 2.5rem; font-weight: 700; letter-spacing: 0.2em; }
 :focus-visible, input[type="date"]:focus-within { outline: 2px solid var(--link); outline-offset: 2px; }
+main:focus-visible { outline-offset: -2px; }
 .skip { position: absolute; inset-inline-start: -999rem; }
-.skip:focus { inset-inline-start: 1rem; inset-block-start: 1rem; background: var(--sheet); border: 1px solid var(--edge); padding: 0.5rem; z-index: 2; }
+.skip:focus { inset-inline-start: 1rem; inset-block-start: 1rem; display: inline-flex; align-items: center; min-block-size: 44px; background: var(--sheet); border: 1px solid var(--edge); padding: 0.5rem 0.9rem; z-index: 2; }
 
 /* Frame */
 .app { display: grid; grid-template-columns: 12.5rem minmax(0, 1fr); min-height: calc(100svh - 4px); }
@@ -137,6 +139,7 @@ label { font-weight: 600; font-size: 0.875rem; }
 label.compact { position: absolute; width: 1px; height: 1px; overflow: clip; clip-path: inset(50%); white-space: nowrap; }
 input, select { font: max(16px, 1rem)/1.3 var(--sans); color: inherit; background: var(--sheet); border: 1px solid var(--edge); border-radius: 2px; padding: 0.45rem 0.55rem; width: 100%; }
 textarea { font: max(16px, 0.9375rem)/1.4 var(--mono); color: inherit; background: var(--sheet); border: 1px solid var(--edge); border-radius: 2px; padding: 0.45rem 0.55rem; width: 100%; resize: vertical; }
+::placeholder { color: var(--muted); opacity: 1; }
 input[type="checkbox"], input[type="radio"] { width: 1.1rem; height: 1.1rem; flex: none; margin: 0.15rem 0 0; accent-color: var(--brand); padding: 0; }
 input[type="color"] { height: 2.6rem; padding: 0.2rem; }
 [aria-invalid="true"] { border-color: var(--bad); border-width: 2px; }
@@ -157,13 +160,14 @@ button.danger { color: var(--bad); border-color: var(--bad); }
 button:active, .button:active { transform: scale(0.98); }
 @media (hover: hover) and (pointer: fine) {
   button:hover, .button:hover { background: var(--shade); }
-  button.primary:hover, .button.primary:hover { background: color-mix(in oklch, var(--brand), black 15%); }
+  button.primary:hover, .button.primary:hover { background: color-mix(in oklch, var(--brand), var(--brand-hover-mix) 15%); text-decoration: underline; text-decoration-thickness: 2px; }
   tbody tr:hover { background: var(--shade); }
 }
 .actions { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; }
+.actions a:not(.button), .pager a, .shortcuts a { display: inline-flex; align-items: center; padding-block: 0.25rem; max-inline-size: 100%; }
 .inline { display: inline; }
 .filters, .upload { display: flex; flex-wrap: wrap; gap: 0.75rem 1rem; align-items: end; }
-.shortcuts a { margin-inline-end: 0.75rem; white-space: nowrap; }
+.shortcuts a { margin-inline-end: 0.75rem; }
 .submit-bar { display: flex; flex-wrap: wrap; gap: 0.75rem; align-items: center; margin-block-start: 0.75rem; }
 .pager { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; margin-block: 0.75rem; font-variant-numeric: tabular-nums; }
 
@@ -261,7 +265,7 @@ pre.raw { overflow: auto; max-block-size: 24rem; background: var(--sheet); borde
 .reorder-qty { inline-size: 4.5rem; text-align: end; font-variant-numeric: tabular-nums; padding-block: 0.3rem; }
 .reorder-small-btn { padding: 0.35rem 0.6rem; font-size: 0.82rem; white-space: nowrap; }
 @media (min-width: 44.01rem) {
-  .reorder-supplier table { table-layout: fixed; }
+  .reorder-supplier table { table-layout: fixed; min-inline-size: 52rem; }
   .reorder-supplier th:nth-child(2), .reorder-supplier td:nth-child(2) { inline-size: 4.5rem; }
   .reorder-supplier th:nth-child(3), .reorder-supplier td:nth-child(3) { inline-size: 5.75rem; }
   .reorder-supplier th:nth-child(4), .reorder-supplier td:nth-child(4) { inline-size: 4.5rem; white-space: nowrap; }
@@ -299,7 +303,7 @@ pre.raw { overflow: auto; max-block-size: 24rem; background: var(--sheet); borde
   summary { padding-block: 0.65rem; min-block-size: 44px; }
   .reorder-rule summary { padding-block: 0.55rem; min-block-size: 44px; display: inline-flex; align-items: center; }
   .error-summary a { display: inline-flex; align-items: center; min-block-size: 44px; }
-  .checklist a, .wizard a:not(.button), .staff-manage { min-block-size: 44px; }
+  .checklist a, .wizard a:not(.button), .staff-manage, .actions a:not(.button), .pager a, .shortcuts a { min-block-size: 44px; }
 }
 @media (max-width: 44rem) {
   .reorder-title { min-inline-size: 0; }
@@ -331,6 +335,10 @@ pre.raw { overflow: auto; max-block-size: 24rem; background: var(--sheet); borde
   .d3 .seg-body, .d4 .seg-body, .d5 .seg-body, .d6 .seg-body { padding-inline-start: 1rem; }
   .supplier .row { padding-inline-start: 0; }
 }
+@media (max-width: 28rem) {
+  .line .basis { grid-column: span 4; }
+  .line .price { grid-column: 1 / -1; }
+}
 @media (prefers-reduced-motion: no-preference) {
   button, .button { transition: transform 120ms ease-out; }
 }
@@ -344,7 +352,8 @@ export function brandCss(accent: string): string {
     const c = parseInt(match[1]!.slice(i, i + 2), 16) / 255;
     return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
   }) as [number, number, number];
-  // Whichever of black and white reads better on the accent.
+  // Whichever of black and white reads better on the accent; hover shifts away from ink to preserve contrast.
   const ink = 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 ? "black" : "white";
-  return `\n:root { --brand: #${match[1]!.toLowerCase()}; --brand-ink: ${ink}; }\n`;
+  const hoverMix = ink === "black" ? "white" : "black";
+  return `\n:root { --brand: #${match[1]!.toLowerCase()}; --brand-ink: ${ink}; --brand-hover-mix: ${hoverMix}; }\n`;
 }

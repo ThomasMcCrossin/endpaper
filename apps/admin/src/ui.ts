@@ -158,13 +158,13 @@ export interface ButtonOptions {
 }
 
 /** Every change is its own POST form, so it works without script. */
-export function action(target: string, label: string, options: ButtonOptions = {}): SafeHtml {
+export function action(target: string, label: Child, options: ButtonOptions = {}): SafeHtml {
   return html`<form method="post" action="${target}" class="inline">${Object.entries(options.hidden ?? {}).map(
     ([name, value]) => html`<input type="hidden" name="${name}" value="${value}">`,
   )}<button class="${options.tone ?? ""}">${label}</button></form>`;
 }
 
-export const linkButton = (href: string, label: string, primary = false): SafeHtml =>
+export const linkButton = (href: string, label: Child, primary = false): SafeHtml =>
   html`<a class="button ${primary ? "primary" : ""}" href="${href}">${label}</a>`;
 
 export const orderLink = (id: string, label: string): SafeHtml => html`<a href="${url`/admin/edi/orders/${id}`}">${label}</a>`;
