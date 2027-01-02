@@ -29,6 +29,24 @@ it("treats store codes as SKUs", () => {
   expect(parseScan("12345")).toEqual({ kind: "sku", sku: "12345" });
 });
 
+it("handles empty input, bad lengths, bad characters, lowercase X ISBN-10, and 979-0 ISMN codes", () => {
+  expect(parseScan("")).toEqual({ kind: "unreadable", reason: "empty", raw: "" });
+  expect(parseScan("   \t\n  ")).toEqual({ kind: "unreadable", reason: "empty", raw: "" });
+
+  expect(parseScan("080442957x")).toEqual(isbn("9780804429573"));
+  expect(parseScan("080442957x12345")).toEqual(isbn("9780804429573"));
+
+  // 979-0 is ISMN (printed music) with a valid EAN-13 check digit: parsed as ean, never isbn.
+  expect(parseScan("9790000000018")).toEqual(ean("9790000000018"));
+
+  for (const wrongLength of ["12345678901", "1234567890123456", "1234567890123456789"]) {
+    expect(parseScan(wrongLength), wrongLength).toMatchObject({ kind: "unreadable", reason: "bad_length" });
+  }
+  for (const invalidChars of ["NL 1001", "A%B", "<script>", "A".repeat(33)]) {
+    expect(parseScan(invalidChars), invalidChars).toMatchObject({ kind: "unreadable", reason: "bad_characters" });
+  }
+});
+
 it("tells a scanner burst from typing", () => {
   let now = 0;
   const handle = createScanCollector({ now: () => now });

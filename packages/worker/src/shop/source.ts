@@ -17,9 +17,9 @@ const MAX_WORDS = 8;
 // Exactly the order of the catalogue_listed_available index.
 const SHELF_ORDER = "ORDER BY available_in_stock DESC, publication_date DESC, id DESC";
 
-/** Binding text is free-form in imports, so compare it without case, spaces or hyphens. */
+/** Binding text is free-form in imports, so compare it without case, spaces, underscores or hyphens. */
 function format(text: string | null): BookFormat {
-  const name = (text ?? "").toLowerCase().replace(/[\s-]/g, "");
+  const name = (text ?? "").toLowerCase().replace(/[\s_-]/g, "");
   if (/^(hardcover|hardback|hc|hb|cloth|librarybinding)$/.test(name)) return "hardcover";
   if (/^(paperback|softcover|pb|tp|tpb|mmb|mmpb|tradepaper(back)?|massmarket.*)$/.test(name)) return "paperback";
   if (name === "boardbook") return "board_book";
@@ -84,7 +84,15 @@ function profile(ctx: TenantContext, origin: string): StoreProfile {
  * prefix, except single characters, which would match most of the catalogue.
  */
 const match = (query: string): string =>
-  query.normalize("NFKC").split(/[^\p{L}\p{N}]+/u).filter(Boolean).slice(0, MAX_WORDS).map((word) => `"${word}"${[...word].length > 1 ? "*" : ""}`).join(" ");
+  query
+    .normalize("NFKC")
+    .split(/[^\p{L}\p{N}\p{M}]+/u)
+    .flatMap((word) => {
+      const baseLength = [...word.replace(/\p{M}/gu, "")].length;
+      return baseLength === 0 ? [] : [`"${word}"${baseLength > 1 ? "*" : ""}`];
+    })
+    .slice(0, MAX_WORDS)
+    .join(" ");
 
 export function storefrontSource(ctx: TenantContext, origin: string): StorefrontSource {
   const title = (isbn13: string): Title | null => {
@@ -97,18 +105,22 @@ export function storefrontSource(ctx: TenantContext, origin: string): Storefront
     async searchTitles({ query, page, page_size, category }) {
       const none = { items: [], total: 0 };
       if (category) return none;
-      const offset = (page - 1) * page_size;
+      const safePage = Math.max(1, Math.trunc(page) || 1);
+      const safeSize = Math.max(0, Math.trunc(page_size) || 0);
+      const offset = (safePage - 1) * safeSize;
       if (!query.trim()) {
-        const items = selectItems(ctx.sql, `WHERE ${LISTED} ${SHELF_ORDER} LIMIT ? OFFSET ?`, page_size, offset);
+        const items = safeSize === 0 ? [] : selectItems(ctx.sql, `WHERE ${LISTED} ${SHELF_ORDER} LIMIT ? OFFSET ?`, safeSize, offset);
         return { items: items.map(toTitle), total: listedCount(ctx.sql) };
       }
       const words = match(query);
       if (!words) return none;
-      const found = ctx.sql.all<{ id: number }>("SELECT rowid AS id FROM catalogue_search WHERE catalogue_search MATCH ? ORDER BY rank LIMIT ? OFFSET ?", words, page_size, offset);
+      const found = safeSize === 0
+        ? []
+        : ctx.sql.all<{ id: number }>("SELECT rowid AS id FROM catalogue_search WHERE catalogue_search MATCH ? ORDER BY rank LIMIT ? OFFSET ?", words, safeSize, offset);
       return {
         items: found.flatMap(({ id }) => selectItems(ctx.sql, "WHERE id = ?", id).map(toTitle)),
         // A page that is not full is the last one, which says how many there are without visiting them again.
-        total: found.length < page_size && (found.length > 0 || offset === 0) ? offset + found.length
+        total: safeSize > 0 && found.length < safeSize && (found.length > 0 || offset === 0) ? offset + found.length
           : ctx.sql.get<{ n: number }>("SELECT count(*) AS n FROM catalogue_search WHERE catalogue_search MATCH ?", words)!.n,
       };
     },
@@ -118,10 +130,15 @@ export function storefrontSource(ctx: TenantContext, origin: string): Storefront
     listEvents: async () => [],
     getEvent: async () => null,
     listCategories: async () => [],
-    listSitemapEntries: async ({ limit }) => ({
-      isbn13: ctx.sql.all<{ isbn13: string }>(`SELECT isbn13 FROM catalogue_items WHERE ${LISTED} ${SHELF_ORDER} LIMIT ?`, limit).map((row) => row.isbn13),
-      event_slugs: [],
-    }),
+    listSitemapEntries: async ({ limit }) => {
+      const safeLimit = Math.max(0, Math.trunc(limit) || 0);
+      return {
+        isbn13: safeLimit === 0
+          ? []
+          : ctx.sql.all<{ isbn13: string }>(`SELECT isbn13 FROM catalogue_items WHERE ${LISTED} ${SHELF_ORDER} LIMIT ?`, safeLimit).map((row) => row.isbn13),
+        event_slugs: [],
+      };
+    },
   };
 }
 
