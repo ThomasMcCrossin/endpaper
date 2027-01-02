@@ -3,6 +3,7 @@
 // server: probes and pins the host fingerprint on first use, runs read-only Test connection,
 // uploads an 850 purchase order, collects and archives the supplier's 997 + 855 replies,
 // stops before auth when the server's host key rotates, and blocks non-owners.
+import { gunzipSync } from "node:zlib";
 import { VirtualPartnerTransport } from "@endpaper/edi";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { deploy, ok, PROFILE, type Deployment, type Store } from "../support/deployment.ts";
@@ -141,8 +142,10 @@ describe("SFTP inside a Cloudflare Durable Object (Miniflare)", () => {
     // 8. Exported backup contains no passwords, keys, or passphrases.
     const backupReply = await store.get("/admin/backup/export");
     expect(backupReply.status).toBe(200);
-    expect(backupReply.text).not.toContain("e2e-synthetic-password");
-    expect(backupReply.text).not.toContain("e2e-key-passphrase");
+    const backupText = gunzipSync(backupReply.bytes).toString("utf8");
+    expect(backupText).toContain("endpaper-backup/1");
+    expect(backupText).not.toContain("e2e-synthetic-password");
+    expect(backupText).not.toContain("e2e-key-passphrase");
 
     // 9. Manager/associate cannot test connections or confirm fingerprints (403).
     const manager = ok(await store.post("/staff", { name: "Robin Manager", email: "robin@northern-leaf.test", role: "manager" }));

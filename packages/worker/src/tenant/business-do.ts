@@ -4,6 +4,7 @@ import type { SftpConnect } from "@endpaper/edi";
 import { setOwnerKeyHash } from "../auth.ts";
 import { nextBackup, noteChange, runScheduledBackup, type SnapshotStore } from "../backup.ts";
 import { type BackupArchive, r2BackupArchive } from "../backup-storage.ts";
+import { dropBackupWork } from "../backup-work.ts";
 import { type SftpIdentity, type TenantContext, timeOrderedId, type Vault } from "../context.ts";
 import { durableDriver } from "../db/durable-driver.ts";
 import { migrate } from "../db/migrations.ts";
@@ -51,14 +52,16 @@ export class BusinessDO extends DurableObject<Env> {
 
   /**
    * Keeps this deployment's scheduled backups, about one a day while a store is in use. Assign it in
-   * a subclass, as above. It receives each file whole and must keep one store's away from another's.
+   * a subclass, as above. It reads each gzipped file as a stream and must keep one store's away from another's.
    */
   protected snapshots: SnapshotStore | null = null;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.driver = durableDriver(ctx.storage);
-    migrate(new Sql(this.driver));
+    const sql = new Sql(this.driver);
+    migrate(sql);
+    dropBackupWork(sql);
   }
 
   /** Active backup target: a subclass `snapshots` hook wins over the configured R2 bucket. */

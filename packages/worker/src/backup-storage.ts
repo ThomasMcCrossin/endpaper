@@ -3,12 +3,16 @@
 import type { StoredBackup } from "@endpaper/admin";
 
 const DAY_MS = 24 * 60 * 60_000;
+export const GZIP_TYPE = "application/gzip";
 export const DAILY_RETENTION_DAYS = 30;
 export const MONTHLY_RETENTION_DAYS = 365;
 
 const TENANT_ID = /^[A-Za-z0-9_.-]{1,80}$/;
 const COPY_ID = /^(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z_([0-9a-f]{12})$/;
+/** Copies made before backups were compressed have the second. */
+const SUFFIXES = [".json.gz", ".json"] as const;
 const MAX_LIST_PAGES = 10;
+/** R2 takes up to 1,000. */
 const DELETE_BATCH = 500;
 
 export interface Snapshot {
@@ -16,8 +20,10 @@ export interface Snapshot {
   filename: string;
   sha256: string;
   created_at: string;
+  /** Of the gzipped file, so a destination that must be told can be. */
   byte_length: number;
-  chunks: Uint8Array[];
+  /** The gzipped file, once. Read it to its end before the hook returns. */
+  stream(): ReadableStream<Uint8Array>;
 }
 
 export interface StoredBackupData {
@@ -25,7 +31,6 @@ export interface StoredBackupData {
   sha256: string | null;
   byte_length: number;
   stream(): ReadableStream<Uint8Array>;
-  chunks(): Promise<Uint8Array[]>;
 }
 
 export interface BackupArchive {
@@ -54,19 +59,11 @@ function prefixFor(tenantId: string): string {
   return `${tenantId}/`;
 }
 
-function parseCopyFromId(id: string): { created_at: string; filename: string } | null {
+function parseCopyFromId(id: string, suffix: string): { created_at: string; filename: string } | null {
   const match = COPY_ID.exec(id);
   if (!match) return null;
   const [, date, hh, mm, ss, ms] = match;
-  return { created_at: `${date}T${hh}:${mm}:${ss}.${ms}Z`, filename: `endpaper-backup-${date}.json` };
-}
-
-function joinChunks(parts: Uint8Array[]): Uint8Array {
-  if (parts.length === 1) return parts[0]!;
-  const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
-  let at = 0;
-  for (const part of parts) { out.set(part, at); at += part.length; }
-  return out;
+  return { created_at: `${date}T${hh}:${mm}:${ss}.${ms}Z`, filename: `endpaper-backup-${date}${suffix}` };
 }
 
 /**
@@ -109,31 +106,15 @@ export function r2BackupArchive(bucket: R2Bucket): BackupArchive {
     destination: "Cloudflare R2",
     async put(snapshot) {
       const id = snapshotCopyId(snapshot.created_at, snapshot.sha256);
-      const key = `${prefixFor(snapshot.tenant_id)}${id}.json`;
-      const options = {
-        httpMetadata: { contentType: "application/json; charset=utf-8" },
+      const key = `${prefixFor(snapshot.tenant_id)}${id}${SUFFIXES[0]}`;
+      await bucket.put(key, snapshot.stream(), {
+        httpMetadata: { contentType: GZIP_TYPE },
         customMetadata: {
           created_at: snapshot.created_at,
           filename: snapshot.filename,
           sha256: snapshot.sha256,
         },
-      };
-      if (typeof FixedLengthStream === "function") {
-        const fixed = new FixedLengthStream(snapshot.byte_length);
-        const writer = fixed.writable.getWriter();
-        const putting = bucket.put(key, fixed.readable, options);
-        try {
-          for (const chunk of snapshot.chunks) await writer.write(chunk);
-          await writer.close();
-        } catch (error) {
-          await writer.abort(error).catch(() => undefined);
-          await putting.catch(() => undefined);
-          throw error;
-        }
-        await putting;
-      } else {
-        await bucket.put(key, joinChunks(snapshot.chunks), options);
-      }
+      });
     },
     async list(tenantId) {
       const prefix = prefixFor(tenantId);
@@ -142,9 +123,10 @@ export function r2BackupArchive(bucket: R2Bucket): BackupArchive {
       for (let page = 0; page < MAX_LIST_PAGES; page += 1) {
         const listed = await bucket.list({ prefix, include: ["customMetadata"], ...(cursor ? { cursor } : {}) });
         for (const obj of listed.objects) {
-          if (!obj.key.startsWith(prefix) || !obj.key.endsWith(".json")) continue;
-          const id = obj.key.slice(prefix.length, -".json".length);
-          const parsed = parseCopyFromId(id);
+          const suffix = SUFFIXES.find((end) => obj.key.endsWith(end));
+          if (!obj.key.startsWith(prefix) || !suffix) continue;
+          const id = obj.key.slice(prefix.length, -suffix.length);
+          const parsed = parseCopyFromId(id, suffix);
           if (!parsed) continue;
           const meta = obj.customMetadata ?? {};
           items.push({
@@ -165,22 +147,22 @@ export function r2BackupArchive(bucket: R2Bucket): BackupArchive {
     },
     async get(tenantId, id) {
       if (!isValidCopyId(id)) return null;
-      const key = `${prefixFor(tenantId)}${id}.json`;
-      const obj = await bucket.get(key);
-      if (!obj) return null;
-      const parsed = parseCopyFromId(id)!;
-      const meta = obj.customMetadata ?? {};
-      return {
-        filename: meta.filename || parsed.filename,
-        sha256: meta.sha256 || null,
-        byte_length: obj.size,
-        stream: () => obj.body,
-        chunks: async () => [new Uint8Array(await obj.arrayBuffer())],
-      };
+      for (const suffix of SUFFIXES) {
+        const obj = await bucket.get(`${prefixFor(tenantId)}${id}${suffix}`);
+        if (!obj) continue;
+        const meta = obj.customMetadata ?? {};
+        return {
+          filename: meta.filename || parseCopyFromId(id, suffix)!.filename,
+          sha256: meta.sha256 || null,
+          byte_length: obj.size,
+          stream: () => obj.body,
+        };
+      }
+      return null;
     },
     async delete(tenantId, ids) {
       const prefix = prefixFor(tenantId);
-      const keys = ids.filter(isValidCopyId).map((id) => `${prefix}${id}.json`);
+      const keys = ids.filter(isValidCopyId).flatMap((id) => SUFFIXES.map((suffix) => `${prefix}${id}${suffix}`));
       for (let i = 0; i < keys.length; i += DELETE_BATCH) {
         await bucket.delete(keys.slice(i, i + DELETE_BATCH));
       }

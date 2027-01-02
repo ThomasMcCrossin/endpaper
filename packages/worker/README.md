@@ -154,18 +154,28 @@ So that a till can open while offline, `GET /api/till/state` gives it the salt a
 
 ## Backups
 
-`GET /api/admin/backup/export`, or **Backups** in the admin, downloads the whole store as one JSON file. The same data always gives the same bytes. The last line holds the SHA-256 of everything before it, also sent as `x-endpaper-sha256`.
+`GET /api/admin/backup/export`, or **Backups** in the admin, downloads the whole store as one gzipped JSON file (`.json.gz`). The same data always unpacks to the same bytes. The last line holds the SHA-256 of everything before it, also sent as `x-endpaper-sha256`. Both are of the unpacked JSON, so to check a file by hand, unpack it first.
 
-Supplier passwords, API keys and everyone's sign-in keys are left out. The file does hold customers' details and sales, so keep it somewhere private. One file may be up to 64 MB. A larger store gets an error and no file, never part of one.
+Supplier passwords, API keys and everyone's sign-in keys are left out. The file does hold customers' details and sales, so keep it somewhere private.
+
+| Limit | Size | Why |
+|---|---|---|
+| The file, as sent and kept | 64 MB | Under the 100 MB Cloudflare takes in one request, and any backup made before they were gzipped still fits |
+| What it unpacks to | 200 MB | Restoring this much takes about half of the 30 seconds of processor time a Durable Object has for one request |
+
+A store past either gets `413 backup_too_large` and no file, never part of one. For scale, 20,000 titles, 50,000 till sales, 500 supplier orders and 5,000 customers make a 6.5 MB file that unpacks to 70 MB. `npx tsx scripts/benchmark-full-shop.ts` measures it.
+
+A backup being made or restored is set aside a piece at a time in the store's own database, in a `backup_work` table that no backup includes, so the file is never whole in memory. For that moment the store needs free room for the unpacked size, or a little more than that.
 
 ```bash
 curl "https://books.example.com/api/admin/backup/restore?confirm=Northern%20Leaf%20Books" \
-  -H "authorization: Bearer $OWNER_KEY" --data-binary @endpaper-backup-2026-12-22.json
+  -H "authorization: Bearer $OWNER_KEY" --data-binary @endpaper-backup-2026-12-22.json.gz
 ```
 
-- Restoring replaces everything in the store, so `confirm` must be the store's name. The admin page takes files up to 20 MB.
+- Restoring replaces everything in the store, so `confirm` must be the store's name. The admin page takes files as large as the API does.
+- Send the file as it was downloaded. An uncompressed `.json` backup, from before they were gzipped or unpacked since, restores too: the file's first bytes say which it is, not its name. An uncompressed file over 64 MB has to be gzipped again first. To restore a gzipped file into a version of Endpaper from before this, unpack it.
 - A backup says which store its records are from. For another store's, as when a lost store is set up again under a new one, `confirm` must be `<store name> from another store`; the name alone is refused with 409 `other_store`. A backup from before this was recorded needs `<store name> from this store` or `<store name> from another store`, or is refused with 409 `store_unknown`. After another store's backup is restored, the records count as that store's, so its later backups need only the name.
-- The file is checked before anything changes, and it is all restored or none of it is. A backup from an older version is brought up to date; one from a newer version is refused.
+- The file is checked before anything changes, and it is all restored or none of it is. One that is damaged, cut short or not a backup is refused with `422 bad_backup`, and one that unpacks past the limit with `413 backup_too_large`. A backup from an older version is brought up to date; one from a newer version is refused.
 - All sending stops in the same step. See [After restoring a backup](#after-restoring-a-backup).
 - Current sign-in keys, control numbers, used PO numbers, the last online order number, the last refund, cash drawer and stored-value numbers (`GC-N`, `SC-N`, ledger sequence) and, for this store's own backup, [filed journals](#books) are kept. Note that restoring an older backup replaces sales and refunds recorded after that backup was taken, so copies refunded after the backup become refundable again unless re-checked; the refund counter still moves forward so no `R-N` number is repeated. Restoring an older backup never silently brings spent stored value back: any gift card or store credit whose balance went up or whose replaced card became active again is flagged (`restore_flagged`; store credit is matched by customer), blocked from spending (`409 restore_review_required`), and reported in `stored_value_warning` until a manager resolves each account and the owner acknowledges the warning. Restoring open stored-value balances onto another store also records a plain warning to check recent sales. An order sent since the backup comes back as sent, without its file. Where that is not certain, it comes back as a draft that will not go out until you have asked the supplier and given it a new PO number. So are stored passwords and API keys, except where the backup changes the server or service they are for; enter those again. People found only in the backup come back deactivated, so an old backup never restores access that was taken away.
 - In a new store, enter supplier passwords and API keys again and issue new staff keys.
@@ -181,8 +191,8 @@ curl "https://books.example.com/api/admin/backup/restore?confirm=Northern%20Leaf
 To deploy without R2, remove the `BACKUPS` line in `cloudflare.config.ts`, because R2 needs a payment method on file. The overview page then warns that no backups are kept.
 
 - **Schedule and retention:** a store in use is copied about once a day, and an idle one not at all. Every daily copy is kept for 30 days, then one copy per calendar month (UTC) for up to a year. The newest good copy is never deleted, and a failed upload never deletes anything. A copy that fails is tried again an hour later; a store too large for one file is tried again only after it changes, at most once a day.
-- **Visibility and restore:** **Backups** shows where copies go, when the last good copy was made, its size, and the list of stored copies so the owner can download (`GET /api/admin/backup/copies/:id`) or restore (`POST /api/admin/backup/copies/:id/restore`) one directly. Restoring a stored copy uses the same store-name confirmation, send hold, and protections for refunds, cash drawers, and gift cards as uploading a file. The overview page warns the owner when no backup storage is configured, or when changes have gone more than two days without a good copy.
-- **Cost (Cloudflare R2 Standard storage):** Cloudflare R2 requires a payment method on file, and includes a permanent monthly free tier of **10 GB-month** storage, **1 million Class A operations** (writes and lists), **10 million Class B operations** (reads), and **$0 egress** (downloads are free). Beyond the free tier, Standard storage is **$0.0185 / GB-month** (effective 2027; previously $0.015 / GB-month), **$4.50 per million** Class A operations, and **$0.36 per million** Class B operations. Under the 30-day + 12-month rule (~42 files per store), even a 20 MB store uses under 1 GB and a few dozen operations a month — **$0/month** for a single store.
+- **Visibility and restore:** **Backups** shows where copies go, when the last good copy was made, its size, and the list of stored copies so the owner can download (`GET /api/admin/backup/copies/:id`) or restore (`POST /api/admin/backup/copies/:id/restore`) one directly. Copies are gzipped like a download. Uncompressed ones from before that stay listed, restore the same way and expire on the same schedule. Restoring a stored copy uses the same store-name confirmation, send hold, and protections for refunds, cash drawers, and gift cards as uploading a file. The overview page warns the owner when no backup storage is configured, or when changes have gone more than two days without a good copy.
+- **Cost (Cloudflare R2 Standard storage):** Cloudflare R2 requires a payment method on file, and includes a permanent monthly free tier of **10 GB-month** storage, **1 million Class A operations** (writes and lists), **10 million Class B operations** (reads), and **$0 egress** (downloads are free). Beyond the free tier, Standard storage is **$0.0185 / GB-month** (effective 2027; previously $0.015 / GB-month), **$4.50 per million** Class A operations, and **$0.36 per million** Class B operations. Under the 30-day + 12-month rule (~42 files per store), even a store whose file is 20 MB uses under 1 GB and a few dozen operations a month — **$0/month** for a single store.
 - **Who can read the copies:** inside Endpaper, only the store **owner** can list, download, or restore copies; managers, associates, and the public cannot, and each store is restricted to its own `<tenant_id>/` prefix. Outside Endpaper, anyone with access to your Cloudflare account or an R2 API token for that bucket can read every store's copies in it. Because copies hold customer details and sales history, never enable R2 public access or attach a public domain to the bucket.
 - **Same-account risk:** a backup in an R2 bucket inside the same Cloudflare account protects against mistakes and bad imports, but does **not** protect against losing access to that Cloudflare account (compromise, billing suspension, or accidental account/bucket deletion). Download a backup periodically to storage outside Cloudflare, or send copies to another destination using the code hook below.
 
@@ -190,10 +200,10 @@ To send scheduled copies somewhere other than R2, subclass the store object and 
 
 ```ts
 export class BusinessDO extends Base {
-  protected override snapshots: SnapshotStore = async ({ tenant_id, created_at, filename, chunks }) => {
+  protected override snapshots: SnapshotStore = async ({ tenant_id, created_at, filename, stream }) => {
     const response = await fetch(`https://backups.example.com/${tenant_id}/${created_at}-${filename}`, {
       method: "PUT",
-      body: new Blob(chunks),
+      body: stream(), // the gzipped file, once; its length is sent as Content-Length
     });
     // `fetch` resolves on a refused upload too. Throw, or it counts as a good copy.
     if (!response.ok) throw new Error(`The backup destination answered ${response.status}.`);

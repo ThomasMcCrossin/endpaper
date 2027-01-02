@@ -2,12 +2,13 @@ import type { CatalogueRecord } from "@endpaper/migration";
 import type { OrderSubmission } from "@endpaper/storefront";
 import { describe, expect, it } from "vitest";
 import { addStock, getItem, putItem, putStock, returnStock, setTaxClass, syncHoldShortages, takeStock, toRecord } from "../src/catalogue/items.ts";
-import { buildBackup, restoreBackup } from "../src/backup.ts";
+import { restoreBackup } from "../src/backup.ts";
 import { migrate } from "../src/db/migrations.ts";
 import { readSetting, writeSetting } from "../src/db/store.ts";
 import { closeShopOrder, getShopOrder, listShopOrders, markShopOrderReady, orderPort, shopOrderAttention } from "../src/shop/orders.ts";
 import { storefrontSource } from "../src/shop/source.ts";
 import { handleTenant } from "../src/tenant/router.ts";
+import { takeBackup } from "./support/backup.ts";
 import { testTenant, type TestTenant } from "./support/tenant.ts";
 
 const ORIGIN = "https://books.example.com";
@@ -419,7 +420,7 @@ describe("online orders", () => {
     const { cookie, fields } = await fill(1);
     await post("/checkout", fields, cookie);
     const id = orders()[0]!.id;
-    const backup = await buildBackup(ctx);
+    const backup = await takeBackup(ctx);
 
     const restored = testTenant();
     await restoreBackup(restored, backup.chunks, { confirm: "Endpaper" });

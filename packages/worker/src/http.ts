@@ -1,10 +1,11 @@
 // Request parsing and response helpers shared by the API and the admin pages.
+import { Buffer } from "node:buffer";
 import { errorPage } from "@endpaper/admin";
 import { AppError } from "./errors.ts";
 
 export const MAX_FORM_BYTES = 1_000_000;
-/** A backup sent through the admin page. A form is copied as it is read, so larger ones go to the API. */
-export const MAX_RESTORE_FORM_BYTES = 20_000_000;
+/** A backup sent through the admin page: as large as the API takes, and the form around it. */
+export const MAX_RESTORE_FORM_BYTES = 64_100_000;
 export const MAX_UPLOAD_BYTES = 8_200_000; // one full-size interchange and its multipart wrapping
 
 const SECURITY_HEADERS: Record<string, string> = {
@@ -55,26 +56,36 @@ export function errorResponse(path: string, error: AppError, storeName = "Endpap
 /** For a failure nobody expected. Its own text goes to the log only. */
 export const unexpected = (): AppError => new AppError(500, "internal", "Something went wrong. Try again in a few minutes, and tell whoever hosts this store if it keeps happening.");
 
-/** Read a body without trusting content-length, in the pieces it arrived in. */
-export async function readChunks(request: Request, limit: number): Promise<Uint8Array[]> {
-  if (!request.body) return [];
+/** Read a body without trusting content-length, in the pieces it arrives in. */
+export async function* readPieces(request: Request, limit: number): AsyncGenerator<Uint8Array> {
+  if (!request.body) return;
   const tooLarge = () => new AppError(413, "too_large", `The request is larger than ${Math.floor(limit / 1_000_000) || 1} MB.`);
   if (Number(request.headers.get("content-length") ?? 0) > limit) throw tooLarge();
-  const chunks: Uint8Array[] = [];
-  let size = 0;
   const reader = request.body.getReader();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.length;
-    if (size > limit) { await reader.cancel(); throw tooLarge(); }
-    chunks.push(value);
+  let size = 0, done = false;
+  const next = async (): Promise<Uint8Array | null> => {
+    const read = await reader.read();
+    done = read.done;
+    size += read.value?.length ?? 0;
+    return read.value ?? null;
+  };
+  try {
+    for (let piece = await next(); piece; piece = await next()) {
+      if (size > limit) throw tooLarge();
+      yield piece;
+    }
+  } finally {
+    // Someone still sending may never see why they were refused, so what is left is read and dropped.
+    try {
+      while (!done && size <= limit) await next();
+      if (!done) await reader.cancel();
+    } catch { /* they have gone */ }
   }
-  return chunks;
 }
 
 export async function readBody(request: Request, limit: number): Promise<Uint8Array> {
-  const chunks = await readChunks(request, limit);
+  const chunks: Uint8Array[] = [];
+  for await (const chunk of readPieces(request, limit)) chunks.push(chunk);
   const out = new Uint8Array(chunks.reduce((sum, chunk) => sum + chunk.length, 0));
   let at = 0;
   for (const chunk of chunks) { out.set(chunk, at); at += chunk.length; }
@@ -91,7 +102,68 @@ export async function readForm(request: Request, limit = MAX_FORM_BYTES): Promis
   const type = request.headers.get("content-type") ?? "";
   if (!/^(application\/x-www-form-urlencoded|multipart\/form-data)\b/i.test(type)) throw new AppError(400, "not_form", "Send a form.");
   const body = await readBody(request, limit);
-  try { return await new Response(body, { headers: { "content-type": type } }).formData(); } catch { throw new AppError(400, "bad_form", "The form could not be read."); }
+  try { return await new Response(body, { headers: { "content-type": type } }).formData(); } catch { throw badForm(); }
+}
+
+const badForm = () => new AppError(400, "bad_form", "The form could not be read.");
+const MAX_PART_HEADER_BYTES = 16_000;
+
+export interface FormPart {
+  name: string;
+  /** Null for an ordinary field. Blank where no file was chosen. */
+  filename: string | null;
+  /** To be read before the next part is asked for. What is left of it then is skipped. */
+  body: AsyncGenerator<Uint8Array>;
+}
+
+/** The parts of a multipart form as they arrive, for a file too large to hold as `readForm` does. */
+export async function* formParts(request: Request, limit: number): AsyncGenerator<FormPart> {
+  const found = /^multipart\/form-data\s*;(?:.*;)?\s*boundary=(?:"([^"]{1,200})"|([^\s;"]{1,200}))/i.exec(request.headers.get("content-type") ?? "");
+  if (!found) throw new AppError(400, "not_form", "Send a form with the file in it.");
+  const edge = Buffer.from(`\r\n--${found[1] ?? found[2]!}`);
+  const source = readPieces(request, limit);
+  let held = Buffer.from("\r\n"); // the first edge has no line before it
+  const more = async (): Promise<void> => {
+    const { value, done } = await source.next();
+    if (done) throw badForm();
+    held = Buffer.concat([held, value]);
+  };
+  let atEdge = false;
+  /** Everything before the next edge, which is then dropped. */
+  async function* untilEdge(): AsyncGenerator<Uint8Array> {
+    while (!atEdge) {
+      const at = held.indexOf(edge);
+      atEdge = at >= 0;
+      // The last bytes may be the start of an edge.
+      const size = atEdge ? at : Math.max(0, held.length - edge.length + 1);
+      const piece = held.subarray(0, size);
+      held = held.subarray(atEdge ? at + edge.length : size);
+      if (piece.length) yield piece;
+      if (!atEdge) await more();
+    }
+  }
+  const skip = async (pieces: AsyncGenerator<Uint8Array>): Promise<void> => { while (!(await pieces.next()).done); };
+  try {
+    for (;;) {
+      await skip(untilEdge());
+      while (held.length < 2) await more();
+      if (held.subarray(0, 2).toString("latin1") === "--") break;
+      let end: number;
+      while ((end = held.indexOf("\r\n\r\n")) < 0) {
+        if (held.length > MAX_PART_HEADER_BYTES) throw badForm();
+        await more();
+      }
+      const about = /^content-disposition:\s*form-data\s*(;.*)$/im.exec(held.subarray(0, end).toString("utf8"))?.[1];
+      const name = about && /;\s*name="([^"]*)"/i.exec(about)?.[1];
+      if (name === undefined) throw badForm();
+      held = held.subarray(end + 4);
+      atEdge = false;
+      yield { name, filename: /;\s*filename="([^"]*)"/i.exec(about!)?.[1] ?? null, body: untilEdge() };
+    }
+    await skip(source); // nothing that matters follows the last edge
+  } finally {
+    await source.return(undefined);
+  }
 }
 
 export type FormTree = { [key: string]: FormTree | string | string[] };

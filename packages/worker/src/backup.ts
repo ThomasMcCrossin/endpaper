@@ -1,23 +1,36 @@
-// A whole store in one JSON file: export, restore and scheduled copies. Secrets and sign-in never
-// leave the store. One record batch per line, so a restore never holds the file and its parsed form.
+// A whole store in one gzipped JSON file: export, restore and scheduled copies. Secrets and sign-in never
+// leave the store. One record batch per line, and the file is made and read in pieces (`WorkFile`), so
+// neither it nor what it unpacks to is ever whole in memory.
+import { Buffer } from "node:buffer";
+import { createHash } from "node:crypto";
+import { pipeline, Readable } from "node:stream";
+import { createGunzip, createGzip } from "node:zlib";
 import type { AttentionItem, BackupStatus, SendHold, StoredBackup, StoreProfile } from "@endpaper/admin";
 import type { StoredValueRestoreWarning } from "@endpaper/pos/stored-value";
 import { requireRole } from "./auth.ts";
 import { type BackupArchive, selectExpiredBackups, type Snapshot, type StoredBackupData } from "./backup-storage.ts";
+import { WORK_TABLE, WorkFile } from "./backup-work.ts";
 import { type TenantContext, nowIso } from "./context.ts";
 import { MIGRATIONS, migrate } from "./db/migrations.ts";
 import type { Sql, SqlRow, SqlValue } from "./db/sql.ts";
-import { deleteSetting, raiseCounter, readSetting, sha256, writeSetting } from "./db/store.ts";
+import { deleteSetting, raiseCounter, readSetting, writeSetting } from "./db/store.ts";
 import { placeSendHold } from "./edi/holds.ts";
 import { LAST_PO, type PreparedBefore, preparedBefore, retiredPo } from "./edi/orders.ts";
 import { credentialName, passphraseCredentialName } from "./edi/partners.ts";
 import { AppError, conflict, notFound } from "./errors.ts";
 import { reconcileStoredValueAfterRestore, snapshotStoredValueForRestore } from "./pos/stored-value.ts";
 
+/** The file as it is sent and kept, which is compressed unless it was made before backups were. */
 export const MAX_BACKUP_BYTES = 64_000_000;
+/** What the file unpacks to. */
+export const MAX_UNPACKED_BACKUP_BYTES = 200_000_000;
+/** The longest line a restore will put together. A much longer one could never be parsed in a Worker's memory. */
+const MAX_LINE_BYTES = 32_000_000;
+/** An export starts a new line once it has this much. */
+const LINE_LENGTH = 1_000_000;
 const PAGE = 500;
 /** A blob value is up to 1 MB, so few at a time. */
-const BLOB_PAGE = 8;
+const BLOB_PAGE = 2;
 const MAX_BINDINGS = 100;
 const SENDING_TIMEOUT_MS = 5 * 60_000;
 const SCHEDULE = "backup.schedule";
@@ -47,6 +60,8 @@ const TAIL = /^\n\],"sha256":"([0-9a-f]{64})"\}\n$/;
 const TAIL_BYTES = 80;
 
 const badBackup = (): AppError => new AppError(422, "bad_backup", "This is not a complete, unchanged Endpaper backup, so nothing was restored. Choose the file exactly as it was downloaded.");
+const tooLargeToRestore = (): AppError => new AppError(413, "backup_too_large", `This backup holds more than the ${MAX_UNPACKED_BACKUP_BYTES / 1_000_000} MB Endpaper can restore, so nothing was restored. Ask whoever hosts this store for help.`);
+const tooLargeToExport = (): AppError => new AppError(413, "backup_too_large", "This store is too large to back up into one file, so nothing was exported. Ask whoever hosts it for a copy.");
 
 interface Table { name: string; sql: string }
 interface Column { name: string; type: string; pk: number }
@@ -55,7 +70,7 @@ interface Column { name: string; type: string; pk: number }
 function tables(sql: Sql): Table[] {
   const found = sql.all<Table>("SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name /* every row */");
   const virtual = found.filter(isVirtual);
-  return found.filter(({ name }) => !/^(sqlite_|_cf_)/.test(name) && !virtual.some((v) => FTS_SHADOWS.some((s) => name === `${v.name}_${s}`)));
+  return found.filter(({ name }) => !/^(sqlite_|_cf_)/.test(name) && name !== WORK_TABLE && !virtual.some((v) => FTS_SHADOWS.some((s) => name === `${v.name}_${s}`)));
 }
 const isVirtual = (table: Table): boolean => /^CREATE VIRTUAL TABLE/i.test(table.sql);
 /** Leaves out generated columns, which cannot be inserted. */
@@ -65,14 +80,21 @@ const quoted = (names: string[]): string => names.map((name) => `"${name}"`).joi
 
 // --- Export ------------------------------------------------------------------------------------
 
-export interface Backup { filename: string; sha256: string; byte_length: number; chunks: Uint8Array[] }
+export interface Backup {
+  filename: string;
+  /** Of what the file unpacks to, up to its last line, which holds the same value. */
+  sha256: string;
+  /** Of the file itself. */
+  byte_length: number;
+  /** The file, once. */
+  stream(): ReadableStream<Uint8Array>;
+  /** Lets go of a file that was not read to its end. */
+  discard(): void;
+}
 
 function encodeValue(value: SqlValue): unknown {
   if (value === null || typeof value !== "object") return value;
-  const bytes = new Uint8Array(value);
-  let text = "";
-  for (let at = 0; at < bytes.length; at += 0x8000) text += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
-  return { b64: btoa(text) };
+  return { b64: Buffer.from(new Uint8Array(value)).toString("base64") };
 }
 
 /**
@@ -132,18 +154,16 @@ function* pages(sql: Sql, table: Table, columns: Column[]): Generator<SqlRow[]> 
 
 const dataId = (ctx: TenantContext): string => readSetting<string>(ctx.sql, DATA_ID) ?? ctx.tenant_id;
 
-/** The whole store as the lines of a file. Synchronous, so it is one consistent copy. */
-function encode(sql: Sql, storeId: string): { chunks: Uint8Array[]; length: number } {
+/** Writes the whole store as the lines of a file and returns their checksum. Synchronous, so it is one consistent copy. */
+function encode(sql: Sql, storeId: string, file: WorkFile): string {
   const encoder = new TextEncoder();
-  const chunks: Uint8Array[] = [];
-  let length = 0;
+  const hash = createHash("sha256");
   const add = (text: string): void => {
     const bytes = encoder.encode(text);
-    length += bytes.length;
     // The last line is still to come.
-    if (length + TAIL_BYTES > MAX_BACKUP_BYTES)
-      throw new AppError(413, "backup_too_large", "This store is too large to back up into one file, so nothing was exported. Ask whoever hosts it for a copy.");
-    chunks.push(bytes);
+    if (file.length + bytes.length + TAIL_BYTES > MAX_UNPACKED_BACKUP_BYTES) throw tooLargeToExport();
+    hash.update(bytes);
+    file.append(bytes);
   };
   add(`{"format":"endpaper-backup/1","store_id":${JSON.stringify(storeId)},"schema_version":${MIGRATIONS.length},"tables":[\n`);
   let comma = "";
@@ -152,31 +172,32 @@ function encode(sql: Sql, storeId: string): { chunks: Uint8Array[]; length: numb
     const columns = columnsOf(sql, table.name);
     const names = columns.map((column) => column.name);
     if (table.name === SEARCH) names.unshift("rowid");
+    const start = `[${JSON.stringify(table.name)},${JSON.stringify(names)},[`;
     let first = true;
-    for (const page of pages(sql, table, columns)) {
-      const rows = table.name === "settings" ? page.filter((row) => !isExcludedSetting(row.key as string)) : page;
-      // Every table has at least one line; a later page with nothing to say has none.
-      if (!rows.length && !first) continue;
-      const values = rows.map((row) => names.map((name) => (table.name === "staff" && name === "key_hash" ? null : encodeValue(row[name]!))));
-      add(comma + JSON.stringify([table.name, names, values]));
+    let rows: string[] = [], length = 0;
+    const endLine = (): void => {
+      add(`${comma}${start}${rows.join(",")}]]`);
       comma = ",\n";
       first = false;
+      rows = [];
+      length = 0;
+    };
+    for (const page of pages(sql, table, columns)) {
+      for (const row of page) {
+        if (table.name === "settings" && isExcludedSetting(row.key as string)) continue;
+        const text = JSON.stringify(names.map((name) => (table.name === "staff" && name === "key_hash" ? null : encodeValue(row[name]!))));
+        rows.push(text);
+        length += text.length;
+        if (length >= LINE_LENGTH) endLine();
+      }
+      // Every table has at least one line; a later page with nothing to say has none.
+      if (rows.length || first) endLine();
     }
   }
-  return { chunks, length };
-}
-
-/** SHA-256 of the parts in order, without joining them where the runtime can. */
-async function hashOf(parts: Uint8Array[]): Promise<string> {
-  const { DigestStream } = crypto as unknown as { DigestStream?: new (algorithm: string) => WritableStream<Uint8Array> & { digest: Promise<ArrayBuffer> } };
-  if (DigestStream) {
-    const stream = new DigestStream("SHA-256");
-    const writer = stream.getWriter();
-    for (const part of parts) await writer.write(part);
-    await writer.close();
-    return [...new Uint8Array(await stream.digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
-  }
-  return sha256(join(parts));
+  add("\n");
+  const digest = hash.digest("hex");
+  file.append(encoder.encode(`],"sha256":"${digest}"}\n`));
+  return digest;
 }
 
 function join(parts: Uint8Array[]): Uint8Array {
@@ -189,14 +210,24 @@ function join(parts: Uint8Array[]): Uint8Array {
 
 /** No role check: for the scheduled copy, which nobody is signed in for. */
 export async function buildBackup(ctx: TenantContext): Promise<Backup> {
-  const date = nowIso(ctx).slice(0, 10);
-  const { chunks, length } = encode(ctx.sql, dataId(ctx));
-  const newline = new TextEncoder().encode("\n");
-  chunks.push(newline);
-  const hash = await hashOf(chunks);
-  const last = new TextEncoder().encode(`],"sha256":"${hash}"}\n`);
-  chunks.push(last);
-  return { filename: `endpaper-backup-${date}.json`, sha256: hash, byte_length: length + newline.length + last.length, chunks };
+  const filename = `endpaper-backup-${nowIso(ctx).slice(0, 10)}.json.gz`;
+  const plain = new WorkFile(ctx), packed = new WorkFile(ctx);
+  try {
+    // The store goes on trading while its copy is compressed.
+    const hash = encode(ctx.sql, dataId(ctx), plain);
+    const gzip = createGzip();
+    pipeline(Readable.from(plain.pieces()), gzip, () => undefined); // a failure reaches the loop
+    for await (const part of gzip as AsyncIterable<Uint8Array>) {
+      if (packed.length + part.length > MAX_BACKUP_BYTES) throw tooLargeToExport();
+      packed.append(part);
+    }
+    return { filename, sha256: hash, byte_length: packed.length, stream: () => packed.stream(), discard: () => packed.discard() };
+  } catch (error) {
+    packed.discard();
+    throw error;
+  } finally {
+    plain.discard();
+  }
 }
 
 export async function exportBackup(ctx: TenantContext): Promise<Backup> {
@@ -206,49 +237,99 @@ export async function exportBackup(ctx: TenantContext): Promise<Backup> {
 
 // --- Restore -----------------------------------------------------------------------------------
 
-/** The parts of `chunks` between two byte positions, without copying. */
-function between(chunks: Uint8Array[], from: number, to: number): Uint8Array[] {
-  const out: Uint8Array[] = [];
-  let at = 0;
-  for (const chunk of chunks) {
-    if (at + chunk.length > from && at < to) out.push(chunk.subarray(Math.max(0, from - at), to - at));
-    at += chunk.length;
+/** A file to restore, in the pieces it arrives in. */
+export type BackupSource = AsyncIterable<Uint8Array> | Iterable<Uint8Array>;
+
+/** What the file holds, whether it is gzipped or, as before backups were, plain. It is told by its first bytes, not its name. */
+async function* unpack(source: BackupSource): AsyncGenerator<Uint8Array> {
+  const parts = (async function* () { yield* source; })();
+  try {
+    let start: Uint8Array = new Uint8Array(0);
+    while (start.length < 2) {
+      const { value, done } = await parts.next();
+      if (done) break;
+      start = join([start, value]);
+    }
+    const whole = (async function* () { yield start; yield* parts; })();
+    if (start[0] !== 0x1f || start[1] !== 0x8b) { yield* whole; return; }
+    // Unlike `DecompressionStream`, this waits for its reader, so a small file that unpacks to a huge one never does so in memory.
+    const gunzip = createGunzip();
+    pipeline(Readable.from(whole), gunzip, () => undefined); // a failure reaches the loop
+    for await (const part of gunzip as AsyncIterable<Uint8Array>) yield part;
+  } catch (error) {
+    throw /^Z_/.test(String((error as { code?: unknown } | null)?.code)) ? badBackup() : error;
+  } finally {
+    await parts.return(undefined); // lets a read already under way finish, so whoever reads on from the source misses nothing
   }
-  return out;
 }
 
-/** The lines of the first `end` bytes, one at a time. */
-function* lines(chunks: Uint8Array[], end: number): Generator<string> {
+/** The file's lines up to byte `end`, one at a time. */
+function* lines(file: WorkFile, end: number): Generator<string> {
   const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
   let parts: Uint8Array[] = [];
-  for (const chunk of between(chunks, 0, end)) {
+  for (const piece of file.pieces(0, end)) {
     let from = 0;
-    for (let newline = chunk.indexOf(10); newline >= 0; newline = chunk.indexOf(10, from)) {
-      parts.push(chunk.subarray(from, newline));
+    for (let newline = piece.indexOf(10); newline >= 0; newline = piece.indexOf(10, from)) {
+      parts.push(piece.subarray(from, newline));
       yield decoder.decode(join(parts));
       parts = [];
       from = newline + 1;
     }
-    if (from < chunk.length) parts.push(chunk.subarray(from));
+    if (from < piece.length) parts.push(piece.subarray(from));
   }
 }
 
-/** Check the first and last lines, the checksum and the version, before anything is changed. */
-async function verify(chunks: Uint8Array[]): Promise<{ version: number; hash: string; end: number; storeId: string | null }> {
-  const length = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
-  if (length > MAX_BACKUP_BYTES || length <= TAIL_BYTES) throw badBackup();
-  const tail = TAIL.exec(new TextDecoder().decode(join(between(chunks, length - TAIL_BYTES, length))));
-  if (!tail) throw badBackup();
-  // Everything before the last line, including its newline.
-  const end = length - TAIL_BYTES + 1;
-  const start = new TextDecoder().decode(join(between(chunks, 0, HEADER_BYTES))).split("\n")[0]!;
-  const header = HEADER.exec(start);
-  if (!header || await hashOf(between(chunks, 0, end)) !== tail[1]) throw badBackup();
-  const version = Number(header[2]);
-  if (version > MIGRATIONS.length)
-    throw new AppError(422, "backup_too_new", "This backup was made by a newer version of Endpaper. Update Endpaper, then restore it.");
-  if (version < 1) throw badBackup();
-  return { version, hash: tail[1]!, end, storeId: header[1] ?? null };
+function readHeader(file: WorkFile): { version: number; storeId: string | null } {
+  const header = HEADER.exec(new TextDecoder().decode(join([...file.pieces(0, HEADER_BYTES)])).split("\n")[0]!);
+  if (!header) throw badBackup();
+  return { version: Number(header[2]), storeId: header[1] ?? null };
+}
+
+/** An uploaded or stored file, unpacked, checked and set aside. Nothing in the store has changed yet. */
+export interface ReceivedBackup {
+  file: WorkFile;
+  version: number;
+  hash: string;
+  /** Where the last line starts. */
+  end: number;
+  storeId: string | null;
+}
+
+/** Take in the file, and check its first and last lines, the checksum and the version. The caller discards it. */
+export async function receiveBackup(ctx: TenantContext, source: BackupSource): Promise<ReceivedBackup> {
+  const file = new WorkFile(ctx);
+  try {
+    let begun = false;
+    for await (const part of unpack(source)) {
+      if (file.length + part.length > MAX_UNPACKED_BACKUP_BYTES) throw tooLargeToRestore();
+      file.append(part);
+      // Something else entirely is refused before the rest of it is unpacked.
+      if (!begun && file.length >= HEADER_BYTES) { readHeader(file); begun = true; }
+    }
+    if (file.length <= TAIL_BYTES) throw badBackup();
+    const tail = TAIL.exec(new TextDecoder().decode(join([...file.pieces(file.length - TAIL_BYTES)])));
+    if (!tail) throw badBackup();
+    // Everything before the last line, including its newline.
+    const end = file.length - TAIL_BYTES + 1;
+    const { version, storeId } = readHeader(file);
+    const hash = createHash("sha256");
+    let line = 0;
+    for (const piece of file.pieces(0, end)) {
+      hash.update(piece);
+      const first = piece.indexOf(10);
+      line += first < 0 ? piece.length : first;
+      if (line > MAX_LINE_BYTES) throw tooLargeToRestore();
+      if (first >= 0) line = piece.length - piece.lastIndexOf(10) - 1;
+    }
+    if (hash.digest("hex") !== tail[1]) throw badBackup();
+    if (version > MIGRATIONS.length)
+      throw new AppError(422, "backup_too_new", "This backup was made by a newer version of Endpaper. Update Endpaper, then restore it.");
+    if (version < 1) throw badBackup();
+    return { file, version, hash: tail[1]!, end, storeId };
+  } catch (error) {
+    file.discard();
+    throw error;
+  }
 }
 
 function requireIdle(ctx: TenantContext): void {
@@ -284,14 +365,14 @@ function parseBatch(text: string): Batch {
 }
 
 /** Insert the file's batches into a schema at its own version, accepting only names that schema has. */
-function load(sql: Sql, chunks: Uint8Array[], end: number): void {
+function load(sql: Sql, file: WorkFile, end: number): void {
   const known = new Map(tables(sql).filter(({ name }) => !EXCLUDED_TABLES.has(name)).map(({ name }) => {
     const columns = columnsOf(sql, name).map((column) => column.name);
     return [name, new Set(name === SEARCH ? ["rowid", ...columns] : columns)];
   }));
   const emptied = new Set<string>();
   let header = true, more = true;
-  for (const line of lines(chunks, end)) {
+  for (const line of lines(file, end)) {
     if (header) { header = false; continue; }
     if (!more) throw badBackup();
     more = line.endsWith(",");
@@ -312,9 +393,9 @@ function load(sql: Sql, chunks: Uint8Array[], end: number): void {
 }
 
 /** The file each order in the backup was put in, or null. */
-function filesOfOrders(chunks: Uint8Array[], end: number): Map<string, string | null> {
+function filesOfOrders(backup: WorkFile, end: number): Map<string, string | null> {
   const files = new Map<string, string | null>();
-  for (const line of lines(chunks, end)) {
+  for (const line of lines(backup, end)) {
     if (!line.startsWith('["orders",')) continue;
     const { columns, rows } = parseBatch(line.endsWith(",") ? line.slice(0, -1) : line);
     const id = columns.indexOf("id"), file = columns.indexOf("outbound_id");
@@ -327,8 +408,8 @@ function filesOfOrders(chunks: Uint8Array[], end: number): Map<string, string | 
 interface Prepared { order: SqlRow; lines: SqlRow[]; cancelled: string | null }
 
 /** Orders the backup knows, but which have been prepared again since. The supplier may have them already. */
-function preparedSince(sql: Sql, chunks: Uint8Array[], end: number): Prepared[] {
-  const before = filesOfOrders(chunks, end);
+function preparedSince(sql: Sql, backup: WorkFile, end: number): Prepared[] {
+  const before = filesOfOrders(backup, end);
   return sql.all<{ id: string; outbound_id: string | null }>("SELECT id, outbound_id FROM orders WHERE status <> 'draft' /* every row */")
     .filter(({ id, outbound_id }) => before.has(id) && (before.get(id) === null || before.get(id) !== outbound_id))
     .map(({ id }) => {
@@ -435,18 +516,26 @@ function credentialUses(sql: Sql): Map<string, string> {
   return uses;
 }
 
-export async function restoreBackup(
-  ctx: TenantContext,
-  chunks: Uint8Array[],
-  input: { confirm: unknown },
-): Promise<{ sha256: string; hold: SendHold; stored_value_warning?: StoredValueRestoreWarning }> {
-  requireRole(ctx, "owner");
-  const name = storeName(ctx);
-  // Checked before the file is read through, which takes a while.
-  if (!Object.values(phrases(name)).some((phrase) => phrase === input.confirm)) throw wrongConfirm(name);
-  requireIdle(ctx);
-  const { version, hash, end, storeId } = await verify(chunks);
+export interface Restored { sha256: string; hold: SendHold; stored_value_warning?: StoredValueRestoreWarning }
 
+/** Checked before the file is read through, which takes a while. */
+function requireConfirm(ctx: TenantContext, confirm: unknown): void {
+  const name = storeName(ctx);
+  if (!Object.values(phrases(name)).some((phrase) => phrase === confirm)) throw wrongConfirm(name);
+}
+
+export async function restoreBackup(ctx: TenantContext, source: BackupSource, input: { confirm: unknown }): Promise<Restored> {
+  requireRole(ctx, "owner");
+  requireConfirm(ctx, input.confirm);
+  requireIdle(ctx);
+  const received = await receiveBackup(ctx, source);
+  try { return putBack(ctx, received, input); } finally { received.file.discard(); }
+}
+
+/** Replace everything in the store with the file's records, or nothing. The caller discards the file. */
+export function putBack(ctx: TenantContext, { file, version, hash, end, storeId }: ReceivedBackup, input: { confirm: unknown }): Restored {
+  requireRole(ctx, "owner");
+  requireConfirm(ctx, input.confirm);
   return ctx.sql.tx(() => {
     requireRole(ctx, "owner");
     requireIdle(ctx);
@@ -460,7 +549,7 @@ export async function restoreBackup(
     const numbering = sql.all(`SELECT * FROM settings WHERE key = 'orders.last_po_number' OR key LIKE 'orders.retired_po:%' OR key LIKE 'orders.prepared_before:%' OR key LIKE 'edi.restore_missing:%'`);
     const orders = sql.all<{ id: string; po_number: string; partner_id: string; status: string }>("SELECT id, po_number, partner_id, status FROM orders /* every row */");
     const suppliers = new Map(sql.all<{ id: string; name: string }>("SELECT id, name FROM partners").map((row) => [row.id, row.name]));
-    const prepared = preparedSince(sql, chunks, end);
+    const prepared = preparedSince(sql, file, end);
     const sessions = sql.all("SELECT * FROM sessions /* every row */");
     const filings = sql.all("SELECT * FROM journal_filings /* every row */");
     const notices = sql.all("SELECT * FROM journal_notices /* every row */");
@@ -475,7 +564,7 @@ export async function restoreBackup(
     // Virtual tables first; their shadow tables go with them.
     for (const table of tables(sql).sort((a, b) => Number(isVirtual(b)) - Number(isVirtual(a)))) sql.run(`DROP TABLE "${table.name}"`);
     migrateTo(sql, version);
-    load(sql, chunks, end);
+    load(sql, file, end);
     migrate(sql);
 
     sql.run(`DELETE FROM settings WHERE ${EXCLUDED_SETTINGS}`);
@@ -620,10 +709,13 @@ export async function runScheduledBackup(ctx: TenantContext, target: SnapshotSto
   // will not have it.
   writeSetting(ctx, SCHEDULE, { ...state, changed: false, changed_since: changedSince });
   try {
-    const { filename, sha256: hash, byte_length, chunks } = await buildBackup(ctx);
-    const snapshot: Snapshot = { tenant_id: ctx.tenant_id, filename, sha256: hash, created_at, byte_length, chunks };
-    if (typeof target === "function") await target(snapshot);
-    else await target.put(snapshot);
+    const backup = await buildBackup(ctx);
+    const { filename, sha256: hash, byte_length, stream } = backup;
+    const snapshot: Snapshot = { tenant_id: ctx.tenant_id, filename, sha256: hash, created_at, byte_length, stream };
+    try {
+      if (typeof target === "function") await target(snapshot);
+      else await target.put(snapshot);
+    } finally { backup.discard(); }
     const after = schedule(ctx);
     writeSetting(ctx, SCHEDULE, {
       last_at: created_at,
@@ -682,11 +774,12 @@ export async function restoreStoredBackup(
   ctx: TenantContext,
   id: string,
   input: { confirm: unknown },
-): Promise<{ sha256: string; hold: SendHold; stored_value_warning?: StoredValueRestoreWarning }> {
+): Promise<Restored> {
   requireRole(ctx, "owner");
+  requireConfirm(ctx, input.confirm);
   const copy = await getStoredBackup(ctx, id);
-  if (copy.byte_length > MAX_BACKUP_BYTES) throw badBackup();
-  return restoreBackup(ctx, await copy.chunks(), input);
+  if (copy.byte_length > MAX_BACKUP_BYTES) throw tooLargeToRestore();
+  return restoreBackup(ctx, copy.stream(), input);
 }
 
 /**

@@ -6,7 +6,7 @@ import { computeRefund, REFUND_REQUEST_SCHEMA, type RefundRequest, type RefundTe
 import * as sale from "@endpaper/pos/sale";
 import { makeStoredValueTender, type StoredValueAccount } from "@endpaper/pos/stored-value";
 import { describe, expect, it } from "vitest";
-import { exportBackup, restoreBackup } from "../src/backup.ts";
+import { restoreBackup } from "../src/backup.ts";
 import { fileJournal, journalDay } from "../src/books/filing.ts";
 import { buildJournal } from "../src/books/journal.ts";
 import { lateDays } from "../src/books/late-sales.ts";
@@ -36,6 +36,7 @@ import {
   sha256Sync,
   storedValueSummary,
 } from "../src/pos/stored-value.ts";
+import { takeBackup } from "./support/backup.ts";
 import { NodeSqlDriver, testTenant, type TestTenant } from "./support/tenant.ts";
 
 const START = "2026-12-21T15:00:00.000Z";
@@ -454,7 +455,7 @@ describe("stored-value rules (one test per rule)", () => {
       listAccounts(sam),
       getAccount(sam, slip.account_id),
       lookupSaleForRefund(robin, { receipt_number: saleDoc.receipt_number }),
-      Buffer.concat((await exportBackup(ctx)).chunks).toString("utf8"),
+      (await takeBackup(ctx)).text,
     ]);
     expect(serialized).not.toContain(fullCode);
     expect(serialized).not.toContain(fullCode.replaceAll("-", ""));
@@ -673,7 +674,7 @@ describe("stored-value rules (one test per rule)", () => {
     expect(getAccount(ctx, slip.account_id).balance_cents).toBe(5000);
 
     // Take backup while GC-1 has $50.00.
-    const backupBeforeSpend = await exportBackup(ctx);
+    const backupBeforeSpend = await takeBackup(ctx);
 
     // Spend $50.00 on GC-1 (balance -> $0) AND issue a second gift card GC-2 ($20.00).
     let spend = sale.addItem(sale.emptyCart(), {
@@ -881,7 +882,7 @@ describe("till-level attacks", () => {
     };
     addCredit("C-2", "Morgan Example");
     // Export stamps the current schema version, so re-stamp and re-sign the file as the V9 backup it stands for.
-    const body = Buffer.concat((await exportBackup(ctx)).chunks).toString("utf8")
+    const body = (await takeBackup(ctx)).text
       .replace(/"schema_version":\d+/, "\"schema_version\":9")
       .replace(/\],"sha256":"[0-9a-f]{64}"\}\n$/, "");
     const preUpgrade = [new TextEncoder().encode(`${body}],"sha256":"${sha256Sync(body)}"}\n`)];
@@ -1018,13 +1019,13 @@ describe("till-level attacks", () => {
 
     // 2. Multi-restore Repro A (B0 -> issue -> B1 -> spend -> restore B0 -> restore B1) & Repro B (B0 $40 -> B1 $50 -> spend -> restore B1 -> restore B0).
     const rCtx = makeStore();
-    const b0 = await exportBackup(rCtx);
+    const b0 = await takeBackup(rCtx);
     const { slip: gA } = sellGiftCard(rCtx, 4000, "card");
-    const b40 = await exportBackup(rCtx);
+    const b40 = await takeBackup(rCtx);
     let tu = sale.addGiftCardLine(sale.emptyCart(), 1000, { account_id: gA.account_id, account_number: gA.account_number, code_last4: gA.code_last4 });
     tu = sale.addCashTender(tu, 1000);
     finishSale(rCtx, tu);
-    const b50 = await exportBackup(rCtx);
+    const b50 = await takeBackup(rCtx);
     const spendAll = sale.addStoredValueTender(
       sale.addItem(sale.emptyCart(), { sku: null, isbn: null, barcode: null, title: "Box", unit_cents: 5000, tax_class: "zero" }),
       cardTender(rCtx, gA.code!, 5000),
