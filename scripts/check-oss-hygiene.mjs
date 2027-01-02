@@ -239,19 +239,19 @@ function parseArgs(argv) {
   return options;
 }
 
-function main(argv) {
+export function main(argv, { stdout = process.stdout, stderr = process.stderr } = {}) {
   try {
     const { root, denylistFile } = parseArgs(argv);
     const { scannedFiles, findings } = scanDirectory(root, { denylistFile });
     if (findings.length === 0) {
-      process.stdout.write(`OSS hygiene check passed (${scannedFiles.length} files scanned, 0 findings).\n`);
+      stdout.write(`OSS hygiene check passed (${scannedFiles.length} files scanned, 0 findings).\n`);
       return 0;
     }
     const lines = findings.map((f) => `${f.file}:${f.line}:${f.column} ${f.rule}`);
-    process.stderr.write(`OSS hygiene check failed (${findings.length} findings):\n${lines.join("\n")}\n`);
+    stderr.write(`OSS hygiene check failed (${findings.length} findings):\n${lines.join("\n")}\n`);
     return 1;
   } catch (err) {
-    process.stderr.write(`OSS hygiene check could not run: ${err instanceof Error ? err.message : String(err)}\n`);
+    stderr.write(`OSS hygiene check could not run: ${err instanceof Error ? err.message : String(err)}\n`);
     return 2;
   }
 }

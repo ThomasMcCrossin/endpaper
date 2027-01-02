@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { ALLOWED, RULES, scanDirectory, scanText } from "./check-oss-hygiene.mjs";
+import { ALLOWED, main, RULES, scanDirectory, scanText } from "./check-oss-hygiene.mjs";
 
 const SCRIPT = fileURLToPath(new URL("check-oss-hygiene.mjs", import.meta.url));
 
@@ -61,7 +61,16 @@ function tree(files = {}) {
   return root;
 }
 
-const cli = (...args) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: "utf8" });
+const cli = (...args) => {
+  let stdout = "";
+  let stderr = "";
+  const status = main(args, {
+    stdout: { write: (chunk) => { stdout += chunk; } },
+    stderr: { write: (chunk) => { stderr += chunk; } },
+  });
+  return { status, stdout, stderr };
+};
+const cliProcess = (...args) => spawnSync(process.execPath, [SCRIPT, ...args], { encoding: "utf8" });
 
 describe("repository hygiene check", () => {
   it("each rule finds its samples and leaves near misses alone", () => {
@@ -73,7 +82,7 @@ describe("repository hygiene check", () => {
   });
 
   it("exits 0 when clean, 1 with the place but not the text of a finding, 2 on bad arguments", () => {
-    const clean = cli("--root", tree({ "a.txt": "clean" }));
+    const clean = cliProcess("--root", tree({ "a.txt": "clean" }));
     expect([clean.status, clean.stdout]).toEqual([0, "OSS hygiene check passed (1 files scanned, 0 findings).\n"]);
     const found = cli(`--root=${tree({ "a.txt": `one\nx ${npm}` })}`);
     expect(found.status).toBe(1);

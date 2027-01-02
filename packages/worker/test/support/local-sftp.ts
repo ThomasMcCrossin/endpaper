@@ -89,10 +89,10 @@ function makeHostKey(type: "ed25519" | "rsa" = "ed25519"): { privatePem: string;
 export function makeTestKeyPair(type: "ed25519" | "rsa" = "ed25519", passphrase?: string): { privateKey: string; publicKey: string } {
   const pair = type === "rsa"
     ? passphrase
-      ? utils.generateKeyPairSync("rsa", { bits: 2048, passphrase, cipher: "aes256-ctr", rounds: 16 })
+      ? utils.generateKeyPairSync("rsa", { bits: 2048, passphrase, cipher: "aes256-ctr", rounds: 1 })
       : utils.generateKeyPairSync("rsa", { bits: 2048 })
     : passphrase
-      ? utils.generateKeyPairSync("ed25519", { passphrase, cipher: "aes256-ctr", rounds: 16 })
+      ? utils.generateKeyPairSync("ed25519", { passphrase, cipher: "aes256-ctr", rounds: 1 })
       : utils.generateKeyPairSync("ed25519");
   return { privateKey: pair.private, publicKey: pair.public };
 }

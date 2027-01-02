@@ -2,7 +2,7 @@
 // attacks, and a seeded random invariant run across sales, top-ups, part payments, returns and corrections.
 import { type PostingBatch, verifyPostingBatch } from "@endpaper/contracts";
 import { cashRound, type Province } from "@endpaper/domain";
-import { REFUND_REQUEST_SCHEMA, type RefundRequest, type RefundTenderInput } from "@endpaper/pos/refund";
+import { computeRefund, REFUND_REQUEST_SCHEMA, type RefundRequest, type RefundTenderInput } from "@endpaper/pos/refund";
 import * as sale from "@endpaper/pos/sale";
 import { makeStoredValueTender, type StoredValueAccount } from "@endpaper/pos/stored-value";
 import { describe, expect, it } from "vitest";
@@ -1229,7 +1229,6 @@ describe("random invariant check across sales, top-ups, part payments, returns a
         // Let's compute exact refund total cleanly using `computeRefund` from pos/refund:
         const prior = ctx.sql.all<{ body: string }>("SELECT body FROM refunds WHERE sale_id = ?", doc.sale_id)
           .map((row) => JSON.parse(row.body));
-        const { computeRefund } = await import("@endpaper/pos/refund");
         const calc = computeRefund(doc, prior, [{ line_id: "L1", quantity: retQty, restock_quantity: 0 }]);
         if (!calc.ok) continue;
         left = calc.computed.total_cents;
