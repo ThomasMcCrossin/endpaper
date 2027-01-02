@@ -129,7 +129,7 @@ ${form.errors.lines ? html`<p class="field-error" id="f-lines-error">${form.erro
           ? html`<p class="hint">Still to come includes ${copies(substitutesLeft)} from a replacement edition. Count each replacement copy once: in its row in the table below if the book is already listed there, otherwise under “Books that are not on the order”.</p>`
           : ""
       }${order.price_warnings?.length
-        ? html`<div class="banner"><p><strong>Check these prices before paying.</strong> A supplier document quotes a price above your order.</p><ul>${order.price_warnings.map((w) => html`<li>${w.message}</li>`)}</ul></div>`
+        ? html`<div class="banner"><p><strong>Check these prices before paying.</strong> A supplier document has a price that needs checking.</p><ul>${order.price_warnings.map((w) => html`<li>${w.message}</li>`)}</ul></div>`
         : ""}${table(
         "Books on the order",
         [{ label: "Book" }, { label: "Ordered", numeric: true }, { label: "On notice", numeric: true }, { label: "Counted", numeric: true }, { label: "Still to come", numeric: true }, { label: "Count now" }],
