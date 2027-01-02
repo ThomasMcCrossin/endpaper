@@ -102,7 +102,9 @@ export function createPinScreen(options: PinScreenOptions) {
     options.onChange();
   }
   function reloadPage(): void {
-    const where = (globalThis as { location?: { reload?: () => void }; window?: { location?: { reload?: () => void } } }).location ?? (globalThis as { window?: { location?: { reload?: () => void } } }).window?.location;
+    type Location = { reload?: () => void };
+    const scope = globalThis as { location?: Location; window?: { location?: Location } };
+    const where = scope.location ?? scope.window?.location;
     try { where?.reload?.(); } catch { /* Page is torn down. */ }
   }
   function lockAndReload(seq: number | null): void {
@@ -133,7 +135,13 @@ export function createPinScreen(options: PinScreenOptions) {
   }
   function postLock(seq: number | null, keepalive = false): void {
     if (!navigator.onLine) return;
-    const init: RequestInit = { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(seq !== null ? { seq } : {}), redirect: "manual", ...(keepalive ? { keepalive: true } : {}) };
+    const init: RequestInit = {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(seq !== null ? { seq } : {}),
+      redirect: "manual",
+      ...(keepalive ? { keepalive: true } : {}),
+    };
     void fetch("/api/till/lock", init).catch(() => {});
   }
   function startWait(seconds: number): void {
@@ -144,7 +152,13 @@ export function createPinScreen(options: PinScreenOptions) {
     waitTimer = setInterval(() => {
       if (dead) { clearWaitTimer(); return; }
       waitLeft -= 1;
-      if (waitLeft <= 0) { waitLeft = 0; clearWaitTimer(); message = ""; isError = false; announce("You can try your PIN again."); }
+      if (waitLeft <= 0) {
+        waitLeft = 0;
+        clearWaitTimer();
+        message = "";
+        isError = false;
+        announce("You can try your PIN again.");
+      }
       renderPadState();
     }, 1000);
   }
@@ -161,8 +175,16 @@ export function createPinScreen(options: PinScreenOptions) {
   }
   function renderDots(count: number): void {
     const length = tillState?.pin_length ?? 6;
-    if (dotsEl) dotsEl.replaceChildren(...Array.from({ length }, (_, i) => h("span", { className: i < count ? "pin-dot filled" : "pin-dot", aria: { hidden: "true" } })));
-    if (dotCountEl) dotCountEl.textContent = count === 0 ? `Enter ${length} digits` : `${count} of ${length} digits entered`;
+    if (dotsEl) {
+      dotsEl.replaceChildren(
+        ...Array.from({ length }, (_, i) =>
+          h("span", { className: i < count ? "pin-dot filled" : "pin-dot", aria: { hidden: "true" } }),
+        ),
+      );
+    }
+    if (dotCountEl) {
+      dotCountEl.textContent = count === 0 ? `Enter ${length} digits` : `${count} of ${length} digits entered`;
+    }
   }
   function renderTopBar(): void {
     if (dead) return;
@@ -175,9 +197,16 @@ export function createPinScreen(options: PinScreenOptions) {
   }
   function padHeadingAndNote(): { heading: string; note: string } {
     if (!pad) return { heading: "", note: "" };
-    if (pad.kind === "approve") return { heading: "Approver PIN", note: "Ask someone who may approve to enter their PIN." };
+    if (pad.kind === "approve") {
+      return { heading: "Approver PIN", note: "Ask someone who may approve to enter their PIN." };
+    }
     if (pad.kind === "change") {
-      const note = pad.step === "old" ? "Enter your current PIN." : pad.step === "new" ? "Enter your new PIN." : "Enter your new PIN again.";
+      const note =
+        pad.step === "old"
+          ? "Enter your current PIN."
+          : pad.step === "new"
+            ? "Enter your new PIN."
+            : "Enter your new PIN again.";
       return { heading: "Change PIN", note };
     }
     const notes: string[] = [];
@@ -279,7 +308,8 @@ export function createPinScreen(options: PinScreenOptions) {
   async function applyState(next: NumberedTillState, headers?: TillHeaders): Promise<void> {
     if (dead) return;
     const knownTill = tillState?.till_id;
-    const otherTill = (headers?.till_id && next.till_id !== headers.till_id) || (knownTill && next.till_id !== knownTill);
+    const otherTill =
+      (headers?.till_id && next.till_id !== headers.till_id) || (knownTill && next.till_id !== knownTill);
     if (otherTill) { if (session) lockAndReload(headers?.seq ?? next.seq); return; }
     if (headers?.seq !== null && headers?.seq !== undefined && headers.seq > next.seq) {
       if (session && !session.offline) lockAndReload(headers.seq);
@@ -291,7 +321,8 @@ export function createPinScreen(options: PinScreenOptions) {
     if (session?.offline) {
       const row = next.offline.find((entry) => entry.staff_id === session!.staff.id);
       const valid = next.pins && row !== undefined && row.hash.toLowerCase() === session.offlineHash?.toLowerCase() &&
-        (!tillState || (next.pin_length === tillState.pin_length && (!tillState.till_id || next.till_id === tillState.till_id)));
+        (!tillState ||
+          (next.pin_length === tillState.pin_length && (!tillState.till_id || next.till_id === tillState.till_id)));
       if (!valid) { lockAndReload(next.seq); return; }
       tillState = next;
       await store.saveTillState({ ...next, signed_in: null }).catch(() => {});
@@ -302,9 +333,18 @@ export function createPinScreen(options: PinScreenOptions) {
     }
     if (session) {
       const who = next.signed_in;
-      const samePerson = who !== null && who.id === session.staff.id && who.name === session.staff.name && who.may_approve === session.staff.may_approve;
-      const sameSettings = tillState !== null && next.pins === tillState.pins && next.pin_length === tillState.pin_length &&
-        next.lock_minutes === tillState.lock_minutes && next.till === tillState.till && next.till_id === tillState.till_id;
+      const samePerson =
+        who !== null &&
+        who.id === session.staff.id &&
+        who.name === session.staff.name &&
+        who.may_approve === session.staff.may_approve;
+      const sameSettings =
+        tillState !== null &&
+        next.pins === tillState.pins &&
+        next.pin_length === tillState.pin_length &&
+        next.lock_minutes === tillState.lock_minutes &&
+        next.till === tillState.till &&
+        next.till_id === tillState.till_id;
       if (!samePerson || next.seq > (tillState?.seq ?? -1) || !sameSettings) { lockAndReload(next.seq); return; }
       tillState = next;
       return;
@@ -360,12 +400,21 @@ export function createPinScreen(options: PinScreenOptions) {
     if (dead) return "offline";
     const failed = () => { if (!dead && !tillState && !ready) showUnreachable(); return "offline" as const; };
     try {
-      const response = await fetch("/api/till/state", { cache: "no-store", redirect: "manual", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+      const response = await fetch("/api/till/state", {
+        cache: "no-store",
+        redirect: "manual",
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      });
       if (dead) return "offline";
       if (response.status === 401) { await tillGone(tillState?.seq ?? null); return "removed"; }
       const headers = parseTillHeaders(response.headers);
       if (response.status === 403 || response.status === 404) {
-        if (response.status === 403 && parseTillError(403, await response.json().catch(() => null)).code !== "not_a_till") return failed();
+        if (
+          response.status === 403 &&
+          parseTillError(403, await response.json().catch(() => null)).code !== "not_a_till"
+        ) {
+          return failed();
+        }
         if (dead) return "not_a_till";
         await tillGone(headers.seq ?? tillState?.seq ?? null);
         return "not_a_till";
@@ -425,7 +474,12 @@ export function createPinScreen(options: PinScreenOptions) {
     setMessage("That PIN is not right.", true);
     renderPadState();
   }
-  function requestTimedOut(): void { buffer.reset(tillState?.pin_length ?? 6); idle(); setMessage("The server did not answer. Try again.", true); renderPadState(); }
+  function requestTimedOut(): void {
+    buffer.reset(tillState?.pin_length ?? 6);
+    idle();
+    setMessage("The server did not answer. Try again.", true);
+    renderPadState();
+  }
   function padRequest(url: string, init: RequestInit): Promise<Response | "failed" | "stale" | "timeout" | null> {
     abortPadRequest();
     const controller = new AbortController();
@@ -443,7 +497,9 @@ export function createPinScreen(options: PinScreenOptions) {
       (error) => {
         if (dead) return null;
         if (timedOut || padAbort !== controller) return "stale";
-        return error instanceof DOMException && (error.name === "TimeoutError" || error.name === "AbortError") ? "timeout" : "failed";
+        return error instanceof DOMException && (error.name === "TimeoutError" || error.name === "AbortError")
+          ? "timeout"
+          : "failed";
       },
     ).finally(() => { clearTimeout(timer); if (padAbort === controller) padAbort = null; });
   }
@@ -455,7 +511,10 @@ export function createPinScreen(options: PinScreenOptions) {
     setMessage("", false);
     renderPadState();
     const response = await padRequest("/api/till/unlock", {
-      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pin }), redirect: "manual",
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pin }),
+      redirect: "manual",
     });
     if (dead || response === "stale") return;
     idle();
@@ -533,15 +592,30 @@ export function createPinScreen(options: PinScreenOptions) {
     if (dead) return;
     if (response.status === 401) { changeStep("old"); await confirmUnauthorized(); return; }
     if (response.ok) {
-      if ((headers.till_id === null || !tillState?.till_id || headers.till_id === tillState.till_id) && headers.seq !== null && (tillState?.seq === undefined || headers.seq > tillState.seq) && tillState) tillState = { ...tillState, seq: headers.seq };
+      if (
+        tillState &&
+        (headers.till_id === null || !tillState.till_id || headers.till_id === tillState.till_id) &&
+        headers.seq !== null &&
+        (tillState.seq === undefined || headers.seq > tillState.seq)
+      ) {
+        tillState = { ...tillState, seq: headers.seq };
+      }
       closeSubPad(true);
       announce("Your PIN is changed.");
       void refreshState();
       return;
     }
     const err = parseTillError(response.status, body, response.headers.get("Retry-After"));
-    if (response.status === 403 && err.code === "not_a_till") { changeStep("old"); await confirmUnauthorized(); return; }
-    if (response.status === 429 && err.code === "pin_wait") { changeStep("old"); startWait(err.waitSeconds ?? 30); return; }
+    if (response.status === 403 && err.code === "not_a_till") {
+      changeStep("old");
+      await confirmUnauthorized();
+      return;
+    }
+    if (response.status === 429 && err.code === "pin_wait") {
+      changeStep("old");
+      startWait(err.waitSeconds ?? 30);
+      return;
+    }
     if (err.code === "pin_taken" || err.code === "invalid") changeStep("new", err.message);
     else changeStep("old", err.message);
     if (err.waitSeconds !== undefined) startWait(err.waitSeconds);
@@ -553,7 +627,12 @@ export function createPinScreen(options: PinScreenOptions) {
     abortPadRequest();
     const controller = new AbortController();
     padAbort = controller;
-    const timer = setTimeout(() => { if (padAbort !== controller) return; controller.abort(); padAbort = null; if (!dead) requestTimedOut(); }, REQUEST_TIMEOUT_MS);
+    const timer = setTimeout(() => {
+      if (padAbort !== controller) return;
+      controller.abort();
+      padAbort = null;
+      if (!dead) requestTimedOut();
+    }, REQUEST_TIMEOUT_MS);
     busy = true;
     busyText = "Checking approval…";
     setMessage("", false);
@@ -568,7 +647,9 @@ export function createPinScreen(options: PinScreenOptions) {
     buffer.reset();
     if (result.close) { closeSubPad(false); return; }
     if (result.pinError) {
-      if (result.pinError.code === "pin_wait" || result.pinError.waitSeconds !== undefined) return startWait(result.pinError.waitSeconds ?? 30);
+      if (result.pinError.code === "pin_wait" || result.pinError.waitSeconds !== undefined) {
+        return startWait(result.pinError.waitSeconds ?? 30);
+      }
       setMessage(result.pinError.message, true);
       return void renderPadState();
     }
@@ -588,7 +669,10 @@ export function createPinScreen(options: PinScreenOptions) {
   }
   function openChangePin(): void {
     if (dead || mode !== "trusted" || !session) return;
-    if (session.offline) { alertUser("You signed in offline. Lock and enter your PIN online before changing it."); return; }
+    if (session.offline) {
+      alertUser("You signed in offline. Lock and enter your PIN online before changing it.");
+      return;
+    }
     if (!navigator.onLine) { alertUser(OFFLINE_CHANGE_PIN_MESSAGE); return; }
     openPad({ kind: "change", step: "old" });
     announce("Enter your current PIN.");
@@ -621,7 +705,11 @@ export function createPinScreen(options: PinScreenOptions) {
       if (!busy && waitLeft === 0) { if (isError) setMessage("", false); buffer.typeDigit(digit); }
       return true;
     }
-    if (key === "Tab" || key === "Enter") { buffer.noteKey(key); if (key === "Enter") event.preventDefault(); return true; }
+    if (key === "Tab" || key === "Enter") {
+      buffer.noteKey(key);
+      if (key === "Enter") event.preventDefault();
+      return true;
+    }
     if (key.length === 1) { event.preventDefault(); buffer.noteKey(key); return true; }
     return false;
   }
@@ -633,10 +721,28 @@ export function createPinScreen(options: PinScreenOptions) {
   function onServerLocked(info?: { headers?: TillHeaders; requestStaffId?: string | null }): void {
     if (dead) return;
     const headers = info?.headers;
-    if (headers?.till_id && tillState?.till_id && headers.till_id !== tillState.till_id) { void refreshState(); return; }
-    if (headers?.seq !== null && headers?.seq !== undefined && tillState?.seq !== undefined && headers.seq < tillState.seq) return;
-    if (info?.requestStaffId !== undefined && info.requestStaffId !== null && info.requestStaffId !== requestStaffId()) return;
-    if ((session && !session.offline) || mode === "pins_off" || mode === "legacy") lockAndReload(headers?.seq ?? tillState?.seq ?? null);
+    if (headers?.till_id && tillState?.till_id && headers.till_id !== tillState.till_id) {
+      void refreshState();
+      return;
+    }
+    if (
+      headers?.seq !== null &&
+      headers?.seq !== undefined &&
+      tillState?.seq !== undefined &&
+      headers.seq < tillState.seq
+    ) {
+      return;
+    }
+    if (
+      info?.requestStaffId !== undefined &&
+      info.requestStaffId !== null &&
+      info.requestStaffId !== requestStaffId()
+    ) {
+      return;
+    }
+    if ((session && !session.offline) || mode === "pins_off" || mode === "legacy") {
+      lockAndReload(headers?.seq ?? tillState?.seq ?? null);
+    }
     else void refreshState();
   }
   return {
@@ -652,7 +758,10 @@ export function createPinScreen(options: PinScreenOptions) {
     isTrustedTill: (): boolean => mode === "trusted" || mode === "pins_off",
     isOfflinePin: (): boolean => mode === "trusted" && session?.offline === true,
     async boot(): Promise<void> {
-      const [saved, tries] = await Promise.all([store.loadTillState().catch(() => undefined), store.loadOfflinePinTries().catch(() => undefined)]);
+      const [saved, tries] = await Promise.all([
+        store.loadTillState().catch(() => undefined),
+        store.loadOfflinePinTries().catch(() => undefined),
+      ]);
       if (dead) return;
       offlineTries = tries ?? EMPTY_OFFLINE_TRIES;
       lockButton().onclick = () => lock();
