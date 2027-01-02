@@ -107,7 +107,7 @@ export function createPinScreen(options: PinScreenOptions) {
     const where = scope.location ?? scope.window?.location;
     try { where?.reload?.(); } catch { /* Page is torn down. */ }
   }
-  function lockAndReload(seq: number | null): void {
+  function lockAndReload(seq: number | null, beforeReload?: () => Promise<unknown>): void {
     if (dead) return;
     dead = true;
     abortPadRequest();
@@ -124,14 +124,21 @@ export function createPinScreen(options: PinScreenOptions) {
     const app = document.getElementById("app");
     if (app) app.hidden = true;
     if (document.getElementById("pin-screen")) document.getElementById("pin-screen")!.hidden = true;
-    const go = () => { options.onReload?.(); reloadPage(); };
-    if (navigator.onLine) { postLock(seq, true); go(); return; }
-    const sw = (navigator as Navigator & { serviceWorker?: { controller?: unknown } }).serviceWorker;
-    if (sw?.controller) { go(); return; }
-    const box = document.getElementById("window-lock");
-    if (box) { box.textContent = "Locked. Reconnect to continue."; box.hidden = false; }
-    let fired = false;
-    window.addEventListener("online", () => { if (!fired) { fired = true; go(); } }, { once: true });
+    const finish = () => {
+      const go = () => { options.onReload?.(); reloadPage(); };
+      if (navigator.onLine) { postLock(seq, true); go(); return; }
+      const sw = (navigator as Navigator & { serviceWorker?: { controller?: unknown } }).serviceWorker;
+      if (sw?.controller) { go(); return; }
+      const box = document.getElementById("window-lock");
+      if (box) { box.textContent = "Locked. Reconnect to continue."; box.hidden = false; }
+      let fired = false;
+      window.addEventListener("online", () => { if (!fired) { fired = true; go(); } }, { once: true });
+    };
+    if (beforeReload) {
+      void beforeReload().catch(() => {}).finally(finish);
+      return;
+    }
+    finish();
   }
   function postLock(seq: number | null, keepalive = false): void {
     if (!navigator.onLine) return;
@@ -307,12 +314,49 @@ export function createPinScreen(options: PinScreenOptions) {
   }
   async function applyState(next: NumberedTillState, headers?: TillHeaders): Promise<void> {
     if (dead) return;
+    if (headers?.till_id && next.till_id !== headers.till_id) {
+      if (session) lockAndReload(headers.seq ?? next.seq);
+      return;
+    }
     const knownTill = tillState?.till_id;
-    const otherTill =
-      (headers?.till_id && next.till_id !== headers.till_id) || (knownTill && next.till_id !== knownTill);
-    if (otherTill) { if (session) lockAndReload(headers?.seq ?? next.seq); return; }
-    if (headers?.seq !== null && headers?.seq !== undefined && headers.seq > next.seq) {
-      if (session && !session.offline) lockAndReload(headers.seq);
+    const tillChanged = Boolean(knownTill && next.till_id !== knownTill);
+    const staleHeader = headers?.seq !== null && headers?.seq !== undefined && headers.seq > next.seq;
+    if (tillChanged) {
+      if (session) {
+        lockAndReload(headers?.seq ?? next.seq, async () => {
+          await store.clearTillState();
+          if (!staleHeader) await store.saveTillState({ ...next, signed_in: null });
+        });
+        return;
+      }
+      if (staleHeader) {
+        if (ready && (mode === "pins_off" || mode === "legacy")) {
+          lockAndReload(headers!.seq, () => store.clearTillState());
+          return;
+        }
+        abortPadRequest();
+        offlineTries = EMPTY_OFFLINE_TRIES;
+        stopWait();
+        tillState = null;
+        await store.clearTillState().catch(() => {});
+        return;
+      }
+      if (next.pins && ready && (mode === "pins_off" || mode === "legacy")) {
+        lockAndReload(next.seq, async () => {
+          await store.clearTillState();
+          await store.saveTillState({ ...next, signed_in: null });
+        });
+        return;
+      }
+      abortPadRequest();
+      offlineTries = EMPTY_OFFLINE_TRIES;
+      stopWait();
+      tillState = null;
+      await store.clearTillState().catch(() => {});
+      if (dead) return;
+    }
+    if (staleHeader) {
+      if (session && !session.offline) lockAndReload(headers!.seq);
       return;
     }
     if (tillState?.seq !== undefined && next.seq < tillState.seq) return;
@@ -363,7 +407,7 @@ export function createPinScreen(options: PinScreenOptions) {
       return;
     }
     mode = "trusted";
-    if (!pad || pad.kind !== "unlock") openPad({ kind: "unlock" });
+    if (tillChanged || !pad || pad.kind !== "unlock") openPad({ kind: "unlock" });
     else {
       if (oldLength !== next.pin_length) buffer.reset(next.pin_length);
       renderPadState();
@@ -435,10 +479,13 @@ export function createPinScreen(options: PinScreenOptions) {
   }
   function observeHeaders(headers: TillHeaders): void {
     if (dead || (headers.seq === null && headers.till_id === null)) return;
-    const changedTill = headers.till_id !== null && tillState?.till_id && headers.till_id !== tillState.till_id;
+    const changedTill = Boolean(headers.till_id !== null && tillState?.till_id && headers.till_id !== tillState.till_id);
     const newer = headers.seq !== null && (tillState?.seq === undefined || headers.seq > tillState.seq);
     if (!changedTill && !newer) return;
-    if (session && !session.offline) lockAndReload(headers.seq ?? tillState?.seq ?? null);
+    if (session && !session.offline) {
+      if (changedTill) lockAndReload(headers.seq ?? null, () => store.clearTillState());
+      else lockAndReload(headers.seq ?? tillState?.seq ?? null);
+    }
     else void refreshState();
   }
   async function unlockOffline(pin: string): Promise<void> {
@@ -533,8 +580,15 @@ export function createPinScreen(options: PinScreenOptions) {
         renderPadState();
         return;
       }
-      const stale = (headers.seq !== null && headers.seq > parsed.seq) ||
-        (headers.till_id !== null && tillState?.till_id && headers.till_id !== tillState.till_id) ||
+      const headerMismatch = headers.till_id !== null && headers.till_id !== parsed.till_id;
+      const tillChanged = Boolean(tillState?.till_id && parsed.till_id !== tillState.till_id);
+      if (tillChanged && !headerMismatch) {
+        buffer.reset();
+        await applyState(parsed, headers);
+        return;
+      }
+      const stale = headerMismatch ||
+        (headers.seq !== null && headers.seq > parsed.seq) ||
         (tillState?.seq !== undefined && parsed.seq < tillState.seq);
       if (stale) { buffer.reset(); renderPadState(); void refreshState(); return; }
       tillState = parsed;
@@ -726,7 +780,8 @@ export function createPinScreen(options: PinScreenOptions) {
     if (dead) return;
     const headers = info?.headers;
     if (headers?.till_id && tillState?.till_id && headers.till_id !== tillState.till_id) {
-      void refreshState();
+      if (session && !session.offline) lockAndReload(headers.seq ?? null, () => store.clearTillState());
+      else void refreshState();
       return;
     }
     if (

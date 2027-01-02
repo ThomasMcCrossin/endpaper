@@ -397,7 +397,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
       editor = null;
       pendingSaleFocus = `${line.id}-edit`;
       void change((cart) => sale.setLineNote(sale.setDiscount(cart, line.id, discount), line.id, note.value.trim()))
-        .then(() => announce(`Updated ${line.title}.`), () => {});
+        .then(() => { if (!pins.dead) announce(`Updated ${line.title}.`); }, () => {});
     };
     return form;
   }
@@ -423,7 +423,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
           if (quantity === 0) focusAfterRemoval(index, "less");
           void change((cart) => sale.setQuantity(cart, line.id, quantity))
             .then(() => {
-              if (quantity === 0) announce(`Removed ${line.title}.`);
+              if (!pins.dead && quantity === 0) announce(`Removed ${line.title}.`);
             }, () => {});
         },
       }, text);
@@ -456,7 +456,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
               onclick: () => {
                 focusAfterRemoval(i, "remove");
                 void change((c) => sale.removeLine(c, line.id))
-                  .then(() => announce(`Removed ${line.title}.`), () => {});
+                  .then(() => { if (!pins.dead) announce(`Removed ${line.title}.`); }, () => {});
               },
             }, "Remove");
             remove.dataset.key = `${line.id}-remove`;
@@ -584,7 +584,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
               },
               onclick: () => {
                 if (t.kind === "card" && !confirm("This card was charged. Refund it on the terminal before removing it. Remove?")) return;
-                void change((c) => sale.removeTender(c, i)).then(() => announce("Payment removed."), () => {});
+                void change((c) => sale.removeTender(c, i)).then(() => { if (!pins.dead) announce("Payment removed."); }, () => {});
               },
             }, "Remove"),
           ))),
@@ -658,7 +658,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
             const cents = cardCents();
             if (cents === null || !clockOk()) return;
             void chargeCard(change, options.terminal!, crypto.randomUUID(), cents)
-              .then(() => clockOk() && sale.settle(totals()!.total_cents, open.cart.tenders).remaining_cents === 0 && !open.cart.card ? complete() : undefined)
+              .then(() => !pins.dead && clockOk() && sale.settle(totals()!.total_cents, open.cart.tenders).remaining_cents === 0 && !open.cart.card ? complete() : undefined)
               .catch(() => {});
           },
         }, "Send to terminal") : null,
@@ -744,7 +744,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
       if (sales.length < ids.length) return alertUser("That sale is no longer on this device.");
       download(file(sales));
     } catch {
-      alertUser("Could not read the sale on this device. Reload the till.");
+      if (!pins.dead) alertUser("Could not read the sale on this device. Reload the till.");
     }
   }
 
@@ -756,7 +756,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
     return [
       heading("Sales on this till"),
       h("div", { className: "actions" },
-        h("button", { type: "button", onclick: () => void drain(true).then(render) }, "Send now"),
+        h("button", { type: "button", onclick: () => void drain(true).then(render, () => {}) }, "Send now"),
         attention.length > 0
           ? h("button", { type: "button", onclick: () => void saveCopies(attention.map((e) => e.sale_id), till.saleCopies) }, "Save all that need attention")
           : null,
@@ -767,7 +767,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
             h("strong", {}, entry.receipt_number), ` ${state[entry.state]}`,
             entry.problem ? h("div", { className: "line-meta" }, entry.problem) : null),
           entry.state === "parked"
-            ? h("button", { type: "button", aria: { label: `Send again, receipt ${entry.receipt_number}` }, onclick: () => void store.requeue(entry.sale_id).then(() => drain(true)).then(render) }, "Send again")
+            ? h("button", { type: "button", aria: { label: `Send again, receipt ${entry.receipt_number}` }, onclick: () => void store.requeue(entry.sale_id).then(() => drain(true)).then(render, () => {}) }, "Send again")
             : null,
           entry.state === "parked"
             ? h("button", { type: "button", aria: { label: `Save a copy, receipt ${entry.receipt_number}` }, onclick: () => void saveCopies([entry.sale_id], ([s]) => till.saleCopy(s!)) }, "Save a copy")
@@ -998,11 +998,13 @@ export async function start(options: AppOptions = {}): Promise<void> {
     if (clockOk()) show({ kind: "pay" });
   };
   byId("clear").onclick = () => {
+    if (pins.dead) return;
     if (open.cart.card) return alertUser("Resolve the card payment before clearing the sale.");
     const charged = open.cart.tenders.some((t) => t.kind === "card");
     const question = charged ? "A card was charged. Refund it on the terminal first. Clear the sale?" : "Clear the whole sale?";
     if (!confirm(question)) return;
     void change(() => sale.emptyCart()).then(() => {
+      if (pins.dead) return;
       resetEditing("cleared");
       renderSale();
       announce("Sale cleared.");
@@ -1116,6 +1118,7 @@ export async function start(options: AppOptions = {}): Promise<void> {
   render();
   void renderRefundButton().catch(() => {});
   await pins.boot();
+  if (pins.dead) return;
   booted = true;
   if (!pins.padOpen) focusScan();
   void registerWorker().catch(() => {

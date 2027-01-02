@@ -2126,4 +2126,310 @@ describe("till: one page load, one person", () => {
     expect(await store.cancelledRefundId(rec.sale_id)).toBeUndefined();
     store.close();
   });
+
+  it("re-trusting a pins-off till as a new till with PINs on clears old state, locks, and keeps sale, outbox and cash owed", async () => {
+    const oldHash = await derivePinHash("1111", "salt-old", 100);
+    const oldRow: OfflineRow = { staff_id: "s_1", name: "Casey", may_approve: true, salt: "salt-old", hash: oldHash };
+    const newHash = await derivePinHash("2222", "salt-new", 100);
+    const newRow: OfflineRow = { staff_id: "s_2", name: "Robin", may_approve: true, salt: "salt-new", hash: newHash };
+    const closed = { ...syntheticCatalogue(), generated_at: new Date(Date.now() - 60_000).toISOString() };
+    const item = { sku: "NL-1001", isbn: fakeIsbn(1), barcode: null, title: "The Lantern Keeper's Almanac", unit_cents: 1000, tax_class: "book" as const };
+    const sold = makeCashSale();
+    const rec = makeRecordedRefund(sold, "ref-retrust-1", "REF-301");
+    let seq = 1;
+    let signedIn: Person | null = null;
+    let gets = 0;
+    const lockBodies: unknown[] = [];
+    const fetchTill = (url: string, init?: RequestInit): Promise<Response> => {
+      const method = init?.method ?? "GET";
+      if (url === "/api/till/state") {
+        return Promise.resolve(
+          reply(200, tillReply(signedIn, [newRow], { till_id: "t_2", pins: true, seq, pin_length: 4 }), { "x-till-id": "t_2", "x-till-seq": String(seq) }),
+        );
+      }
+      if (url === "/api/till/unlock" && method === "POST") {
+        seq += 1;
+        signedIn = robin;
+        return Promise.resolve(
+          reply(200, tillReply(signedIn, [newRow], { till_id: "t_2", pins: true, seq, pin_length: 4 }), { "x-till-id": "t_2", "x-till-seq": String(seq) }),
+        );
+      }
+      if (url === "/api/till/lock" && method === "POST") {
+        lockBodies.push(JSON.parse(String(init?.body ?? "{}")));
+        seq += 1;
+        signedIn = null;
+        return Promise.resolve(
+          reply(200, tillReply(null, [newRow], { till_id: "t_2", pins: true, seq, pin_length: 4 }), { "x-till-id": "t_2", "x-till-seq": String(seq) }),
+        );
+      }
+      if (url === "/api/pos/sales" && method === "POST") {
+        return Promise.resolve(reply(503, { error: "busy", message: "Busy." }));
+      }
+      if (url === `/api/pos/refunds/${rec.refund_id}` && method === "GET") {
+        gets += 1;
+        return Promise.resolve(reply(200, rec));
+      }
+      return Promise.resolve(reply(404, { error: "not_found" }));
+    };
+
+    const first = await mountTill({
+      seed: async (store) => {
+        await store.replaceCatalogue(closed);
+        await store.saveTillState(tillReply(null, [oldRow], { till_id: "t_1", pins: false, seq: 10, pin_length: 4 }));
+        const open = await store.updateCart((c) => sale.addItem(c, item));
+        const totals = sale.cartTotals(open.cart, closed.store.province, sale.storeDate(new Date(), closed.store.time_zone));
+        const paid = sale.addCashTender(sale.addItem(sale.emptyCart(), item), totals.total_cents);
+        await store.completeSale({
+          rev: (await store.updateCart(() => paid)).rev,
+          sale_id: "sale-retrust-queued",
+          sold_at: new Date(),
+          staff_id: "s_1",
+        });
+        await store.updateCart((c) => sale.addItem(c, item));
+        await store.saveRefund({
+          refund_id: rec.refund_id,
+          rev: 0,
+          draft: emptyRefundDraft({ sale_id: sold.sale_id, receipt_number: sold.receipt_number }),
+          sent: {} as never,
+          was_sent: true,
+        });
+      },
+      fetch: fetchTill,
+    });
+
+    await waitFor(() => first.reloads() === 1);
+    expect(first.doc.getElementById("app")!.hidden).toBe(true);
+    expect(lockBodies).toEqual([{ seq: 1 }]);
+    const check = await openStore({ factory: first.idb });
+    const saved = await check.loadTillState();
+    expect(saved?.till_id).toBe("t_2");
+    expect(saved?.pins).toBe(true);
+    expect(saved?.offline.map((r) => r.hash)).toEqual([newHash]);
+    expect((await check.loadCart()).cart.lines).toHaveLength(1);
+    expect((await check.outbox("pending")).map((e) => e.sale_id)).toEqual(["sale-retrust-queued"]);
+    expect((await check.loadRefund())?.refund_id).toBe(rec.refund_id);
+    check.close();
+
+    // After reload, the till starts locked on t_2; unlocking shows the kept refund and cash owed.
+    const second = await mountTill({ idb: first.idb, fetch: fetchTill });
+    await waitFor(() => !second.doc.getElementById("pin-screen")!.hidden);
+    expect(second.doc.getElementById("app")!.hidden).toBe(true);
+    tap(second.doc, "2"); tap(second.doc, "2"); tap(second.doc, "2"); tap(second.doc, "2");
+    await waitFor(() => second.doc.getElementById("panel")!.querySelector("h2")?.textContent === "Not confirmed yet");
+    expect(second.doc.getElementById("staff-name")!.textContent).toBe("Robin");
+    expect(second.doc.getElementById("lines")!.querySelector('[data-key="L1-edit"]')).not.toBeNull();
+    second.doc.getElementById("panel")!.querySelectorAll("button").find((b) => b.textContent === "Check again")!.click();
+    await waitFor(() => second.doc.getElementById("panel")!.querySelector("h2")?.textContent === "Refund recorded");
+    expect(gets).toBe(1);
+    expect(second.doc.getElementById("panel")!.textContent).toContain("Give $");
+  });
+
+  it("re-trusting a locked till as a new till resets the pad instead of sticking and surfaces cash owed", async () => {
+    const oldHash = await derivePinHash("111111", "salt-old", 100);
+    const oldRow: OfflineRow = { staff_id: "s_1", name: "Casey", may_approve: true, salt: "salt-old", hash: oldHash };
+    const newHash = await derivePinHash("2222", "salt-new", 100);
+    const newRow: OfflineRow = { staff_id: "s_2", name: "Robin", may_approve: true, salt: "salt-new", hash: newHash };
+    const closed = { ...syntheticCatalogue(), generated_at: new Date(Date.now() - 60_000).toISOString() };
+    const item = { sku: "NL-1001", isbn: fakeIsbn(1), barcode: null, title: "The Lantern Keeper's Almanac", unit_cents: 1000, tax_class: "book" as const };
+    const sold = makeCashSale();
+    const rec = makeRecordedRefund(sold, "ref-retrust-2", "REF-302");
+    let seq = 1;
+    let signedIn: Person | null = null;
+    let gets = 0;
+    const fetchTill = (url: string, init?: RequestInit): Promise<Response> => {
+      const method = init?.method ?? "GET";
+      if (url === "/api/till/state") {
+        return Promise.resolve(
+          reply(200, tillReply(signedIn, [newRow], { till_id: "t_2", pins: true, seq, pin_length: 4 }), { "x-till-id": "t_2", "x-till-seq": String(seq) }),
+        );
+      }
+      if (url === "/api/till/unlock" && method === "POST") {
+        seq += 1;
+        signedIn = robin;
+        return Promise.resolve(
+          reply(200, tillReply(signedIn, [newRow], { till_id: "t_2", pins: true, seq, pin_length: 4 }), { "x-till-id": "t_2", "x-till-seq": String(seq) }),
+        );
+      }
+      if (url === "/api/pos/sales" && method === "POST") {
+        return Promise.resolve(reply(503, { error: "busy", message: "Busy." }));
+      }
+      if (url === `/api/pos/refunds/${rec.refund_id}` && method === "GET") {
+        gets += 1;
+        return Promise.resolve(reply(200, rec));
+      }
+      return Promise.resolve(reply(404, { error: "not_found" }));
+    };
+
+    const { doc, idb, reloads } = await mountTill({
+      seed: async (store) => {
+        await store.replaceCatalogue(closed);
+        await store.saveTillState(tillReply(null, [oldRow], { till_id: "t_1", pins: true, seq: 10, pin_length: 6 }));
+        await store.saveOfflinePinTries({ fails: 5, wait_until: new Date(Date.now() + 60_000).toISOString(), recent: [] });
+        const open = await store.updateCart((c) => sale.addItem(c, item));
+        const totals = sale.cartTotals(open.cart, closed.store.province, sale.storeDate(new Date(), closed.store.time_zone));
+        const paid = sale.addCashTender(sale.addItem(sale.emptyCart(), item), totals.total_cents);
+        await store.completeSale({
+          rev: (await store.updateCart(() => paid)).rev,
+          sale_id: "sale-retrust-2",
+          sold_at: new Date(),
+          staff_id: "s_1",
+        });
+        await store.updateCart((c) => sale.addItem(c, item));
+        await store.saveRefund({
+          refund_id: rec.refund_id,
+          rev: 0,
+          draft: emptyRefundDraft({ sale_id: sold.sale_id, receipt_number: sold.receipt_number }),
+          sent: {} as never,
+          was_sent: true,
+        });
+      },
+      fetch: fetchTill,
+    });
+
+    const screen = doc.getElementById("pin-screen")!;
+    await waitFor(() => screen.querySelector("#pin-dot-count")?.textContent === "Enter 4 digits");
+    expect(reloads()).toBe(0);
+    tap(doc, "2"); tap(doc, "2"); tap(doc, "2"); tap(doc, "2");
+    await waitFor(() => screen.hidden && doc.getElementById("staff-name")!.textContent === "Robin");
+    await waitFor(() => doc.getElementById("panel")!.querySelector("h2")?.textContent === "Not confirmed yet");
+    expect(doc.getElementById("lines")!.querySelector('[data-key="L1-edit"]')).not.toBeNull();
+    doc.getElementById("panel")!.querySelectorAll("button").find((b) => b.textContent === "Check again")!.click();
+    await waitFor(() => doc.getElementById("panel")!.querySelector("h2")?.textContent === "Refund recorded");
+    expect(gets).toBe(1);
+    expect(doc.getElementById("panel")!.textContent).toContain("Give $");
+    const check = await openStore({ factory: idb });
+    expect((await check.outbox("pending")).map((e) => e.sale_id)).toEqual(["sale-retrust-2"]);
+    expect((await check.loadTillState())?.till_id).toBe("t_2");
+    expect(await check.loadOfflinePinTries()).toBeUndefined();
+    check.close();
+
+    // Also when a PIN is submitted on the old pad before refreshState runs: unlock adopts t_2 locked and the next try unlocks.
+    const holdState = deferred<Response>();
+    let seq2 = 1;
+    let unlockCalls = 0;
+    const lockBodies2: unknown[] = [];
+    const race = await mountTill({
+      seed: async (store) => {
+        await store.saveTillState(tillReply(null, [oldRow], { till_id: "t_1", pins: true, seq: 10, pin_length: 4 }));
+      },
+      fetch: (url, init) => {
+        const method = init?.method ?? "GET";
+        if (url === "/api/till/state") {
+          holdState.start();
+          return holdState.promise;
+        }
+        if (url === "/api/till/unlock" && method === "POST") {
+          unlockCalls += 1;
+          seq2 += 1;
+          return Promise.resolve(
+            reply(200, tillReply(robin, [newRow], { till_id: "t_2", pins: true, seq: seq2, pin_length: 4 }), { "x-till-id": "t_2", "x-till-seq": String(seq2) }),
+          );
+        }
+        if (url === "/api/till/lock" && method === "POST") {
+          lockBodies2.push(JSON.parse(String(init?.body ?? "{}")));
+          seq2 += 1;
+          return Promise.resolve(
+            reply(200, tillReply(null, [newRow], { till_id: "t_2", pins: true, seq: seq2, pin_length: 4 }), { "x-till-id": "t_2", "x-till-seq": String(seq2) }),
+          );
+        }
+        return Promise.resolve(reply(404, { error: "not_found" }));
+      },
+    });
+    await holdState.began;
+    tap(race.doc, "2"); tap(race.doc, "2"); tap(race.doc, "2"); tap(race.doc, "2");
+    await waitFor(() => lockBodies2.length === 1);
+    expect(lockBodies2).toEqual([{ seq: 2 }]);
+    expect(race.doc.getElementById("pin-screen")!.hidden).toBe(false);
+    // Second try now unlocks t_2 cleanly.
+    tap(race.doc, "2"); tap(race.doc, "2"); tap(race.doc, "2"); tap(race.doc, "2");
+    await waitFor(() => race.doc.getElementById("pin-screen")!.hidden && race.doc.getElementById("staff-name")!.textContent === "Robin");
+    expect(unlockCalls).toBe(2);
+    holdState.resolve(reply(200, tillReply(null, [newRow], { till_id: "t_2", pins: true, seq: 1, pin_length: 4 })));
+    await flush();
+  });
+
+  it("re-trusting as a new till clears old offline PIN hashes so revoked PINs cannot unlock offline", async () => {
+    const oldHash = await derivePinHash("1111", "salt-old", 100);
+    const oldRow: OfflineRow = { staff_id: "s_1", name: "Casey", may_approve: true, salt: "salt-old", hash: oldHash };
+    const newHash = await derivePinHash("2222", "salt-new", 100);
+    const newRow: OfflineRow = { staff_id: "s_2", name: "Robin", may_approve: true, salt: "salt-new", hash: newHash };
+    let online = true;
+    const first = await mountTill({
+      online: () => online,
+      seed: async (store) => {
+        await store.saveTillState(tillReply(null, [oldRow], { till_id: "t_1", pins: true, seq: 10, pin_length: 4 }));
+      },
+      fetch: (url) => {
+        if (url === "/api/till/state") {
+          return Promise.resolve(
+            reply(200, tillReply(null, [newRow], { till_id: "t_2", pins: true, seq: 1, pin_length: 4 }), { "x-till-id": "t_2", "x-till-seq": "1" }),
+          );
+        }
+        return Promise.resolve(reply(404, { error: "not_found" }));
+      },
+    });
+    const deadline = Date.now() + 1000;
+    while (true) {
+      const s = await openStore({ factory: first.idb });
+      const st = await s.loadTillState();
+      s.close();
+      if (st?.till_id === "t_2") break;
+      if (Date.now() > deadline) throw new Error("timed out waiting for t_2 saved state");
+      await new Promise((r) => setTimeout(r, 10));
+    }
+
+    // Go offline: old t_1 PIN "1111" must be rejected; new t_2 PIN "2222" unlocks offline.
+    online = false;
+    tap(first.doc, "1"); tap(first.doc, "1"); tap(first.doc, "1"); tap(first.doc, "1");
+    await waitFor(() => first.doc.getElementById("pin-screen")!.querySelector("#pin-error")?.textContent === "That PIN is not right.");
+    expect(first.doc.getElementById("pin-screen")!.hidden).toBe(false);
+    expect(first.doc.getElementById("staff-name")!.textContent).toBe("");
+    tap(first.doc, "2"); tap(first.doc, "2"); tap(first.doc, "2"); tap(first.doc, "2");
+    await waitFor(() => first.doc.getElementById("pin-screen")!.hidden && first.doc.getElementById("staff-name")!.textContent === "Robin (offline)");
+
+    // Signed-in on t_1 when server switches to t_2: locks, reloads, and clears t_1 offline hashes before reload.
+    let stateCalls = 0;
+    const lockBodies: unknown[] = [];
+    const signed = await mountTill({
+      seed: async (store) => {
+        await store.saveTillState(tillReply(null, [oldRow], { till_id: "t_1", pins: true, seq: 10, pin_length: 4 }));
+      },
+      fetch: (url, init) => {
+        const method = init?.method ?? "GET";
+        if (url === "/api/till/state") {
+          stateCalls += 1;
+          if (stateCalls === 1) {
+            return Promise.resolve(reply(200, tillReply(null, [oldRow], { till_id: "t_1", pins: true, seq: 10, pin_length: 4 })));
+          }
+          return Promise.resolve(
+            reply(200, tillReply(null, [newRow], { till_id: "t_2", pins: true, seq: 1, pin_length: 4 }), { "x-till-id": "t_2", "x-till-seq": "1" }),
+          );
+        }
+        if (url === "/api/till/unlock" && method === "POST") {
+          return Promise.resolve(reply(200, tillReply(casey, [oldRow], { till_id: "t_1", pins: true, seq: 11, pin_length: 4 })));
+        }
+        if (url === "/api/till/lock" && method === "POST") {
+          lockBodies.push(JSON.parse(String(init?.body ?? "{}")));
+          return Promise.resolve(reply(200, tillReply(null, [newRow], { till_id: "t_2", pins: true, seq: 2, pin_length: 4 })));
+        }
+        return Promise.resolve(reply(404, { error: "not_found" }));
+      },
+    });
+    tap(signed.doc, "1"); tap(signed.doc, "1"); tap(signed.doc, "1"); tap(signed.doc, "1");
+    await waitFor(() => signed.doc.getElementById("staff-name")!.textContent === "Casey");
+    signed.fireVisibility();
+    await waitFor(() => signed.reloads() === 1);
+    expect(lockBodies).toEqual([{ seq: 1 }]);
+    // Mount offline after reload: old t_1 PIN "1111" must fail, new t_2 PIN "2222" unlocks.
+    const afterOffline = await mountTill({
+      idb: signed.idb,
+      online: () => false,
+      fetch: () => Promise.reject(new Error("offline")),
+    });
+    await waitFor(() => !afterOffline.doc.getElementById("pin-screen")!.hidden);
+    tap(afterOffline.doc, "1"); tap(afterOffline.doc, "1"); tap(afterOffline.doc, "1"); tap(afterOffline.doc, "1");
+    await waitFor(() => afterOffline.doc.getElementById("pin-screen")!.querySelector("#pin-error")?.textContent === "That PIN is not right.");
+    tap(afterOffline.doc, "2"); tap(afterOffline.doc, "2"); tap(afterOffline.doc, "2"); tap(afterOffline.doc, "2");
+    await waitFor(() => afterOffline.doc.getElementById("pin-screen")!.hidden && afterOffline.doc.getElementById("staff-name")!.textContent === "Robin (offline)");
+  });
 });
