@@ -1,6 +1,6 @@
 // Counting a delivery into stock. Only a person's count moves stock: a shipping notice says what should
 // be in the box, so it is shown as a hint and never added.
-import type { OpenOrder, OpenOrderLine, OrderStatus, Page, Receipt, ReceiptLine, ReceivingResult, Stamp, VoidResult } from "@endpaper/admin";
+import type { OpenOrder, OpenOrderLine, OrderException, OrderStatus, Page, Receipt, ReceiptLine, ReceivingResult, Stamp, VoidResult } from "@endpaper/admin";
 import { normalizeIsbn } from "@endpaper/edi";
 import { MAX_UNIT_CENTS } from "@endpaper/pos/sale";
 import { z } from "zod";
@@ -194,6 +194,7 @@ function openOrder(ctx: TenantContext, row: NamedOrderRow): OpenOrder {
   const noticed = ctx.sql.all<{ isbn13: string | null }>("SELECT isbn13 FROM order_facts WHERE order_id = ? AND st01 = '856'", row.id);
   const hasNotice = noticed.length > 0;
   const ordered = orderLines(ctx, row.id);
+  const priceWarnings = (JSON.parse(row.exceptions) as OrderException[]).filter((e) => e.code === "PRICE_ABOVE_ORDER");
 
   const view = (isbn13: string, on?: (typeof ordered)[number]): OpenOrderLine => {
     // As a count would find it, so the form asks for no price the count would then refuse.
@@ -202,6 +203,7 @@ function openOrder(ctx: TenantContext, row: NamedOrderRow): OpenOrder {
     const at = progress.get(isbn13);
     const counted = received.get(isbn13) ?? 0;
     const cl = closed.get(isbn13) ?? 0;
+    const warning = priceWarnings.find((e) => e.isbn13 === isbn13);
     return {
       isbn13, title: on?.description || item?.title || "", ordered: on?.qty ?? 0, acknowledged: at?.acknowledged ?? null,
       backordered: at?.backordered ?? 0, cancelled: at?.cancelled ?? 0, substituted: at?.substituted ?? 0,
@@ -210,6 +212,7 @@ function openOrder(ctx: TenantContext, row: NamedOrderRow): OpenOrder {
       closed_received: on ? closedReceivedCopies(on.qty, at?.substituted ?? 0, counted, cl) : 0,
       outstanding: 0,
       in_catalogue: found.length > 0, price_cents: item?.price_cents ?? (found.length ? null : listPrice(row, on)),
+      ...(warning ? { price_warning: warning.message } : {}),
     };
   };
   const listed = new Set(ordered.map((line) => line.isbn13));
@@ -238,6 +241,7 @@ function openOrder(ctx: TenantContext, row: NamedOrderRow): OpenOrder {
        CROSS JOIN shipments s ON s.transaction_id = t.id WHERE o.order_id = ? AND t.status = 'applied' ORDER BY o.transaction_id`,
       row.id,
     ),
+    ...(priceWarnings.length ? { price_warnings: priceWarnings } : {}),
     lines,
   };
 }

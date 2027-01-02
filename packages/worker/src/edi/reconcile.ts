@@ -254,16 +254,62 @@ export function substitutesToCome(
   return [...substitutesLeft(lines, progress, received, closed).values()].reduce((sum, count) => sum + count, 0);
 }
 
+/** Reads an exact integer from a stored fraction string; anything else is ignored rather than trusted. */
+function integer(value: string | null): bigint | null {
+  if (value === null || !/^-?\d+$/.test(value)) return null;
+  return BigInt(value);
+}
+
 /** Compares exact dollar fractions with whole cents, so no amount passes through a float. */
 function above(numerator: string | null, denominator: string | null, cents: number): boolean {
-  if (numerator === null || denominator === null) return false;
-  return BigInt(numerator) * 100n > BigInt(cents) * BigInt(denominator);
+  const n = integer(numerator), d = integer(denominator);
+  if (n === null || d === null || d <= 0n) return false;
+  return n * 100n > BigInt(cents) * d;
+}
+
+/** Compares two exact dollar fractions, ignoring any whose denominator is not positive. */
+function aboveFraction(aNumerator: string | null, aDenominator: string | null, bNumerator: string | null, bDenominator: string | null): boolean {
+  const an = integer(aNumerator), ad = integer(aDenominator), bn = integer(bNumerator), bd = integer(bDenominator);
+  if (an === null || ad === null || bn === null || bd === null || ad <= 0n || bd <= 0n) return false;
+  return an * bd > bn * ad;
 }
 
 const basis = (line: ReconcileLine): string => (line.price_basis === "NT" ? "net" : "list");
-const overpriced = (line: ReconcileLine, fact: OrderFact): boolean => (line.price_basis === "NT"
-  ? above(fact.net_numerator, fact.net_denominator, line.unit_price_cents)
-  : above(fact.list_numerator, fact.list_denominator, line.unit_price_cents));
+
+type PriceMismatch = "list" | "net" | "both" | "net-above-list";
+
+/**
+ * Why a document's price is higher than the order allows. NT orders compare net cost only. SR orders
+ * compare list and net against the ordered list price, and net against the document's own list price.
+ */
+function priceMismatch(line: ReconcileLine, fact: OrderFact): PriceMismatch | null {
+  if (line.price_basis === "NT")
+    return above(fact.net_numerator, fact.net_denominator, line.unit_price_cents) ? "net" : null;
+  const listAbove = above(fact.list_numerator, fact.list_denominator, line.unit_price_cents);
+  const netAbove = above(fact.net_numerator, fact.net_denominator, line.unit_price_cents);
+  if (listAbove && netAbove) return "both";
+  if (listAbove) return "list";
+  if (netAbove) return "net";
+  if (aboveFraction(fact.net_numerator, fact.net_denominator, fact.list_numerator, fact.list_denominator)) return "net-above-list";
+  return null;
+}
+
+/** Plain wording for a price difference; exact sub-cent prices never get rounded into a misleading figure. */
+function priceMessage(kind: "confirmation" | "invoice", line: ReconcileLine, mismatch: PriceMismatch): string {
+  const ending = kind === "confirmation"
+    ? " Ask the supplier about it now, before the bill comes."
+    : " Check it with the supplier before paying.";
+  if (kind === "confirmation") {
+    if (mismatch === "both") return `confirmed at list and net prices above the order's list price.${ending}`;
+    if (mismatch === "net-above-list") return `confirmed at a net price above its list price.${ending}`;
+    if (mismatch === "net" && line.price_basis === "SR") return `confirmed at a net price above the order's list price.${ending}`;
+    return `confirmed at a higher ${basis(line)} price than the order's.${ending}`;
+  }
+  if (mismatch === "both") return `the invoice's list and net prices are above the order's list price.${ending}`;
+  if (mismatch === "net-above-list") return `the invoice's net price is above its list price.${ending}`;
+  if (mismatch === "net" && line.price_basis === "SR") return `the invoice's net price is above the order's list price.${ending}`;
+  return `the invoice's ${basis(line)} price is higher than the order's.${ending}`;
+}
 
 /** `received` is the copies counted for each ISBN; `closed` is copies closed short by staff. */
 export function reconcile({ order, lines, facts, received = new Map(), closed = new Map() }: {
@@ -319,9 +365,9 @@ export function reconcile({ order, lines, facts, received = new Map(), closed = 
     if (p.substituted > 0) say("SUBSTITUTED", `${p.substituted} of ${line.qty} copies will be replaced with another edition or item. Check that you want it.`);
     // Until the bill says what is really charged, or the books are all here and only the bill is left to check.
     const answer = confirmed.get(isbn);
-    if (answer && p.invoiced === 0 && arrived < awaited && (p.acknowledged ?? 0) + p.backordered > 0
-      && (!answer.currency || answer.currency === order.currency) && overpriced(line, answer))
-      say("PRICE_ABOVE_ORDER", `confirmed at a higher ${basis(line)} price than the order's. Ask the supplier about it now, before the bill comes.`, answer.transaction_id);
+    const confirmationPrice = answer && (!answer.currency || answer.currency === order.currency) ? priceMismatch(line, answer) : null;
+    if (answer && confirmationPrice && p.invoiced === 0 && arrived < awaited && (p.acknowledged ?? 0) + p.backordered > 0)
+      say("PRICE_ABOVE_ORDER", priceMessage("confirmation", line, confirmationPrice), answer.transaction_id);
     if (p.shipped > line.qty) say("SHIPPED_OVER_ORDER", `${p.shipped} copies shipped but ${line.qty} were ordered. Count the box and contact the supplier about the extra.`);
     if (has855 && p.shipped > (p.acknowledged ?? 0) + p.backordered)
       say("SHIPPED_NOT_ACKNOWLEDGED", `${p.shipped} copies shipped, more than the supplier's acknowledgement said would come. Check the box when it arrives.`);
@@ -366,8 +412,9 @@ export function reconcile({ order, lines, facts, received = new Map(), closed = 
         say("INVOICED_NOT_SHIPPED", `billed for ${p.invoiced} copies with no shipment notice. Do not pay until the books arrive.`, fact.transaction_id);
       else if (p.shipped > 0 && p.invoiced > p.shipped)
         say("INVOICED_OVER_SHIPPED", `billed for ${p.invoiced} copies but ${p.shipped} shipped. Ask the supplier for a credit.`, fact.transaction_id);
-      if (overpriced(line, fact) && (!fact.currency || fact.currency === order.currency))
-        say("PRICE_ABOVE_ORDER", `the invoice's ${basis(line)} price is higher than the order's. Check it with the supplier before paying.`, fact.transaction_id);
+      const invoicePrice = !fact.currency || fact.currency === order.currency ? priceMismatch(line, fact) : null;
+      if (invoicePrice)
+        say("PRICE_ABOVE_ORDER", priceMessage("invoice", line, invoicePrice), fact.transaction_id);
     }
     if (arrived < awaited) counted = false;
   });
